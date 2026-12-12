@@ -1,0 +1,199 @@
+// render/terrain.hydro — 64x64 RS2 Tile Terrain Chunk & Lumbridge Starter Generator
+// Target-agnostic portable Hydro (zero OS dependencies).
+
+export const TILE_FLAG_WATER: u8 = 1
+export const TILE_FLAG_BRIDGE: u8 = 2
+export const TILE_FLAG_ROOF: u8 = 4
+
+export const PICK_NONE: u32 = 0
+export const PICK_TILE: u32 = 1
+export const PICK_LOC: u32 = 2
+export const PICK_NPC: u32 = 3
+export const PICK_PLAYER: u32 = 4
+export const PICK_GROUND_ITEM: u32 = 5
+
+export const CHUNK_SIZE: u32 = 64
+export const CHUNK_TILE_COUNT: u32 = 4096
+
+// Underlay / Overlay material IDs
+export const MAT_NONE: u8 = 0
+export const MAT_GRASS: u8 = 1
+export const MAT_GRASS_DARK: u8 = 2
+export const MAT_SAND: u8 = 3
+export const MAT_COBBLE: u8 = 4
+export const MAT_DIRT_PATH: u8 = 5
+export const MAT_WOOD_BRIDGE: u8 = 6
+export const MAT_WATER: u8 = 7
+
+export struct TerrainTile
+	height_q8: i16
+	underlay_id: u8
+	overlay_id: u8
+	shape: u8
+	rot: u8
+	flags: u8
+	_pad: u8
+end
+const assert(sizeof(TerrainTile) == 8)
+
+export struct TerrainChunk
+	region_x: u16
+	region_y: u16
+	plane: u8
+	_pad: [3]u8
+	tiles: [4096]TerrainTile
+end
+const assert(sizeof(TerrainChunk) == 32776)
+
+region text
+
+	function abs_i32(v: i32): i32
+		if v < 0 then
+			return -v
+		end
+		return v
+	end
+
+	export function terrain_generate_lumbridge(chunk: *TerrainChunk)
+		chunk.region_x = 50
+		chunk.region_y = 50
+		chunk.plane = 0
+		chunk._pad[0] = 0
+		chunk._pad[1] = 0
+		chunk._pad[2] = 0
+
+		local ty: u32 = 0
+		while ty < CHUNK_SIZE do
+			local tx: u32 = 0
+			while tx < CHUNK_SIZE do
+				local idx: usize = ((ty as usize) << 6) | (tx as usize)
+				local ix: i32 = tx as i32
+				local iy: i32 = ty as i32
+
+				// Gentle rolling hills: slight castle mound to West/NW, meadow undulations elsewhere
+				local h_q8: i32 = 0
+				if ix < 24 then
+					h_q8 = (24 - ix) * 14
+				end
+				local hill_dx: i32 = ix - 16
+				local hill_dy: i32 = iy - 16
+				local d2_nw: i32 = hill_dx * hill_dx + hill_dy * hill_dy
+				if d2_nw < 256 then
+					h_q8 += (256 - d2_nw) >> 1
+				end
+				local hill2_dx: i32 = ix - 56
+				local hill2_dy: i32 = iy - 48
+				local d2_se: i32 = hill2_dx * hill2_dx + hill2_dy * hill2_dy
+				if d2_se < 196 then
+					h_q8 += (196 - d2_se) >> 1
+				end
+
+				// Default lush grass with subtle checkerboard variation
+				local underlay: u8 = MAT_GRASS
+				if ((tx + ty) & 1) == 1 then
+					underlay = MAT_GRASS_DARK
+				end
+				local overlay: u8 = MAT_NONE
+				local flags: u8 = 0
+				local rot: u8 = ((tx * 7 + ty * 13) & 3) as u8
+
+				// Flatten Lumbridge courtyard & central paths
+				local in_courtyard: bool = (tx >= 24 and tx <= 34 and ty >= 27 and ty <= 36)
+				local in_ew_road: bool = (ty >= 30 and ty <= 33 and tx >= 20 and tx <= 61)
+				local in_ns_path: bool = (tx >= 30 and tx <= 33 and ty >= 10 and ty <= 56)
+
+				if in_courtyard then
+					h_q8 = 0
+					overlay = MAT_COBBLE
+				elseif in_ew_road or in_ns_path then
+					h_q8 = h_q8 >> 2
+					overlay = MAT_DIRT_PATH
+				end
+
+				// River Lum channel across East side x=44..50
+				local in_river: bool = (tx >= 44 and tx <= 50)
+				local in_bank: bool = ((tx >= 42 and tx <= 43) or (tx >= 51 and tx <= 52))
+				local in_bridge: bool = (tx >= 43 and tx <= 51 and ty >= 30 and ty <= 33)
+
+				if in_river then
+					flags = flags | TILE_FLAG_WATER
+					overlay = MAT_WATER
+					h_q8 = -192
+					if tx == 44 or tx == 50 then
+						h_q8 = -128
+					end
+				elseif in_bank then
+					overlay = MAT_SAND
+					h_q8 = -48
+				end
+
+				// Wooden bridge spanning River Lum at y=30..33
+				if in_bridge then
+					flags = flags | TILE_FLAG_BRIDGE
+					overlay = MAT_WOOD_BRIDGE
+					h_q8 = 32
+				end
+
+				chunk.tiles[idx].height_q8 = h_q8 as i16
+				chunk.tiles[idx].underlay_id = underlay
+				chunk.tiles[idx].overlay_id = overlay
+				chunk.tiles[idx].shape = 0
+				chunk.tiles[idx].rot = rot
+				chunk.tiles[idx].flags = flags
+				chunk.tiles[idx]._pad = 0
+
+				tx += 1
+			end
+			ty += 1
+		end
+	end
+
+	export function terrain_height_at(chunk: *const TerrainChunk, tx: u32, ty: u32): f32
+		local cx: u32 = tx
+		local cy: u32 = ty
+		if cx >= CHUNK_SIZE then
+			cx = CHUNK_SIZE - 1
+		end
+		if cy >= CHUNK_SIZE then
+			cy = CHUNK_SIZE - 1
+		end
+		local idx: usize = ((cy as usize) << 6) | (cx as usize)
+		local h_q8: i32 = chunk.tiles[idx].height_q8 as i32
+		return (h_q8 as f32) * 0.00390625
+	end
+
+	export function terrain_tile_color(tile: *const TerrainTile, tick: u32): u32
+		local is_water: bool = ((tile.flags & TILE_FLAG_WATER) ~= 0) and ((tile.flags & TILE_FLAG_BRIDGE) == 0)
+		if is_water or tile.overlay_id == MAT_WATER then
+			// Animated River Lum shimmer with tick + tile phase
+			local phase: u32 = (tick + (tile.rot as u32)) & 7
+			local delta: u32 = phase
+			if delta > 4 then
+				delta = 8 - delta
+			end
+			local r: u32 = 34 + delta * 3
+			local g: u32 = 102 + delta * 5
+			local b: u32 = 166 + delta * 6
+			return 0xFF000000 | (r << 16) | (g << 8) | b
+		end
+
+		if tile.overlay_id == MAT_WOOD_BRIDGE then
+			return 0xFF8B5E3C
+		elseif tile.overlay_id == MAT_COBBLE then
+			if (tile.rot & 1) == 0 then
+				return 0xFF8C867B
+			end
+			return 0xFF7D776C
+		elseif tile.overlay_id == MAT_DIRT_PATH then
+			return 0xFF9C8462
+		elseif tile.overlay_id == MAT_SAND then
+			return 0xFFCDB986
+		end
+
+		if tile.underlay_id == MAT_GRASS_DARK then
+			return 0xFF477D38
+		end
+		return 0xFF528C40
+	end
+
+end

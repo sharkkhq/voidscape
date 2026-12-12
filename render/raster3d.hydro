@@ -1,0 +1,422 @@
+// render/raster3d.hydro — Software 3D Depth + R32_UINT Picking Rasterizer
+// Target-agnostic portable Hydro (zero OS dependencies).
+
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terr_mod
+
+export struct RenderTarget3D
+	color: *u32
+	depth: *f32
+	pick: *u32
+	width: u32
+	height: u32
+	stride_px: u32
+	_pad: u32
+end
+const assert(sizeof(RenderTarget3D) == 40)
+
+const FOG_HORIZON_RGBA: u32 = 0xFFB8CFE0
+const TERRAIN_VIEW_RADIUS: i32 = 24
+
+region text
+
+	function lerp_rgba(c0: u32, c1: u32, t_q8: u32): u32
+		local t: u32 = t_q8
+		if t > 256 then
+			t = 256
+		end
+		local inv: u32 = 256 - t
+		local r0: u32 = (c0 >> 16) & 0xFF
+		local g0: u32 = (c0 >> 8) & 0xFF
+		local b0: u32 = c0 & 0xFF
+		local r1: u32 = (c1 >> 16) & 0xFF
+		local g1: u32 = (c1 >> 8) & 0xFF
+		local b1: u32 = c1 & 0xFF
+		local r: u32 = (r0 * inv + r1 * t) >> 8
+		local g: u32 = (g0 * inv + g1 * t) >> 8
+		local b: u32 = (b0 * inv + b1 * t) >> 8
+		return 0xFF000000 | (r << 16) | (g << 8) | b
+	end
+
+	function shade_rgba(rgba: u32, light_q8: u32): u32
+		local s: u32 = light_q8
+		if s > 320 then
+			s = 320
+		end
+		local r: u32 = (((rgba >> 16) & 0xFF) * s) >> 8
+		local g: u32 = (((rgba >> 8) & 0xFF) * s) >> 8
+		local b: u32 = ((rgba & 0xFF) * s) >> 8
+		if r > 255 then
+			r = 255
+		end
+		if g > 255 then
+			g = 255
+		end
+		if b > 255 then
+			b = 255
+		end
+		return 0xFF000000 | (r << 16) | (g << 8) | b
+	end
+
+	function sun_light_q8(nx: f32, ny: f32, nz: f32): u32
+		// Directional sun vector ~(0.45, 0.80, 0.395)
+		local ndotl: f32 = nx * 0.45 + ny * 0.80 + nz * 0.395
+		if ndotl < 0.0 then
+			ndotl = 0.0
+		end
+		local intensity: f32 = 0.42 + 0.58 * ndotl
+		return (intensity * 256.0) as u32
+	end
+
+	export function pick_pack(kind: u32, index: u32, sub_id: u32): u32
+		return ((kind & 7) << 29) | ((index & 0x1FFFF) << 12) | (sub_id & 0xFFF)
+	end
+
+	export function pick_sample(rt: *const RenderTarget3D, px: u32, py: u32): u32
+		if px >= rt.width or py >= rt.height then
+			return 0
+		end
+		local idx: usize = (py as usize) * (rt.stride_px as usize) + (px as usize)
+		return rt.pick[idx]
+	end
+
+	export function rt3d_clear(rt: *RenderTarget3D, sky_rgba: u32)
+		local w: u32 = rt.width
+		local h: u32 = rt.height
+		if w == 0 or h == 0 then
+			return
+		end
+		local stride: usize = rt.stride_px as usize
+		local color: *u32 = rt.color
+		local depth: *f32 = rt.depth
+		local pick: *u32 = rt.pick
+
+		local y: u32 = 0
+		while y < h do
+			local t_q8: u32 = (y * 256) / h
+			local row_col: u32 = lerp_rgba(sky_rgba, FOG_HORIZON_RGBA, t_q8)
+			local row_base: usize = (y as usize) * stride
+			local x: u32 = 0
+			while x < w do
+				local idx: usize = row_base + (x as usize)
+				color[idx] = row_col
+				depth[idx] = 1.0
+				pick[idx] = 0
+				x += 1
+			end
+			y += 1
+		end
+	end
+
+	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
+		if rt.width == 0 or rt.height == 0 then
+			return
+		end
+
+		local ndc0: [4]f32
+		local ndc1: [4]f32
+		local ndc2: [4]f32
+
+		if not cam_mod.camera_project(cam, verts_xyz[0], verts_xyz[1], verts_xyz[2], &ndc0[0]) then
+			return
+		end
+		if not cam_mod.camera_project(cam, verts_xyz[3], verts_xyz[4], verts_xyz[5], &ndc1[0]) then
+			return
+		end
+		if not cam_mod.camera_project(cam, verts_xyz[6], verts_xyz[7], verts_xyz[8], &ndc2[0]) then
+			return
+		end
+
+		local wf: f32 = rt.width as f32
+		local hf: f32 = rt.height as f32
+
+		local sx0: f32 = (ndc0[0] * 0.5 + 0.5) * wf
+		local sy0: f32 = (0.5 - ndc0[1] * 0.5) * hf
+		local sz0: f32 = ndc0[2]
+
+		local sx1: f32 = (ndc1[0] * 0.5 + 0.5) * wf
+		local sy1: f32 = (0.5 - ndc1[1] * 0.5) * hf
+		local sz1: f32 = ndc1[2]
+
+		local sx2: f32 = (ndc2[0] * 0.5 + 0.5) * wf
+		local sy2: f32 = (0.5 - ndc2[1] * 0.5) * hf
+		local sz2: f32 = ndc2[2]
+
+		// Backface cull: CCW front-facing triangles in Y-up world have negative area in Y-down screen space
+		local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
+		if area >= -0.0001 then
+			return
+		end
+
+		// Bounding box
+		local min_x: f32 = sx0
+		if sx1 < min_x then min_x = sx1 end
+		if sx2 < min_x then min_x = sx2 end
+		local max_x: f32 = sx0
+		if sx1 > max_x then max_x = sx1 end
+		if sx2 > max_x then max_x = sx2 end
+
+		local min_y: f32 = sy0
+		if sy1 < min_y then min_y = sy1 end
+		if sy2 < min_y then min_y = sy2 end
+		local max_y: f32 = sy0
+		if sy1 > max_y then max_y = sy1 end
+		if sy2 > max_y then max_y = sy2 end
+
+		if max_x < 0.0 or min_x >= wf or max_y < 0.0 or min_y >= hf then
+			return
+		end
+
+		local ix0: i32 = min_x as i32
+		local iy0: i32 = min_y as i32
+		local ix1: i32 = (max_x as i32) + 1
+		local iy1: i32 = (max_y as i32) + 1
+		local iw: i32 = rt.width as i32
+		local ih: i32 = rt.height as i32
+
+		if ix0 < 0 then ix0 = 0 end
+		if iy0 < 0 then iy0 = 0 end
+		if ix1 > iw then ix1 = iw end
+		if iy1 > ih then iy1 = ih end
+		if ix0 >= ix1 or iy0 >= iy1 then
+			return
+		end
+
+		// RS2 distance fog from triangle centroid to camera eye
+		local cx: f32 = (verts_xyz[0] + verts_xyz[3] + verts_xyz[6]) * 0.33333334 - cam.eye_x
+		local cy: f32 = (verts_xyz[1] + verts_xyz[4] + verts_xyz[7]) * 0.33333334 - cam.eye_y
+		local cz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
+		local dist_sq: f32 = cx * cx + cy * cy + cz * cz
+		local final_col: u32 = rgba
+		if dist_sq > 324.0 then
+			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
+			if fog_f > 1.0 then
+				fog_f = 1.0
+			end
+			if fog_f > 0.0 then
+				final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
+			end
+		end
+
+		local inv_area: f32 = 1.0 / area
+		local dw0_dx: f32 = sy1 - sy2
+		local dw0_dy: f32 = sx2 - sx1
+		local dw1_dx: f32 = sy2 - sy0
+		local dw1_dy: f32 = sx0 - sx2
+		local dw2_dx: f32 = sy0 - sy1
+		local dw2_dy: f32 = sx1 - sx0
+
+		local start_x: f32 = (ix0 as f32) + 0.5
+		local start_y: f32 = (iy0 as f32) + 0.5
+		local w0_row: f32 = (sx2 - sx1) * (start_y - sy1) - (sy2 - sy1) * (start_x - sx1)
+		local w1_row: f32 = (sx0 - sx2) * (start_y - sy2) - (sy0 - sy2) * (start_x - sx2)
+		local w2_row: f32 = (sx1 - sx0) * (start_y - sy0) - (sy1 - sy0) * (start_x - sx0)
+
+		local color: *u32 = rt.color
+		local depth: *f32 = rt.depth
+		local pick: *u32 = rt.pick
+		local stride: usize = rt.stride_px as usize
+
+		local py: i32 = iy0
+		while py < iy1 do
+			local w0: f32 = w0_row
+			local w1: f32 = w1_row
+			local w2: f32 = w2_row
+			local row_base: usize = (py as usize) * stride
+			local px: i32 = ix0
+			while px < ix1 do
+				if w0 <= 0.0 and w1 <= 0.0 and w2 <= 0.0 then
+					local z: f32 = (w0 * sz0 + w1 * sz1 + w2 * sz2) * inv_area
+					local idx: usize = row_base + (px as usize)
+					if z >= 0.0 and z < depth[idx] then
+						depth[idx] = z
+						color[idx] = final_col
+						pick[idx] = pick_id
+					end
+				end
+				w0 += dw0_dx
+				w1 += dw1_dx
+				w2 += dw2_dx
+				px += 1
+			end
+			w0_row += dw0_dy
+			w1_row += dw1_dy
+			w2_row += dw2_dy
+			py += 1
+		end
+	end
+
+	export function render_terrain_visible(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, tick: u32)
+		local cx: i32 = cam.target_x as i32
+		local cz: i32 = cam.target_z as i32
+
+		local tx0: i32 = cx - TERRAIN_VIEW_RADIUS
+		local tx1: i32 = cx + TERRAIN_VIEW_RADIUS
+		local tz0: i32 = cz - TERRAIN_VIEW_RADIUS
+		local tz1: i32 = cz + TERRAIN_VIEW_RADIUS
+
+		if tx0 < 0 then tx0 = 0 end
+		if tz0 < 0 then tz0 = 0 end
+		if tx1 > 62 then tx1 = 62 end
+		if tz1 > 62 then tz1 = 62 end
+
+		local rad_sq: i32 = TERRAIN_VIEW_RADIUS * TERRAIN_VIEW_RADIUS
+		local tri: [9]f32
+
+		local tz: i32 = tz0
+		while tz <= tz1 do
+			local dz: i32 = tz - cz
+			local dz2: i32 = dz * dz
+			local tx: i32 = tx0
+			while tx <= tx1 do
+				local dx: i32 = tx - cx
+				if dx * dx + dz2 <= rad_sq then
+					local utx: u32 = tx as u32
+					local utz: u32 = tz as u32
+					local h00: f32 = terr_mod.terrain_height_at(chunk, utx, utz)
+					local h10: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz)
+					local h01: f32 = terr_mod.terrain_height_at(chunk, utx, utz + 1)
+					local h11: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz + 1)
+
+					// Surface normal = normalize(-(h10 - h00), 1.0, -(h01 - h00))
+					local nx: f32 = h00 - h10
+					local ny: f32 = 1.0
+					local nz: f32 = h00 - h01
+					local nlen: f32 = cam_mod.sqrt_f32(nx * nx + 1.0 + nz * nz)
+					local inv_n: f32 = 1.0 / nlen
+					local light: u32 = sun_light_q8(nx * inv_n, ny * inv_n, nz * inv_n)
+
+					local tile_idx: usize = ((utz as usize) << 6) | (utx as usize)
+					local base_col: u32 = terr_mod.terrain_tile_color(&chunk.tiles[tile_idx], tick)
+					local lit_col: u32 = shade_rgba(base_col, light)
+					local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
+
+					local fx0: f32 = utx as f32
+					local fx1: f32 = (utx + 1) as f32
+					local fz0: f32 = utz as f32
+					local fz1: f32 = (utz + 1) as f32
+
+					// Tri 1: (p00, p01, p10)
+					tri[0] = fx0
+					tri[1] = h00
+					tri[2] = fz0
+					tri[3] = fx0
+					tri[4] = h01
+					tri[5] = fz1
+					tri[6] = fx1
+					tri[7] = h10
+					tri[8] = fz0
+					draw_tri_3d(rt, cam, &tri[0], lit_col, pid)
+
+					// Tri 2: (p10, p01, p11)
+					tri[0] = fx1
+					tri[1] = h10
+					tri[2] = fz0
+					tri[3] = fx0
+					tri[4] = h01
+					tri[5] = fz1
+					tri[6] = fx1
+					tri[7] = h11
+					tri[8] = fz1
+					draw_tri_3d(rt, cam, &tri[0], lit_col, pid)
+				end
+				tx += 1
+			end
+			tz += 1
+		end
+	end
+
+	function draw_quad_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, q12: *const f32, rgba: u32, pick_id: u32)
+		// q12 holds 4 vertices: v0, v1, v2, v3 (CCW quad -> (v0, v1, v2) and (v2, v1, v3))
+		local tri: [9]f32
+		tri[0] = q12[0]
+		tri[1] = q12[1]
+		tri[2] = q12[2]
+		tri[3] = q12[3]
+		tri[4] = q12[4]
+		tri[5] = q12[5]
+		tri[6] = q12[6]
+		tri[7] = q12[7]
+		tri[8] = q12[8]
+		draw_tri_3d(rt, cam, &tri[0], rgba, pick_id)
+
+		tri[0] = q12[6]
+		tri[1] = q12[7]
+		tri[2] = q12[8]
+		tri[3] = q12[3]
+		tri[4] = q12[4]
+		tri[5] = q12[5]
+		tri[6] = q12[9]
+		tri[7] = q12[10]
+		tri[8] = q12[11]
+		draw_tri_3d(rt, cam, &tri[0], rgba, pick_id)
+	end
+
+	export function render_box_entity(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, pos_size_6f: *const f32, rgba: u32, pick_id: u32)
+		local cx: f32 = pos_size_6f[0]
+		local by: f32 = pos_size_6f[1]
+		local cz: f32 = pos_size_6f[2]
+		local hx: f32 = pos_size_6f[3] * 0.5
+		local sy: f32 = pos_size_6f[4]
+		local hz: f32 = pos_size_6f[5] * 0.5
+
+		local x0: f32 = cx - hx
+		local x1: f32 = cx + hx
+		local y0: f32 = by
+		local y1: f32 = by + sy
+		local z0: f32 = cz - hz
+		local z1: f32 = cz + hz
+
+		local q: [12]f32
+
+		// 1. Top face (+Y)
+		local col_top: u32 = shade_rgba(rgba, sun_light_q8(0.0, 1.0, 0.0))
+		q[0] = x0; q[1] = y1; q[2] = z0
+		q[3] = x0; q[4] = y1; q[5] = z1
+		q[6] = x1; q[7] = y1; q[8] = z0
+		q[9] = x1; q[10] = y1; q[11] = z1
+		draw_quad_3d(rt, cam, &q[0], col_top, pick_id)
+
+		// 2. Bottom face (-Y)
+		local col_bot: u32 = shade_rgba(rgba, sun_light_q8(0.0, -1.0, 0.0))
+		q[0] = x0; q[1] = y0; q[2] = z0
+		q[3] = x1; q[4] = y0; q[5] = z0
+		q[6] = x0; q[7] = y0; q[8] = z1
+		q[9] = x1; q[10] = y0; q[11] = z1
+		draw_quad_3d(rt, cam, &q[0], col_bot, pick_id)
+
+		// 3. Front face (+Z)
+		local col_front: u32 = shade_rgba(rgba, sun_light_q8(0.0, 0.0, 1.0))
+		q[0] = x0; q[1] = y1; q[2] = z1
+		q[3] = x0; q[4] = y0; q[5] = z1
+		q[6] = x1; q[7] = y1; q[8] = z1
+		q[9] = x1; q[10] = y0; q[11] = z1
+		draw_quad_3d(rt, cam, &q[0], col_front, pick_id)
+
+		// 4. Back face (-Z)
+		local col_back: u32 = shade_rgba(rgba, sun_light_q8(0.0, 0.0, -1.0))
+		q[0] = x1; q[1] = y1; q[2] = z0
+		q[3] = x1; q[4] = y0; q[5] = z0
+		q[6] = x0; q[7] = y1; q[8] = z0
+		q[9] = x0; q[10] = y0; q[11] = z0
+		draw_quad_3d(rt, cam, &q[0], col_back, pick_id)
+
+		// 5. Right face (+X)
+		local col_right: u32 = shade_rgba(rgba, sun_light_q8(1.0, 0.0, 0.0))
+		q[0] = x1; q[1] = y1; q[2] = z1
+		q[3] = x1; q[4] = y0; q[5] = z1
+		q[6] = x1; q[7] = y1; q[8] = z0
+		q[9] = x1; q[10] = y0; q[11] = z0
+		draw_quad_3d(rt, cam, &q[0], col_right, pick_id)
+
+		// 6. Left face (-X)
+		local col_left: u32 = shade_rgba(rgba, sun_light_q8(-1.0, 0.0, 0.0))
+		q[0] = x0; q[1] = y1; q[2] = z0
+		q[3] = x0; q[4] = y0; q[5] = z0
+		q[6] = x0; q[7] = y1; q[8] = z1
+		q[9] = x0; q[10] = y0; q[11] = z1
+		draw_quad_3d(rt, cam, &q[0], col_left, pick_id)
+	end
+
+end

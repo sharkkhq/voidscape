@@ -1,0 +1,256 @@
+// render/camera.hydro — 3D Orbital Camera with Hor+ Vertical-FOV 45° Projection
+// Target-agnostic portable Hydro (zero OS dependencies, right-handed Y-up, [0, 1] depth).
+
+export struct OrbitCamera
+	target_x: f32
+	target_y: f32
+	target_z: f32
+	yaw_rad: f32
+	pitch_rad: f32
+	dist: f32
+	fov_y_rad: f32
+	near_z: f32
+	far_z: f32
+	aspect: f32
+	eye_x: f32
+	eye_y: f32
+	eye_z: f32
+	_pad0: u32
+	view_proj: [16]f32
+end
+const assert(sizeof(OrbitCamera) == 120)
+const assert(offsetof(OrbitCamera, target_x) == 0)
+const assert(offsetof(OrbitCamera, yaw_rad) == 12)
+const assert(offsetof(OrbitCamera, eye_x) == 40)
+const assert(offsetof(OrbitCamera, view_proj) == 56)
+
+region text
+
+	export function sin_f32(angle: f32): f32
+		local pi: f32 = 3.14159265
+		local two_pi: f32 = 6.28318530
+		local half_pi: f32 = 1.57079633
+		local inv_two_pi: f32 = 0.15915494
+
+		local x: f32 = angle
+		local turns: i32 = (x * inv_two_pi) as i32
+		x -= (turns as f32) * two_pi
+		if x > pi then
+			x -= two_pi
+		elseif x < -pi then
+			x += two_pi
+		end
+		if x > half_pi then
+			x = pi - x
+		elseif x < -half_pi then
+			x = -pi - x
+		end
+		local x2: f32 = x * x
+		local p: f32 = 0.0000027557319
+		p = -0.000198412698 + x2 * p
+		p = 0.00833333333 + x2 * p
+		p = -0.166666667 + x2 * p
+		return x * (1.0 + x2 * p)
+	end
+
+	export function cos_f32(angle: f32): f32
+		return sin_f32(angle + 1.57079633)
+	end
+
+	export function sqrt_f32(val: f32): f32
+		if val <= 0.0 then
+			return 0.0
+		end
+		local g: f32 = val
+		if g < 1.0 then
+			g = 1.0
+		end
+		const for i in 0..<12 do
+			g = 0.5 * (g + val / g)
+		end
+		return g
+	end
+
+	export function camera_update(cam: *OrbitCamera, vp_w: u32, vp_h: u32)
+		local w: f32 = 640.0
+		local h: f32 = 480.0
+		if vp_w > 0 then
+			w = vp_w as f32
+		end
+		if vp_h > 0 then
+			h = vp_h as f32
+		end
+		local aspect: f32 = w / h
+		cam.aspect = aspect
+
+		local cp: f32 = cos_f32(cam.pitch_rad)
+		local sp: f32 = sin_f32(cam.pitch_rad)
+		local cy: f32 = cos_f32(cam.yaw_rad)
+		local sy: f32 = sin_f32(cam.yaw_rad)
+
+		local horiz: f32 = cam.dist * cp
+		local ex: f32 = cam.target_x + horiz * sy
+		local ey: f32 = cam.target_y + cam.dist * sp
+		local ez: f32 = cam.target_z + horiz * cy
+		cam.eye_x = ex
+		cam.eye_y = ey
+		cam.eye_z = ez
+
+		// Forward vector f = normalize(target - eye)
+		local fx: f32 = cam.target_x - ex
+		local fy: f32 = cam.target_y - ey
+		local fz: f32 = cam.target_z - ez
+		local flen: f32 = sqrt_f32(fx * fx + fy * fy + fz * fz)
+		if flen > 0.00001 then
+			local inv_f: f32 = 1.0 / flen
+			fx *= inv_f
+			fy *= inv_f
+			fz *= inv_f
+		else
+			fx = 0.0
+			fy = 0.0
+			fz = -1.0
+		end
+
+		// Right vector r = normalize(cross(f, (0, 1, 0))) = normalize((-fz, 0, fx))
+		local rx: f32 = -fz
+		local ry: f32 = 0.0
+		local rz: f32 = fx
+		local rlen: f32 = sqrt_f32(rx * rx + rz * rz)
+		if rlen > 0.00001 then
+			local inv_r: f32 = 1.0 / rlen
+			rx *= inv_r
+			rz *= inv_r
+		else
+			rx = 1.0
+			rz = 0.0
+		end
+
+		// Up vector u = cross(r, f)
+		local ux: f32 = ry * fz - rz * fy
+		local uy: f32 = rz * fx - rx * fz
+		local uz: f32 = rx * fy - ry * fx
+
+		// View matrix translation components
+		local tx: f32 = -(rx * ex + ry * ey + rz * ez)
+		local ty: f32 = -(ux * ex + uy * ey + uz * ez)
+		local tz: f32 = fx * ex + fy * ey + fz * ez
+
+		// Perspective projection (Hor+ vertical FOV, RH, [0, 1] depth)
+		local half_fov: f32 = cam.fov_y_rad * 0.5
+		local f_scale: f32 = cos_f32(half_fov) / sin_f32(half_fov)
+		local p00: f32 = f_scale / aspect
+		local p11: f32 = f_scale
+		local inv_nf: f32 = 1.0 / (cam.near_z - cam.far_z)
+		local p22: f32 = cam.far_z * inv_nf
+		local p23: f32 = cam.far_z * cam.near_z * inv_nf
+
+		// Column-major view_proj = P * V
+		// Column 0
+		cam.view_proj[0] = p00 * rx
+		cam.view_proj[1] = p11 * ux
+		cam.view_proj[2] = p22 * (-fx)
+		cam.view_proj[3] = fx
+		// Column 1
+		cam.view_proj[4] = p00 * ry
+		cam.view_proj[5] = p11 * uy
+		cam.view_proj[6] = p22 * (-fy)
+		cam.view_proj[7] = fy
+		// Column 2
+		cam.view_proj[8] = p00 * rz
+		cam.view_proj[9] = p11 * uz
+		cam.view_proj[10] = p22 * (-fz)
+		cam.view_proj[11] = fz
+		// Column 3
+		cam.view_proj[12] = p00 * tx
+		cam.view_proj[13] = p11 * ty
+		cam.view_proj[14] = p22 * tz + p23
+		cam.view_proj[15] = -tz
+	end
+
+	export function camera_init(cam: *OrbitCamera, tx: f32, ty: f32, tz: f32)
+		cam.target_x = tx
+		cam.target_y = ty
+		cam.target_z = tz
+		cam.yaw_rad = 0.0
+		cam.pitch_rad = 0.62
+		cam.dist = 14.0
+		cam.fov_y_rad = 0.78539816
+		cam.near_z = 0.25
+		cam.far_z = 128.0
+		cam.aspect = 1.3333334
+		cam._pad0 = 0
+		camera_update(cam, 640, 480)
+	end
+
+	export function camera_orbit(cam: *OrbitCamera, dyaw: f32, dpitch: f32)
+		local pi: f32 = 3.14159265
+		local two_pi: f32 = 6.28318530
+		local inv_two_pi: f32 = 0.15915494
+
+		local yaw: f32 = cam.yaw_rad + dyaw
+		local turns: i32 = (yaw * inv_two_pi) as i32
+		yaw -= (turns as f32) * two_pi
+		if yaw > pi then
+			yaw -= two_pi
+		elseif yaw < -pi then
+			yaw += two_pi
+		end
+		cam.yaw_rad = yaw
+
+		local pitch: f32 = cam.pitch_rad + dpitch
+		if pitch < 0.22 then
+			pitch = 0.22
+		elseif pitch > 1.15 then
+			pitch = 1.15
+		end
+		cam.pitch_rad = pitch
+	end
+
+	export function camera_zoom(cam: *OrbitCamera, ddist: f32)
+		local d: f32 = cam.dist + ddist
+		if d < 6.0 then
+			d = 6.0
+		elseif d > 28.0 then
+			d = 28.0
+		end
+		cam.dist = d
+	end
+
+	export function camera_snap_north(cam: *OrbitCamera)
+		cam.yaw_rad = 0.0
+	end
+
+	export function camera_project(cam: *const OrbitCamera, wx: f32, wy: f32, wz: f32, out_ndc: *f32): bool
+		local cx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * wy + cam.view_proj[8] * wz + cam.view_proj[12]
+		local cy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * wy + cam.view_proj[9] * wz + cam.view_proj[13]
+		local cz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * wy + cam.view_proj[10] * wz + cam.view_proj[14]
+		local cw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * wy + cam.view_proj[11] * wz + cam.view_proj[15]
+		if cw <= 0.0001 or cz < 0.0 then
+			return false
+		end
+		local inv_w: f32 = 1.0 / cw
+		out_ndc[0] = cx * inv_w
+		out_ndc[1] = cy * inv_w
+		out_ndc[2] = cz * inv_w
+		out_ndc[3] = inv_w
+		return true
+	end
+
+	export function camera_ndc_to_px(ndc: *const f32, vp_w: u32, vp_h: u32): (u32, u32)
+		local sx: f32 = (ndc[0] * 0.5 + 0.5) * (vp_w as f32)
+		local sy: f32 = (0.5 - ndc[1] * 0.5) * (vp_h as f32)
+		if sx < 0.0 then sx = 0.0 end
+		if sy < 0.0 then sy = 0.0 end
+		local px: u32 = sx as u32
+		local py: u32 = sy as u32
+		if vp_w > 0 and px >= vp_w then px = vp_w - 1 end
+		if vp_h > 0 and py >= vp_h then py = vp_h - 1 end
+		return px, py
+	end
+
+	export function f32_add(a: f32, b: f32): f32
+		return a + b
+	end
+
+end
