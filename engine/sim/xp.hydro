@@ -1,0 +1,288 @@
+// engine/sim/xp.hydro — Deterministic 2009 RuneScape integer gameplay math
+// Zero floating-point arithmetic for bit-exact x86_64 == aarch64 replay parity.
+// Matches RuneScape 2009 Game Design Spec §2.1, §2.3.1, §4.1.2, §4.1.5.
+
+export const MAX_SKILL_LEVEL: u32 = 99
+export const MAX_SKILL_XP: u32 = 200000000
+export const MAX_SKILL_XP_TENTHS: u32 = 2000000000
+
+// Unboosted base combat skill levels (1..99) for combat level calculation.
+export struct CombatStats
+	attack: u8
+	strength: u8
+	defence: u8
+	hitpoints: u8
+	prayer: u8
+	ranged: u8
+	magic: u8
+	summoning: u8
+end
+const assert(sizeof(CombatStats) == 8)
+const assert(alignof(CombatStats) == 1)
+const assert(offsetof(CombatStats, attack) == 0)
+const assert(offsetof(CombatStats, strength) == 1)
+const assert(offsetof(CombatStats, defence) == 2)
+const assert(offsetof(CombatStats, hitpoints) == 3)
+const assert(offsetof(CombatStats, prayer) == 4)
+const assert(offsetof(CombatStats, ranged) == 5)
+const assert(offsetof(CombatStats, magic) == 6)
+const assert(offsetof(CombatStats, summoning) == 7)
+
+region text
+	// Exact precomputed 99-entry RS2 XP table (Spec §4.1.2).
+	// Clamps level < 1 to 0 and level >= 99 to 13,034,431.
+	export function xp_for_level(level: u32): u32
+		if level <= 1 then
+			return 0
+		end
+		if level >= 99 then
+			return 13034431
+		end
+		local decade: u32 = level / 10
+		match decade
+		when 0 then
+			match level
+			when 2 then return 83
+			when 3 then return 174
+			when 4 then return 276
+			when 5 then return 388
+			when 6 then return 512
+			when 7 then return 650
+			when 8 then return 801
+			else return 969
+			end
+		when 1 then
+			match level
+			when 10 then return 1154
+			when 11 then return 1358
+			when 12 then return 1584
+			when 13 then return 1833
+			when 14 then return 2107
+			when 15 then return 2411
+			when 16 then return 2746
+			when 17 then return 3115
+			when 18 then return 3523
+			else return 3973
+			end
+		when 2 then
+			match level
+			when 20 then return 4470
+			when 21 then return 5018
+			when 22 then return 5624
+			when 23 then return 6291
+			when 24 then return 7028
+			when 25 then return 7842
+			when 26 then return 8740
+			when 27 then return 9730
+			when 28 then return 10824
+			else return 12031
+			end
+		when 3 then
+			match level
+			when 30 then return 13363
+			when 31 then return 14833
+			when 32 then return 16456
+			when 33 then return 18247
+			when 34 then return 20224
+			when 35 then return 22406
+			when 36 then return 24815
+			when 37 then return 27473
+			when 38 then return 30408
+			else return 33648
+			end
+		when 4 then
+			match level
+			when 40 then return 37224
+			when 41 then return 41171
+			when 42 then return 45529
+			when 43 then return 50339
+			when 44 then return 55649
+			when 45 then return 61512
+			when 46 then return 67983
+			when 47 then return 75127
+			when 48 then return 83014
+			else return 91721
+			end
+		when 5 then
+			match level
+			when 50 then return 101333
+			when 51 then return 111945
+			when 52 then return 123660
+			when 53 then return 136594
+			when 54 then return 150872
+			when 55 then return 166636
+			when 56 then return 184040
+			when 57 then return 203254
+			when 58 then return 224466
+			else return 247886
+			end
+		when 6 then
+			match level
+			when 60 then return 273742
+			when 61 then return 302288
+			when 62 then return 333804
+			when 63 then return 368599
+			when 64 then return 407015
+			when 65 then return 449428
+			when 66 then return 496254
+			when 67 then return 547953
+			when 68 then return 605032
+			else return 668051
+			end
+		when 7 then
+			match level
+			when 70 then return 737627
+			when 71 then return 814445
+			when 72 then return 899257
+			when 73 then return 992895
+			when 74 then return 1096278
+			when 75 then return 1210421
+			when 76 then return 1336443
+			when 77 then return 1475581
+			when 78 then return 1629200
+			else return 1798808
+			end
+		when 8 then
+			match level
+			when 80 then return 1986068
+			when 81 then return 2192818
+			when 82 then return 2421087
+			when 83 then return 2673114
+			when 84 then return 2951373
+			when 85 then return 3258594
+			when 86 then return 3597792
+			when 87 then return 3972294
+			when 88 then return 4385776
+			else return 4842295
+			end
+		else
+			match level
+			when 90 then return 5346332
+			when 91 then return 5902831
+			when 92 then return 6517253
+			when 93 then return 7195629
+			when 94 then return 7944614
+			when 95 then return 8771558
+			when 96 then return 9684577
+			when 97 then return 10692629
+			else return 11805606
+			end
+		end
+	end
+
+	// Inverse XP lookup via binary search: largest L in [1, 99] with xp >= xp_for_level(L).
+	export function level_for_xp(xp: u32): u32
+		if xp >= 13034431 then
+			return 99
+		end
+		local lo: u32 = 1
+		local hi: u32 = 99
+		while lo < hi do
+			local mid: u32 = (lo + hi + 1) >> 1
+			if xp >= xp_for_level(mid) then
+				lo = mid
+			else
+				hi = mid - 1
+			end
+		end
+		return lo
+	end
+
+	// Internal helper: exact scaled offensive component max(atk+str, floor(1.5*rng), floor(1.5*mag)).
+	function combat_max_offence(atk: u32, str: u32, rng: u32, mag: u32): u32
+		local melee: u32 = atk + str
+		local ranged: u32 = rng + (rng >> 1)
+		local magic: u32 = mag + (mag >> 1)
+		local best: u32 = melee
+		if ranged > best then
+			best = ranged
+		end
+		if magic > best then
+			best = magic
+		end
+		return best
+	end
+
+	// December 2009 Combat Level without Summoning (Spec §2.1, range 3..126).
+	export function combat_level_base(stats: *const CombatStats): u32
+		local atk: u32 = stats.attack as u32
+		local str: u32 = stats.strength as u32
+		local def: u32 = stats.defence as u32
+		local hp: u32 = stats.hitpoints as u32
+		local pray: u32 = stats.prayer as u32
+		local rng: u32 = stats.ranged as u32
+		local mag: u32 = stats.magic as u32
+		local base_scaled: u32 = 250 * (def + hp + (pray >> 1))
+		local off_scaled: u32 = 325 * combat_max_offence(atk, str, rng, mag)
+		return (base_scaled + off_scaled) / 1000
+	end
+
+	// December 2009 Combat Level with Summoning (Spec §2.1, range 3..138).
+	export function combat_level_summoning(stats: *const CombatStats): u32
+		local atk: u32 = stats.attack as u32
+		local str: u32 = stats.strength as u32
+		local def: u32 = stats.defence as u32
+		local hp: u32 = stats.hitpoints as u32
+		local pray: u32 = stats.prayer as u32
+		local rng: u32 = stats.ranged as u32
+		local mag: u32 = stats.magic as u32
+		local summ: u32 = stats.summoning as u32
+		local base_scaled: u32 = 250 * (def + hp + (pray >> 1) + (summ >> 1))
+		local off_scaled: u32 = 325 * combat_max_offence(atk, str, rng, mag)
+		return (base_scaled + off_scaled) / 1000
+	end
+
+	// Exact RS2 gathering/skilling threshold (Spec §4.1.5):
+	// 1 + floor((low * (99 - L) + high * (L - 1) + 49) / 98), clamped to [0, 256].
+	// Success probability is threshold / 256 (succeeds iff uniform roll in 0..255 < threshold).
+	export function stat_random_threshold(level: u32, low: u32, high: u32): u32
+		local lv: i64 = level as i64
+		if lv < 1 then
+			lv = 1
+		end
+		local lo: i64 = low as i64
+		local hi: i64 = high as i64
+		local num: i64 = lo * (99 - lv) + hi * (lv - 1) + 49
+		local interp: i64 = 0
+		if num >= 0 then
+			interp = num / 98
+		else
+			interp = -((-num + 97) / 98)
+		end
+		local thresh: i64 = 1 + interp
+		if thresh < 0 then
+			return 0
+		end
+		if thresh > 256 then
+			return 256
+		end
+		return thresh as u32
+	end
+
+	// Universal RS2 Hit Chance exact rational (num, den) (Spec §2.3.1):
+	//   A > D  =>  1 - (D + 2) / (2 * (A + 1)) = (2*A - D) / (2 * (A + 1))
+	//   A <= D =>  A / (2 * (D + 1))
+	export function hit_chance_num_den(atk_roll: u64, def_roll: u64): (u64, u64)
+		if atk_roll > def_roll then
+			local den: u64 = (atk_roll + 1) << 1
+			local num: u64 = (atk_roll << 1) - def_roll
+			return num, den
+		end
+		local den: u64 = (def_roll + 1) << 1
+		return atk_roll, den
+	end
+
+	// Pure integer cross-multiplication hit check (ZERO float rounding).
+	// Evaluates u < num / den using the top 32 bits of rng_u64 (u = r32 / 2^32).
+	export function roll_hit_check(atk_roll: u64, def_roll: u64, rng_u64: u64): bool
+		local num, den = hit_chance_num_den(atk_roll, def_roll)
+		if num == 0 then
+			return false
+		end
+		if den < 0x100000000 then
+			local r32: u64 = rng_u64 >> 32
+			return (r32 * den) < (num << 32)
+		end
+		return (rng_u64 % den) < num
+	end
+end

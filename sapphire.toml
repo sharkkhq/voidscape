@@ -1,7 +1,7 @@
 # Voidscape — Sapphire Workspace Package Manifest
 
 [packages]
-kahlua  = "vendor/kahlua"
+kahlua  = "vendor/kahlua/kahlua"
 common  = "common"
 engine  = "engine"
 render  = "render"

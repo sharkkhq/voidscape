@@ -1,0 +1,183 @@
+// common/types.hydro — Core Voidscape types, enums, collision flags, and bit-packing helpers
+// Matches RuneScape 2009 Game Design Spec §1.3 & §4.1.
+
+// ---- World Coordinate Constants & Types (Spec §1.3.1) ----
+
+export const TILE_COORD_MASK: u32 = 0x3FFF
+export const TILE_PLANE_MASK: u32 = 0x3
+export const TILE_MAX_COORD: u32 = 16383
+export const TILE_MAX_PLANE: u32 = 3
+
+export struct WorldTile
+	bits: u32
+end
+const assert(sizeof(WorldTile) == 4)
+const assert(alignof(WorldTile) == 4)
+const assert(offsetof(WorldTile, bits) == 0)
+
+// ---- Generational Entity Handle (4 bytes) ----
+
+export struct EntityHandle
+	idx: u16
+	gen: u16
+end
+const assert(sizeof(EntityHandle) == 4)
+const assert(alignof(EntityHandle) == 2)
+const assert(offsetof(EntityHandle, idx) == 0)
+const assert(offsetof(EntityHandle, gen) == 2)
+
+// ---- Item Stack (8 bytes) ----
+
+export struct ItemStack
+	id: u32
+	amount: u32
+end
+const assert(sizeof(ItemStack) == 8)
+const assert(alignof(ItemStack) == 4)
+const assert(offsetof(ItemStack, id) == 0)
+const assert(offsetof(ItemStack, amount) == 4)
+
+// ---- Wire Protocol Inner Packet Header (4 bytes, packed) ----
+
+export struct WireHeader, packed
+	length: u16
+	opcode: u16
+end
+const assert(sizeof(WireHeader) == 4)
+const assert(alignof(WireHeader) == 1)
+const assert(offsetof(WireHeader, length) == 0)
+const assert(offsetof(WireHeader, opcode) == 2)
+
+// ---- Canonical December 2009 Skills (24 Skills, 0..23) ----
+
+export const SKILL_COUNT: u32 = 24
+
+export enum SkillId: u8
+	Attack = 0
+	Defence = 1
+	Strength = 2
+	Hitpoints = 3
+	Ranged = 4
+	Prayer = 5
+	Magic = 6
+	Cooking = 7
+	Woodcutting = 8
+	Fletching = 9
+	Fishing = 10
+	Firemaking = 11
+	Crafting = 12
+	Smithing = 13
+	Mining = 14
+	Herblore = 15
+	Agility = 16
+	Thieving = 17
+	Slayer = 18
+	Farming = 19
+	Runecrafting = 20
+	Hunter = 21
+	Construction = 22
+	Summoning = 23
+end
+const assert(sizeof(SkillId) == 1)
+
+// ---- Canonical 2009 Equipment Slots (11 Slots, 0..10) ----
+
+export const EQUIP_SLOT_COUNT: u32 = 11
+
+export enum EquipSlot: u8
+	Head = 0
+	Cape = 1
+	Neck = 2
+	Weapon = 3
+	Body = 4
+	Shield = 5
+	Legs = 6
+	Hands = 7
+	Feet = 8
+	Ring = 9
+	Ammo = 10
+end
+const assert(sizeof(EquipSlot) == 1)
+
+// ---- Tile Collision Bitmasks (32-bit, Spec §1.3.4) ----
+
+// Tier 1: Walk wall & object flags
+export const CLIP_WALL_NORTH_WEST: u32 = 0x00000001
+export const CLIP_WALL_NORTH: u32 = 0x00000002
+export const CLIP_WALL_NORTH_EAST: u32 = 0x00000004
+export const CLIP_WALL_EAST: u32 = 0x00000008
+export const CLIP_WALL_SOUTH_EAST: u32 = 0x00000010
+export const CLIP_WALL_SOUTH: u32 = 0x00000020
+export const CLIP_WALL_SOUTH_WEST: u32 = 0x00000040
+export const CLIP_WALL_WEST: u32 = 0x00000080
+export const CLIP_LOC: u32 = 0x00000100
+
+// Tier 2: Projectile / line-of-sight flags (Tier 1 << 9)
+export const CLIP_WALL_NW_PROJ: u32 = 0x00000200
+export const CLIP_WALL_N_PROJ: u32 = 0x00000400
+export const CLIP_WALL_NE_PROJ: u32 = 0x00000800
+export const CLIP_WALL_E_PROJ: u32 = 0x00001000
+export const CLIP_WALL_SE_PROJ: u32 = 0x00002000
+export const CLIP_WALL_S_PROJ: u32 = 0x00004000
+export const CLIP_WALL_SW_PROJ: u32 = 0x00008000
+export const CLIP_WALL_W_PROJ: u32 = 0x00010000
+export const CLIP_LOC_PROJ: u32 = 0x00020000
+
+// Floor & entity occupancy flags
+export const CLIP_GROUND_DECOR: u32 = 0x00040000
+export const CLIP_NPC: u32 = 0x00080000
+export const CLIP_PLAYER: u32 = 0x00100000
+export const CLIP_GROUND: u32 = 0x00200000
+
+// Tier 3: Route blocker flags (rev 550+, Tier 1 << 22)
+export const CLIP_WALL_NW_ROUTE_BLOCKER: u32 = 0x00400000
+export const CLIP_WALL_N_ROUTE_BLOCKER: u32 = 0x00800000
+export const CLIP_WALL_NE_ROUTE_BLOCKER: u32 = 0x01000000
+export const CLIP_WALL_E_ROUTE_BLOCKER: u32 = 0x02000000
+export const CLIP_WALL_SE_ROUTE_BLOCKER: u32 = 0x04000000
+export const CLIP_WALL_S_ROUTE_BLOCKER: u32 = 0x08000000
+export const CLIP_WALL_SW_ROUTE_BLOCKER: u32 = 0x10000000
+export const CLIP_WALL_W_ROUTE_BLOCKER: u32 = 0x20000000
+export const CLIP_LOC_ROUTE_BLOCKER: u32 = 0x40000000
+
+// Special flags
+export const CLIP_ROOF: u32 = 0x80000000
+
+// Composite standard walk-blocked mask (GROUND | GROUND_DECOR | LOC)
+export const CLIP_WALK_BLOCKED: u32 = 0x00240100
+
+// ---- Bit-Packing Helpers (Zero-Byte-On-Import Region) ----
+
+region text
+	export function tile_pack(x: u32, y: u32, plane: u32): u32
+		return ((plane & TILE_PLANE_MASK) << 28) | ((x & TILE_COORD_MASK) << 14) | (y & TILE_COORD_MASK)
+	end
+
+	export function tile_x(t: u32): u32
+		return (t >> 14) & TILE_COORD_MASK
+	end
+
+	export function tile_y(t: u32): u32
+		return t & TILE_COORD_MASK
+	end
+
+	export function tile_plane(t: u32): u32
+		return (t >> 28) & TILE_PLANE_MASK
+	end
+
+	export function region_id(x: u32, y: u32): u32
+		return ((x >> 6) << 8) | (y >> 6)
+	end
+
+	export function handle_make(gen: u16, idx: u16): u32
+		return ((gen as u32) << 16) | (idx as u32)
+	end
+
+	export function handle_gen(h: u32): u16
+		return ((h >> 16) & 0xFFFF) as u16
+	end
+
+	export function handle_idx(h: u32): u16
+		return (h & 0xFFFF) as u16
+	end
+end
