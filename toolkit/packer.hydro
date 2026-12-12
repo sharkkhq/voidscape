@@ -1,0 +1,227 @@
+// toolkit/packer.hydro — Voidscape .rpak Content Packer
+// Reads starter 2009 TOML/Lua content, validates TOML, LZ4-compresses chunks,
+// writes TOC + CRC32C + BLAKE3 root, and commits atomically via std/os/fs.asm.
+
+import "std/os/fs.asm" as osfs
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/toml.asm" as toml
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
+import "std/compress/lz4.asm" as lz4
+import "build/gen/common/rpak.hydro.asm" as rpak
+
+export const PACKER_MIN_WORK_BYTES: usize = 131072
+export const PACKER_CHUNK_COUNT: u32 = 5
+
+const RAW_BUF_CAP: usize = 32768
+const LZ4_SCRATCH_OFF: u64 = 32768
+const ARCHIVE_BUF_OFF: u64 = 36864
+const TOC_OFFSET: u64 = 64
+const DATA_START_OFF: u64 = 304
+
+region text
+
+function validate_toml_buf(data: *const u8, len: usize): i32
+	if len == 0 then
+		return -1
+	end
+	// std/toml.asm clobbers farg0/farg1 during float parsing; keep Hydro contract FP-aware
+	local fp_guard: f64 = 1.0
+	if fp_guard < 0.0 then
+		return -1
+	end
+	local parser: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&parser, data, len)
+	while true do
+		local kind: i64 = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then
+			return 0
+		end
+		if kind == toml.TOML_ERR then
+			return -1
+		end
+	end
+	return 0
+end
+
+function hash_name_u64(path: *const u8): u64
+	local h: u64 = 0xcbf29ce484222325
+	local i: usize = 0
+	while true do
+		local b: u8 = path[i]
+		if b == 0 then
+			break
+		end
+		h = (h ^ (b as u64)) * 0x100000001b3
+		i += 1
+	end
+	return h
+end
+
+function pack_one_chunk(path: *const u8, meta_packed: u64, toc_slot: *rpak.RpakTocEntry, work_buf: *u8, cur_off: u64, archive_cap: u64): i64
+	local nread: isize = osfs.read_file_buf(path, work_buf, RAW_BUF_CAP)
+	if nread <= 0 then
+		return -10
+	end
+	local raw_len: usize = nread as usize
+
+	local is_toml: u64 = (meta_packed >> 48) & 1
+	if is_toml ~= 0 then
+		local vrc: i32 = validate_toml_buf(work_buf as *const u8, raw_len)
+		if vrc < 0 then
+			return -11
+		end
+	end
+
+	if cur_off >= archive_cap then
+		return -12
+	end
+	local rem_cap: u64 = archive_cap - cur_off
+	local base: u64 = work_buf as u64
+	local dst_u64: u64 = base + ARCHIVE_BUF_OFF + cur_off
+	local scratch_u64: u64 = base + LZ4_SCRATCH_OFF
+
+	local cfg: lz4.Lz4CompressConfig = {
+		src = base,
+		src_len = raw_len as u64,
+		dst = dst_u64,
+		dst_cap = rem_cap,
+		scratch = scratch_u64
+	}
+	local comp_len, ok = lz4.compress_cfg(&cfg)
+	if not ok or comp_len == 0 then
+		return -13
+	end
+
+	local crc: u32 = crc32c.hash(dst_u64 as *const u8, comp_len)
+	local chunk_type: u16 = (meta_packed & 0xFFFF) as u16
+	local chunk_id: u32 = ((meta_packed >> 16) & 0xFFFFFFFF) as u32
+
+	toc_slot.chunk_type = chunk_type
+	toc_slot.flags = rpak.RPAK_FLAG_LZ4
+	toc_slot.chunk_id = chunk_id
+	toc_slot.offset = cur_off
+	toc_slot.comp_size = comp_len as u32
+	toc_slot.raw_size = raw_len as u32
+	toc_slot.crc32c = crc
+	toc_slot._pad = 0
+	toc_slot.name_hash = hash_name_u64(path)
+	toc_slot.reserved = 0
+
+	return (cur_off + (comp_len as u64)) as i64
+end
+
+function write_atomic_file(out_path: *const u8, data: *const u8, len: usize): i64
+	local path_len: usize = sstr.len(out_path)
+	if path_len == 0 or path_len + 5 > 512 then
+		return -20
+	end
+
+	local tmp_path: [512]u8
+	local _ = smem.copy(&tmp_path[0], out_path, path_len)
+	tmp_path[path_len] = 46       // '.'
+	tmp_path[path_len + 1] = 116  // 't'
+	tmp_path[path_len + 2] = 109  // 'm'
+	tmp_path[path_len + 3] = 112  // 'p'
+	tmp_path[path_len + 4] = 0
+
+	local wrc: i64 = osfs.write_file_all(&tmp_path[0] as *const u8, data, len)
+	if wrc < 0 then
+		return -21
+	end
+
+	local rrc: i64 = osfs.rename(&tmp_path[0] as *const u8, out_path)
+	if rrc < 0 then
+		local _ = osfs.remove(&tmp_path[0] as *const u8)
+		return -22
+	end
+	return 0
+end
+
+// Packs starter Dec 2009 content/ files into an atomic .rpak archive at out_path.
+// Returns total archive byte size on success, or < 0 on error.
+export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: usize): i64
+	if out_path == (0 as *const u8) or work_buf == (0 as *u8) or work_cap < PACKER_MIN_WORK_BYTES then
+		return -1
+	end
+
+	local archive_base: u64 = (work_buf as u64) + ARCHIVE_BUF_OFF
+	local archive_cap: u64 = (work_cap as u64) - ARCHIVE_BUF_OFF
+	local _ = smem.zero(archive_base as *u8, DATA_START_OFF as usize)
+
+	local cur_off: u64 = DATA_START_OFF
+	local next_off: i64 = 0
+
+	// Chunk 0: content/manifest.toml (RPAK_TYPE_MANIFEST, id=0, TOML)
+	local slot0: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET) as *rpak.RpakTocEntry
+	local meta0: u64 = (1 << 48) | ((0 as u64) << 16) | (rpak.RPAK_TYPE_MANIFEST as u64)
+	next_off = pack_one_chunk("content/manifest.toml", meta0, slot0, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 1: content/items/starter.toml (RPAK_TYPE_ITEMS, id=1, TOML)
+	local slot1: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 48) as *rpak.RpakTocEntry
+	local meta1: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_ITEMS as u64)
+	next_off = pack_one_chunk("content/items/starter.toml", meta1, slot1, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 2: content/npcs/lumbridge.toml (RPAK_TYPE_NPCS, id=2, TOML)
+	local slot2: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 96) as *rpak.RpakTocEntry
+	local meta2: u64 = (1 << 48) | ((2 as u64) << 16) | (rpak.RPAK_TYPE_NPCS as u64)
+	next_off = pack_one_chunk("content/npcs/lumbridge.toml", meta2, slot2, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 3: content/quests/cook_assistant/quest.toml (RPAK_TYPE_QUEST_META, id=1, TOML)
+	local slot3: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 144) as *rpak.RpakTocEntry
+	local meta3: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_QUEST_META as u64)
+	next_off = pack_one_chunk("content/quests/cook_assistant/quest.toml", meta3, slot3, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 4: content/quests/cook_assistant/script.lua (RPAK_TYPE_KAHLUA_SRC, id=1, Lua)
+	local slot4: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 192) as *rpak.RpakTocEntry
+	local meta4: u64 = ((1 as u64) << 16) | (rpak.RPAK_TYPE_KAHLUA_SRC as u64)
+	next_off = pack_one_chunk("content/quests/cook_assistant/script.lua", meta4, slot4, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Populate 64-byte RpakHeader
+	local hdr: *rpak.RpakHeader = archive_base as *rpak.RpakHeader
+	hdr.magic = rpak.RPAK_MAGIC
+	hdr.version = rpak.RPAK_VERSION
+	hdr.flags = rpak.RPAK_FLAG_LZ4
+	hdr.chunk_count = PACKER_CHUNK_COUNT
+	hdr.toc_offset = TOC_OFFSET as u32
+	hdr.total_bytes = cur_off
+	hdr.created_tick = 0
+
+	// Compute BLAKE3-256 root digest over bytes [64..total_bytes)
+	local body_ptr: *const u8 = (archive_base + 64) as *const u8
+	local body_len: usize = (cur_off - 64) as usize
+	local root_dst: *u8 = (archive_base + 32) as *u8
+	blake3.hash(body_ptr, body_len, root_dst, 32)
+
+	// Commit atomically via temp file + rename
+	local wrc: i64 = write_atomic_file(out_path, archive_base as *const u8, cur_off as usize)
+	if wrc < 0 then
+		return wrc
+	end
+
+	return cur_off as i64
+end
+
+end

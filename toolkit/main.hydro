@@ -1,9 +1,10 @@
-// toolkit/main.hydro — Voidscape Content & Asset Toolkit (Milestone M0)
+// toolkit/main.hydro — Voidscape Content & Asset Toolkit (Milestone M3)
 // Portable Hydro implementation built via std/host_exe.asm across Linux, macOS, and Windows.
 
 import "std/cli.asm" as cli
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as vm
+import "std/os/watch.asm" as watch
 import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
@@ -11,12 +12,17 @@ import "std/toml.asm" as toml
 import "std/hash/crc32c.asm" as crc32c
 import "std/crypto/blake3.asm" as blake3
 import "std/compress/lz4.asm" as lz4
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/toolkit/packer.hydro.asm" as packer
 
 const STDOUT_FD: i64 = 1
 const STDERR_FD: i64 = 2
 const MAX_MANIFEST_BYTES: usize = 16384
 const MAX_LZ4_BYTES: usize = 20480
 const WORKSPACE_BYTES: usize = 65536
+const PACK_WORKSPACE_BYTES: usize = 262144
+const INSPECT_BUF_BYTES: usize = 262144
+const WATCH_SCRATCH_BYTES: usize = 4096
 
 region text
 
@@ -76,12 +82,15 @@ function print_u32_hex(fd: i64, val: u32)
 end
 
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-toolkit 0.1.0 (m0)\n")
+	print_cstr(STDOUT_FD, "voidscape-toolkit 0.3.0 (m3)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit --help | -h\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit validate <path.toml>\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit smoke\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit pack <out.rpak>\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit inspect <file.rpak>\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit watch-smoke <dir>\n")
 end
 
 // Validates TOML bytes in-memory using caller-provided workspace slices:
@@ -241,6 +250,158 @@ function cmd_smoke(): i64
 	return 0
 end
 
+function print_archive_summary(label: *const u8, buf: *const u8, len: usize)
+	local hdr: *const rpak.RpakHeader = buf as *const rpak.RpakHeader
+	local base: u64 = buf as u64
+	local toc_off: u64 = hdr.toc_offset as u64
+	local count: u64 = hdr.chunk_count as u64
+	local total_raw: u64 = 0
+	local total_comp: u64 = 0
+
+	local i: u64 = 0
+	while i < count do
+		local entry: *const rpak.RpakTocEntry = (base + toc_off + (i * 48)) as *const rpak.RpakTocEntry
+		total_raw += entry.raw_size as u64
+		total_comp += entry.comp_size as u64
+		i += 1
+	end
+
+	print_cstr(STDOUT_FD, "[OK] ")
+	print_cstr(STDOUT_FD, label)
+	print_cstr(STDOUT_FD, " v")
+	print_u64(STDOUT_FD, hdr.version as u64)
+	print_cstr(STDOUT_FD, " (")
+	print_u64(STDOUT_FD, count)
+	print_cstr(STDOUT_FD, " chunks, ")
+	print_u64(STDOUT_FD, len as u64)
+	print_cstr(STDOUT_FD, " archive bytes, payload ")
+	print_u64(STDOUT_FD, total_comp)
+	print_cstr(STDOUT_FD, "/")
+	print_u64(STDOUT_FD, total_raw)
+	print_cstr(STDOUT_FD, " B, blake3=")
+	print_hex_bytes(STDOUT_FD, (base + 32) as *const u8, 8)
+	print_cstr(STDOUT_FD, "...)\n")
+
+	i = 0
+	while i < count do
+		local entry: *const rpak.RpakTocEntry = (base + toc_off + (i * 48)) as *const rpak.RpakTocEntry
+		print_cstr(STDOUT_FD, "  chunk[")
+		print_u64(STDOUT_FD, i)
+		print_cstr(STDOUT_FD, "] type=")
+		print_u64(STDOUT_FD, entry.chunk_type as u64)
+		print_cstr(STDOUT_FD, " id=")
+		print_u64(STDOUT_FD, entry.chunk_id as u64)
+		print_cstr(STDOUT_FD, " comp=")
+		print_u64(STDOUT_FD, entry.comp_size as u64)
+		print_cstr(STDOUT_FD, " raw=")
+		print_u64(STDOUT_FD, entry.raw_size as u64)
+		print_cstr(STDOUT_FD, " crc32c=0x")
+		print_u32_hex(STDOUT_FD, entry.crc32c)
+		print_cstr(STDOUT_FD, "\n")
+		i += 1
+	end
+end
+
+function cmd_pack(out_path: *const u8): i64
+	local ws: *u8 = vm.alloc_rw(PACK_WORKSPACE_BYTES)
+	if ws == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] out of memory\n")
+		return 1
+	end
+
+	local total_bytes: i64 = packer.rpak_pack_content(out_path, ws, PACK_WORKSPACE_BYTES)
+	if total_bytes < 0 then
+		local _ = vm.free(ws, PACK_WORKSPACE_BYTES)
+		print_cstr(STDERR_FD, "[ERR] failed to pack content to: ")
+		print_cstr(STDERR_FD, out_path)
+		print_cstr(STDERR_FD, "\n")
+		return 1
+	end
+
+	// Archive sits at ws + 36864 inside packer workspace
+	local archive_ptr: *const u8 = ((ws as u64) + 36864) as *const u8
+	print_archive_summary(out_path, archive_ptr, total_bytes as usize)
+	local _ = vm.free(ws, PACK_WORKSPACE_BYTES)
+	return 0
+end
+
+function cmd_inspect(path: *const u8): i64
+	local buf: *u8 = vm.alloc_rw(INSPECT_BUF_BYTES)
+	if buf == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] out of memory\n")
+		return 1
+	end
+
+	local nread: isize = osfs.read_file_buf(path, buf, INSPECT_BUF_BYTES)
+	if nread < 0 then
+		local _ = vm.free(buf, INSPECT_BUF_BYTES)
+		print_cstr(STDERR_FD, "[ERR] failed to read archive: ")
+		print_cstr(STDERR_FD, path)
+		print_cstr(STDERR_FD, "\n")
+		return 1
+	end
+
+	local vrc: i32 = rpak.rpak_validate_archive(buf as *const u8, nread as usize)
+	if vrc ~= 0 then
+		local _ = vm.free(buf, INSPECT_BUF_BYTES)
+		print_cstr(STDERR_FD, "[ERR] archive verification failed: ")
+		print_cstr(STDERR_FD, path)
+		print_cstr(STDERR_FD, "\n")
+		return 2
+	end
+
+	print_archive_summary(path, buf as *const u8, nread as usize)
+	local _ = vm.free(buf, INSPECT_BUF_BYTES)
+	return 0
+end
+
+function cmd_watch_smoke(dir: *const u8): i64
+	local scratch: *u8 = vm.alloc_rw(WATCH_SCRATCH_BYTES)
+	if scratch == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] out of memory\n")
+		return 1
+	end
+
+	local w: watch.Watcher
+	local ev: watch.WatchEvent
+	local orc: i64 = watch.open(&w, scratch, WATCH_SCRATCH_BYTES)
+	if orc < 0 then
+		local _ = vm.free(scratch, WATCH_SCRATCH_BYTES)
+		print_cstr(STDERR_FD, "[ERR] watch.open failed\n")
+		return 1
+	end
+
+	local mask: u32 = (watch.WATCH_CREATE | watch.WATCH_MODIFY | watch.WATCH_RENAME | watch.WATCH_REMOVE) as u32
+	local wid: i64 = watch.add(&w, dir, mask)
+	if wid < 0 then
+		local _c0: i64 = watch.close(&w)
+		local _f0: i64 = vm.free(scratch, WATCH_SCRATCH_BYTES)
+		print_cstr(STDERR_FD, "[ERR] watch.add failed for dir: ")
+		print_cstr(STDERR_FD, dir)
+		print_cstr(STDERR_FD, "\n")
+		return 2
+	end
+
+	// Perform 1 non-blocking poll (timeout_ms = 0)
+	local prc: i64 = watch.next_event(&w, &ev, 0)
+	local crc: i64 = watch.close(&w)
+	local _f1: i64 = vm.free(scratch, WATCH_SCRATCH_BYTES)
+
+	if prc < 0 or crc < 0 then
+		print_cstr(STDERR_FD, "[ERR] watch poll/close failed\n")
+		return 3
+	end
+
+	print_cstr(STDOUT_FD, "[OK] watch-smoke ready on ")
+	print_cstr(STDOUT_FD, dir)
+	print_cstr(STDOUT_FD, " (watch_id=")
+	print_u64(STDOUT_FD, wid as u64)
+	print_cstr(STDOUT_FD, ", poll=")
+	print_u64(STDOUT_FD, prc as u64)
+	print_cstr(STDOUT_FD, ")\n")
+	return 0
+end
+
 function toolkit_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if envp == (0 as **const u8) and argc == 0 then
 		print_help()
@@ -248,7 +409,7 @@ function toolkit_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-toolkit 0.1.0 (m0)\n")
+		print_cstr(STDOUT_FD, "voidscape-toolkit 0.3.0 (m3)\n")
 		return 0
 	end
 
@@ -274,6 +435,33 @@ function toolkit_main(argc: u64, argv: **const u8, envp: **const u8): i64
 
 	if sstr.eq(cmd, "smoke") then
 		return cmd_smoke()
+	end
+
+	if sstr.eq(cmd, "pack") then
+		local out_path: *const u8 = cli.positional(argc, argv, 1)
+		if out_path == (0 as *const u8) then
+			print_cstr(STDERR_FD, "[ERR] pack requires <out.rpak>\n")
+			return 1
+		end
+		return cmd_pack(out_path)
+	end
+
+	if sstr.eq(cmd, "inspect") then
+		local file_path: *const u8 = cli.positional(argc, argv, 1)
+		if file_path == (0 as *const u8) then
+			print_cstr(STDERR_FD, "[ERR] inspect requires <file.rpak>\n")
+			return 1
+		end
+		return cmd_inspect(file_path)
+	end
+
+	if sstr.eq(cmd, "watch-smoke") then
+		local dir: *const u8 = cli.positional(argc, argv, 1)
+		if dir == (0 as *const u8) then
+			print_cstr(STDERR_FD, "[ERR] watch-smoke requires <dir>\n")
+			return 1
+		end
+		return cmd_watch_smoke(dir)
 	end
 
 	print_cstr(STDERR_FD, "[ERR] unknown command: ")

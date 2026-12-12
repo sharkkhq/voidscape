@@ -1,0 +1,27 @@
+# Voidscape — Cook's Assistant Quest Metadata (Canonical Dec 2009)
+
+[quest]
+id = 1
+key = "cook_assistant"
+title = "Cook's Assistant"
+difficulty = "novice"
+members = false
+quest_points = 1
+start_npc = "lumbridge_cook"
+start_x = 3207
+start_y = 3214
+start_plane = 0
+stage_not_started = 0
+stage_started = 1
+stage_complete = 2
+script = "content/quests/cook_assistant/script.lua"
+
+[requirements]
+egg_item_id = 1944
+bucket_of_milk_item_id = 1927
+pot_of_flour_item_id = 1933
+
+[rewards]
+quest_points = 1
+cooking_xp = 300
+coins = 500

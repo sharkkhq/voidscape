@@ -1,0 +1,158 @@
+# Voidscape — Canonical December 2009 Starter Item Definitions (TOML v1.0)
+# All weights in grams (integer-only for deterministic cross-arch parsing).
+
+[[item]]
+key = "coins"
+id = 995
+name = "Coins"
+examine = "Lovely money!"
+stackable = true
+tradeable = true
+members = false
+weight_grams = 0
+value = 1
+low_alch = 0
+high_alch = 0
+
+[[item]]
+key = "bronze_scimitar"
+id = 1321
+name = "Bronze scimitar"
+examine = "A vicious, curved sword."
+stackable = false
+tradeable = true
+members = false
+equip_slot = "weapon"
+two_handed = false
+attack_speed = 4
+req_attack = 1
+stab_attack = 1
+slash_attack = 7
+crush_attack = -2
+melee_strength = 6
+weight_grams = 1814
+value = 32
+low_alch = 12
+high_alch = 19
+
+[[item]]
+key = "rune_scimitar"
+id = 1333
+name = "Rune scimitar"
+examine = "A vicious, curved sword."
+stackable = false
+tradeable = true
+members = false
+equip_slot = "weapon"
+two_handed = false
+attack_speed = 4
+req_attack = 40
+stab_attack = 7
+slash_attack = 45
+crush_attack = -2
+melee_strength = 44
+weight_grams = 1814
+value = 25600
+low_alch = 10240
+high_alch = 15360
+
+[[item]]
+key = "abyssal_whip"
+id = 4151
+name = "Abyssal whip"
+examine = "A weapon from the Abyss."
+stackable = false
+tradeable = true
+members = true
+equip_slot = "weapon"
+two_handed = false
+attack_speed = 4
+req_attack = 70
+special_energy = 50
+stab_attack = 0
+slash_attack = 82
+crush_attack = 0
+melee_strength = 82
+weight_grams = 453
+value = 120001
+low_alch = 48000
+high_alch = 72000
+
+[[item]]
+key = "dragon_claws"
+id = 14484
+name = "Dragon claws"
+examine = "A set of fighting claws."
+stackable = false
+tradeable = true
+members = true
+equip_slot = "weapon"
+two_handed = true
+attack_speed = 4
+req_attack = 60
+special_energy = 50
+stab_attack = 41
+slash_attack = 57
+crush_attack = -4
+melee_strength = 56
+weight_grams = 1000
+value = 205000
+low_alch = 82000
+high_alch = 123000
+
+[[item]]
+key = "lobster"
+id = 379
+name = "Lobster"
+examine = "This looks tricky to eat."
+stackable = false
+tradeable = true
+members = false
+heals_hp = 12
+weight_grams = 500
+value = 150
+low_alch = 60
+high_alch = 90
+
+[[item]]
+key = "rocktail"
+id = 15272
+name = "Rocktail"
+examine = "Some nicely cooked rocktail."
+stackable = false
+tradeable = true
+members = true
+heals_hp = 23
+overheal_max = 10
+weight_grams = 500
+value = 200
+low_alch = 80
+high_alch = 120
+
+[[item]]
+key = "bones"
+id = 526
+name = "Bones"
+examine = "Bones are for burying!"
+stackable = false
+tradeable = true
+members = false
+prayer_xp_x10 = 45
+weight_grams = 500
+value = 1
+low_alch = 0
+high_alch = 0
+
+[[item]]
+key = "dragon_bones"
+id = 536
+name = "Dragon bones"
+examine = "Big, heavy bones from a dragon."
+stackable = false
+tradeable = true
+members = true
+prayer_xp_x10 = 720
+weight_grams = 500
+value = 1
+low_alch = 0
+high_alch = 0

@@ -1,0 +1,219 @@
+// common/rpak.hydro — Voidscape Binary Content Archive (.rpak) Format & Verification
+// Zero floating-point, zero global mutable state, portable across x86_64 and aarch64.
+
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
+import "std/compress/lz4.asm" as lz4
+
+export const RPAK_MAGIC: u32 = 0x4B415052
+export const RPAK_VERSION: u16 = 1
+export const RPAK_FLAG_LZ4: u16 = 1
+
+export const RPAK_HEADER_SIZE: usize = 64
+export const RPAK_TOC_ENTRY_SIZE: usize = 48
+
+export const RPAK_TYPE_MANIFEST: u16 = 1
+export const RPAK_TYPE_ITEMS: u16 = 2
+export const RPAK_TYPE_NPCS: u16 = 3
+export const RPAK_TYPE_QUEST_META: u16 = 4
+export const RPAK_TYPE_KAHLUA_SRC: u16 = 11
+
+export struct RpakHeader
+	magic: u32
+	version: u16
+	flags: u16
+	chunk_count: u32
+	toc_offset: u32
+	total_bytes: u64
+	created_tick: u64
+	blake3_root: [32]u8
+end
+const assert(sizeof(RpakHeader) == 64)
+const assert(offsetof(RpakHeader, magic) == 0)
+const assert(offsetof(RpakHeader, version) == 4)
+const assert(offsetof(RpakHeader, flags) == 6)
+const assert(offsetof(RpakHeader, chunk_count) == 8)
+const assert(offsetof(RpakHeader, toc_offset) == 12)
+const assert(offsetof(RpakHeader, total_bytes) == 16)
+const assert(offsetof(RpakHeader, created_tick) == 24)
+const assert(offsetof(RpakHeader, blake3_root) == 32)
+
+export struct RpakTocEntry
+	chunk_type: u16
+	flags: u16
+	chunk_id: u32
+	offset: u64
+	comp_size: u32
+	raw_size: u32
+	crc32c: u32
+	_pad: u32
+	name_hash: u64
+	reserved: u64
+end
+const assert(sizeof(RpakTocEntry) == 48)
+const assert(offsetof(RpakTocEntry, chunk_type) == 0)
+const assert(offsetof(RpakTocEntry, flags) == 2)
+const assert(offsetof(RpakTocEntry, chunk_id) == 4)
+const assert(offsetof(RpakTocEntry, offset) == 8)
+const assert(offsetof(RpakTocEntry, comp_size) == 16)
+const assert(offsetof(RpakTocEntry, raw_size) == 20)
+const assert(offsetof(RpakTocEntry, crc32c) == 24)
+const assert(offsetof(RpakTocEntry, _pad) == 28)
+const assert(offsetof(RpakTocEntry, name_hash) == 32)
+const assert(offsetof(RpakTocEntry, reserved) == 40)
+
+region text
+
+// Validates .rpak archive header, bounds, BLAKE3 root digest over [64..len),
+// and every TOC entry's bounds and CRC32C checksum.
+// Returns 0 on valid archive, < 0 on corruption, truncation, or tampering.
+export function rpak_validate_archive(buf: *const u8, len: usize): i32
+	if buf == (0 as *const u8) or len < RPAK_HEADER_SIZE then
+		return -1
+	end
+
+	local hdr: *const RpakHeader = buf as *const RpakHeader
+	if hdr.magic ~= RPAK_MAGIC then
+		return -2
+	end
+	if hdr.version ~= RPAK_VERSION then
+		return -3
+	end
+	if hdr.total_bytes ~= (len as u64) then
+		return -4
+	end
+
+	local toc_off: u64 = hdr.toc_offset as u64
+	local chunk_count: u64 = hdr.chunk_count as u64
+	local total: u64 = len as u64
+
+	if toc_off < 64 or toc_off > total then
+		return -5
+	end
+	if chunk_count > 65536 then
+		return -5
+	end
+	local toc_bytes: u64 = chunk_count * 48
+	if toc_bytes > (total - toc_off) then
+		return -5
+	end
+
+	// Recompute BLAKE3-256 over bytes [64..len) and compare with header root
+	local digest: [32]u8
+	local base: u64 = buf as u64
+	local body_ptr: *const u8 = (base + 64) as *const u8
+	local body_len: usize = len - 64
+	blake3.hash(body_ptr, body_len, &digest[0], 32)
+
+	local root_ptr: *const u8 = (base + 32) as *const u8
+	if not smem.eq(&digest[0] as *const u8, root_ptr, 32) then
+		return -6
+	end
+
+	// Verify every TOC entry's byte bounds and CRC32C
+	local idx: u64 = 0
+	while idx < chunk_count do
+		local entry_addr: u64 = base + toc_off + (idx * 48)
+		local entry: *const RpakTocEntry = entry_addr as *const RpakTocEntry
+		local data_off: u64 = entry.offset
+		local comp_sz: u64 = entry.comp_size as u64
+
+		if data_off < 64 or data_off > total then
+			return -7
+		end
+		if comp_sz > (total - data_off) then
+			return -7
+		end
+
+		local chunk_ptr: *const u8 = (base + data_off) as *const u8
+		local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
+		if calc_crc ~= entry.crc32c then
+			return -8
+		end
+
+		idx += 1
+	end
+
+	return 0
+end
+
+// Searches TOC for (chunk_type, chunk_id) and copies matching entry into out_entry.
+export function rpak_find_chunk(buf: *const u8, len: usize, chunk_type: u16, chunk_id: u32, out_entry: *RpakTocEntry): bool
+	if buf == (0 as *const u8) or out_entry == (0 as *RpakTocEntry) or len < RPAK_HEADER_SIZE then
+		return false
+	end
+
+	local hdr: *const RpakHeader = buf as *const RpakHeader
+	if hdr.magic ~= RPAK_MAGIC or hdr.version ~= RPAK_VERSION then
+		return false
+	end
+
+	local toc_off: u64 = hdr.toc_offset as u64
+	local chunk_count: u64 = hdr.chunk_count as u64
+	local total: u64 = len as u64
+
+	if toc_off < 64 or toc_off > total or chunk_count > 65536 then
+		return false
+	end
+	local toc_bytes: u64 = chunk_count * 48
+	if toc_bytes > (total - toc_off) then
+		return false
+	end
+
+	local base: u64 = buf as u64
+	local idx: u64 = 0
+	while idx < chunk_count do
+		local entry_addr: u64 = base + toc_off + (idx * 48)
+		local entry: *const RpakTocEntry = entry_addr as *const RpakTocEntry
+		if entry.chunk_type == chunk_type and entry.chunk_id == chunk_id then
+			local _ = smem.copy(out_entry as *u8, entry as *const u8, RPAK_TOC_ENTRY_SIZE)
+			return true
+		end
+		idx += 1
+	end
+
+	return false
+end
+
+// Verifies CRC32C of chunk payload and LZ4-decompresses into dst if RPAK_FLAG_LZ4 is set.
+// Returns raw byte count on success, or < 0 on error.
+export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const RpakTocEntry, dst: *u8, dst_cap: usize): i64
+	if buf == (0 as *const u8) or entry == (0 as *const RpakTocEntry) or dst == (0 as *u8) then
+		return -1
+	end
+
+	local total: u64 = len as u64
+	local data_off: u64 = entry.offset
+	local comp_sz: u64 = entry.comp_size as u64
+	local raw_sz: usize = entry.raw_size as usize
+
+	if data_off < 64 or data_off > total or comp_sz > (total - data_off) then
+		return -2
+	end
+	if dst_cap < raw_sz then
+		return -3
+	end
+
+	local chunk_ptr: *const u8 = ((buf as u64) + data_off) as *const u8
+	local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
+	if calc_crc ~= entry.crc32c then
+		return -4
+	end
+
+	if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
+		local out_len, ok = lz4.decompress(chunk_ptr, comp_sz as usize, dst, dst_cap)
+		if not ok or out_len ~= raw_sz then
+			return -5
+		end
+		return out_len as i64
+	end
+
+	if comp_sz ~= (raw_sz as u64) then
+		return -6
+	end
+	local _ = smem.copy(dst, chunk_ptr, raw_sz)
+	return raw_sz as i64
+end
+
+end

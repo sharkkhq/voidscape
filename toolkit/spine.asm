@@ -4,6 +4,7 @@
 import "std/cli.asm" as cli
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as vm
+import "std/os/watch.asm" as watch
 import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
@@ -11,6 +12,8 @@ import "std/toml.asm" as toml
 import "std/hash/crc32c.asm" as crc32c
 import "std/crypto/blake3.asm" as blake3
 import "std/compress/lz4.asm" as lz4
+import "../build/gen/common/rpak.hydro.asm" as rpak
+import "../build/gen/toolkit/packer.hydro.asm" as packer
 import "../build/gen/toolkit/main.hydro.asm" as tk
 
 if_abi win64
@@ -37,6 +40,7 @@ _start:
 	emit cli.text
 	emit osfs.text
 	emit vm.text
+	emit watch.text
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
@@ -44,6 +48,8 @@ _start:
 	emit crc32c.text
 	emit blake3.text
 	emit lz4.text
+	emit rpak.text
+	emit packer.text
 	emit tk.text
 
 	align 0x1000
@@ -51,18 +57,22 @@ text_end:
 
 rdata_start:
 	emit crc32c.rodata
+	emit packer.rodata
 	emit tk.rodata
 	emit osfs.rdata
 	emit vm.rdata
+	emit watch.rdata
 	align 8
 iat_start:
 	emit osfs.iat
 	emit vm.iat
+	emit watch.iat
 iat_end:
 	align 4
 idt_start:
 	emit osfs.idt
 	emit vm.idt
+	emit watch.idt
 	fill 20, 0
 idt_end:
 	align 0x1000
@@ -81,12 +91,14 @@ else
 
 	// Read-only data
 	emit crc32c.rodata
+	emit packer.rodata
 	emit tk.rodata
 
 	// Code regions
 	emit cli.text
 	emit osfs.text
 	emit vm.text
+	emit watch.text
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
@@ -94,6 +106,8 @@ else
 	emit crc32c.text
 	emit blake3.text
 	emit lz4.text
+	emit rpak.text
+	emit packer.text
 	emit tk.text
 
 	align host.PAGE_SIZE

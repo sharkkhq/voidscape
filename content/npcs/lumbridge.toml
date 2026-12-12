@@ -1,0 +1,103 @@
+# Voidscape — Canonical December 2009 Lumbridge NPC Definitions (TOML v1.0)
+
+[[npc]]
+key = "goblin_lv2"
+id = 100
+name = "Goblin"
+examine = "An ugly green creature."
+combat_level = 2
+max_hp = 5
+size = 1
+attackable = true
+aggressive = false
+attack_speed = 4
+max_hit = 1
+spawn_x = 3246
+spawn_y = 3244
+spawn_plane = 0
+wander_radius = 6
+respawn_ticks = 25
+
+[[npc]]
+key = "cow_lv2"
+id = 81
+name = "Cow"
+examine = "Converts grass to beef."
+combat_level = 2
+max_hp = 8
+size = 2
+attackable = true
+aggressive = false
+attack_speed = 4
+max_hit = 1
+spawn_x = 3258
+spawn_y = 3272
+spawn_plane = 0
+wander_radius = 8
+respawn_ticks = 30
+
+[[npc]]
+key = "hans"
+id = 0
+name = "Hans"
+examine = "Servant of the Duke of Lumbridge."
+combat_level = 0
+max_hp = 0
+size = 1
+attackable = false
+aggressive = false
+spawn_x = 3221
+spawn_y = 3218
+spawn_plane = 0
+wander_radius = 5
+respawn_ticks = 0
+
+[[npc]]
+key = "duke_horacio"
+id = 741
+name = "Duke Horacio"
+examine = "The Duke of Lumbridge."
+combat_level = 0
+max_hp = 0
+size = 1
+attackable = false
+aggressive = false
+spawn_x = 3210
+spawn_y = 3220
+spawn_plane = 1
+wander_radius = 3
+respawn_ticks = 0
+
+[[npc]]
+key = "lumbridge_cook"
+id = 278
+name = "Cook"
+examine = "Head chef of Lumbridge Castle."
+combat_level = 0
+max_hp = 0
+size = 1
+attackable = false
+aggressive = false
+spawn_x = 3207
+spawn_y = 3214
+spawn_plane = 0
+wander_radius = 2
+respawn_ticks = 0
+
+[[npc]]
+key = "giant_rat"
+id = 86
+name = "Giant rat"
+examine = "Overgrown vermin."
+combat_level = 3
+max_hp = 5
+size = 1
+attackable = true
+aggressive = false
+attack_speed = 4
+max_hit = 1
+spawn_x = 3203
+spawn_y = 3208
+spawn_plane = 0
+wander_radius = 5
+respawn_ticks = 25
