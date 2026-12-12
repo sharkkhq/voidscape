@@ -1,0 +1,26 @@
+# Build outputs & generated assembly
+build/
+dist/
+*.o
+*.bin
+*.exe
+*.defogger
+*.map
+*.lst
+*.d
+*.rpak
+*.rrec
+*.wal
+*.kkv
+*.log
+
+# Generated Hydro -> Sapphire outputs
+**/*.hydro.asm
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
