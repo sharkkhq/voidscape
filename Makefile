@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2
 
 SAPPHIRE_ROOT ?= $(HOME)/projects/sapphire
 SAPPHIRE      ?= $(SAPPHIRE_ROOT)/sapphire
@@ -41,10 +41,17 @@ $(GEN_DIR)/%.hydro.asm: %.hydro | $(GEN_DIR)
 	$(HYDRO) check $(HYDRO_CHECK_FLAGS) $<
 	$(HYDRO) compile $(HYDRO_FLAGS) $< -o $@
 
+# ---- Hydro Dependency Order (generated .hydro.asm imports) ----
+$(GEN_DIR)/engine/world/pathfind.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm
+$(GEN_DIR)/render/raster3d.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
+$(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm
+$(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+$(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+
 # ---- Executables ----
-SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro server/main.hydro
+SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
 TOOLKIT_HYDRO := common/types.hydro toolkit/main.hydro
-CLIENT_HYDRO  := common/types.hydro render/sw_fb.hydro client/main.hydro
+CLIENT_HYDRO  := common/types.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/main.hydro
 
 SERVER_GEN  := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(SERVER_HYDRO))
 TOOLKIT_GEN := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(TOOLKIT_HYDRO))
@@ -61,20 +68,27 @@ $(BUILD_DIR)/voidscape-toolkit: toolkit/spine.asm $(TOOLKIT_GEN) | $(BUILD_DIR)
 	@chmod +x $@
 
 client: $(BUILD_DIR)/voidscape-client
-$(BUILD_DIR)/voidscape-client: client/spine.asm script/host.asm $(CLIENT_GEN) | $(BUILD_DIR)
+$(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/world.asm script/host.asm $(CLIENT_GEN) | $(BUILD_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) client/spine.asm -o $@ -m $@.map
 	@chmod +x $@
 
 # ---- Static Contract, Lint & Format Checks ----
 check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_common_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_kahlua_m0.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_render_m1.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_shaders_m1.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_pathfind_m2.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_net_m2.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_loopback_m2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
 
-# ---- Milestone M0 Tests ----
+# ---- Milestone Test Binaries ----
 $(BUILD_DIR)/test_common_m0: tests/test_common_m0.asm $(GEN_DIR)/common/types.hydro.asm $(GEN_DIR)/engine/sim/xp.hydro.asm | $(BUILD_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_common_m0.asm -o $@
 	@chmod +x $@
@@ -83,15 +97,45 @@ $(BUILD_DIR)/test_kahlua_m0: tests/test_kahlua_m0.asm script/host.asm $(GEN_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_kahlua_m0.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_render_m1: tests/test_render_m1.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_render_m1.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_shaders_m1: tests/test_shaders_m1.asm render/shaders/world.asm render/rhi.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_shaders_m1.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_pathfind_m2: tests/test_pathfind_m2.asm $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_pathfind_m2.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_net_m2: tests/test_net_m2.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_net_m2.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_loopback_m2: tests/test_loopback_m2.asm $(SERVER_GEN) | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_loopback_m2.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
-	$(BUILD_DIR)/voidscape-server --smoke
 	$(BUILD_DIR)/voidscape-toolkit --version
 	$(BUILD_DIR)/voidscape-toolkit validate content/manifest.toml
+
+test-m1: client $(BUILD_DIR)/test_render_m1 $(BUILD_DIR)/test_shaders_m1
+	$(BUILD_DIR)/test_render_m1
+	$(BUILD_DIR)/test_shaders_m1
+	$(BUILD_DIR)/voidscape-client --version
 	$(BUILD_DIR)/voidscape-client --headless-smoke
 
-test: test-m0
+test-m2: server $(BUILD_DIR)/test_pathfind_m2 $(BUILD_DIR)/test_net_m2 $(BUILD_DIR)/test_loopback_m2
+	$(BUILD_DIR)/test_pathfind_m2
+	$(BUILD_DIR)/test_net_m2
+	$(BUILD_DIR)/test_loopback_m2
+	$(BUILD_DIR)/voidscape-server --smoke
+
+test: test-m0 test-m1 test-m2
 
 clean:
 	rm -rf build
