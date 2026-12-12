@@ -301,10 +301,10 @@ region text
 			return 0
 		end
 
-		local res_i32: i32 = 60 + (ps.prayer_bonus * 2)
+		local res_i64: i64 = 60 + (ps.prayer_bonus as i64) * 2
 		local res: u32 = 1
-		if res_i32 > 1 then
-			res = res_i32 as u32
+		if res_i64 > 1 then
+			res = res_i64 as u32
 		end
 
 		ps.drain_counter += total_drain

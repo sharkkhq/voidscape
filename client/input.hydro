@@ -378,6 +378,10 @@ region text
 		local dx: i64 = (px as i64) - (r.drag.start_x as i64)
 		local dy: i64 = (py as i64) - (r.drag.start_y as i64)
 		local dz: i64 = r.drag.deadzone_px as i64
+		if dx >= dz or dx <= -dz or dy >= dz or dy <= -dz then
+			r.drag.started = 1
+			return true
+		end
 		if dx * dx + dy * dy >= dz * dz then
 			r.drag.started = 1
 			return true
@@ -436,7 +440,7 @@ region text
 	//   world_dy = -u * sin(yaw) + v * cos(yaw)
 	// Returns (target_tx, target_ty) directly in (abi.ret0, abi.ret1) to fit Hydro's 6-param ABI.
 	export function minimap_click_to_tile(click_dx_px: f32, click_dy_px: f32, px_per_tile: f32, cam_yaw_rad: f32, player_tx: i32, player_ty: i32): (i32, i32)
-		if px_per_tile <= 0.0 then
+		if not (px_per_tile > 0.0) then
 			return player_tx, player_ty
 		end
 		local u: f32 = click_dx_px / px_per_tile

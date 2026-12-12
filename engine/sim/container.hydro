@@ -108,6 +108,9 @@ region text
 		if amount == 0 then
 			return true
 		end
+		if item_id == 0 then
+			return false
+		end
 		if amount > INT32_MAX then
 			return false
 		end
@@ -242,7 +245,7 @@ region text
 			tx.aborted = 1
 			return false
 		end
-		if (c as u64) == 0 then
+		if (c as u64) == 0 or (item_id == 0 and amount > 0) then
 			tx.aborted = 1
 			return false
 		end
@@ -261,7 +264,7 @@ region text
 			tx.aborted = 1
 			return false
 		end
-		if (c as u64) == 0 then
+		if (c as u64) == 0 or (item_id == 0 and amount > 0) then
 			tx.aborted = 1
 			return false
 		end
@@ -298,12 +301,14 @@ region text
 		end
 
 		// Per-(container, item_id) aggregation tables (max 32 entries)
-		local key_target: [32]u64
-		local key_item:   [32]u32
-		local key_rem:    [32]u64
-		local key_add:    [32]u64
-		local key_stack:  [32]u8
-		local key_count:  u32 = 0
+		local key_target:    [32]u64
+		local key_item:      [32]u32
+		local key_rem:       [32]u64
+		local key_add:       [32]u64
+		local key_stack:     [32]u8
+		local key_add_seen:  [32]u8
+		local key_add_stack: [32]u8
+		local key_count:     u32 = 0
 
 		// Per-container slot delta tables (max 32 entries)
 		local c_ptr:    [32]u64
@@ -324,6 +329,10 @@ region text
 			local amt: u64 = tx.ops[i].amount as u64
 			local kind: u8 = tx.ops[i].op_kind
 			if kind ~= TX_OP_ADD and kind ~= TX_OP_REMOVE then
+				tx.aborted = 1
+				return false
+			end
+			if item_id == 0 and amt > 0 then
 				tx.aborted = 1
 				return false
 			end
@@ -357,12 +366,22 @@ region text
 				key_rem[key_count] = 0
 				key_add[key_count] = 0
 				key_stack[key_count] = target.always_stack
+				key_add_seen[key_count] = 0
+				key_add_stack[key_count] = 0
 				key_count += 1
 			end
 
 			if kind == TX_OP_REMOVE then
 				key_rem[ki] += amt
 			else
+				if amt > 0 and target.always_stack == 0 then
+					if key_add_seen[ki] ~= 0 and key_add_stack[ki] ~= tx.ops[i].stackable then
+						tx.aborted = 1
+						return false
+					end
+					key_add_seen[ki] = 1
+					key_add_stack[ki] = tx.ops[i].stackable
+				end
 				key_add[ki] += amt
 				if tx.ops[i].stackable ~= 0 then
 					key_stack[ki] = 1

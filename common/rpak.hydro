@@ -125,6 +125,13 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		if comp_sz > (total - data_off) then
 			return -7
 		end
+		if toc_bytes > 0 and comp_sz > 0 then
+			local toc_end: u64 = toc_off + toc_bytes
+			local data_end: u64 = data_off + comp_sz
+			if data_off < toc_end and toc_off < data_end then
+				return -7
+			end
+		end
 
 		local chunk_ptr: *const u8 = (base + data_off) as *const u8
 		local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
@@ -202,7 +209,7 @@ export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const Rpa
 	end
 
 	if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
-		local out_len, ok = lz4.decompress(chunk_ptr, comp_sz as usize, dst, dst_cap)
+		local out_len, ok = lz4.decompress(chunk_ptr, comp_sz as usize, dst, raw_sz)
 		if not ok or out_len ~= raw_sz then
 			return -5
 		end
