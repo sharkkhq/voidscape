@@ -1,0 +1,285 @@
+// toolkit/main.hydro — Voidscape Content & Asset Toolkit (Milestone M0)
+// Portable Hydro implementation built via std/host_exe.asm across Linux, macOS, and Windows.
+
+import "std/cli.asm" as cli
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+import "std/toml.asm" as toml
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
+import "std/compress/lz4.asm" as lz4
+
+const STDOUT_FD: i64 = 1
+const STDERR_FD: i64 = 2
+const MAX_MANIFEST_BYTES: usize = 16384
+const MAX_LZ4_BYTES: usize = 20480
+const WORKSPACE_BYTES: usize = 65536
+
+region text
+
+function write_all(fd: i64, buf: *const u8, len: usize)
+	local off: usize = 0
+	while off < len do
+		local ptr: *const u8 = ((buf as u64) + (off as u64)) as *const u8
+		local n: isize = osfs.write(fd, ptr, len - off)
+		if n <= 0 then
+			break
+		end
+		off += n as usize
+	end
+end
+
+function print_cstr(fd: i64, s: *const u8)
+	local n: usize = sstr.len(s)
+	if n > 0 then
+		write_all(fd, s, n)
+	end
+end
+
+function print_u64(fd: i64, val: u64)
+	local buf: [32]u8
+	local n, ok = sfmt.u64_dec(&buf[0], 32, val)
+	if ok and n > 0 then
+		write_all(fd, &buf[0], n)
+	end
+end
+
+function print_hex_bytes(fd: i64, src: *const u8, len: usize)
+	local hex: *const u8 = "0123456789abcdef"
+	local out: [64]u8
+	local count: usize = len
+	if count > 32 then
+		count = 32
+	end
+	for i in 0 ..< count do
+		local b: u8 = src[i]
+		out[i * 2] = hex[(b >> 4) as usize]
+		out[i * 2 + 1] = hex[(b & 0x0f) as usize]
+	end
+	if count > 0 then
+		write_all(fd, &out[0], count * 2)
+	end
+end
+
+function print_u32_hex(fd: i64, val: u32)
+	local hex: *const u8 = "0123456789abcdef"
+	local out: [8]u8
+	for i in 0 ..< 8 do
+		local shift: u32 = ((7 - i) * 4) as u32
+		local nib: usize = ((val >> shift) & 0x0f) as usize
+		out[i] = hex[nib]
+	end
+	write_all(fd, &out[0], 8)
+end
+
+function print_help()
+	print_cstr(STDOUT_FD, "voidscape-toolkit 0.1.0 (m0)\n")
+	print_cstr(STDOUT_FD, "Usage:\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit --version | -v\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit --help | -h\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit validate <path.toml>\n")
+	print_cstr(STDOUT_FD, "  voidscape-toolkit smoke\n")
+end
+
+// Validates TOML bytes in-memory using caller-provided workspace slices:
+//   - Parses all events via std/toml.asm (fails on TOML_ERR)
+//   - Verifies required keys: `name` (non-empty string) and `tick_ms == 600`
+//   - Computes CRC32C and BLAKE3-256 digests
+//   - Verifies LZ4 compress_cfg + decompress byte-exact round-trip
+function validate_manifest_bytes(label: *const u8, data: *const u8, len: usize, ws: *u8): i64
+	if len == 0 or len > MAX_MANIFEST_BYTES then
+		print_cstr(STDERR_FD, "[ERR] manifest length out of bounds\n")
+		return 2
+	end
+	// std/toml.asm clobbers farg0/farg1 during float parsing; keep Hydro contract FP-aware
+	local fp_guard: f64 = 1.0
+	if fp_guard < 0.0 then
+		return 2
+	end
+
+	local parser: toml.TomlParser
+	local ev: toml.TomlEvent
+	toml.init(&parser, data, len)
+
+	local has_name: bool = false
+	local has_tick_ms: bool = false
+	local tick_ms_val: i64 = 0
+	local keys_seen: u64 = 0
+
+	while true do
+		local kind: i64 = toml.next(&parser, &ev)
+		if kind == toml.TOML_EOF then
+			break
+		end
+		if kind == toml.TOML_ERR then
+			print_cstr(STDERR_FD, "[ERR] TOML parse error at line ")
+			print_u64(STDERR_FD, ev.line)
+			print_cstr(STDERR_FD, "\n")
+			return 3
+		end
+		if kind == toml.TOML_KV_STR then
+			keys_seen += 1
+			local kptr: *const u8 = ev.key_ptr as *const u8
+			if sstr.span_eq(kptr, ev.key_len as usize, "name", 4) then
+				if ev.val_len > 0 then
+					has_name = true
+				end
+			end
+		elseif kind == toml.TOML_KV_INT then
+			keys_seen += 1
+			local kptr: *const u8 = ev.key_ptr as *const u8
+			if sstr.span_eq(kptr, ev.key_len as usize, "tick_ms", 7) then
+				has_tick_ms = true
+				tick_ms_val = ev.int_val
+			end
+		elseif kind == toml.TOML_KV_BOOL or kind == toml.TOML_KV_FLOAT then
+			keys_seen += 1
+		end
+	end
+
+	if not has_name then
+		print_cstr(STDERR_FD, "[ERR] missing required non-empty key: name\n")
+		return 4
+	end
+	if not has_tick_ms or tick_ms_val ~= 600 then
+		print_cstr(STDERR_FD, "[ERR] required key tick_ms must equal 600\n")
+		return 5
+	end
+
+	// Compute CRC32C & BLAKE3-256
+	local crc: u32 = crc32c.hash(data, len)
+	local digest: [32]u8
+	blake3.hash(data, len, &digest[0], 32)
+
+	// Workspace layout:
+	//   [0..16384)     file_buf (used by caller)
+	//   [16384..36864) comp_buf (20 KiB)
+	//   [36864..53248) decomp_buf (16 KiB)
+	//   [53248..57344) lz4_scratch (4 KiB)
+	local base: u64 = ws as u64
+	local comp_ptr: *u8 = (base + 16384) as *u8
+	local decomp_ptr: *u8 = (base + 36864) as *u8
+	local scratch_u64: u64 = base + 53248
+
+	local cfg: lz4.Lz4CompressConfig = {
+		src = data as u64,
+		src_len = len as u64,
+		dst = comp_ptr as u64,
+		dst_cap = MAX_LZ4_BYTES as u64,
+		scratch = scratch_u64
+	}
+	local comp_len, comp_ok = lz4.compress_cfg(&cfg)
+	if not comp_ok or comp_len == 0 then
+		print_cstr(STDERR_FD, "[ERR] LZ4 compression failed\n")
+		return 6
+	end
+
+	local decomp_len, decomp_ok = lz4.decompress(comp_ptr as *const u8, comp_len, decomp_ptr, MAX_MANIFEST_BYTES)
+	if not decomp_ok or decomp_len ~= len then
+		print_cstr(STDERR_FD, "[ERR] LZ4 decompression failed\n")
+		return 7
+	end
+	if not smem.eq(data, decomp_ptr as *const u8, len) then
+		print_cstr(STDERR_FD, "[ERR] LZ4 round-trip mismatch\n")
+		return 8
+	end
+
+	print_cstr(STDOUT_FD, "[OK] validated ")
+	print_cstr(STDOUT_FD, label)
+	print_cstr(STDOUT_FD, " (")
+	print_u64(STDOUT_FD, len as u64)
+	print_cstr(STDOUT_FD, " bytes, ")
+	print_u64(STDOUT_FD, keys_seen)
+	print_cstr(STDOUT_FD, " keys, crc32c=0x")
+	print_u32_hex(STDOUT_FD, crc)
+	print_cstr(STDOUT_FD, ", blake3=")
+	print_hex_bytes(STDOUT_FD, &digest[0], 8)
+	print_cstr(STDOUT_FD, "..., lz4=")
+	print_u64(STDOUT_FD, comp_len as u64)
+	print_cstr(STDOUT_FD, "/")
+	print_u64(STDOUT_FD, len as u64)
+	print_cstr(STDOUT_FD, ")\n")
+	return 0
+end
+
+function cmd_validate(path: *const u8): i64
+	local ws: *u8 = vm.alloc_rw(WORKSPACE_BYTES)
+	if ws == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] out of memory\n")
+		return 1
+	end
+	local nread: isize = osfs.read_file_buf(path, ws, MAX_MANIFEST_BYTES)
+	if nread < 0 then
+		local _ = vm.free(ws, WORKSPACE_BYTES)
+		print_cstr(STDERR_FD, "[ERR] failed to read file: ")
+		print_cstr(STDERR_FD, path)
+		print_cstr(STDERR_FD, "\n")
+		return 1
+	end
+	local rc: i64 = validate_manifest_bytes(path, ws as *const u8, nread as usize, ws)
+	local _ = vm.free(ws, WORKSPACE_BYTES)
+	return rc
+end
+
+function cmd_smoke(): i64
+	local ws: *u8 = vm.alloc_rw(WORKSPACE_BYTES)
+	if ws == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] out of memory\n")
+		return 1
+	end
+	local sample: *const u8 = "[world]\nname = \"Voidscape\"\nera = \"2009-12-22\"\ntick_ms = 600\nmax_players = 2048\nskills = 24\n"
+	local slen: usize = sstr.len(sample)
+	local rc: i64 = validate_manifest_bytes("embedded-smoke", sample, slen, ws)
+	local _ = vm.free(ws, WORKSPACE_BYTES)
+	if rc ~= 0 then
+		return rc
+	end
+	print_cstr(STDOUT_FD, "[PASS] voidscape-toolkit smoke\n")
+	return 0
+end
+
+function toolkit_main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if envp == (0 as **const u8) and argc == 0 then
+		print_help()
+		return 0
+	end
+
+	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
+		print_cstr(STDOUT_FD, "voidscape-toolkit 0.1.0 (m0)\n")
+		return 0
+	end
+
+	if cli.has_flag(argc, argv, "--help") ~= 0 or cli.has_flag(argc, argv, "-h") ~= 0 then
+		print_help()
+		return 0
+	end
+
+	local cmd: *const u8 = cli.positional(argc, argv, 0)
+	if cmd == (0 as *const u8) then
+		print_help()
+		return 0
+	end
+
+	if sstr.eq(cmd, "validate") then
+		local path: *const u8 = cli.positional(argc, argv, 1)
+		if path == (0 as *const u8) then
+			print_cstr(STDERR_FD, "[ERR] validate requires <path.toml>\n")
+			return 1
+		end
+		return cmd_validate(path)
+	end
+
+	if sstr.eq(cmd, "smoke") then
+		return cmd_smoke()
+	end
+
+	print_cstr(STDERR_FD, "[ERR] unknown command: ")
+	print_cstr(STDERR_FD, cmd)
+	print_cstr(STDERR_FD, "\n")
+	return 1
+end
+
+end

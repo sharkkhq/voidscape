@@ -1,0 +1,28 @@
+# Voidscape — Canonical December 2009 World & Content Manifest (TOML v1.0)
+
+[world]
+name = "Voidscape"
+era = "2009-12-22"
+revision = 578
+tick_ms = 600
+max_players = 2048
+max_npcs = 16384
+skills = 24
+max_level = 99
+max_xp = 200000000
+
+[regions]
+spawn_x = 3222
+spawn_y = 3218
+spawn_plane = 0
+region_size = 64
+active_radius = 2
+default_regions = [12850, 12851, 12594, 12595]
+
+[content]
+format_version = 1
+schema = "voidscape.m0"
+items_table = "content/defs/items.toml"
+npcs_table = "content/defs/npcs.toml"
+objects_table = "content/defs/objects.toml"
+scripts_root = "content/scripts"

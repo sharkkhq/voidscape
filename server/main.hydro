@@ -1,0 +1,216 @@
+// server/main.hydro — Voidscape Authoritative World Server (Milestone M0)
+// Portable Hydro implementation built via std/host_exe.asm across Linux, macOS, and Windows.
+
+import "std/cli.asm" as cli
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/fmt.asm" as sfmt
+import "std/storage/wal.asm" as wal
+
+const STDOUT_FD: i64 = 1
+const STDERR_FD: i64 = 2
+const TICK_NS_REAL: u64 = 600_000_000
+const TICK_NS_SMOKE: u64 = 1_000_000
+
+region text
+
+function write_all(fd: i64, buf: *const u8, len: usize)
+	local off: usize = 0
+	while off < len do
+		local ptr: *const u8 = ((buf as u64) + (off as u64)) as *const u8
+		local n: isize = osfs.write(fd, ptr, len - off)
+		if n <= 0 then
+			break
+		end
+		off += n as usize
+	end
+end
+
+function print_cstr(fd: i64, s: *const u8)
+	local n: usize = sstr.len(s)
+	if n > 0 then
+		write_all(fd, s, n)
+	end
+end
+
+function print_u64(fd: i64, val: u64)
+	local buf: [32]u8
+	local n, ok = sfmt.u64_dec(&buf[0], 32, val)
+	if ok and n > 0 then
+		write_all(fd, &buf[0], n)
+	end
+end
+
+function print_help()
+	print_cstr(STDOUT_FD, "voidscape-server 0.1.0 (m0)\n")
+	print_cstr(STDOUT_FD, "Usage:\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --smoke\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --ticks <N>\n")
+end
+
+// Runs N drift-corrected ticks at `tick_ns` nanoseconds per tick using monotonic clock + sleep_ns.
+// Returns total elapsed nanoseconds across the N ticks.
+function run_tick_loop(num_ticks: u64, tick_ns: u64): u64
+	local start_ns: u64 = ostime.clock_monotonic_ns()
+	local tick: u64 = 0
+	while tick < num_ticks do
+		local next_deadline: u64 = start_ns + (tick + 1) * tick_ns
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if now_ns < next_deadline then
+			local rem: u64 = next_deadline - now_ns
+			ostime.sleep_ns(rem)
+		end
+		tick += 1
+	end
+	local end_ns: u64 = ostime.clock_monotonic_ns()
+	if end_ns >= start_ns then
+		return end_ns - start_ns
+	end
+	return 0
+end
+
+// Real std/storage/wal.asm append -> sync -> close -> reopen -> recover -> read_record round-trip.
+function run_wal_roundtrip(): i64
+	local wal_path: *const u8 = "/private/var/folders/19/dl9q2dqs7mnb4x3dv50kcvbh0000gn/T/opencode/voidscape-m0-wal.bin"
+	// Clean any stale file from an interrupted prior run
+	osfs.unlink(wal_path)
+
+	local w: wal.Wal
+	local rc: isize = wal.open(&w, wal_path)
+	if rc < 0 then
+		print_cstr(STDERR_FD, "[ERR] wal.open (write) failed\n")
+		return 10
+	end
+
+	local rec1: *const u8 = "tick=1:world=Voidscape"
+	local rec2: *const u8 = "tick=2:players=0"
+	local rec3: *const u8 = "tick=3:status=ok"
+	local len1: usize = sstr.len(rec1)
+	local len2: usize = sstr.len(rec2)
+	local len3: usize = sstr.len(rec3)
+
+	if wal.append(&w, 1, rec1, len1) < 0 then
+		wal.close(&w)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.append 1 failed\n")
+		return 11
+	end
+	if wal.append(&w, 2, rec2, len2) < 0 then
+		wal.close(&w)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.append 2 failed\n")
+		return 12
+	end
+	if wal.append(&w, 3, rec3, len3) < 0 then
+		wal.close(&w)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.append 3 failed\n")
+		return 13
+	end
+	if wal.sync(&w) < 0 then
+		wal.close(&w)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.sync failed\n")
+		return 14
+	end
+	wal.close(&w)
+
+	// Reopen and recover all 3 records
+	local w2: wal.Wal
+	if wal.open(&w2, wal_path) < 0 then
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.open (recover) failed\n")
+		return 15
+	end
+
+	local scratch: [256]u8
+	local valid: isize = wal.recover(&w2, &scratch[0], 256)
+	if valid ~= 3 then
+		wal.close(&w2)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.recover expected 3 records\n")
+		return 16
+	end
+
+	// Read back first record and verify byte-exact payload match
+	local out_buf: [128]u8
+	local rlen, _ = wal.read_record(&w2, 0, &out_buf[0], 128)
+	if rlen ~= (len1 as isize) or not smem.eq(&out_buf[0], rec1, len1) then
+		wal.close(&w2)
+		osfs.unlink(wal_path)
+		print_cstr(STDERR_FD, "[ERR] wal.read_record payload mismatch\n")
+		return 17
+	end
+
+	wal.close(&w2)
+	osfs.unlink(wal_path)
+	return 0
+end
+
+function cmd_smoke(): i64
+	local elapsed_ns: u64 = run_tick_loop(3, TICK_NS_SMOKE)
+	if elapsed_ns == 0 then
+		print_cstr(STDERR_FD, "[ERR] monotonic clock did not advance\n")
+		return 2
+	end
+	local wal_rc: i64 = run_wal_roundtrip()
+	if wal_rc ~= 0 then
+		return wal_rc
+	end
+	print_cstr(STDOUT_FD, "[PASS] voidscape-server smoke: 3 ticks, WAL ok\n")
+	return 0
+end
+
+function cmd_ticks(n_str: *const u8): i64
+	local slen: usize = sstr.len(n_str)
+	local n_ticks, ok = sfmt.parse_u64(n_str, slen)
+	if not ok then
+		print_cstr(STDERR_FD, "[ERR] invalid --ticks value: ")
+		print_cstr(STDERR_FD, n_str)
+		print_cstr(STDERR_FD, "\n")
+		return 1
+	end
+	local elapsed_ns: u64 = run_tick_loop(n_ticks, TICK_NS_REAL)
+	local elapsed_ms: u64 = elapsed_ns / 1_000_000
+	print_cstr(STDOUT_FD, "[OK] voidscape-server completed ")
+	print_u64(STDOUT_FD, n_ticks)
+	print_cstr(STDOUT_FD, " ticks (600ms cadence) in ")
+	print_u64(STDOUT_FD, elapsed_ms)
+	print_cstr(STDOUT_FD, " ms\n")
+	return 0
+end
+
+function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if envp == (0 as **const u8) and argc == 0 then
+		print_help()
+		return 0
+	end
+
+	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
+		print_cstr(STDOUT_FD, "voidscape-server 0.1.0 (m0)\n")
+		return 0
+	end
+
+	if cli.has_flag(argc, argv, "--help") ~= 0 or cli.has_flag(argc, argv, "-h") ~= 0 then
+		print_help()
+		return 0
+	end
+
+	if cli.has_flag(argc, argv, "--smoke") ~= 0 then
+		return cmd_smoke()
+	end
+
+	local ticks_arg: *const u8 = cli.find_flag(argc, argv, "--ticks")
+	if ticks_arg ~= (0 as *const u8) then
+		return cmd_ticks(ticks_arg)
+	end
+
+	print_help()
+	return 0
+end
+
+end
