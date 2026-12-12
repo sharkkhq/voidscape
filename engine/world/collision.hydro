@@ -182,6 +182,9 @@ region text
 
 	// Sets CLIP_LOC (+ CLIP_LOC_PROJ if blocks_proj) across [lx..lx+size_x-1] x [ly..ly+size_y-1].
 	export function clip_add_solid_loc(grid: *CollisionPlane, lx: u32, ly: u32, size_x: u32, size_y: u32, blocks_proj: bool)
+		if lx >= PLANE_SIZE or ly >= PLANE_SIZE or size_x == 0 or size_y == 0 then
+			return
+		end
 		local mask: u32 = types.CLIP_LOC
 		if blocks_proj then
 			mask = mask | types.CLIP_LOC_PROJ
@@ -313,7 +316,7 @@ region text
 
 	// Multi-tile size x size SW-anchored entity step check (Spec §1.3.4 & §6.1.3).
 	export function clip_can_step_sized(grid: *const CollisionPlane, sw_x: u32, sw_y: u32, size: u32, dx: i32, dy: i32): bool
-		if size == 0 then
+		if size == 0 or size > PLANE_SIZE or sw_x >= PLANE_SIZE or sw_y >= PLANE_SIZE then
 			return false
 		end
 		if size == 1 then

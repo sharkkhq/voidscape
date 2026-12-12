@@ -73,6 +73,9 @@ region text
 	end
 
 	export function pick_sample(rt: *const RenderTarget3D, px: u32, py: u32): u32
+		if (rt as u64) == 0 or (rt.pick as u64) == 0 or rt.stride_px < rt.width then
+			return 0
+		end
 		if px >= rt.width or py >= rt.height then
 			return 0
 		end
@@ -81,9 +84,12 @@ region text
 	end
 
 	export function rt3d_clear(rt: *RenderTarget3D, sky_rgba: u32)
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
 		local w: u32 = rt.width
 		local h: u32 = rt.height
-		if w == 0 or h == 0 then
+		if w == 0 or h == 0 or rt.stride_px < w then
 			return
 		end
 		local stride: usize = rt.stride_px as usize
@@ -109,7 +115,10 @@ region text
 	end
 
 	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
-		if rt.width == 0 or rt.height == 0 then
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.stride_px < rt.width then
 			return
 		end
 
@@ -166,6 +175,12 @@ region text
 		if max_x < 0.0 or min_x >= wf or max_y < 0.0 or min_y >= hf then
 			return
 		end
+
+		// Clamp float bounds to [0, wf] x [0, hf] before i32 cast to prevent overflow when w -> 0
+		if min_x < 0.0 then min_x = 0.0 end
+		if min_y < 0.0 then min_y = 0.0 end
+		if max_x > wf then max_x = wf end
+		if max_y > hf then max_y = hf end
 
 		local ix0: i32 = min_x as i32
 		local iy0: i32 = min_y as i32

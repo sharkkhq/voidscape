@@ -40,10 +40,13 @@ const TREE_TRUNK_COL:   u32 = 0xFF6B4423
 const TREE_CANOPY_COL:  u32 = 0xFF2D6E2E
 
 struct FrameBuffers
-    color: *u8
-    depth: *u8
-    pick:  *u8
-    cap:   usize
+    color:     *u8
+    depth:     *u8
+    pick:      *u8
+    cap:       usize
+    color_cap: usize
+    depth_cap: usize
+    pick_cap:  usize
 end
 
 struct WorldState
@@ -82,75 +85,97 @@ region text
             fbs.depth = nil
             fbs.pick  = nil
             fbs.cap   = 0
+            fbs.color_cap = 0
+            fbs.depth_cap = 0
+            fbs.pick_cap  = 0
             return false
         end
+        fbs.color_cap = init_cap
         fbs.depth = vm.alloc_rw(init_cap)
         if (fbs.depth as u64) == 0 then
-            vm.free(fbs.color, init_cap)
+            vm.free(fbs.color, fbs.color_cap)
             fbs.color = nil
             fbs.pick  = nil
             fbs.cap   = 0
+            fbs.color_cap = 0
+            fbs.depth_cap = 0
+            fbs.pick_cap  = 0
             return false
         end
+        fbs.depth_cap = init_cap
         fbs.pick = vm.alloc_rw(init_cap)
         if (fbs.pick as u64) == 0 then
-            vm.free(fbs.depth, init_cap)
-            vm.free(fbs.color, init_cap)
+            vm.free(fbs.depth, fbs.depth_cap)
+            vm.free(fbs.color, fbs.color_cap)
             fbs.color = nil
             fbs.depth = nil
             fbs.cap   = 0
+            fbs.color_cap = 0
+            fbs.depth_cap = 0
+            fbs.pick_cap  = 0
             return false
         end
+        fbs.pick_cap = init_cap
         fbs.cap = init_cap
         return true
     end
 
     function fb_free(fbs: *FrameBuffers)
-        if fbs.cap == 0 then
-            return
-        end
-        if (fbs.pick as u64) ~= 0 then
-            vm.free(fbs.pick, fbs.cap)
+        if (fbs.pick as u64) ~= 0 and fbs.pick_cap > 0 then
+            vm.free(fbs.pick, fbs.pick_cap)
             fbs.pick = nil
         end
-        if (fbs.depth as u64) ~= 0 then
-            vm.free(fbs.depth, fbs.cap)
+        if (fbs.depth as u64) ~= 0 and fbs.depth_cap > 0 then
+            vm.free(fbs.depth, fbs.depth_cap)
             fbs.depth = nil
         end
-        if (fbs.color as u64) ~= 0 then
-            vm.free(fbs.color, fbs.cap)
+        if (fbs.color as u64) ~= 0 and fbs.color_cap > 0 then
+            vm.free(fbs.color, fbs.color_cap)
             fbs.color = nil
         end
         fbs.cap = 0
+        fbs.color_cap = 0
+        fbs.depth_cap = 0
+        fbs.pick_cap  = 0
     end
 
     function fb_ensure(fbs: *FrameBuffers, w: u32, h: u32): bool
+        if w == 0 or h == 0 or w > 32768 or h > 32768 then
+            return false
+        end
         local need: usize = (w as usize) * (h as usize) * 4
         if need <= fbs.cap then
             return true
         end
         // Round up to next 4 MiB boundary and grow all 3 buffers via vm.remap
         local new_cap: usize = ((need + 4194303) >> 22) << 22
-        local new_color: *u8 = vm.remap(fbs.color, fbs.cap, new_cap)
-        if (new_color as u64) == 0 then
-            return false
+        if fbs.color_cap < new_cap then
+            local new_color: *u8 = vm.remap(fbs.color, fbs.color_cap, new_cap)
+            if (new_color as u64) == 0 then
+                return false
+            end
+            fbs.color = new_color
+            fbs.color_cap = new_cap
         end
-        fbs.color = new_color
 
-        local new_depth: *u8 = vm.remap(fbs.depth, fbs.cap, new_cap)
-        if (new_depth as u64) == 0 then
-            // Keep color at new_cap? Shrink/free cleanly on failure via caller
-            fbs.cap = new_cap
-            return false
+        if fbs.depth_cap < new_cap then
+            local new_depth: *u8 = vm.remap(fbs.depth, fbs.depth_cap, new_cap)
+            if (new_depth as u64) == 0 then
+                return false
+            end
+            fbs.depth = new_depth
+            fbs.depth_cap = new_cap
         end
-        fbs.depth = new_depth
 
-        local new_pick: *u8 = vm.remap(fbs.pick, fbs.cap, new_cap)
-        if (new_pick as u64) == 0 then
-            fbs.cap = new_cap
-            return false
+        if fbs.pick_cap < new_cap then
+            local new_pick: *u8 = vm.remap(fbs.pick, fbs.pick_cap, new_cap)
+            if (new_pick as u64) == 0 then
+                return false
+            end
+            fbs.pick = new_pick
+            fbs.pick_cap = new_cap
         end
-        fbs.pick = new_pick
+
         fbs.cap = new_cap
         return true
     end

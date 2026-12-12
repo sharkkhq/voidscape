@@ -282,11 +282,17 @@ region text
 	// Tries diagonal (sgn_x, sgn_y) first, then ALWAYS East-West (sgn_x, 0) BEFORE North-South (0, sgn_y).
 	// Writes packed (new_sw_x << 16) | new_sw_y to *out_xy on move; returns false if blocked/safespotted.
 	export function npc_dumb_step(grid: *const col.CollisionPlane, sw_xy: u32, size: u32, target_xy: u32, out_xy: *u32): bool
+		if out_xy == (0 as *u32) then
+			return false
+		end
 		local sw_x: u32 = (sw_xy >> 16) & 0xFFFF
 		local sw_y: u32 = sw_xy & 0xFFFF
 		local target_x: u32 = (target_xy >> 16) & 0xFFFF
 		local target_y: u32 = target_xy & 0xFFFF
-		if size == 0 or sw_x + size > col.PLANE_SIZE or sw_y + size > col.PLANE_SIZE then
+		if size == 0 or size > col.PLANE_SIZE or sw_x >= col.PLANE_SIZE or sw_y >= col.PLANE_SIZE then
+			return false
+		end
+		if sw_x + size > col.PLANE_SIZE or sw_y + size > col.PLANE_SIZE then
 			return false
 		end
 		if target_x >= col.PLANE_SIZE or target_y >= col.PLANE_SIZE then

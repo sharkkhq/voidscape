@@ -312,6 +312,9 @@ function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
 end
 
 function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
+	if len > 65535 then
+		return false
+	end
 	local hdr: [2]u8
 	local len16: u16 = len as u16
 	hdr[0] = (len16 & 0xFF) as u8
@@ -584,6 +587,7 @@ function cmd_listen(port_str: *const u8): i64
 	while true do
 		local cfd: i64 = osnet.tcp_accept(lfd, 1)
 		if cfd >= 0 then
+			osnet.set_nonblock(cfd, 1)
 			handle_client_session(w, cfd)
 			osnet.close(cfd as i32)
 		else
