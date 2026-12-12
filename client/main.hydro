@@ -1,8 +1,9 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M1)
 // Supports:
-//   --version         prints "voidscape-client 0.1.0 (m0)" and exits 0
-//   --headless-smoke  tests 640x480, 1920x1080, 3440x1440 HUD + SW FB + CRC32C and exits 0
-//   (default)         opens a resizable OS desktop window (1280x720) via std/os/window.asm
+//   --version         prints "voidscape-client 0.1.0 (m1)" and exits 0
+//   --headless-smoke  queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
+//                     1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
+//   (default)         opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
 import "std/os/window.asm" as win
@@ -11,12 +12,47 @@ import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
+import "render/rhi.asm" as rhi
 import "build/gen/render/sw_fb.hydro.asm" as fb
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/render/raster3d.hydro.asm" as rast
 
-const INITIAL_FB_BYTES: usize = 16777216 // 16 MiB
-const BACKEND_BYTES:    usize = 65536    // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
-const EVDEV_KEY_ESC:    i32   = 1
-const EVDEV_KEY_Q:      i32   = 16
+const INITIAL_BUF_BYTES: usize = 8388608 // 8 MiB per buffer (color, depth, pick)
+const BACKEND_BYTES:     usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
+const CHUNK_ALLOC_BYTES: usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
+
+// Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
+const EVDEV_KEY_ESC:   i32 = 1
+const EVDEV_KEY_Q:     i32 = 16
+const EVDEV_KEY_UP:    i32 = 103
+const EVDEV_KEY_LEFT:  i32 = 105
+const EVDEV_KEY_RIGHT: i32 = 106
+const EVDEV_KEY_DOWN:  i32 = 108
+
+// 3D Scene Palette (0xAARRGGBB)
+const SKY_RGBA:         u32 = 0xFF6FA8DC
+const PLAYER_BODY_RGBA: u32 = 0xFF3366CC
+const PLAYER_HEAD_RGBA: u32 = 0xFFE0B896
+const GOBLIN_RGBA:      u32 = 0xFF44AA44
+const CASTLE_STONE_COL: u32 = 0xFF969084
+const TREE_TRUNK_COL:   u32 = 0xFF6B4423
+const TREE_CANOPY_COL:  u32 = 0xFF2D6E2E
+
+struct FrameBuffers
+    color: *u8
+    depth: *u8
+    pick:  *u8
+    cap:   usize
+end
+
+struct WorldState
+    player_x:  f32
+    player_z:  f32
+    tick:      u32
+    _pad:      u32
+    cursor_xy: u64
+end
 
 region text
 
@@ -38,6 +74,85 @@ region text
             end
             off = off + (wr as usize)
         end
+    end
+
+    function fb_alloc(fbs: *FrameBuffers, init_cap: usize): bool
+        fbs.color = vm.alloc_rw(init_cap)
+        if (fbs.color as u64) == 0 then
+            fbs.depth = nil
+            fbs.pick  = nil
+            fbs.cap   = 0
+            return false
+        end
+        fbs.depth = vm.alloc_rw(init_cap)
+        if (fbs.depth as u64) == 0 then
+            vm.free(fbs.color, init_cap)
+            fbs.color = nil
+            fbs.pick  = nil
+            fbs.cap   = 0
+            return false
+        end
+        fbs.pick = vm.alloc_rw(init_cap)
+        if (fbs.pick as u64) == 0 then
+            vm.free(fbs.depth, init_cap)
+            vm.free(fbs.color, init_cap)
+            fbs.color = nil
+            fbs.depth = nil
+            fbs.cap   = 0
+            return false
+        end
+        fbs.cap = init_cap
+        return true
+    end
+
+    function fb_free(fbs: *FrameBuffers)
+        if fbs.cap == 0 then
+            return
+        end
+        if (fbs.pick as u64) ~= 0 then
+            vm.free(fbs.pick, fbs.cap)
+            fbs.pick = nil
+        end
+        if (fbs.depth as u64) ~= 0 then
+            vm.free(fbs.depth, fbs.cap)
+            fbs.depth = nil
+        end
+        if (fbs.color as u64) ~= 0 then
+            vm.free(fbs.color, fbs.cap)
+            fbs.color = nil
+        end
+        fbs.cap = 0
+    end
+
+    function fb_ensure(fbs: *FrameBuffers, w: u32, h: u32): bool
+        local need: usize = (w as usize) * (h as usize) * 4
+        if need <= fbs.cap then
+            return true
+        end
+        // Round up to next 4 MiB boundary and grow all 3 buffers via vm.remap
+        local new_cap: usize = ((need + 4194303) >> 22) << 22
+        local new_color: *u8 = vm.remap(fbs.color, fbs.cap, new_cap)
+        if (new_color as u64) == 0 then
+            return false
+        end
+        fbs.color = new_color
+
+        local new_depth: *u8 = vm.remap(fbs.depth, fbs.cap, new_cap)
+        if (new_depth as u64) == 0 then
+            // Keep color at new_cap? Shrink/free cleanly on failure via caller
+            fbs.cap = new_cap
+            return false
+        end
+        fbs.depth = new_depth
+
+        local new_pick: *u8 = vm.remap(fbs.pick, fbs.cap, new_cap)
+        if (new_pick as u64) == 0 then
+            fbs.cap = new_cap
+            return false
+        end
+        fbs.pick = new_pick
+        fbs.cap = new_cap
+        return true
     end
 
     function rects_overlap_xy(ax0: u32, ax1: u32, bx0: u32, bx1: u32): bool
@@ -77,22 +192,135 @@ region text
         return true
     end
 
-    function smoke_one_res(buf_ptr: **u8, cap_ptr: *usize, w: u32, h: u32): bool
-        local need: usize = (w as usize) * (h as usize) * 4
-        local buf: *u8 = buf_ptr[0]
-        local cap: usize = cap_ptr[0]
+    function point_in_compass(px: i32, py: i32, hud: *const fb.HudLayout): bool
+        if hud.minimap_size < 24 then
+            return false
+        end
+        local mm_r: i32 = (hud.minimap_size as i32) / 2
+        local comp_r: i32 = mm_r / 5
+        if comp_r < 6 then
+            comp_r = 6
+        end
+        local cx: i32 = (hud.minimap_x as i32) + comp_r
+        local cy: i32 = (hud.minimap_y as i32) + comp_r
+        local dx: i32 = px - cx
+        local dy: i32 = py - cy
+        local hit_r: i32 = comp_r + 2
+        return (dx * dx + dy * dy) <= (hit_r * hit_r)
+    end
 
-        if need > cap then
-            // Round up to next 4 MiB boundary and grow via vm.remap
-            local new_cap: usize = ((need + 4194303) >> 22) << 22
-            local grown: *u8 = vm.remap(buf, cap, new_cap)
-            if (grown as u64) == 0 then
-                return false
-            end
-            buf = grown
-            cap = new_cap
-            buf_ptr[0] = buf
-            cap_ptr[0] = cap
+    function point_in_hud(px: i32, py: i32, hud: *const fb.HudLayout): bool
+        if px < 0 or py < 0 then
+            return true
+        end
+        local ux: u32 = px as u32
+        local uy: u32 = py as u32
+        if ux >= hud.chat_x and ux < hud.chat_x + hud.chat_w and uy >= hud.chat_y and uy < hud.chat_y + hud.chat_h then
+            return true
+        end
+        if ux >= hud.panel_x and ux < hud.panel_x + hud.panel_w and uy >= hud.panel_y and uy < hud.panel_y + hud.panel_h then
+            return true
+        end
+        if ux >= hud.minimap_x and ux < hud.minimap_x + hud.minimap_size and uy >= hud.minimap_y and uy < hud.minimap_y + hud.minimap_size then
+            return true
+        end
+        return false
+    end
+
+    function draw_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
+        local box: [6]f32
+
+        // Trunk
+        box[0] = wx
+        box[1] = h
+        box[2] = wz
+        box[3] = 0.45
+        box[4] = 1.8
+        box[5] = 0.45
+        rast.render_box_entity(rt, cam, &box[0], TREE_TRUNK_COL, pid)
+
+        // Canopy
+        box[0] = wx
+        box[1] = h + 1.6
+        box[2] = wz
+        box[3] = 1.8
+        box[4] = 1.8
+        box[5] = 1.8
+        rast.render_box_entity(rt, cam, &box[0], TREE_CANOPY_COL, pid)
+    end
+
+    function draw_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
+        local box: [6]f32
+        box[0] = wx
+        box[1] = h
+        box[2] = wz
+        box[3] = 1.2
+        box[4] = 4.2
+        box[5] = 1.2
+        rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
+    end
+
+    // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay
+    function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState)
+        // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
+        rast.rt3d_clear(rt, SKY_RGBA)
+
+        // 2. Render visible Lumbridge 64x64 terrain tiles
+        rast.render_terrain_visible(rt, cam, chunk, ws.tick)
+
+        // 3. Render Player avatar (PICK_PLAYER, index 1)
+        local hp: f32 = terr_mod.terrain_height_at(chunk, ws.player_x as u32, ws.player_z as u32)
+        local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, 1, 0)
+        local box: [6]f32
+        box[0] = ws.player_x
+        box[1] = hp
+        box[2] = ws.player_z
+        box[3] = 0.65
+        box[4] = 1.45
+        box[5] = 0.65
+        rast.render_box_entity(rt, cam, &box[0], PLAYER_BODY_RGBA, player_pid)
+
+        box[0] = ws.player_x
+        box[1] = hp + 1.45
+        box[2] = ws.player_z
+        box[3] = 0.42
+        box[4] = 0.42
+        box[5] = 0.42
+        rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, player_pid)
+
+        // 4. Render Goblin NPC (PICK_NPC, index 42)
+        local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
+        local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
+        box[0] = 35.5
+        box[1] = hg
+        box[2] = 30.5
+        box[3] = 0.6
+        box[4] = 1.3
+        box[5] = 0.6
+        rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, goblin_pid)
+
+        // 5. Render decorative Lumbridge Castle pillars & meadow trees (PICK_LOC)
+        draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
+        draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
+        draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
+        draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
+
+        draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
+        draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
+        draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
+        draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+
+        // 6. Composite RS2 HD HUD directly over the 3D scene
+        fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
+    end
+
+    function smoke_one_res(fbs: *FrameBuffers, chunk: *const terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
+        if not fb_ensure(fbs, w, h) then
+            return false
         end
 
         local hud: fb.HudLayout
@@ -101,16 +329,73 @@ region text
             return false
         end
 
-        local cur: u64 = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
-        fb.render_m0_frame(buf as *u32, w, h, w, 1, cur)
-        local crc1: u32 = crc32c.hash(buf as *const u8, need)
+        local player_x: f32 = 32.5
+        local player_z: f32 = 32.5
+        local hp: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+        cam.target_x = player_x
+        cam.target_y = hp + 0.9
+        cam.target_z = player_z
+        cam_mod.camera_update(cam, w, h)
+
+        local rt: rast.RenderTarget3D
+        rt.color     = fbs.color as *u32
+        rt.depth     = fbs.depth as *f32
+        rt.pick      = fbs.pick as *u32
+        rt.width     = w
+        rt.height    = h
+        rt.stride_px = w
+        rt._pad      = 0
+
+        local ws: WorldState
+        ws.player_x  = player_x
+        ws.player_z  = player_z
+        ws.tick      = 1
+        ws._pad      = 0
+        ws.cursor_xy = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
+        render_world_frame(&rt, cam, chunk, &ws)
+
+        // Verify R32_UINT picking hits Player (PICK_PLAYER, index 1)
+        local ndc: [4]f32
+        if not cam_mod.camera_project(cam, player_x, hp + 0.9, player_z, &ndc[0]) then
+            return false
+        end
+        local px: u32, py: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
+        local got_player: u32 = rast.pick_sample(&rt, px, py)
+        if got_player ~= rast.pick_pack(terr_mod.PICK_PLAYER, 1, 0) then
+            return false
+        end
+
+        // Verify R32_UINT picking hits Goblin (PICK_NPC, index 42)
+        local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
+        if not cam_mod.camera_project(cam, 35.5, hg + 0.65, 30.5, &ndc[0]) then
+            return false
+        end
+        local gx: u32, gy: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
+        local got_goblin: u32 = rast.pick_sample(&rt, gx, gy)
+        if got_goblin ~= rast.pick_pack(terr_mod.PICK_NPC, 42, 0) then
+            return false
+        end
+
+        // Verify R32_UINT picking hits open Lumbridge terrain tile (PICK_TILE)
+        local ht: f32 = terr_mod.terrain_height_at(chunk, 31, 33)
+        if not cam_mod.camera_project(cam, 31.5, ht, 33.5, &ndc[0]) then
+            return false
+        end
+        local tx: u32, ty: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
+        local got_tile: u32 = rast.pick_sample(&rt, tx, ty)
+        if (got_tile >> 29) ~= terr_mod.PICK_TILE then
+            return false
+        end
+
+        // Non-zero deterministic CRC32C check
+        local need: usize = (w as usize) * (h as usize) * 4
+        local crc1: u32 = crc32c.hash(fbs.color as *const u8, need)
         if crc1 == 0 then
             return false
         end
 
-        // Second render with identical inputs must produce bit-exact identical CRC32C
-        fb.render_m0_frame(buf as *u32, w, h, w, 1, cur)
-        local crc2: u32 = crc32c.hash(buf as *const u8, need)
+        render_world_frame(&rt, cam, chunk, &ws)
+        local crc2: u32 = crc32c.hash(fbs.color as *const u8, need)
         if crc1 ~= crc2 then
             return false
         end
@@ -118,31 +403,61 @@ region text
     end
 
     function run_headless_smoke(): i64
-        local cap: usize = INITIAL_FB_BYTES
-        local buf: *u8 = vm.alloc_rw(cap)
-        if (buf as u64) == 0 then
+        // 1. Query RHI capabilities and verify native shader blobs + capability flags
+        local caps: [8]u32
+        local ok_caps: u32 = rhi.rhi_query_caps(&caps[0] as *u8)
+        if ok_caps ~= 1 then
+            write_stdout("[FAIL] voidscape-client headless-smoke: rhi_query_caps failed\n")
+            return 1
+        end
+        local req_flags: u32 = rhi.CAP_DEPTH32F | rhi.CAP_MRT_R32U | rhi.CAP_NATIVE_SHADERS
+        if (caps[1] & req_flags) ~= req_flags or caps[4] == 0 or caps[5] == 0 or caps[6] == 0 then
+            write_stdout("[FAIL] voidscape-client headless-smoke: invalid RHI caps\n")
+            return 1
+        end
+
+        // 2. Allocate color, depth, pick buffers and Lumbridge TerrainChunk
+        local fbs: FrameBuffers
+        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
             write_stdout("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
             return 1
         end
 
-        if not smoke_one_res(&buf, &cap, 640, 480) then
-            vm.free(buf, cap)
+        local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+        if (chunk_mem as u64) == 0 then
+            fb_free(&fbs)
+            write_stdout("[FAIL] voidscape-client headless-smoke: terrain alloc failed\n")
+            return 1
+        end
+        local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
+        terr_mod.terrain_generate_lumbridge(chunk)
+
+        local hp: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+        local cam: cam_mod.OrbitCamera
+        cam_mod.camera_init(&cam, 32.5, hp + 0.9, 32.5)
+
+        if not smoke_one_res(&fbs, chunk, &cam, 640, 480) then
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
             write_stdout("[FAIL] voidscape-client headless-smoke: 640x480 failed\n")
             return 2
         end
-        if not smoke_one_res(&buf, &cap, 1920, 1080) then
-            vm.free(buf, cap)
+        if not smoke_one_res(&fbs, chunk, &cam, 1920, 1080) then
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
             write_stdout("[FAIL] voidscape-client headless-smoke: 1920x1080 failed\n")
             return 3
         end
-        if not smoke_one_res(&buf, &cap, 3440, 1440) then
-            vm.free(buf, cap)
+        if not smoke_one_res(&fbs, chunk, &cam, 3440, 1440) then
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
             write_stdout("[FAIL] voidscape-client headless-smoke: 3440x1440 failed\n")
             return 4
         end
 
-        vm.free(buf, cap)
-        write_stdout("[PASS] voidscape-client headless-smoke: 640x480, 1920x1080, 3440x1440 ok\n")
+        vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+        fb_free(&fbs)
+        write_stdout("[PASS] voidscape-client headless-smoke: 3D+HUD+pick ok (640x480, 1920x1080, 3440x1440)\n")
         return 0
     end
 
@@ -152,12 +467,20 @@ region text
             return 1
         end
 
-        local fb_cap: usize = INITIAL_FB_BYTES
-        local fb_buf: *u8 = vm.alloc_rw(fb_cap)
-        if (fb_buf as u64) == 0 then
+        local fbs: FrameBuffers
+        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
             vm.free(backend, BACKEND_BYTES)
             return 1
         end
+
+        local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+        if (chunk_mem as u64) == 0 then
+            fb_free(&fbs)
+            vm.free(backend, BACKEND_BYTES)
+            return 1
+        end
+        local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
+        terr_mod.terrain_generate_lumbridge(chunk)
 
         local window: wabi.Window
         window.backend_storage = backend as u64
@@ -184,12 +507,12 @@ region text
         local evq: wabi.WinEventQueue
         local rc: i64 = win.open(&window, &cfg, &evq)
         if rc < 0 then
-            vm.free(fb_buf, fb_cap)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
             vm.free(backend, BACKEND_BYTES)
             return 1
         end
 
-        // Backing scale / frame-dt tracking (f64 ensures abi.volatile FP clobbers match OS windowing ABI)
         local frame_dt_ms: f64 = 16.0
         local cur_w: u32 = window.client_w
         local cur_h: u32 = window.client_h
@@ -200,13 +523,35 @@ region text
             cur_h = 720
         end
 
+        local player_x: f32 = 32.5
+        local player_z: f32 = 32.5
+        local target_x: f32 = 32.5
+        local target_z: f32 = 32.5
+        local hp0: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+
+        local cam: cam_mod.OrbitCamera
+        cam_mod.camera_init(&cam, player_x, hp0 + 0.9, player_z)
+        cam_mod.camera_update(&cam, cur_w, cur_h)
+
         local cursor_x: i32 = (cur_w / 2) as i32
         local cursor_y: i32 = (cur_h / 2) as i32
         local tick: u32 = 0
         local running: bool = true
 
+        // 2009 RS2 Input State
+        local key_left:  bool = false
+        local key_right: bool = false
+        local key_up:    bool = false
+        local key_down:  bool = false
+        local mmb_drag:  bool = false
+        local drag_x:    i32  = 0
+        local drag_y:    i32  = 0
+        local has_pick:  bool = false
+
         local ev: wabi.InputEvent
         local surf: wabi.Surface
+        local rt: rast.RenderTarget3D
+        local hud: fb.HudLayout
 
         while running do
             win.pump(&window)
@@ -215,30 +560,79 @@ region text
                 if ev.kind == wabi.EV_CLOSE then
                     running = false
                 elseif ev.kind == wabi.EV_KEY then
-                    if (ev.flags & wabi.EVF_PRESS) ~= 0 then
+                    local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
+                    local released: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
+                    if pressed then
                         if ev.a == EVDEV_KEY_ESC or ev.a == EVDEV_KEY_Q then
                             running = false
+                        elseif ev.a == EVDEV_KEY_LEFT then
+                            key_left = true
+                        elseif ev.a == EVDEV_KEY_RIGHT then
+                            key_right = true
+                        elseif ev.a == EVDEV_KEY_UP then
+                            key_up = true
+                        elseif ev.a == EVDEV_KEY_DOWN then
+                            key_down = true
+                        end
+                    elseif released then
+                        if ev.a == EVDEV_KEY_LEFT then
+                            key_left = false
+                        elseif ev.a == EVDEV_KEY_RIGHT then
+                            key_right = false
+                        elseif ev.a == EVDEV_KEY_UP then
+                            key_up = false
+                        elseif ev.a == EVDEV_KEY_DOWN then
+                            key_down = false
                         end
                     end
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
                     cursor_x = ev.a
                     cursor_y = ev.b
+                    if mmb_drag then
+                        local ddx: f32 = (ev.a - drag_x) as f32
+                        local ddy: f32 = (ev.b - drag_y) as f32
+                        cam_mod.camera_orbit(&cam, -ddx * 0.006, ddy * 0.006)
+                        drag_x = ev.a
+                        drag_y = ev.b
+                    end
                 elseif ev.kind == wabi.EV_POINTER_BUTTON then
                     cursor_x = ev.a
                     cursor_y = ev.b
+                    local is_press: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
+                    local is_release: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
+                    if ev.c == wabi.BTN_MIDDLE then
+                        if is_press then
+                            mmb_drag = true
+                            drag_x = ev.a
+                            drag_y = ev.b
+                        elseif is_release then
+                            mmb_drag = false
+                        end
+                    elseif ev.c == wabi.BTN_LEFT and is_press then
+                        fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
+                        if point_in_compass(ev.a, ev.b, &hud) then
+                            cam_mod.camera_snap_north(&cam)
+                        elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
+                            if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                                local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                                if (pid >> 29) == terr_mod.PICK_TILE then
+                                    local packed_tile: u32 = (pid >> 12) & 0x1FFFF
+                                    local ttx: u32 = (packed_tile >> 6) & 63
+                                    local ttz: u32 = packed_tile & 63
+                                    target_x = (ttx as f32) + 0.5
+                                    target_z = (ttz as f32) + 0.5
+                                end
+                            end
+                        end
+                    end
+                elseif ev.kind == wabi.EV_POINTER_AXIS then
+                    cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)
                 elseif ev.kind == wabi.EV_RESIZE then
                     if ev.a > 0 and ev.b > 0 then
                         cur_w = ev.a as u32
                         cur_h = ev.b as u32
-                        local need: usize = (cur_w as usize) * (cur_h as usize) * 4
-                        if need > fb_cap then
-                            local new_cap: usize = ((need + 4194303) >> 22) << 22
-                            local grown: *u8 = vm.remap(fb_buf, fb_cap, new_cap)
-                            if (grown as u64) ~= 0 then
-                                fb_buf = grown
-                                fb_cap = new_cap
-                            end
-                        end
+                        fb_ensure(&fbs, cur_w, cur_h)
+                        has_pick = false
                     end
                 end
             end
@@ -247,25 +641,67 @@ region text
                 break
             end
 
-            local needed_now: usize = (cur_w as usize) * (cur_h as usize) * 4
-            if needed_now > fb_cap and cur_w > 0 and cur_h > 0 then
-                local new_cap: usize = ((needed_now + 4194303) >> 22) << 22
-                local grown: *u8 = vm.remap(fb_buf, fb_cap, new_cap)
-                if (grown as u64) ~= 0 then
-                    fb_buf = grown
-                    fb_cap = new_cap
+            // Smooth arrow-key camera orbit
+            if key_left then
+                cam_mod.camera_orbit(&cam, -0.045, 0.0)
+            end
+            if key_right then
+                cam_mod.camera_orbit(&cam, 0.045, 0.0)
+            end
+            if key_up then
+                cam_mod.camera_orbit(&cam, 0.0, 0.03)
+            end
+            if key_down then
+                cam_mod.camera_orbit(&cam, 0.0, -0.03)
+            end
+
+            // Smooth player avatar + camera pivot glide toward clicked walk tile
+            local wx_d: f32 = target_x - player_x
+            local wz_d: f32 = target_z - player_z
+            local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
+            if dist_sq > 0.0025 then
+                local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+                local step: f32 = 0.08
+                if dist <= step then
+                    player_x = target_x
+                    player_z = target_z
+                else
+                    local inv: f32 = step / dist
+                    player_x = player_x + wx_d * inv
+                    player_z = player_z + wz_d * inv
                 end
             end
-            if needed_now <= fb_cap and cur_w > 0 and cur_h > 0 then
-                local cur_packed: u64 = fb.pack_cursor(cursor_x, cursor_y)
-                fb.render_m0_frame(fb_buf as *u32, cur_w, cur_h, cur_w, tick, cur_packed)
 
-                surf.pixels       = fb_buf as u64
+            if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
+                local hp: f32 = terr_mod.terrain_height_at(chunk, player_x as u32, player_z as u32)
+                cam.target_x = player_x
+                cam.target_y = hp + 0.9
+                cam.target_z = player_z
+                cam_mod.camera_update(&cam, cur_w, cur_h)
+
+                rt.color     = fbs.color as *u32
+                rt.depth     = fbs.depth as *f32
+                rt.pick      = fbs.pick as *u32
+                rt.width     = cur_w
+                rt.height    = cur_h
+                rt.stride_px = cur_w
+                rt._pad      = 0
+
+                local ws: WorldState
+                ws.player_x  = player_x
+                ws.player_z  = player_z
+                ws.tick      = tick
+                ws._pad      = 0
+                ws.cursor_xy = fb.pack_cursor(cursor_x, cursor_y)
+                render_world_frame(&rt, &cam, chunk, &ws)
+                has_pick = true
+
+                surf.pixels       = fbs.color as u64
                 surf.width        = cur_w
                 surf.height       = cur_h
                 surf.stride_bytes = cur_w * 4
                 surf._reserved    = 0
-                surf.byte_len     = fb_cap as u64
+                surf.byte_len     = fbs.cap as u64
                 win.present(&window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
             end
 
@@ -274,14 +710,15 @@ region text
         end
 
         win.close(&window)
-        vm.free(fb_buf, fb_cap)
+        vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+        fb_free(&fbs)
         vm.free(backend, BACKEND_BYTES)
         return 0
     end
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.1.0 (m0)\n")
+            write_stdout("voidscape-client 0.1.0 (m1)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then

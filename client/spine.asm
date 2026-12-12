@@ -11,7 +11,11 @@ import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
+import "render/rhi.asm" as rhi
 import "build/gen/render/sw_fb.hydro.asm" as fb
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/main.hydro.asm" as cmain
 
 if_abi darwin
@@ -45,6 +49,11 @@ _client_entry:
 	end
 
 	emit fb.text
+	emit cam_mod.text
+	emit terr_mod.text
+	emit rast.text
+	emit rhi.text
+	emit rhi.rodata
 	emit cmain.text
 	emit cmain.rodata
 	emit win.text
@@ -117,6 +126,11 @@ _start:
 	end
 
 	emit fb.text
+	emit cam_mod.text
+	emit terr_mod.text
+	emit rast.text
+	emit rhi.text
+	emit rhi.rodata
 	emit cmain.text
 	emit cmain.rodata
 	emit win.text
@@ -162,6 +176,10 @@ _start:
 	end
 
 	emit fb.text
+	emit cam_mod.text
+	emit terr_mod.text
+	emit rast.text
+	emit rhi.text
 	emit cmain.text
 	emit win.text
 	emit wcsd.text
@@ -175,6 +193,7 @@ _start:
 text_end:
 
 rdata_start:
+	emit rhi.rodata
 	emit cmain.rodata
 	emit crc32c.rodata
 	emit vm.rdata
