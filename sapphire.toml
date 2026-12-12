@@ -1,0 +1,12 @@
+# Voidscape — Sapphire Workspace Package Manifest
+
+[packages]
+kahlua  = "vendor/kahlua"
+common  = "common"
+engine  = "engine"
+render  = "render"
+net     = "net"
+script  = "script"
+server  = "server"
+client  = "client"
+toolkit = "toolkit"
