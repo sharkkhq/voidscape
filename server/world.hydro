@@ -1,0 +1,419 @@
+// server/world.hydro — Voidscape Authoritative 600ms Tick World Simulation (Milestone M2)
+// 100% deterministic integer-only math (ZERO f32/f64) for x86_64 == aarch64 replay parity.
+
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/net/sync.hydro.asm" as sync
+
+export const MAX_PLAYERS: u32 = 16
+export const MAX_NPCS: u32 = 16
+
+// Canonical RS2 3-bit movement direction codes (0..7)
+export const DIR_NW: u8 = 0
+export const DIR_N: u8  = 1
+export const DIR_NE: u8 = 2
+export const DIR_W: u8  = 3
+export const DIR_E: u8  = 4
+export const DIR_SW: u8 = 5
+export const DIR_S: u8  = 6
+export const DIR_SE: u8 = 7
+
+export struct PlayerSlot
+	active:      u8
+	run_enabled: u8
+	run_energy:  u8
+	plane:       u8
+	x:           u16
+	y:           u16
+	prev_x:      u16
+	prev_y:      u16
+	move_kind:   u8
+	dir1:        u8
+	dir2:        u8
+	hp_cur:      u8
+	hp_max:      u8
+	pray_cur:    u8
+	pray_max:    u8
+	summ_cur:    u8
+	steps:       pathfind.StepQueue
+end
+const assert(sizeof(PlayerSlot) == 284)
+const assert(alignof(PlayerSlot) == 4)
+const assert(offsetof(PlayerSlot, active) == 0)
+const assert(offsetof(PlayerSlot, run_enabled) == 1)
+const assert(offsetof(PlayerSlot, run_energy) == 2)
+const assert(offsetof(PlayerSlot, plane) == 3)
+const assert(offsetof(PlayerSlot, x) == 4)
+const assert(offsetof(PlayerSlot, y) == 6)
+const assert(offsetof(PlayerSlot, prev_x) == 8)
+const assert(offsetof(PlayerSlot, prev_y) == 10)
+const assert(offsetof(PlayerSlot, move_kind) == 12)
+const assert(offsetof(PlayerSlot, dir1) == 13)
+const assert(offsetof(PlayerSlot, dir2) == 14)
+const assert(offsetof(PlayerSlot, hp_cur) == 15)
+const assert(offsetof(PlayerSlot, hp_max) == 16)
+const assert(offsetof(PlayerSlot, pray_cur) == 17)
+const assert(offsetof(PlayerSlot, pray_max) == 18)
+const assert(offsetof(PlayerSlot, summ_cur) == 19)
+const assert(offsetof(PlayerSlot, steps) == 20)
+
+export struct NpcSlot
+	active:        u8
+	size:          u8
+	plane:         u8
+	_pad:          u8
+	x:             u16
+	y:             u16
+	spawn_x:       u16
+	spawn_y:       u16
+	target_player: u16
+	move_kind:     u8
+	dir1:          u8
+end
+const assert(sizeof(NpcSlot) == 16)
+const assert(alignof(NpcSlot) == 2)
+const assert(offsetof(NpcSlot, active) == 0)
+const assert(offsetof(NpcSlot, size) == 1)
+const assert(offsetof(NpcSlot, plane) == 2)
+const assert(offsetof(NpcSlot, x) == 4)
+const assert(offsetof(NpcSlot, y) == 6)
+const assert(offsetof(NpcSlot, spawn_x) == 8)
+const assert(offsetof(NpcSlot, spawn_y) == 10)
+const assert(offsetof(NpcSlot, target_player) == 12)
+const assert(offsetof(NpcSlot, move_kind) == 14)
+const assert(offsetof(NpcSlot, dir1) == 15)
+
+export struct WorldState
+	tick_count:   u64
+	player_count: u32
+	npc_count:    u32
+	grid:         col.CollisionPlane
+	bfs:          pathfind.BfsScratch
+	players:      [16]PlayerSlot
+	npcs:         [16]NpcSlot
+end
+const assert(sizeof(WorldState) == 42200)
+const assert(alignof(WorldState) == 8)
+const assert(offsetof(WorldState, tick_count) == 0)
+const assert(offsetof(WorldState, player_count) == 8)
+const assert(offsetof(WorldState, npc_count) == 12)
+const assert(offsetof(WorldState, grid) == 16)
+const assert(offsetof(WorldState, bfs) == 16408)
+const assert(offsetof(WorldState, players) == 37400)
+const assert(offsetof(WorldState, npcs) == 41944)
+
+region text
+
+	export function dir_from_delta(dx: i32, dy: i32): u8
+		if dy > 0 then
+			if dx < 0 then return DIR_NW end
+			if dx > 0 then return DIR_NE end
+			return DIR_N
+		end
+		if dy < 0 then
+			if dx < 0 then return DIR_SW end
+			if dx > 0 then return DIR_SE end
+			return DIR_S
+		end
+		if dx < 0 then return DIR_W end
+		return DIR_E
+	end
+
+	export function dir_dx(d: u8): i32
+		match d
+		when DIR_NW then return -1
+		when DIR_N  then return 0
+		when DIR_NE then return 1
+		when DIR_W  then return -1
+		when DIR_E  then return 1
+		when DIR_SW then return -1
+		when DIR_S  then return 0
+		when DIR_SE then return 1
+		else return 0
+		end
+	end
+
+	export function dir_dy(d: u8): i32
+		match d
+		when DIR_NW then return 1
+		when DIR_N  then return 1
+		when DIR_NE then return 1
+		when DIR_W  then return 0
+		when DIR_E  then return 0
+		when DIR_SW then return -1
+		when DIR_S  then return -1
+		when DIR_SE then return -1
+		else return 0
+		end
+	end
+
+	// Initializes 64x64 Lumbridge collision plane + spawns Goblin NPC at (38, 32).
+	export function world_init(w: *WorldState)
+		w.tick_count = 0
+		w.player_count = 0
+		w.npc_count = 0
+
+		w.grid.region_x = 50
+		w.grid.region_y = 50
+		w.grid.plane = 0
+		col.clip_clear(&w.grid)
+
+		// River Lum: impassable water at x=44..50 except wooden bridge at y=30..33
+		local rx: u32 = 44
+		while rx <= 50 do
+			local ry: u32 = 0
+			while ry < col.PLANE_SIZE do
+				if ry < 30 or ry > 33 then
+					col.clip_add_flag(&w.grid, rx, ry, types.CLIP_GROUND)
+				end
+				ry += 1
+			end
+			rx += 1
+		end
+
+		// Lumbridge Castle courtyard wall obstacles (west of spawn (32, 32))
+		// North wall (x=18..24, y=38), South wall (x=18..24, y=26), West wall (x=18, y=26..38),
+		// East wall (x=24, y=26..30 and y=34..38, leaving open gateway at y=31..33).
+		col.clip_add_solid_loc(&w.grid, 18, 38, 7, 1, true)
+		col.clip_add_solid_loc(&w.grid, 18, 26, 7, 1, true)
+		col.clip_add_solid_loc(&w.grid, 18, 27, 1, 11, true)
+		col.clip_add_solid_loc(&w.grid, 24, 27, 1, 4, true)
+		col.clip_add_solid_loc(&w.grid, 24, 34, 1, 4, true)
+
+		// Clear all player slots
+		local pi: u32 = 0
+		while pi < MAX_PLAYERS do
+			w.players[pi].active = 0
+			w.players[pi].run_enabled = 0
+			w.players[pi].run_energy = 100
+			w.players[pi].plane = 0
+			w.players[pi].x = 0
+			w.players[pi].y = 0
+			w.players[pi].prev_x = 0
+			w.players[pi].prev_y = 0
+			w.players[pi].move_kind = sync.MOVE_NONE
+			w.players[pi].dir1 = 0
+			w.players[pi].dir2 = 0
+			w.players[pi].hp_cur = 10
+			w.players[pi].hp_max = 10
+			w.players[pi].pray_cur = 1
+			w.players[pi].pray_max = 1
+			w.players[pi].summ_cur = 1
+			w.players[pi].steps.count = 0
+			w.players[pi].steps.head = 0
+			pi += 1
+		end
+
+		// Clear all NPC slots
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			w.npcs[ni].active = 0
+			w.npcs[ni].size = 1
+			w.npcs[ni].plane = 0
+			w.npcs[ni]._pad = 0
+			w.npcs[ni].x = 0
+			w.npcs[ni].y = 0
+			w.npcs[ni].spawn_x = 0
+			w.npcs[ni].spawn_y = 0
+			w.npcs[ni].target_player = 0
+			w.npcs[ni].move_kind = sync.MOVE_NONE
+			w.npcs[ni].dir1 = 0
+			ni += 1
+		end
+
+		// Spawn Goblin NPC in slot 0 at (38, 32)
+		w.npcs[0].active = 1
+		w.npcs[0].size = 1
+		w.npcs[0].plane = 0
+		w.npcs[0].x = 38
+		w.npcs[0].y = 32
+		w.npcs[0].spawn_x = 38
+		w.npcs[0].spawn_y = 32
+		w.npcs[0].target_player = 0
+		w.npcs[0].move_kind = sync.MOVE_NONE
+		w.npcs[0].dir1 = 0
+		w.npc_count = 1
+	end
+
+	// Adds a player at (sx, sy), returning player index 1..15 or -1 if full / out of bounds.
+	export function world_add_player(w: *WorldState, sx: u16, sy: u16): i32
+		if (sx as u32) >= col.PLANE_SIZE or (sy as u32) >= col.PLANE_SIZE then
+			return -1
+		end
+		local i: u32 = 1
+		while i < MAX_PLAYERS do
+			if w.players[i].active == 0 then
+				w.players[i].active = 1
+				w.players[i].run_enabled = 0
+				w.players[i].run_energy = 100
+				w.players[i].plane = 0
+				w.players[i].x = sx
+				w.players[i].y = sy
+				w.players[i].prev_x = sx
+				w.players[i].prev_y = sy
+				w.players[i].move_kind = sync.MOVE_NONE
+				w.players[i].dir1 = 0
+				w.players[i].dir2 = 0
+				w.players[i].hp_cur = 10
+				w.players[i].hp_max = 10
+				w.players[i].pray_cur = 1
+				w.players[i].pray_max = 1
+				w.players[i].summ_cur = 1
+				w.players[i].steps.count = 0
+				w.players[i].steps.head = 0
+				w.player_count += 1
+				return i as i32
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	// Runs Smart BFS pathfinder into player.steps and updates run toggle.
+	export function world_queue_walk(w: *WorldState, pid: u32, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
+		if pid == 0 or pid >= MAX_PLAYERS then
+			return false
+		end
+		if w.players[pid].active == 0 then
+			return false
+		end
+		if run_ctrl ~= 0 then
+			w.players[pid].run_enabled = 1
+		else
+			w.players[pid].run_enabled = 0
+		end
+		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
+		local dst_xy: u32 = pathfind.pack_xy(dest_x as u32, dest_y as u32)
+		return pathfind.bfs_find_path(&w.grid, &w.bfs, src_xy, dst_xy, &w.players[pid].steps)
+	end
+
+	// Executes one deterministic authoritative 600ms world tick.
+	export function world_step_tick(w: *WorldState)
+		// 1. Step active NPCs using RS2 greedy dumb pathfinder
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			if w.npcs[ni].active ~= 0 then
+				w.npcs[ni].move_kind = sync.MOVE_NONE
+				w.npcs[ni].dir1 = 0
+				local tpid: u32 = w.npcs[ni].target_player as u32
+				if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 then
+					local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
+					local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
+					local out_xy: u32 = 0
+					if pathfind.npc_dumb_step(&w.grid, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
+						local nx: u32 = pathfind.unpack_x(out_xy)
+						local ny: u32 = pathfind.unpack_y(out_xy)
+						local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
+						local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
+						w.npcs[ni].dir1 = dir_from_delta(dx, dy)
+						w.npcs[ni].move_kind = sync.MOVE_WALK
+						w.npcs[ni].x = nx as u16
+						w.npcs[ni].y = ny as u16
+					end
+				end
+			end
+			ni += 1
+		end
+
+		// 2. Step active Players (1 step walk, 2 steps run with energy drain/regen)
+		local pi: u32 = 1
+		while pi < MAX_PLAYERS do
+			if w.players[pi].active ~= 0 then
+				local p: *PlayerSlot = &w.players[pi]
+				p.prev_x = p.x
+				p.prev_y = p.y
+				p.move_kind = sync.MOVE_NONE
+				p.dir1 = 0
+				p.dir2 = 0
+
+				if p.steps.head < p.steps.count then
+					local h1: u32 = p.steps.head
+					local nx1: u16 = p.steps.xs[h1]
+					local ny1: u16 = p.steps.ys[h1]
+					p.steps.head = h1 + 1
+
+					local dx1: i32 = (nx1 as i32) - (p.x as i32)
+					local dy1: i32 = (ny1 as i32) - (p.y as i32)
+					p.dir1 = dir_from_delta(dx1, dy1)
+					p.x = nx1
+					p.y = ny1
+					p.move_kind = sync.MOVE_WALK
+
+					if p.run_enabled ~= 0 and p.run_energy > 0 and p.steps.head < p.steps.count then
+						local h2: u32 = p.steps.head
+						local nx2: u16 = p.steps.xs[h2]
+						local ny2: u16 = p.steps.ys[h2]
+						p.steps.head = h2 + 1
+
+						local dx2: i32 = (nx2 as i32) - (p.x as i32)
+						local dy2: i32 = (ny2 as i32) - (p.y as i32)
+						p.dir2 = dir_from_delta(dx2, dy2)
+						p.x = nx2
+						p.y = ny2
+						p.move_kind = sync.MOVE_RUN
+						p.run_energy -= 1
+					else
+						if p.run_energy < 100 then
+							p.run_energy += 1
+						end
+					end
+				else
+					if p.run_energy < 100 then
+						p.run_energy += 1
+					end
+				end
+			end
+			pi += 1
+		end
+
+		w.tick_count += 1
+	end
+
+	// Encodes bit-packed S2C_GPI_SYNC payload for viewer_pid via sync.gpi_encode_local.
+	export function world_build_gpi(w: *const WorldState, viewer_pid: u32, dst: *u8, cap: usize): usize
+		if viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
+			return 0
+		end
+		if w.players[viewer_pid].active == 0 then
+			return 0
+		end
+
+		local self_d: sync.PlayerSyncDelta
+		self_d.player_idx = viewer_pid as u16
+		self_d.move_kind = w.players[viewer_pid].move_kind
+		self_d.dir1 = w.players[viewer_pid].dir1
+		self_d.dir2 = w.players[viewer_pid].dir2
+		self_d.plane = w.players[viewer_pid].plane
+		self_d.x = w.players[viewer_pid].x
+		self_d.y = w.players[viewer_pid].y
+		self_d.mask_flags = 0
+		self_d.anim_id = 0
+		self_d.hit1_dmg = 0
+		self_d.hit1_type = 0
+
+		local others: [16]sync.PlayerSyncDelta
+		local other_count: u32 = 0
+		local pi: u32 = 1
+		while pi < MAX_PLAYERS do
+			if pi ~= viewer_pid and w.players[pi].active ~= 0 then
+				others[other_count].player_idx = pi as u16
+				others[other_count].move_kind = w.players[pi].move_kind
+				others[other_count].dir1 = w.players[pi].dir1
+				others[other_count].dir2 = w.players[pi].dir2
+				others[other_count].plane = w.players[pi].plane
+				others[other_count].x = w.players[pi].x
+				others[other_count].y = w.players[pi].y
+				others[other_count].mask_flags = 0
+				others[other_count].anim_id = 0
+				others[other_count].hit1_dmg = 0
+				others[other_count].hit1_type = 0
+				other_count += 1
+			end
+			pi += 1
+		end
+
+		return sync.gpi_encode_local(dst, cap, &self_d, &others[0], other_count)
+	end
+
+end

@@ -1,18 +1,28 @@
-// server/main.hydro — Voidscape Authoritative World Server (Milestone M0)
+// server/main.hydro — Voidscape Authoritative World Server (Milestone M2)
 // Portable Hydro implementation built via std/host_exe.asm across Linux, macOS, and Windows.
 
 import "std/cli.asm" as cli
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
 import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
 import "std/storage/wal.asm" as wal
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/net/sync.hydro.asm" as sync
+import "build/gen/server/world.hydro.asm" as world
 
 const STDOUT_FD: i64 = 1
 const STDERR_FD: i64 = 2
 const TICK_NS_REAL: u64 = 600_000_000
 const TICK_NS_SMOKE: u64 = 1_000_000
+const WORLD_ARENA_BYTES: usize = 65536
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
 
 region text
 
@@ -44,12 +54,13 @@ function print_u64(fd: i64, val: u64)
 end
 
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-server 0.1.0 (m0)\n")
+	print_cstr(STDOUT_FD, "voidscape-server 0.2.0 (m2)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --smoke\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --ticks <N>\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --listen <port>\n")
 end
 
 // Runs N drift-corrected ticks at `tick_ns` nanoseconds per tick using monotonic clock + sleep_ns.
@@ -108,7 +119,6 @@ end
 function run_wal_roundtrip(envp: **const u8): i64
 	local path_buf: [512]u8
 	local wal_path: *const u8 = build_wal_path(envp, &path_buf[0], 512)
-	// Clean any stale file from an interrupted prior run
 	osfs.unlink(wal_path)
 
 	local w: wal.Wal
@@ -151,7 +161,6 @@ function run_wal_roundtrip(envp: **const u8): i64
 	end
 	wal.close(&w)
 
-	// Reopen and recover all 3 records
 	local w2: wal.Wal
 	if wal.open(&w2, wal_path) < 0 then
 		osfs.unlink(wal_path)
@@ -168,7 +177,6 @@ function run_wal_roundtrip(envp: **const u8): i64
 		return 16
 	end
 
-	// Read back first record and verify byte-exact payload match
 	local out_buf: [128]u8
 	local rlen, _ = wal.read_record(&w2, 0, &out_buf[0], 128)
 	if rlen ~= (len1 as isize) or not smem.eq(&out_buf[0], rec1, len1) then
@@ -183,6 +191,68 @@ function run_wal_roundtrip(envp: **const u8): i64
 	return 0
 end
 
+// Verifies authoritative world_init -> world_add_player -> world_queue_walk -> world_step_tick -> world_build_gpi.
+function run_world_smoke(): i64
+	local mem: *u8 = vm.alloc_rw(WORLD_ARENA_BYTES)
+	if mem == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for WorldState failed\n")
+		return 20
+	end
+	local w: *world.WorldState = (mem as u64) as *world.WorldState
+
+	world.world_init(w)
+	local pid: i32 = world.world_add_player(w, 32, 32)
+	if pid ~= 1 then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] world_add_player failed\n")
+		return 21
+	end
+
+	if not world.world_queue_walk(w, 1, 36, 32, 1) then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] world_queue_walk failed\n")
+		return 22
+	end
+
+	world.world_step_tick(w)
+	world.world_step_tick(w)
+
+	if w.tick_count ~= 2 or w.players[1].x ~= 36 or w.players[1].y ~= 32 then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] world_step_tick position mismatch\n")
+		return 23
+	end
+	if w.players[1].move_kind ~= sync.MOVE_RUN or w.players[1].run_energy ~= 98 then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] world_step_tick run state mismatch\n")
+		return 24
+	end
+
+	local gpi_buf: [256]u8
+	local gpi_len: usize = world.world_build_gpi(w, 1, &gpi_buf[0], 256)
+	if gpi_len == 0 then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] world_build_gpi failed\n")
+		return 25
+	end
+
+	local self_out: sync.PlayerSyncDelta
+	local dec_rc: i32 = sync.gpi_decode_local(&gpi_buf[0], gpi_len, &self_out, 0 as *sync.PlayerSyncDelta, 0)
+	if dec_rc ~= 0 or self_out.player_idx ~= 1 or self_out.move_kind ~= sync.MOVE_RUN then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] gpi_decode_local verification failed\n")
+		return 26
+	end
+	if self_out.dir1 ~= world.DIR_E or self_out.dir2 ~= world.DIR_E then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] gpi_decode_local direction mismatch\n")
+		return 27
+	end
+
+	vm.free(mem, WORLD_ARENA_BYTES)
+	return 0
+end
+
 function cmd_smoke(envp: **const u8): i64
 	local elapsed_ns: u64 = run_tick_loop(3, TICK_NS_SMOKE)
 	if elapsed_ns == 0 then
@@ -193,7 +263,11 @@ function cmd_smoke(envp: **const u8): i64
 	if wal_rc ~= 0 then
 		return wal_rc
 	end
-	print_cstr(STDOUT_FD, "[PASS] voidscape-server smoke: 3 ticks, WAL ok\n")
+	local world_rc: i64 = run_world_smoke()
+	if world_rc ~= 0 then
+		return world_rc
+	end
+	print_cstr(STDOUT_FD, "[PASS] voidscape-server smoke: 3 ticks, WAL ok, world+BFS+GPI ok\n")
 	return 0
 end
 
@@ -216,6 +290,312 @@ function cmd_ticks(n_str: *const u8): i64
 	return 0
 end
 
+// ---- TCP + Noise_XX Live Server Helpers (--listen <port>) ----
+
+function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
+	local got: usize = 0
+	while got < need do
+		local ptr: *u8 = ((dst as u64) + (got as u64)) as *u8
+		local n: isize = osnet.recv_some(fd, ptr, need - got)
+		if n > 0 then
+			got += n as usize
+		elseif n == 0 then
+			return false
+		else
+			if ostime.clock_monotonic_ns() >= deadline_ns then
+				return false
+			end
+			ostime.sleep_ns(1_000_000)
+		end
+	end
+	return true
+end
+
+function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
+	local hdr: [2]u8
+	local len16: u16 = len as u16
+	hdr[0] = (len16 & 0xFF) as u8
+	hdr[1] = ((len16 >> 8) & 0xFF) as u8
+	if osnet.send_all(fd, &hdr[0], 2) ~= 2 then
+		return false
+	end
+	if len > 0 then
+		if osnet.send_all(fd, buf, len) ~= (len as isize) then
+			return false
+		end
+	end
+	return true
+end
+
+function send_noise_pkt(fd: i64, tx: *noise.NoiseCipher, opcode: u16, payload: *const u8, plen: usize): bool
+	local pt: [512]u8
+	local wire: [544]u8
+	local flen: usize = proto.frame_write(&pt[0], 512, opcode, payload, plen)
+	if flen == 0 then
+		return false
+	end
+	local wlen: usize = proto.noise_seal_frame(tx, &pt[0], flen, &wire[0], 544)
+	if wlen == 0 then
+		return false
+	end
+	return osnet.send_all(fd, &wire[0], wlen) == (wlen as isize)
+end
+
+function send_player_orbs(fd: i64, tx: *noise.NoiseCipher, w: *const world.WorldState, pid: u32): bool
+	local orbs: [8]u8
+	orbs[0] = w.players[pid].hp_cur
+	orbs[1] = w.players[pid].hp_max
+	orbs[2] = w.players[pid].pray_cur
+	orbs[3] = w.players[pid].pray_max
+	orbs[4] = w.players[pid].run_energy
+	orbs[5] = w.players[pid].summ_cur
+	orbs[6] = w.players[pid].run_enabled
+	orbs[7] = 0
+	return send_noise_pkt(fd, tx, proto.S2C_ORBS_UPDATE, &orbs[0], 8)
+end
+
+function handle_client_session(w: *world.WorldState, client_fd: i64)
+	local keys: [64]u8
+	if rng.fill_bytes(&keys[0], 64) ~= 0 then
+		return
+	end
+
+	local prologue: *const u8 = "RS2009_v0578"
+	local cfg: noise.NoiseConfig
+	cfg.pattern = noise.NOISE_PAT_XX
+	cfg.is_initiator = noise.NOISE_RESPONDER
+	cfg.prologue = prologue as u64
+	cfg.prologue_len = 12
+	cfg.s_priv = (&keys[0] as u64)
+	cfg.s_pub = 0
+	cfg.e_priv = (&keys[32] as u64)
+	cfg.rs_pub = 0
+
+	local st: noise.NoiseState
+	if not noise.init(&st, &cfg) then
+		return
+	end
+
+	local hs_buf: [256]u8
+	local pt_buf: [256]u8
+	local deadline: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
+
+	// Noise_XX Msg 1 (Client -> Server)
+	local len_hdr: [2]u8
+	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
+		return
+	end
+	local m1_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
+	if m1_len == 0 or m1_len > 256 then
+		return
+	end
+	if not recv_exact_nb(client_fd, &hs_buf[0], m1_len, deadline) then
+		return
+	end
+	local _, ok1 = noise.read_message(&st, &hs_buf[0], m1_len, &pt_buf[0], 256)
+	if not ok1 then
+		return
+	end
+
+	// Noise_XX Msg 2 (Server -> Client)
+	local m2_len, ok2 = noise.write_message(&st, 0 as *const u8, 0, &hs_buf[0], 256)
+	if not ok2 then
+		return
+	end
+	if not send_u16_prefixed(client_fd, &hs_buf[0], m2_len) then
+		return
+	end
+
+	// Noise_XX Msg 3 (Client -> Server)
+	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
+		return
+	end
+	local m3_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
+	if m3_len == 0 or m3_len > 256 then
+		return
+	end
+	if not recv_exact_nb(client_fd, &hs_buf[0], m3_len, deadline) then
+		return
+	end
+	local _, ok3 = noise.read_message(&st, &hs_buf[0], m3_len, &pt_buf[0], 256)
+	if not ok3 then
+		return
+	end
+
+	local srv_tx: noise.NoiseCipher
+	local srv_rx: noise.NoiseCipher
+	if not noise.split(&st, &srv_tx, &srv_rx) then
+		return
+	end
+
+	local pid: u32 = 0
+	local next_tick_ns: u64 = ostime.clock_monotonic_ns() + TICK_NS_REAL
+	local rx_wire: [544]u8
+	local rx_pt: [512]u8
+	local gpi_buf: [256]u8
+
+	while true do
+		// Non-blocking poll for incoming encrypted record header
+		local n0: isize = osnet.recv_some(client_fd, &rx_wire[0], 2)
+		if n0 == 0 then
+			break
+		end
+		if n0 > 0 then
+			local pkt_dl: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
+			if n0 == 1 then
+				if not recv_exact_nb(client_fd, &rx_wire[1], 1, pkt_dl) then
+					break
+				end
+			end
+			local ct_len: usize = ((rx_wire[0] as u16) | ((rx_wire[1] as u16) << 8)) as usize
+			if ct_len < proto.NOISE_TAG_SIZE or ct_len + 2 > 544 then
+				break
+			end
+			if not recv_exact_nb(client_fd, &rx_wire[2], ct_len, pkt_dl) then
+				break
+			end
+			local pt_len: isize = proto.noise_open_frame(&srv_rx, &rx_wire[0], ct_len + 2, &rx_pt[0], 512)
+			if pt_len < 0 then
+				break
+			end
+			local hdr: proto.PktHeader
+			local poff: usize = 0
+			if not proto.frame_read(&rx_pt[0], pt_len as usize, &hdr, &poff) then
+				break
+			end
+
+			if hdr.opcode == proto.C2S_PING then
+				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_PONG, 0 as *const u8, 0) then
+					break
+				end
+			elseif hdr.opcode == proto.C2S_LOGIN then
+				if pid == 0 then
+					local added: i32 = world.world_add_player(w, 32, 32)
+					if added < 0 then
+						break
+					end
+					pid = added as u32
+				end
+				local lok: [8]u8
+				lok[0] = (pid & 0xFF) as u8
+				lok[1] = ((pid >> 8) & 0xFF) as u8
+				lok[2] = (w.players[pid].x & 0xFF) as u8
+				lok[3] = ((w.players[pid].x >> 8) & 0xFF) as u8
+				lok[4] = (w.players[pid].y & 0xFF) as u8
+				lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
+				lok[6] = w.players[pid].plane
+				lok[7] = 0
+				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_LOGIN_OK, &lok[0], 8) then
+					break
+				end
+				local reb: [10]u8
+				reb[0] = (w.grid.region_x & 0xFF) as u8
+				reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
+				reb[2] = (w.grid.region_y & 0xFF) as u8
+				reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
+				reb[4] = lok[2]
+				reb[5] = lok[3]
+				reb[6] = lok[4]
+				reb[7] = lok[5]
+				reb[8] = w.players[pid].plane
+				reb[9] = 0
+				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_REBUILD_NORMAL, &reb[0], 10) then
+					break
+				end
+				if not send_player_orbs(client_fd, &srv_tx, w, pid) then
+					break
+				end
+			elseif hdr.opcode == proto.C2S_WALK then
+				if pid ~= 0 and hdr.length >= 6 then
+					local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+					local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+					local rc: u8  = rx_pt[poff + 4]
+					world.world_queue_walk(w, pid, dx, dy, rc)
+				end
+			elseif hdr.opcode == proto.C2S_LOGOUT then
+				break
+			end
+		end
+
+		// Authoritative 600ms world tick
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if now_ns >= next_tick_ns then
+			world.world_step_tick(w)
+			next_tick_ns += TICK_NS_REAL
+			if pid ~= 0 then
+				local glen: usize = world.world_build_gpi(w, pid, &gpi_buf[0], 256)
+				if glen > 0 then
+					if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_GPI_SYNC, &gpi_buf[0], glen) then
+						break
+					end
+				end
+				if not send_player_orbs(client_fd, &srv_tx, w, pid) then
+					break
+				end
+			end
+		else
+			ostime.sleep_ns(1_000_000)
+		end
+	end
+
+	if pid ~= 0 then
+		w.players[pid].active = 0
+		if w.player_count > 0 then
+			w.player_count -= 1
+		end
+	end
+end
+
+function cmd_listen(port_str: *const u8): i64
+	local slen: usize = sstr.len(port_str)
+	local port_u64, ok = sfmt.parse_u64(port_str, slen)
+	if not ok or port_u64 > 65535 then
+		print_cstr(STDERR_FD, "[ERR] invalid --listen port: ")
+		print_cstr(STDERR_FD, port_str)
+		print_cstr(STDERR_FD, "\n")
+		return 1
+	end
+
+	local mem: *u8 = vm.alloc_rw(WORLD_ARENA_BYTES)
+	if mem == (0 as *u8) then
+		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw failed\n")
+		return 2
+	end
+	local w: *world.WorldState = (mem as u64) as *world.WorldState
+	world.world_init(w)
+
+	local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, port_u64 as u16, 16)
+	if lfd < 0 then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] tcp_listen failed\n")
+		return 3
+	end
+	osnet.set_nonblock(lfd, 1)
+
+	local bound_port: i64 = osnet.local_port(lfd)
+	print_cstr(STDOUT_FD, "[OK] voidscape-server listening on 127.0.0.1:")
+	if bound_port >= 0 then
+		print_u64(STDOUT_FD, bound_port as u64)
+	else
+		print_u64(STDOUT_FD, port_u64)
+	end
+	print_cstr(STDOUT_FD, "\n")
+
+	while true do
+		local cfd: i64 = osnet.tcp_accept(lfd, 1)
+		if cfd >= 0 then
+			handle_client_session(w, cfd)
+			osnet.close(cfd as i32)
+		else
+			ostime.sleep_ns(5_000_000)
+		end
+	end
+
+	osnet.close(lfd as i32)
+	vm.free(mem, WORLD_ARENA_BYTES)
+	return 0
+end
+
 function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if envp == (0 as **const u8) and argc == 0 then
 		print_help()
@@ -223,7 +603,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-server 0.1.0 (m0)\n")
+		print_cstr(STDOUT_FD, "voidscape-server 0.2.0 (m2)\n")
 		return 0
 	end
 
@@ -239,6 +619,11 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local ticks_arg: *const u8 = cli.find_flag(argc, argv, "--ticks")
 	if ticks_arg ~= (0 as *const u8) then
 		return cmd_ticks(ticks_arg)
+	end
+
+	local listen_arg: *const u8 = cli.find_flag(argc, argv, "--listen")
+	if listen_arg ~= (0 as *const u8) then
+		return cmd_listen(listen_arg)
 	end
 
 	print_help()
