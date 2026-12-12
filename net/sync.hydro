@@ -1,0 +1,676 @@
+// net/sync.hydro — Voidscape Bit-Packed GPI (Player Sync) & GNI (NPC Sync) Codec
+// Built directly on std/enc/bitstream.asm (MSB-first Phase A + byte-aligned Phase B masks).
+// Matches RS2009 Engine Architecture Spec §6.3.4 & §6.3.5.
+
+import "std/enc/bitstream.asm" as bs
+
+// ---- Movement Kind Constants ----
+
+export const MOVE_NONE: u8 = 0
+export const MOVE_WALK: u8 = 1
+export const MOVE_RUN: u8  = 2
+export const MOVE_TELE: u8 = 3
+
+// ---- Update Mask Bit Flags ----
+
+export const MASK_ANIMATION: u16 = 0x01
+export const MASK_HIT_1: u16     = 0x02
+
+// ---- Viewport Caps ----
+
+export const GPI_MAX_VIEWPORT: u32 = 255
+export const GNI_MAX_VIEWPORT: u32 = 255
+
+// ---- PlayerSyncDelta (16 bytes) ----
+
+export struct PlayerSyncDelta
+	player_idx: u16
+	move_kind:  u8
+	dir1:       u8
+	dir2:       u8
+	plane:      u8
+	x:          u16
+	y:          u16
+	mask_flags: u16
+	anim_id:    u16
+	hit1_dmg:   u8
+	hit1_type:  u8
+end
+const assert(sizeof(PlayerSyncDelta) == 16)
+const assert(alignof(PlayerSyncDelta) == 2)
+const assert(offsetof(PlayerSyncDelta, player_idx) == 0)
+const assert(offsetof(PlayerSyncDelta, move_kind) == 2)
+const assert(offsetof(PlayerSyncDelta, dir1) == 3)
+const assert(offsetof(PlayerSyncDelta, dir2) == 4)
+const assert(offsetof(PlayerSyncDelta, plane) == 5)
+const assert(offsetof(PlayerSyncDelta, x) == 6)
+const assert(offsetof(PlayerSyncDelta, y) == 8)
+const assert(offsetof(PlayerSyncDelta, mask_flags) == 10)
+const assert(offsetof(PlayerSyncDelta, anim_id) == 12)
+const assert(offsetof(PlayerSyncDelta, hit1_dmg) == 14)
+const assert(offsetof(PlayerSyncDelta, hit1_type) == 15)
+
+// ---- NpcSyncDelta (16 bytes) ----
+
+export struct NpcSyncDelta
+	npc_idx:    u16
+	npc_type:   u16
+	move_kind:  u8
+	dir1:       u8
+	dir2:       u8
+	plane:      u8
+	x:          u16
+	y:          u16
+	mask_flags: u16
+	hit1_dmg:   u8
+	hit1_type:  u8
+end
+const assert(sizeof(NpcSyncDelta) == 16)
+const assert(alignof(NpcSyncDelta) == 2)
+
+region text
+
+	// ---- Internal Helpers: GPI Movement Bits ----
+
+	function write_player_move_bits(bw: *bs.BitWriter, d: *const PlayerSyncDelta): bool
+		local has_mask: u32 = 0
+		if (d.mask_flags & (MASK_ANIMATION | MASK_HIT_1)) ~= 0 then
+			has_mask = 1
+		end
+		local mk: u8 = d.move_kind
+		if mk == MOVE_NONE and has_mask == 0 then
+			return bs.write_msb(bw, 0, 1)
+		end
+		if not bs.write_msb(bw, 1, 1) then
+			return false
+		end
+		if not bs.write_msb(bw, (mk & 0x3) as u32, 2) then
+			return false
+		end
+		if mk == MOVE_NONE then
+			return true
+		end
+		if mk == MOVE_WALK then
+			if not bs.write_msb(bw, (d.dir1 & 0x7) as u32, 3) then
+				return false
+			end
+			return bs.write_msb(bw, has_mask, 1)
+		end
+		if mk == MOVE_RUN then
+			if not bs.write_msb(bw, (d.dir1 & 0x7) as u32, 3) then
+				return false
+			end
+			if not bs.write_msb(bw, (d.dir2 & 0x7) as u32, 3) then
+				return false
+			end
+			return bs.write_msb(bw, has_mask, 1)
+		end
+		// MOVE_TELE (3): plane:2 + x:14 + y:14 + has_mask:1
+		if not bs.write_msb(bw, (d.plane & 0x3) as u32, 2) then
+			return false
+		end
+		if not bs.write_msb(bw, (d.x & 0x3FFF) as u32, 14) then
+			return false
+		end
+		if not bs.write_msb(bw, (d.y & 0x3FFF) as u32, 14) then
+			return false
+		end
+		return bs.write_msb(bw, has_mask, 1)
+	end
+
+	function read_player_move_bits(br: *bs.BitReader, out: *PlayerSyncDelta, out_has_mask: *u8): bool
+		local upd, ok0 = bs.read_msb(br, 1)
+		if not ok0 then
+			return false
+		end
+		if upd == 0 then
+			out.move_kind = MOVE_NONE
+			out_has_mask[0] = 0
+			return true
+		end
+		local mk, ok1 = bs.read_msb(br, 2)
+		if not ok1 then
+			return false
+		end
+		out.move_kind = mk as u8
+		if mk == (MOVE_NONE as u32) then
+			out_has_mask[0] = 1
+			return true
+		end
+		if mk == (MOVE_WALK as u32) then
+			local d1, ok2 = bs.read_msb(br, 3)
+			if not ok2 then
+				return false
+			end
+			local hm, ok3 = bs.read_msb(br, 1)
+			if not ok3 then
+				return false
+			end
+			out.dir1 = d1 as u8
+			out_has_mask[0] = hm as u8
+			return true
+		end
+		if mk == (MOVE_RUN as u32) then
+			local d1, ok2 = bs.read_msb(br, 3)
+			if not ok2 then
+				return false
+			end
+			local d2, ok3 = bs.read_msb(br, 3)
+			if not ok3 then
+				return false
+			end
+			local hm, ok4 = bs.read_msb(br, 1)
+			if not ok4 then
+				return false
+			end
+			out.dir1 = d1 as u8
+			out.dir2 = d2 as u8
+			out_has_mask[0] = hm as u8
+			return true
+		end
+		// MOVE_TELE (3)
+		local pl, ok2 = bs.read_msb(br, 2)
+		if not ok2 then
+			return false
+		end
+		local px, ok3 = bs.read_msb(br, 14)
+		if not ok3 then
+			return false
+		end
+		local py, ok4 = bs.read_msb(br, 14)
+		if not ok4 then
+			return false
+		end
+		local hm, ok5 = bs.read_msb(br, 1)
+		if not ok5 then
+			return false
+		end
+		out.plane = pl as u8
+		out.x = px as u16
+		out.y = py as u16
+		out_has_mask[0] = hm as u8
+		return true
+	end
+
+	function zero_player_delta(d: *PlayerSyncDelta)
+		d.player_idx = 0
+		d.move_kind = 0
+		d.dir1 = 0
+		d.dir2 = 0
+		d.plane = 0
+		d.x = 0
+		d.y = 0
+		d.mask_flags = 0
+		d.anim_id = 0
+		d.hit1_dmg = 0
+		d.hit1_type = 0
+	end
+
+	function write_player_mask_block(dst: *u8, cap: usize, pos: *usize, d: *const PlayerSyncDelta): bool
+		local flags: u16 = d.mask_flags & (MASK_ANIMATION | MASK_HIT_1)
+		if flags == 0 then
+			return true
+		end
+		local p: usize = pos[0]
+		if p + 1 > cap then
+			return false
+		end
+		dst[p] = (flags & 0xFF) as u8
+		p += 1
+
+		if (flags & MASK_ANIMATION) ~= 0 then
+			if p + 2 > cap then
+				return false
+			end
+			dst[p] = (d.anim_id & 0xFF) as u8
+			dst[p + 1] = ((d.anim_id >> 8) & 0xFF) as u8
+			p += 2
+		end
+		if (flags & MASK_HIT_1) ~= 0 then
+			if p + 2 > cap then
+				return false
+			end
+			dst[p] = d.hit1_dmg
+			dst[p + 1] = d.hit1_type
+			p += 2
+		end
+		pos[0] = p
+		return true
+	end
+
+	function read_player_mask_block(src: *const u8, len: usize, pos: *usize, out: *PlayerSyncDelta): bool
+		local p: usize = pos[0]
+		if p + 1 > len then
+			return false
+		end
+		local flags: u16 = src[p] as u16
+		p += 1
+		if (flags & (~(MASK_ANIMATION | MASK_HIT_1) & 0xFFFF)) ~= 0 then
+			return false
+		end
+		out.mask_flags = flags
+
+		if (flags & MASK_ANIMATION) ~= 0 then
+			if p + 2 > len then
+				return false
+			end
+			out.anim_id = (src[p] as u16) | ((src[p + 1] as u16) << 8)
+			p += 2
+		end
+		if (flags & MASK_HIT_1) ~= 0 then
+			if p + 2 > len then
+				return false
+			end
+			out.hit1_dmg = src[p]
+			out.hit1_type = src[p + 1]
+			p += 2
+		end
+		pos[0] = p
+		return true
+	end
+
+	// ---- Public GPI (Player Sync) Encoder & Decoder ----
+
+	// Bit-packs local player movement + nearby player list (<= 255 viewport cap) + byte-aligned update masks.
+	// Returns total encoded byte length, or 0 on error / overflow.
+	export function gpi_encode_local(dst: *u8, cap: usize, self_delta: *const PlayerSyncDelta, others: *const PlayerSyncDelta, other_count: u32): usize
+		if dst == (0 as *u8) or self_delta == (0 as *const PlayerSyncDelta) or cap == 0 then
+			return 0
+		end
+		if other_count > GPI_MAX_VIEWPORT then
+			return 0
+		end
+		if other_count > 0 and others == (0 as *const PlayerSyncDelta) then
+			return 0
+		end
+
+		local bw_mem: [5]u64
+		local bw: *bs.BitWriter = (&bw_mem[0] as u64) as *bs.BitWriter
+		bs.writer_init(bw, dst, cap)
+
+		// Phase A1: Self player_idx (11 bits) + movement bits
+		if not bs.write_msb(bw, (self_delta.player_idx & 0x7FF) as u32, 11) then
+			return 0
+		end
+		if not write_player_move_bits(bw, self_delta) then
+			return 0
+		end
+
+		// Phase A2: Nearby player count (8 bits) + per-player idx & movement bits
+		if not bs.write_msb(bw, other_count, 8) then
+			return 0
+		end
+		local i: u32 = 0
+		while i < other_count do
+			local p: *const PlayerSyncDelta = &others[i as usize]
+			if not bs.write_msb(bw, (p.player_idx & 0x7FF) as u32, 11) then
+				return 0
+			end
+			if not write_player_move_bits(bw, p) then
+				return 0
+			end
+			i += 1
+		end
+
+		// Byte-align end of Phase A (flush_msb returns 0 on overflow)
+		local pos: usize = bs.flush_msb(bw)
+		if pos == 0 then
+			return 0
+		end
+
+		// Phase B: Byte-aligned update mask blocks (self, then others in order)
+		if not write_player_mask_block(dst, cap, &pos, self_delta) then
+			return 0
+		end
+		i = 0
+		while i < other_count do
+			local p: *const PlayerSyncDelta = &others[i as usize]
+			if not write_player_mask_block(dst, cap, &pos, p) then
+				return 0
+			end
+			i += 1
+		end
+
+		return pos
+	end
+
+	// Decodes a bit-packed GPI packet into out_self and out_others[0..count).
+	// Returns decoded nearby player count (0..255) on success, or < 0 on malformed packet.
+	export function gpi_decode_local(src: *const u8, len: usize, out_self: *PlayerSyncDelta, out_others: *PlayerSyncDelta, max_others: u32): i32
+		if src == (0 as *const u8) or out_self == (0 as *PlayerSyncDelta) or len == 0 then
+			return -1
+		end
+
+		zero_player_delta(out_self)
+
+		local br_mem: [5]u64
+		local br: *bs.BitReader = (&br_mem[0] as u64) as *bs.BitReader
+		bs.reader_init(br, src, len)
+
+		// Phase A1: Self player_idx + movement
+		local self_idx, ok_si = bs.read_msb(br, 11)
+		if not ok_si then
+			return -2
+		end
+		out_self.player_idx = self_idx as u16
+
+		local self_has_mask: u8 = 0
+		if not read_player_move_bits(br, out_self, &self_has_mask) then
+			return -3
+		end
+
+		// Phase A2: Nearby player count + per-player movement
+		local count_u32, ok_cnt = bs.read_msb(br, 8)
+		if not ok_cnt then
+			return -4
+		end
+		if count_u32 > GPI_MAX_VIEWPORT or count_u32 > max_others then
+			return -5
+		end
+		if count_u32 > 0 and out_others == (0 as *PlayerSyncDelta) then
+			return -6
+		end
+
+		local other_has_mask: [256]u8
+		local i: u32 = 0
+		while i < count_u32 do
+			local dst_p: *PlayerSyncDelta = &out_others[i as usize]
+			zero_player_delta(dst_p)
+			local pidx, ok_pi = bs.read_msb(br, 11)
+			if not ok_pi then
+				return -7
+			end
+			dst_p.player_idx = pidx as u16
+			local hm: u8 = 0
+			if not read_player_move_bits(br, dst_p, &hm) then
+				return -8
+			end
+			other_has_mask[i as usize] = hm
+			i += 1
+		end
+
+		// Byte-align into Phase B
+		bs.align_byte(br)
+		local rem_bits: u64 = bs.bits_remaining(br)
+		local rem_bytes: usize = (rem_bits >> 3) as usize
+		if rem_bytes > len then
+			return -9
+		end
+		local pos: usize = len - rem_bytes
+
+		// Phase B: Byte-aligned mask blocks
+		if self_has_mask ~= 0 then
+			if not read_player_mask_block(src, len, &pos, out_self) then
+				return -10
+			end
+		end
+		i = 0
+		while i < count_u32 do
+			if other_has_mask[i as usize] ~= 0 then
+				local dst_p: *PlayerSyncDelta = &out_others[i as usize]
+				if not read_player_mask_block(src, len, &pos, dst_p) then
+					return -11
+				end
+			end
+			i += 1
+		end
+
+		return count_u32 as i32
+	end
+
+	// ---- Public GNI (NPC Sync) Encoder & Decoder ----
+
+	function zero_npc_delta(d: *NpcSyncDelta)
+		d.npc_idx = 0
+		d.npc_type = 0
+		d.move_kind = 0
+		d.dir1 = 0
+		d.dir2 = 0
+		d.plane = 0
+		d.x = 0
+		d.y = 0
+		d.mask_flags = 0
+		d.hit1_dmg = 0
+		d.hit1_type = 0
+	end
+
+	// Bit-packs nearby NPC deltas (<= 255 viewport cap) + byte-aligned HIT_1 mask blocks.
+	export function gni_encode_local(dst: *u8, cap: usize, npcs: *const NpcSyncDelta, npc_count: u32): usize
+		if dst == (0 as *u8) or cap == 0 then
+			return 0
+		end
+		if npc_count > GNI_MAX_VIEWPORT then
+			return 0
+		end
+		if npc_count > 0 and npcs == (0 as *const NpcSyncDelta) then
+			return 0
+		end
+
+		local bw_mem: [5]u64
+		local bw: *bs.BitWriter = (&bw_mem[0] as u64) as *bs.BitWriter
+		bs.writer_init(bw, dst, cap)
+
+		if not bs.write_msb(bw, npc_count, 8) then
+			return 0
+		end
+
+		local i: u32 = 0
+		while i < npc_count do
+			local n: *const NpcSyncDelta = &npcs[i as usize]
+			local has_mask: u32 = 0
+			if (n.mask_flags & MASK_HIT_1) ~= 0 then
+				has_mask = 1
+			end
+			if not bs.write_msb(bw, (n.npc_idx & 0x7FFF) as u32, 15) then
+				return 0
+			end
+			if not bs.write_msb(bw, (n.npc_type & 0x3FFF) as u32, 14) then
+				return 0
+			end
+			local mk: u8 = n.move_kind
+			if mk == MOVE_NONE and has_mask == 0 then
+				if not bs.write_msb(bw, 0, 1) then
+					return 0
+				end
+			else
+				if not bs.write_msb(bw, 1, 1) then
+					return 0
+				end
+				if not bs.write_msb(bw, (mk & 0x3) as u32, 2) then
+					return 0
+				end
+				if mk == MOVE_WALK then
+					if not bs.write_msb(bw, (n.dir1 & 0x7) as u32, 3) then
+						return 0
+					end
+					if not bs.write_msb(bw, has_mask, 1) then
+						return 0
+					end
+				elseif mk == MOVE_RUN then
+					if not bs.write_msb(bw, (n.dir1 & 0x7) as u32, 3) then
+						return 0
+					end
+					if not bs.write_msb(bw, (n.dir2 & 0x7) as u32, 3) then
+						return 0
+					end
+					if not bs.write_msb(bw, has_mask, 1) then
+						return 0
+					end
+				elseif mk == MOVE_TELE then
+					if not bs.write_msb(bw, (n.plane & 0x3) as u32, 2) then
+						return 0
+					end
+					if not bs.write_msb(bw, (n.x & 0x3FFF) as u32, 14) then
+						return 0
+					end
+					if not bs.write_msb(bw, (n.y & 0x3FFF) as u32, 14) then
+						return 0
+					end
+					if not bs.write_msb(bw, has_mask, 1) then
+						return 0
+					end
+				end
+			end
+			i += 1
+		end
+
+		local pos: usize = bs.flush_msb(bw)
+		if pos == 0 then
+			return 0
+		end
+
+		i = 0
+		while i < npc_count do
+			local n: *const NpcSyncDelta = &npcs[i as usize]
+			local flags: u16 = n.mask_flags & MASK_HIT_1
+			if flags ~= 0 then
+				if pos + 3 > cap then
+					return 0
+				end
+				dst[pos] = (flags & 0xFF) as u8
+				dst[pos + 1] = n.hit1_dmg
+				dst[pos + 2] = n.hit1_type
+				pos += 3
+			end
+			i += 1
+		end
+
+		return pos
+	end
+
+	// Decodes a bit-packed GNI packet into out_npcs[0..count).
+	export function gni_decode_local(src: *const u8, len: usize, out_npcs: *NpcSyncDelta, max_npcs: u32): i32
+		if src == (0 as *const u8) or len == 0 then
+			return -1
+		end
+
+		local br_mem: [5]u64
+		local br: *bs.BitReader = (&br_mem[0] as u64) as *bs.BitReader
+		bs.reader_init(br, src, len)
+
+		local count_u32, ok_cnt = bs.read_msb(br, 8)
+		if not ok_cnt then
+			return -2
+		end
+		if count_u32 > GNI_MAX_VIEWPORT or count_u32 > max_npcs then
+			return -3
+		end
+		if count_u32 > 0 and out_npcs == (0 as *NpcSyncDelta) then
+			return -4
+		end
+
+		local npc_has_mask: [256]u8
+		local i: u32 = 0
+		while i < count_u32 do
+			local n: *NpcSyncDelta = &out_npcs[i as usize]
+			zero_npc_delta(n)
+			local nidx, ok0 = bs.read_msb(br, 15)
+			if not ok0 then
+				return -5
+			end
+			local ntype, ok1 = bs.read_msb(br, 14)
+			if not ok1 then
+				return -6
+			end
+			n.npc_idx = nidx as u16
+			n.npc_type = ntype as u16
+
+			local upd, ok2 = bs.read_msb(br, 1)
+			if not ok2 then
+				return -7
+			end
+			if upd == 0 then
+				n.move_kind = MOVE_NONE
+				npc_has_mask[i as usize] = 0
+			else
+				local mk, ok3 = bs.read_msb(br, 2)
+				if not ok3 then
+					return -8
+				end
+				n.move_kind = mk as u8
+				if mk == (MOVE_NONE as u32) then
+					npc_has_mask[i as usize] = 1
+				elseif mk == (MOVE_WALK as u32) then
+					local d1, ok4 = bs.read_msb(br, 3)
+					if not ok4 then
+						return -9
+					end
+					local hm, ok5 = bs.read_msb(br, 1)
+					if not ok5 then
+						return -10
+					end
+					n.dir1 = d1 as u8
+					npc_has_mask[i as usize] = hm as u8
+				elseif mk == (MOVE_RUN as u32) then
+					local d1, ok4 = bs.read_msb(br, 3)
+					if not ok4 then
+						return -11
+					end
+					local d2, ok5 = bs.read_msb(br, 3)
+					if not ok5 then
+						return -12
+					end
+					local hm, ok6 = bs.read_msb(br, 1)
+					if not ok6 then
+						return -13
+					end
+					n.dir1 = d1 as u8
+					n.dir2 = d2 as u8
+					npc_has_mask[i as usize] = hm as u8
+				else
+					local pl, ok4 = bs.read_msb(br, 2)
+					if not ok4 then
+						return -14
+					end
+					local px, ok5 = bs.read_msb(br, 14)
+					if not ok5 then
+						return -15
+					end
+					local py, ok6 = bs.read_msb(br, 14)
+					if not ok6 then
+						return -16
+					end
+					local hm, ok7 = bs.read_msb(br, 1)
+					if not ok7 then
+						return -17
+					end
+					n.plane = pl as u8
+					n.x = px as u16
+					n.y = py as u16
+					npc_has_mask[i as usize] = hm as u8
+				end
+			end
+			i += 1
+		end
+
+		bs.align_byte(br)
+		local rem_bits: u64 = bs.bits_remaining(br)
+		local rem_bytes: usize = (rem_bits >> 3) as usize
+		if rem_bytes > len then
+			return -18
+		end
+		local pos: usize = len - rem_bytes
+
+		i = 0
+		while i < count_u32 do
+			if npc_has_mask[i as usize] ~= 0 then
+				if pos + 3 > len then
+					return -19
+				end
+				local flags: u16 = src[pos] as u16
+				if flags ~= MASK_HIT_1 then
+					return -20
+				end
+				local n: *NpcSyncDelta = &out_npcs[i as usize]
+				n.mask_flags = flags
+				n.hit1_dmg = src[pos + 1]
+				n.hit1_type = src[pos + 2]
+				pos += 3
+			end
+			i += 1
+		end
+
+		return count_u32 as i32
+	end
+
+end

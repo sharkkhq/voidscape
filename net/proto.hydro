@@ -1,0 +1,242 @@
+// net/proto.hydro — Voidscape Deterministic Binary Wire Protocol & Noise_XX AEAD Frame Codec
+// Matches RS2009 Engine Architecture Spec §6.2 (Noise_XX transport) & §6.3 (C2S_*/S2C_* framing).
+
+import "std/crypto/noise.asm" as noise
+
+// ---- Client -> Server Intent Opcodes (C2S_*) ----
+
+export const C2S_PING: u16         = 0x0001
+export const C2S_LOGIN: u16        = 0x0002
+export const C2S_WALK: u16         = 0x0003
+export const C2S_INTERACT_NPC: u16 = 0x0004
+export const C2S_INTERACT_LOC: u16 = 0x0005
+export const C2S_CHAT: u16         = 0x0006
+export const C2S_LOGOUT: u16       = 0x0007
+
+// ---- Server -> Client State Opcodes (S2C_*) ----
+
+export const S2C_PONG: u16           = 0x0100
+export const S2C_LOGIN_OK: u16       = 0x0101
+export const S2C_REBUILD_NORMAL: u16 = 0x0102
+export const S2C_GPI_SYNC: u16       = 0x0103
+export const S2C_GNI_SYNC: u16       = 0x0104
+export const S2C_SKILL_UPDATE: u16   = 0x0105
+export const S2C_CHAT_MSG: u16       = 0x0106
+export const S2C_ORBS_UPDATE: u16    = 0x0107
+
+// ---- Framing & AEAD Record Limits ----
+
+export const PKT_HEADER_SIZE: usize     = 4
+export const NOISE_PREFIX_SIZE: usize   = 2
+export const NOISE_TAG_SIZE: usize      = 16
+export const NOISE_MAX_FRAME_CT: usize  = 16384
+export const NOISE_MAX_FRAME_PT: usize  = 16368
+export const MAX_FRAME_PAYLOAD: usize   = 16364
+
+// ---- Packed Wire Payload Structs (Little-Endian) ----
+
+export struct PktHeader, packed
+	length: u16
+	opcode: u16
+end
+const assert(sizeof(PktHeader) == 4)
+const assert(alignof(PktHeader) == 1)
+const assert(offsetof(PktHeader, length) == 0)
+const assert(offsetof(PktHeader, opcode) == 2)
+
+export struct PktWalk, packed
+	dest_x:   u16
+	dest_y:   u16
+	run_ctrl: u8
+	_pad:     u8
+end
+const assert(sizeof(PktWalk) == 6)
+const assert(alignof(PktWalk) == 1)
+const assert(offsetof(PktWalk, dest_x) == 0)
+const assert(offsetof(PktWalk, dest_y) == 2)
+const assert(offsetof(PktWalk, run_ctrl) == 4)
+const assert(offsetof(PktWalk, _pad) == 5)
+
+export struct PktLoginOk, packed
+	player_idx: u16
+	spawn_x:    u16
+	spawn_y:    u16
+	plane:      u8
+	rights:     u8
+end
+const assert(sizeof(PktLoginOk) == 8)
+const assert(alignof(PktLoginOk) == 1)
+const assert(offsetof(PktLoginOk, player_idx) == 0)
+const assert(offsetof(PktLoginOk, spawn_x) == 2)
+const assert(offsetof(PktLoginOk, spawn_y) == 4)
+const assert(offsetof(PktLoginOk, plane) == 6)
+const assert(offsetof(PktLoginOk, rights) == 7)
+
+export struct PktRebuildNormal, packed
+	region_x: u16
+	region_y: u16
+	player_x: u16
+	player_y: u16
+	plane:    u8
+	_pad:     u8
+end
+const assert(sizeof(PktRebuildNormal) == 10)
+const assert(alignof(PktRebuildNormal) == 1)
+const assert(offsetof(PktRebuildNormal, region_x) == 0)
+const assert(offsetof(PktRebuildNormal, region_y) == 2)
+const assert(offsetof(PktRebuildNormal, player_x) == 4)
+const assert(offsetof(PktRebuildNormal, player_y) == 6)
+const assert(offsetof(PktRebuildNormal, plane) == 8)
+const assert(offsetof(PktRebuildNormal, _pad) == 9)
+
+export struct PktOrbsUpdate, packed
+	hp_cur:     u8
+	hp_max:     u8
+	pray_cur:   u8
+	pray_max:   u8
+	run_energy: u8
+	summ_cur:   u8
+	flags:      u8
+	_pad:       u8
+end
+const assert(sizeof(PktOrbsUpdate) == 8)
+const assert(alignof(PktOrbsUpdate) == 1)
+const assert(offsetof(PktOrbsUpdate, hp_cur) == 0)
+const assert(offsetof(PktOrbsUpdate, hp_max) == 1)
+const assert(offsetof(PktOrbsUpdate, pray_cur) == 2)
+const assert(offsetof(PktOrbsUpdate, pray_max) == 3)
+const assert(offsetof(PktOrbsUpdate, run_energy) == 4)
+const assert(offsetof(PktOrbsUpdate, summ_cur) == 5)
+const assert(offsetof(PktOrbsUpdate, flags) == 6)
+const assert(offsetof(PktOrbsUpdate, _pad) == 7)
+
+// ---- Wire Framing & Noise AEAD Record Codec ----
+
+region text
+
+	// Encodes an inner packet frame: [length: u16 LE][opcode: u16 LE][payload: plen bytes].
+	// Returns total bytes written (4 + plen), or 0 on invalid arguments / insufficient capacity.
+	export function frame_write(dst: *u8, cap: usize, opcode: u16, payload: *const u8, plen: usize): usize
+		if dst == (0 as *u8) then
+			return 0
+		end
+		if plen > MAX_FRAME_PAYLOAD then
+			return 0
+		end
+		if plen > 0 and payload == (0 as *const u8) then
+			return 0
+		end
+		local total: usize = PKT_HEADER_SIZE + plen
+		if cap < total then
+			return 0
+		end
+
+		local len16: u16 = plen as u16
+		dst[0] = (len16 & 0xFF) as u8
+		dst[1] = ((len16 >> 8) & 0xFF) as u8
+		dst[2] = (opcode & 0xFF) as u8
+		dst[3] = ((opcode >> 8) & 0xFF) as u8
+
+		local i: usize = 0
+		while i < plen do
+			dst[PKT_HEADER_SIZE + i] = payload[i]
+			i += 1
+		end
+		return total
+	end
+
+	// Decodes an inner packet header and validates that the full payload is present in src[0..len).
+	// Writes header to out_hdr and payload byte offset (4) to out_payload_off (if non-null).
+	export function frame_read(src: *const u8, len: usize, out_hdr: *PktHeader, out_payload_off: *usize): bool
+		if src == (0 as *const u8) or out_hdr == (0 as *PktHeader) then
+			return false
+		end
+		if len < PKT_HEADER_SIZE then
+			return false
+		end
+
+		local plen: u16 = (src[0] as u16) | ((src[1] as u16) << 8)
+		local op: u16   = (src[2] as u16) | ((src[3] as u16) << 8)
+		local plen_sz: usize = plen as usize
+		if plen_sz > MAX_FRAME_PAYLOAD then
+			return false
+		end
+		if PKT_HEADER_SIZE + plen_sz > len then
+			return false
+		end
+
+		out_hdr.length = plen
+		out_hdr.opcode = op
+		if out_payload_off ~= (0 as *usize) then
+			out_payload_off[0] = PKT_HEADER_SIZE
+		end
+		return true
+	end
+
+	// Seals plaintext into a Noise_XX transport AEAD record with 2-byte LE ciphertext length prefix:
+	//   [ ct_len: u16 LE ] [ ciphertext (pt_len B) ] [ poly1305_tag (16 B) ]
+	// Returns total wire record bytes (2 + ct_len), or 0 on failure / insufficient capacity.
+	export function noise_seal_frame(cs: *noise.NoiseCipher, pt: *const u8, pt_len: usize, dst: *u8, dst_cap: usize): usize
+		if cs == (0 as *noise.NoiseCipher) or dst == (0 as *u8) then
+			return 0
+		end
+		if pt_len > NOISE_MAX_FRAME_PT then
+			return 0
+		end
+		if pt_len > 0 and pt == (0 as *const u8) then
+			return 0
+		end
+		local need: usize = NOISE_PREFIX_SIZE + pt_len + NOISE_TAG_SIZE
+		if dst_cap < need then
+			return 0
+		end
+
+		local out_ct: *u8 = ((dst as u64) + (NOISE_PREFIX_SIZE as u64)) as *u8
+		local ct_len, ok = noise.cipher_encrypt(cs, 0 as *const u8, 0, pt, pt_len, out_ct)
+		if not ok then
+			return 0
+		end
+		if ct_len > NOISE_MAX_FRAME_CT then
+			return 0
+		end
+		if NOISE_PREFIX_SIZE + ct_len > dst_cap then
+			return 0
+		end
+
+		local ct16: u16 = ct_len as u16
+		dst[0] = (ct16 & 0xFF) as u8
+		dst[1] = ((ct16 >> 8) & 0xFF) as u8
+		return NOISE_PREFIX_SIZE + ct_len
+	end
+
+	// Opens a Noise_XX transport AEAD record prefixed with 2-byte LE ciphertext length.
+	// Returns decrypted plaintext byte length (>= 0) on success, or -1 on malformed / tampered frame.
+	export function noise_open_frame(cs: *noise.NoiseCipher, src: *const u8, src_len: usize, dst: *u8, dst_cap: usize): isize
+		if cs == (0 as *noise.NoiseCipher) or src == (0 as *const u8) or dst == (0 as *u8) then
+			return -1
+		end
+		if src_len < NOISE_PREFIX_SIZE + NOISE_TAG_SIZE then
+			return -1
+		end
+
+		local ct_len: usize = ((src[0] as u16) | ((src[1] as u16) << 8)) as usize
+		if ct_len < NOISE_TAG_SIZE or ct_len > NOISE_MAX_FRAME_CT then
+			return -1
+		end
+		if NOISE_PREFIX_SIZE + ct_len > src_len then
+			return -1
+		end
+		local max_pt: usize = ct_len - NOISE_TAG_SIZE
+		if dst_cap < max_pt then
+			return -1
+		end
+
+		local ct_ptr: *const u8 = ((src as u64) + (NOISE_PREFIX_SIZE as u64)) as *const u8
+		local pt_len, ok = noise.cipher_decrypt(cs, 0 as *const u8, 0, ct_ptr, ct_len, dst)
+		if not ok then
+			return -1
+		end
+		return pt_len as isize
+	end
+
+end
