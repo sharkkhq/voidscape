@@ -1,0 +1,378 @@
+// engine/world/pathfind.hydro — Zero-Allocation Smart BFS Pathfinder & RS2 NPC Dumb Pathfinder
+// Matches RuneScape 2009 Game Design Spec §1.4.2, §1.4.3, §6.1.3 & Engine Architecture Spec §4.3.3.
+// 100% deterministic integer math (zero floating-point) for x86_64 == aarch64 replay parity.
+
+import "build/gen/engine/world/collision.hydro.asm" as col
+
+export const BFS_QUEUE_CAP: u32 = 4096
+export const BFS_QUEUE_MASK: u32 = 4095
+export const BFS_VISITED_BYTES: u32 = 512
+export const STEP_QUEUE_CAP: u32 = 64
+export const MAX_CHECKPOINTS: u32 = 25
+
+// Canonical RS2 8-direction codes (1..8) stored in BfsScratch.via
+const VIA_NONE: u8 = 0
+const VIA_W: u8 = 1
+const VIA_E: u8 = 2
+const VIA_S: u8 = 3
+const VIA_N: u8 = 4
+const VIA_SW: u8 = 5
+const VIA_SE: u8 = 6
+const VIA_NW: u8 = 7
+const VIA_NE: u8 = 8
+
+// Caller-owned zero-allocation BFS scratch workspace (20,992 B for 64x64 CollisionPlane).
+export struct BfsScratch
+	queue_x: [4096]u8
+	queue_y: [4096]u8
+	via:     [4096]u8
+	dist:    [4096]u16
+	visited: [512]u8
+end
+const assert(sizeof(BfsScratch) == 20992)
+const assert(alignof(BfsScratch) == 2)
+const assert(offsetof(BfsScratch, queue_x) == 0)
+const assert(offsetof(BfsScratch, queue_y) == 4096)
+const assert(offsetof(BfsScratch, via) == 8192)
+const assert(offsetof(BfsScratch, dist) == 12288)
+const assert(offsetof(BfsScratch, visited) == 20480)
+
+// Reconstructed 1-tile step queue (264 B).
+export struct StepQueue
+	count: u32
+	head:  u32
+	xs:    [64]u16
+	ys:    [64]u16
+end
+const assert(sizeof(StepQueue) == 264)
+const assert(alignof(StepQueue) == 4)
+const assert(offsetof(StepQueue, count) == 0)
+const assert(offsetof(StepQueue, head) == 4)
+const assert(offsetof(StepQueue, xs) == 8)
+const assert(offsetof(StepQueue, ys) == 136)
+
+region text
+
+	function tile_idx(x: u32, y: u32): u32
+		return ((x & 63) << 6) | (y & 63)
+	end
+
+	function abs_diff_u32(a: u32, b: u32): u32
+		if a >= b then
+			return a - b
+		end
+		return b - a
+	end
+
+	function is_visited(scratch: *const BfsScratch, idx: u32): bool
+		local byte_idx: u32 = idx >> 3
+		local bit_mask: u8 = (1 << (idx & 7)) as u8
+		return (scratch.visited[byte_idx] & bit_mask) ~= 0
+	end
+
+	function mark_visited(scratch: *BfsScratch, idx: u32)
+		local byte_idx: u32 = idx >> 3
+		local bit_mask: u8 = (1 << (idx & 7)) as u8
+		scratch.visited[byte_idx] = scratch.visited[byte_idx] | bit_mask
+	end
+
+	function dir_dx(d: u8): i32
+		match d
+		when VIA_W then return -1
+		when VIA_E then return 1
+		when VIA_S then return 0
+		when VIA_N then return 0
+		when VIA_SW then return -1
+		when VIA_SE then return 1
+		when VIA_NW then return -1
+		when VIA_NE then return 1
+		else return 0
+		end
+	end
+
+	function dir_dy(d: u8): i32
+		match d
+		when VIA_W then return 0
+		when VIA_E then return 0
+		when VIA_S then return -1
+		when VIA_N then return 1
+		when VIA_SW then return -1
+		when VIA_SE then return -1
+		when VIA_NW then return 1
+		when VIA_NE then return 1
+		else return 0
+		end
+	end
+
+	export function pack_xy(x: u32, y: u32): u32
+		return ((x & 0xFFFF) << 16) | (y & 0xFFFF)
+	end
+
+	export function unpack_x(xy: u32): u32
+		return (xy >> 16) & 0xFFFF
+	end
+
+	export function unpack_y(xy: u32): u32
+		return xy & 0xFFFF
+	end
+
+	// Smart BFS pathfinder (Spec §1.4.2).
+	// src_xy = (sx << 16) | sy, dst_xy = (tx << 16) | ty (packed for <= 6 portable ABI args).
+	// Canonical 8-dir order: W, E, S, N, SW, SE, NW, NE.
+	// Routes to exact (tx, ty) or closest reachable tile (lowest Manhattan distance, tie-broken by lowest path cost).
+	// Enforces 25-checkpoint turn cap and 64-step StepQueue cap. Zero heap/stack array allocation.
+	export function bfs_find_path(grid: *const col.CollisionPlane, scratch: *BfsScratch, src_xy: u32, dst_xy: u32, out_steps: *StepQueue): bool
+		local sx: u32 = (src_xy >> 16) & 0xFFFF
+		local sy: u32 = src_xy & 0xFFFF
+		local tx: u32 = (dst_xy >> 16) & 0xFFFF
+		local ty: u32 = dst_xy & 0xFFFF
+		out_steps.count = 0
+		out_steps.head = 0
+
+		if sx >= col.PLANE_SIZE or sy >= col.PLANE_SIZE or tx >= col.PLANE_SIZE or ty >= col.PLANE_SIZE then
+			return false
+		end
+		if sx == tx and sy == ty then
+			return true
+		end
+
+		// Reset visited bitset (512 bytes; via/dist are only read for visited bits)
+		local i: u32 = 0
+		while i < BFS_VISITED_BYTES do
+			scratch.visited[i] = 0
+			i += 1
+		end
+
+		local start_idx: u32 = tile_idx(sx, sy)
+		mark_visited(scratch, start_idx)
+		scratch.via[start_idx] = VIA_NONE
+		scratch.dist[start_idx] = 0
+		scratch.queue_x[0] = sx as u8
+		scratch.queue_y[0] = sy as u8
+
+		local q_head: u32 = 0
+		local q_tail: u32 = 1
+
+		local best_x: u32 = sx
+		local best_y: u32 = sy
+		local best_manh: u32 = abs_diff_u32(sx, tx) + abs_diff_u32(sy, ty)
+		local best_cost: u32 = 0
+		local found_exact: bool = false
+
+		while q_head ~= q_tail and not found_exact do
+			local cx: u32 = scratch.queue_x[q_head] as u32
+			local cy: u32 = scratch.queue_y[q_head] as u32
+			q_head = (q_head + 1) & BFS_QUEUE_MASK
+
+			local cidx: u32 = tile_idx(cx, cy)
+			local next_cost: u32 = (scratch.dist[cidx] as u32) + 1
+
+			// Expand in exact RS2 canonical order: W(1), E(2), S(3), N(4), SW(5), SE(6), NW(7), NE(8)
+			local d: u8 = VIA_W
+			while d <= VIA_NE do
+				local dx: i32 = dir_dx(d)
+				local dy: i32 = dir_dy(d)
+				local nx_i: i32 = (cx as i32) + dx
+				local ny_i: i32 = (cy as i32) + dy
+				if nx_i >= 0 and nx_i < 64 and ny_i >= 0 and ny_i < 64 then
+					local nx: u32 = nx_i as u32
+					local ny: u32 = ny_i as u32
+					local nidx: u32 = tile_idx(nx, ny)
+					if not is_visited(scratch, nidx) then
+						if col.clip_can_step(grid, cx, cy, dx, dy) then
+							mark_visited(scratch, nidx)
+							scratch.via[nidx] = d
+							scratch.dist[nidx] = next_cost as u16
+							scratch.queue_x[q_tail] = nx as u8
+							scratch.queue_y[q_tail] = ny as u8
+							q_tail = (q_tail + 1) & BFS_QUEUE_MASK
+
+							if nx == tx and ny == ty then
+								best_x = tx
+								best_y = ty
+								best_manh = 0
+								best_cost = next_cost
+								found_exact = true
+								break
+							end
+
+							local manh: u32 = abs_diff_u32(nx, tx) + abs_diff_u32(ny, ty)
+							if manh < best_manh or (manh == best_manh and next_cost < best_cost) then
+								best_manh = manh
+								best_cost = next_cost
+								best_x = nx
+								best_y = ny
+							end
+						end
+					end
+				end
+				d += 1
+			end
+		end
+
+		if best_x == sx and best_y == sy then
+			return false
+		end
+
+		// Backtrack from (best_x, best_y) to (sx, sy), reusing scratch.queue_x/y as reverse buffer
+		local rev_len: u32 = 0
+		local px: u32 = best_x
+		local py: u32 = best_y
+		while (px ~= sx or py ~= sy) and rev_len < BFS_QUEUE_CAP do
+			scratch.queue_x[rev_len] = px as u8
+			scratch.queue_y[rev_len] = py as u8
+			rev_len += 1
+
+			local pidx: u32 = tile_idx(px, py)
+			local d: u8 = scratch.via[pidx]
+			if d == VIA_NONE then
+				break
+			end
+			px = ((px as i32) - dir_dx(d)) as u32
+			py = ((py as i32) - dir_dy(d)) as u32
+		end
+
+		if rev_len == 0 then
+			return false
+		end
+
+		// Emit forward step sequence with RS2 25-checkpoint turn cap & 64-step queue cap
+		local prev_x: u32 = sx
+		local prev_y: u32 = sy
+		local prev_dx: i32 = 0
+		local prev_dy: i32 = 0
+		local turns: u32 = 0
+		local out_n: u32 = 0
+
+		local idx_rev: u32 = rev_len
+		while idx_rev > 0 and out_n < STEP_QUEUE_CAP do
+			idx_rev -= 1
+			local step_x: u32 = scratch.queue_x[idx_rev] as u32
+			local step_y: u32 = scratch.queue_y[idx_rev] as u32
+			local sdx: i32 = (step_x as i32) - (prev_x as i32)
+			local sdy: i32 = (step_y as i32) - (prev_y as i32)
+
+			if out_n == 0 then
+				turns = 1
+			else
+				if sdx ~= prev_dx or sdy ~= prev_dy then
+					turns += 1
+					if turns > MAX_CHECKPOINTS then
+						break
+					end
+				end
+			end
+
+			out_steps.xs[out_n] = step_x as u16
+			out_steps.ys[out_n] = step_y as u16
+			out_n += 1
+			prev_x = step_x
+			prev_y = step_y
+			prev_dx = sdx
+			prev_dy = sdy
+		end
+
+		out_steps.count = out_n
+		out_steps.head = 0
+		return out_n > 0
+	end
+
+	// RS2 NPC Greedy Dumb Pathfinder (Spec §1.4.3 & §6.1.3).
+	// sw_xy = (sw_x << 16) | sw_y, target_xy = (target_x << 16) | target_y.
+	// Tries diagonal (sgn_x, sgn_y) first, then ALWAYS East-West (sgn_x, 0) BEFORE North-South (0, sgn_y).
+	// Writes packed (new_sw_x << 16) | new_sw_y to *out_xy on move; returns false if blocked/safespotted.
+	export function npc_dumb_step(grid: *const col.CollisionPlane, sw_xy: u32, size: u32, target_xy: u32, out_xy: *u32): bool
+		local sw_x: u32 = (sw_xy >> 16) & 0xFFFF
+		local sw_y: u32 = sw_xy & 0xFFFF
+		local target_x: u32 = (target_xy >> 16) & 0xFFFF
+		local target_y: u32 = target_xy & 0xFFFF
+		if size == 0 or sw_x + size > col.PLANE_SIZE or sw_y + size > col.PLANE_SIZE then
+			return false
+		end
+		if target_x >= col.PLANE_SIZE or target_y >= col.PLANE_SIZE then
+			return false
+		end
+
+		// Clamp target to SW-anchored footprint [sw_x..sw_x+size-1] x [sw_y..sw_y+size-1]
+		local max_x: u32 = sw_x + size - 1
+		local max_y: u32 = sw_y + size - 1
+		local cx: u32 = target_x
+		if cx < sw_x then
+			cx = sw_x
+		else
+			if cx > max_x then
+				cx = max_x
+			end
+		end
+		local cy: u32 = target_y
+		if cy < sw_y then
+			cy = sw_y
+		else
+			if cy > max_y then
+				cy = max_y
+			end
+		end
+
+		local sgn_x: i32 = 0
+		if target_x > cx then
+			sgn_x = 1
+		else
+			if target_x < cx then
+				sgn_x = -1
+			end
+		end
+
+		local sgn_y: i32 = 0
+		if target_y > cy then
+			sgn_y = 1
+		else
+			if target_y < cy then
+				sgn_y = -1
+			end
+		end
+
+		if sgn_x == 0 and sgn_y == 0 then
+			return false
+		end
+
+		// 1. Try diagonal if both axes differ
+		if sgn_x ~= 0 and sgn_y ~= 0 then
+			if col.clip_can_step_sized(grid, sw_x, sw_y, size, sgn_x, sgn_y) then
+				local nx: u32 = ((sw_x as i32) + sgn_x) as u32
+				local ny: u32 = ((sw_y as i32) + sgn_y) as u32
+				out_xy[0] = (nx << 16) | ny
+				return true
+			end
+			// 2. Fallback: ALWAYS try East-West BEFORE North-South (RS2 safespotting geometry!)
+			if col.clip_can_step_sized(grid, sw_x, sw_y, size, sgn_x, 0) then
+				local nx: u32 = ((sw_x as i32) + sgn_x) as u32
+				out_xy[0] = (nx << 16) | sw_y
+				return true
+			end
+			if col.clip_can_step_sized(grid, sw_x, sw_y, size, 0, sgn_y) then
+				local ny: u32 = ((sw_y as i32) + sgn_y) as u32
+				out_xy[0] = (sw_x << 16) | ny
+				return true
+			end
+			return false
+		end
+
+		// 3. Pure cardinal
+		if sgn_x ~= 0 then
+			if col.clip_can_step_sized(grid, sw_x, sw_y, size, sgn_x, 0) then
+				local nx: u32 = ((sw_x as i32) + sgn_x) as u32
+				out_xy[0] = (nx << 16) | sw_y
+				return true
+			end
+			return false
+		end
+
+		if col.clip_can_step_sized(grid, sw_x, sw_y, size, 0, sgn_y) then
+			local ny: u32 = ((sw_y as i32) + sgn_y) as u32
+			out_xy[0] = (sw_x << 16) | ny
+			return true
+		end
+		return false
+	end
+
+end

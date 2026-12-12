@@ -1,0 +1,570 @@
+// engine/world/collision.hydro — Authoritative 64x64 Spatial Collision Grid & Tier-2 Projectile LoS
+// Matches RuneScape 2009 Game Design Spec §1.3.4 & §6.1.3, Engine Architecture Spec §4.3.3.
+// 100% deterministic integer math (zero floating-point) for x86_64 == aarch64 replay parity.
+
+import "build/gen/common/types.hydro.asm" as types
+
+export const PLANE_SIZE: u32 = 64
+export const PLANE_TILE_COUNT: u32 = 4096
+
+// Cardinal & ordinal wall directions for clip_add_wall
+export const DIR_NORTH: u32 = 0
+export const DIR_EAST: u32 = 1
+export const DIR_SOUTH: u32 = 2
+export const DIR_WEST: u32 = 3
+export const DIR_NORTH_WEST: u32 = 4
+export const DIR_NORTH_EAST: u32 = 5
+export const DIR_SOUTH_EAST: u32 = 6
+export const DIR_SOUTH_WEST: u32 = 7
+
+// Composite diagonal destination masks (Spec §1.3.4)
+const MASK_WALK_WEST: u32 = 0x00240108   // WALK_BLOCKED | WALL_EAST
+const MASK_WALK_EAST: u32 = 0x00240180   // WALK_BLOCKED | WALL_WEST
+const MASK_WALK_SOUTH: u32 = 0x00240102  // WALK_BLOCKED | WALL_NORTH
+const MASK_WALK_NORTH: u32 = 0x00240120  // WALK_BLOCKED | WALL_SOUTH
+const MASK_WALK_SW: u32 = 0x0024010E     // WALK_BLOCKED | WALL_NORTH | WALL_EAST | WALL_NORTH_EAST
+const MASK_WALK_SE: u32 = 0x00240183     // WALK_BLOCKED | WALL_NORTH | WALL_WEST | WALL_NORTH_WEST
+const MASK_WALK_NW: u32 = 0x00240138     // WALK_BLOCKED | WALL_SOUTH | WALL_EAST | WALL_SOUTH_EAST
+const MASK_WALK_NE: u32 = 0x002401E0     // WALK_BLOCKED | WALL_SOUTH | WALL_WEST | WALL_SOUTH_WEST
+
+const MASK_OUT_OF_BOUNDS: u32 = 0xFFFFFFFF
+
+export struct CollisionPlane
+	region_x: u16
+	region_y: u16
+	plane:    u8
+	_pad:     [3]u8
+	flags:    [4096]u32
+end
+const assert(sizeof(CollisionPlane) == 16392)
+const assert(alignof(CollisionPlane) == 4)
+const assert(offsetof(CollisionPlane, region_x) == 0)
+const assert(offsetof(CollisionPlane, region_y) == 2)
+const assert(offsetof(CollisionPlane, plane) == 4)
+const assert(offsetof(CollisionPlane, flags) == 8)
+
+region text
+
+	function tile_index(lx: u32, ly: u32): u32
+		return ((lx & 63) << 6) | (ly & 63)
+	end
+
+	export function clip_clear(grid: *CollisionPlane)
+		local i: u32 = 0
+		while i < PLANE_TILE_COUNT do
+			grid.flags[i] = 0
+			i += 1
+		end
+	end
+
+	export function clip_add_flag(grid: *CollisionPlane, lx: u32, ly: u32, mask: u32)
+		if lx >= PLANE_SIZE or ly >= PLANE_SIZE then
+			return
+		end
+		local idx: u32 = tile_index(lx, ly)
+		grid.flags[idx] = grid.flags[idx] | mask
+	end
+
+	export function clip_remove_flag(grid: *CollisionPlane, lx: u32, ly: u32, mask: u32)
+		if lx >= PLANE_SIZE or ly >= PLANE_SIZE then
+			return
+		end
+		local idx: u32 = tile_index(lx, ly)
+		grid.flags[idx] = grid.flags[idx] & (mask ^ 0xFFFFFFFF)
+	end
+
+	export function clip_get(grid: *const CollisionPlane, lx: u32, ly: u32): u32
+		if lx >= PLANE_SIZE or ly >= PLANE_SIZE then
+			return MASK_OUT_OF_BOUNDS
+		end
+		return grid.flags[tile_index(lx, ly)]
+	end
+
+	// Places a wall on edge `dir` of tile (lx, ly) AND its reciprocal edge on the adjacent tile.
+	// Sets Tier-2 projectile wall flags when blocks_proj == true.
+	export function clip_add_wall(grid: *CollisionPlane, lx: u32, ly: u32, dir: u32, blocks_proj: bool)
+		if lx >= PLANE_SIZE or ly >= PLANE_SIZE then
+			return
+		end
+		match dir
+		when DIR_NORTH then
+			local m0: u32 = types.CLIP_WALL_NORTH
+			local m1: u32 = types.CLIP_WALL_SOUTH
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_N_PROJ
+				m1 = m1 | types.CLIP_WALL_S_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if ly + 1 < PLANE_SIZE then
+				clip_add_flag(grid, lx, ly + 1, m1)
+			end
+		when DIR_EAST then
+			local m0: u32 = types.CLIP_WALL_EAST
+			local m1: u32 = types.CLIP_WALL_WEST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_E_PROJ
+				m1 = m1 | types.CLIP_WALL_W_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx + 1 < PLANE_SIZE then
+				clip_add_flag(grid, lx + 1, ly, m1)
+			end
+		when DIR_SOUTH then
+			local m0: u32 = types.CLIP_WALL_SOUTH
+			local m1: u32 = types.CLIP_WALL_NORTH
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_S_PROJ
+				m1 = m1 | types.CLIP_WALL_N_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if ly > 0 then
+				clip_add_flag(grid, lx, ly - 1, m1)
+			end
+		when DIR_WEST then
+			local m0: u32 = types.CLIP_WALL_WEST
+			local m1: u32 = types.CLIP_WALL_EAST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_W_PROJ
+				m1 = m1 | types.CLIP_WALL_E_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx > 0 then
+				clip_add_flag(grid, lx - 1, ly, m1)
+			end
+		when DIR_NORTH_WEST then
+			local m0: u32 = types.CLIP_WALL_NORTH_WEST
+			local m1: u32 = types.CLIP_WALL_SOUTH_EAST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_NW_PROJ
+				m1 = m1 | types.CLIP_WALL_SE_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx > 0 and ly + 1 < PLANE_SIZE then
+				clip_add_flag(grid, lx - 1, ly + 1, m1)
+			end
+		when DIR_NORTH_EAST then
+			local m0: u32 = types.CLIP_WALL_NORTH_EAST
+			local m1: u32 = types.CLIP_WALL_SOUTH_WEST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_NE_PROJ
+				m1 = m1 | types.CLIP_WALL_SW_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx + 1 < PLANE_SIZE and ly + 1 < PLANE_SIZE then
+				clip_add_flag(grid, lx + 1, ly + 1, m1)
+			end
+		when DIR_SOUTH_EAST then
+			local m0: u32 = types.CLIP_WALL_SOUTH_EAST
+			local m1: u32 = types.CLIP_WALL_NORTH_WEST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_SE_PROJ
+				m1 = m1 | types.CLIP_WALL_NW_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx + 1 < PLANE_SIZE and ly > 0 then
+				clip_add_flag(grid, lx + 1, ly - 1, m1)
+			end
+		when DIR_SOUTH_WEST then
+			local m0: u32 = types.CLIP_WALL_SOUTH_WEST
+			local m1: u32 = types.CLIP_WALL_NORTH_EAST
+			if blocks_proj then
+				m0 = m0 | types.CLIP_WALL_SW_PROJ
+				m1 = m1 | types.CLIP_WALL_NE_PROJ
+			end
+			clip_add_flag(grid, lx, ly, m0)
+			if lx > 0 and ly > 0 then
+				clip_add_flag(grid, lx - 1, ly - 1, m1)
+			end
+		else
+			return
+		end
+	end
+
+	// Sets CLIP_LOC (+ CLIP_LOC_PROJ if blocks_proj) across [lx..lx+size_x-1] x [ly..ly+size_y-1].
+	export function clip_add_solid_loc(grid: *CollisionPlane, lx: u32, ly: u32, size_x: u32, size_y: u32, blocks_proj: bool)
+		local mask: u32 = types.CLIP_LOC
+		if blocks_proj then
+			mask = mask | types.CLIP_LOC_PROJ
+		end
+		local dx: u32 = 0
+		while dx < size_x do
+			local tx: u32 = lx + dx
+			if tx < PLANE_SIZE then
+				local dy: u32 = 0
+				while dy < size_y do
+					local ty: u32 = ly + dy
+					if ty < PLANE_SIZE then
+						clip_add_flag(grid, tx, ty, mask)
+					end
+					dy += 1
+				end
+			end
+			dx += 1
+		end
+	end
+
+	// Exact 1x1 step check from (sx, sy) by (dx, dy) in {-1, 0, +1} (Spec §1.3.4).
+	// Enforces 3-tile diagonal corner-cutting prevention.
+	export function clip_can_step(grid: *const CollisionPlane, sx: u32, sy: u32, dx: i32, dy: i32): bool
+		if sx >= PLANE_SIZE or sy >= PLANE_SIZE then
+			return false
+		end
+		if dx < -1 or dx > 1 or dy < -1 or dy > 1 then
+			return false
+		end
+		if dx == 0 and dy == 0 then
+			return false
+		end
+		local nx_i: i32 = (sx as i32) + dx
+		local ny_i: i32 = (sy as i32) + dy
+		if nx_i < 0 or nx_i >= 64 or ny_i < 0 or ny_i >= 64 then
+			return false
+		end
+		local nx: u32 = nx_i as u32
+		local ny: u32 = ny_i as u32
+		local src_f: u32 = grid.flags[tile_index(sx, sy)]
+
+		if dx == -1 and dy == 0 then
+			if (src_f & types.CLIP_WALL_WEST) ~= 0 then
+				return false
+			end
+			return (grid.flags[tile_index(nx, ny)] & MASK_WALK_WEST) == 0
+		end
+		if dx == 1 and dy == 0 then
+			if (src_f & types.CLIP_WALL_EAST) ~= 0 then
+				return false
+			end
+			return (grid.flags[tile_index(nx, ny)] & MASK_WALK_EAST) == 0
+		end
+		if dx == 0 and dy == -1 then
+			if (src_f & types.CLIP_WALL_SOUTH) ~= 0 then
+				return false
+			end
+			return (grid.flags[tile_index(nx, ny)] & MASK_WALK_SOUTH) == 0
+		end
+		if dx == 0 and dy == 1 then
+			if (src_f & types.CLIP_WALL_NORTH) ~= 0 then
+				return false
+			end
+			return (grid.flags[tile_index(nx, ny)] & MASK_WALK_NORTH) == 0
+		end
+
+		// Diagonal steps: check destination + both orthogonal intermediate tiles (3-tile check)
+		if dx == -1 and dy == -1 then
+			if (src_f & (types.CLIP_WALL_WEST | types.CLIP_WALL_SOUTH | types.CLIP_WALL_SOUTH_WEST)) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, ny)] & MASK_WALK_SW) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, sy)] & MASK_WALK_WEST) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(sx, ny)] & MASK_WALK_SOUTH) ~= 0 then
+				return false
+			end
+			return true
+		end
+		if dx == 1 and dy == -1 then
+			if (src_f & (types.CLIP_WALL_EAST | types.CLIP_WALL_SOUTH | types.CLIP_WALL_SOUTH_EAST)) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, ny)] & MASK_WALK_SE) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, sy)] & MASK_WALK_EAST) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(sx, ny)] & MASK_WALK_SOUTH) ~= 0 then
+				return false
+			end
+			return true
+		end
+		if dx == -1 and dy == 1 then
+			if (src_f & (types.CLIP_WALL_WEST | types.CLIP_WALL_NORTH | types.CLIP_WALL_NORTH_WEST)) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, ny)] & MASK_WALK_NW) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(nx, sy)] & MASK_WALK_WEST) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(sx, ny)] & MASK_WALK_NORTH) ~= 0 then
+				return false
+			end
+			return true
+		end
+		// dx == 1 and dy == 1 (NE)
+		if (src_f & (types.CLIP_WALL_EAST | types.CLIP_WALL_NORTH | types.CLIP_WALL_NORTH_EAST)) ~= 0 then
+			return false
+		end
+		if (grid.flags[tile_index(nx, ny)] & MASK_WALK_NE) ~= 0 then
+			return false
+		end
+		if (grid.flags[tile_index(nx, sy)] & MASK_WALK_EAST) ~= 0 then
+			return false
+		end
+		if (grid.flags[tile_index(sx, ny)] & MASK_WALK_NORTH) ~= 0 then
+			return false
+		end
+		return true
+	end
+
+	// Multi-tile size x size SW-anchored entity step check (Spec §1.3.4 & §6.1.3).
+	export function clip_can_step_sized(grid: *const CollisionPlane, sw_x: u32, sw_y: u32, size: u32, dx: i32, dy: i32): bool
+		if size == 0 then
+			return false
+		end
+		if size == 1 then
+			return clip_can_step(grid, sw_x, sw_y, dx, dy)
+		end
+		if dx < -1 or dx > 1 or dy < -1 or dy > 1 then
+			return false
+		end
+		if dx == 0 and dy == 0 then
+			return false
+		end
+		if sw_x + size > PLANE_SIZE or sw_y + size > PLANE_SIZE then
+			return false
+		end
+		local nsw_x_i: i32 = (sw_x as i32) + dx
+		local nsw_y_i: i32 = (sw_y as i32) + dy
+		if nsw_x_i < 0 or nsw_x_i + (size as i32) > 64 then
+			return false
+		end
+		if nsw_y_i < 0 or nsw_y_i + (size as i32) > 64 then
+			return false
+		end
+
+		// Pure horizontal step (West / East)
+		if dy == 0 then
+			local src_x: u32 = sw_x
+			local dst_x: u32 = sw_x - 1
+			if dx > 0 then
+				src_x = sw_x + size - 1
+				dst_x = sw_x + size
+			end
+			local i: u32 = 0
+			while i < size do
+				local y: u32 = sw_y + i
+				if not clip_can_step(grid, src_x, y, dx, 0) then
+					return false
+				end
+				if i + 1 < size then
+					if (grid.flags[tile_index(dst_x, y)] & types.CLIP_WALL_NORTH) ~= 0 then
+						return false
+					end
+				end
+				i += 1
+			end
+			return true
+		end
+
+		// Pure vertical step (South / North)
+		if dx == 0 then
+			local src_y: u32 = sw_y
+			local dst_y: u32 = sw_y - 1
+			if dy > 0 then
+				src_y = sw_y + size - 1
+				dst_y = sw_y + size
+			end
+			local i: u32 = 0
+			while i < size do
+				local x: u32 = sw_x + i
+				if not clip_can_step(grid, x, src_y, 0, dy) then
+					return false
+				end
+				if i + 1 < size then
+					if (grid.flags[tile_index(x, dst_y)] & types.CLIP_WALL_EAST) ~= 0 then
+						return false
+					end
+				end
+				i += 1
+			end
+			return true
+		end
+
+		// Diagonal step: leading corner must pass 3-tile diagonal check,
+		// plus remaining newly entered tiles along both leading edges.
+		local lead_x: u32 = sw_x
+		if dx > 0 then
+			lead_x = sw_x + size - 1
+		end
+		local lead_y: u32 = sw_y
+		if dy > 0 then
+			lead_y = sw_y + size - 1
+		end
+		if not clip_can_step(grid, lead_x, lead_y, dx, dy) then
+			return false
+		end
+
+		local nsw_x: u32 = nsw_x_i as u32
+		local nsw_y: u32 = nsw_y_i as u32
+		local new_edge_x: u32 = ((lead_x as i32) + dx) as u32
+		local new_edge_y: u32 = ((lead_y as i32) + dy) as u32
+
+		// Newly entered horizontal edge tiles at y = new_edge_y
+		local i: u32 = 0
+		while i < size do
+			local x: u32 = nsw_x + i
+			if x ~= new_edge_x then
+				if not clip_can_step(grid, x, lead_y, 0, dy) then
+					return false
+				end
+			end
+			if i + 1 < size then
+				if (grid.flags[tile_index(x, new_edge_y)] & types.CLIP_WALL_EAST) ~= 0 then
+					return false
+				end
+			end
+			i += 1
+		end
+
+		// Newly entered vertical edge tiles at x = new_edge_x
+		i = 0
+		while i < size do
+			local y: u32 = nsw_y + i
+			if y ~= new_edge_y then
+				if not clip_can_step(grid, lead_x, y, dx, 0) then
+					return false
+				end
+			end
+			if i + 1 < size then
+				if (grid.flags[tile_index(new_edge_x, y)] & types.CLIP_WALL_NORTH) ~= 0 then
+					return false
+				end
+			end
+			i += 1
+		end
+
+		return true
+	end
+
+	// Tier-2 Projectile Line-of-Sight raycaster (16.16 fixed-point DDA, zero floats).
+	// Tests ONLY CLIP_LOC_PROJ & CLIP_WALL_*_PROJ so projectiles fly over water/low fences.
+	export function clip_has_los(grid: *const CollisionPlane, x0: u32, y0: u32, x1: u32, y1: u32): bool
+		if x0 >= PLANE_SIZE or y0 >= PLANE_SIZE or x1 >= PLANE_SIZE or y1 >= PLANE_SIZE then
+			return false
+		end
+		if x0 == x1 and y0 == y1 then
+			return true
+		end
+
+		local dx: i32 = (x1 as i32) - (x0 as i32)
+		local dy: i32 = (y1 as i32) - (y0 as i32)
+		local adx: i32 = dx
+		if adx < 0 then
+			adx = -adx
+		end
+		local ady: i32 = dy
+		if ady < 0 then
+			ady = -ady
+		end
+
+		local step_x: i32 = 1
+		local x_src_wall: u32 = types.CLIP_WALL_E_PROJ
+		local x_dst_wall: u32 = types.CLIP_WALL_W_PROJ
+		if dx < 0 then
+			step_x = -1
+			x_src_wall = types.CLIP_WALL_W_PROJ
+			x_dst_wall = types.CLIP_WALL_E_PROJ
+		end
+
+		local step_y: i32 = 1
+		local y_src_wall: u32 = types.CLIP_WALL_N_PROJ
+		local y_dst_wall: u32 = types.CLIP_WALL_S_PROJ
+		if dy < 0 then
+			step_y = -1
+			y_src_wall = types.CLIP_WALL_S_PROJ
+			y_dst_wall = types.CLIP_WALL_N_PROJ
+		end
+
+		local cur_x: i32 = x0 as i32
+		local cur_y: i32 = y0 as i32
+		local end_x: i32 = x1 as i32
+		local end_y: i32 = y1 as i32
+
+		if adx >= ady then
+			local slope: i64 = ((dy as i64) << 16) / (adx as i64)
+			local y_fp: i64 = ((y0 as i64) << 16) + 32768
+			if dy < 0 then
+				y_fp -= 1
+			end
+
+			while cur_x ~= end_x do
+				local next_x: i32 = cur_x + step_x
+				if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & x_src_wall) ~= 0 then
+					return false
+				end
+				if (grid.flags[tile_index(next_x as u32, cur_y as u32)] & (x_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+					return false
+				end
+				cur_x = next_x
+
+				y_fp += slope
+				local next_y: i32 = (y_fp >> 16) as i32
+				if next_y ~= cur_y then
+					if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & y_src_wall) ~= 0 then
+						return false
+					end
+					if (grid.flags[tile_index(cur_x as u32, next_y as u32)] & (y_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+						return false
+					end
+					cur_y = next_y
+				end
+			end
+
+			if cur_y ~= end_y then
+				if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & y_src_wall) ~= 0 then
+					return false
+				end
+				if (grid.flags[tile_index(cur_x as u32, end_y as u32)] & (y_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+					return false
+				end
+			end
+			return true
+		end
+
+		// Y-major ray (ady > adx)
+		local slope_x: i64 = ((dx as i64) << 16) / (ady as i64)
+		local x_fp: i64 = ((x0 as i64) << 16) + 32768
+		if dx < 0 then
+			x_fp -= 1
+		end
+
+		while cur_y ~= end_y do
+			local next_y: i32 = cur_y + step_y
+			if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & y_src_wall) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(cur_x as u32, next_y as u32)] & (y_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+				return false
+			end
+			cur_y = next_y
+
+			x_fp += slope_x
+			local next_x: i32 = (x_fp >> 16) as i32
+			if next_x ~= cur_x then
+				if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & x_src_wall) ~= 0 then
+					return false
+				end
+				if (grid.flags[tile_index(next_x as u32, cur_y as u32)] & (x_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+					return false
+				end
+				cur_x = next_x
+			end
+		end
+
+		if cur_x ~= end_x then
+			if (grid.flags[tile_index(cur_x as u32, cur_y as u32)] & x_src_wall) ~= 0 then
+				return false
+			end
+			if (grid.flags[tile_index(end_x as u32, cur_y as u32)] & (x_dst_wall | types.CLIP_LOC_PROJ)) ~= 0 then
+				return false
+			end
+		end
+		return true
+	end
+
+end
