@@ -401,7 +401,9 @@ region text
             end
 
             // Chat input divider line
-            fill_rect(&fb, cx + 5, tab_y - 16, cw - 10, 1, COL_CHAT_LINE)
+            if tab_y > cy + 18 then
+                fill_rect(&fb, cx + 5, tab_y - 16, cw - 10, 1, COL_CHAT_LINE)
+            end
         end
 
         // 3. Bottom-Right 14-Tab Stone Control Panel (7 top tabs + 7 bottom tabs + 4x7 inventory grid)

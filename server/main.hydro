@@ -73,9 +73,41 @@ function run_tick_loop(num_ticks: u64, tick_ns: u64): u64
 	return 0
 end
 
+// Builds a portable temporary WAL path using TMPDIR / TEMP / TMP (or CWD fallback).
+function build_wal_path(envp: **const u8, out: *u8, cap: usize): *const u8
+	local fname: *const u8 = "voidscape-m0-wal.bin"
+	local flen: usize = sstr.len(fname)
+	if envp ~= (0 as **const u8) then
+		local tmp: *const u8 = cli.env_get(envp, "TMPDIR")
+		if tmp == (0 as *const u8) then
+			tmp = cli.env_get(envp, "TEMP")
+		end
+		if tmp == (0 as *const u8) then
+			tmp = cli.env_get(envp, "TMP")
+		end
+		if tmp ~= (0 as *const u8) then
+			local tlen: usize = sstr.len(tmp)
+			if tlen > 0 and tlen + flen + 2 <= cap then
+				smem.copy(out, tmp, tlen)
+				local last: u8 = tmp[tlen - 1]
+				local pos: usize = tlen
+				if last ~= 47 and last ~= 92 then
+					out[pos] = 47
+					pos += 1
+				end
+				smem.copy(((out as u64) + (pos as u64)) as *u8, fname, flen)
+				out[pos + flen] = 0
+				return out as *const u8
+			end
+		end
+	end
+	return fname
+end
+
 // Real std/storage/wal.asm append -> sync -> close -> reopen -> recover -> read_record round-trip.
-function run_wal_roundtrip(): i64
-	local wal_path: *const u8 = "/private/var/folders/19/dl9q2dqs7mnb4x3dv50kcvbh0000gn/T/opencode/voidscape-m0-wal.bin"
+function run_wal_roundtrip(envp: **const u8): i64
+	local path_buf: [512]u8
+	local wal_path: *const u8 = build_wal_path(envp, &path_buf[0], 512)
 	// Clean any stale file from an interrupted prior run
 	osfs.unlink(wal_path)
 
@@ -151,13 +183,13 @@ function run_wal_roundtrip(): i64
 	return 0
 end
 
-function cmd_smoke(): i64
+function cmd_smoke(envp: **const u8): i64
 	local elapsed_ns: u64 = run_tick_loop(3, TICK_NS_SMOKE)
 	if elapsed_ns == 0 then
 		print_cstr(STDERR_FD, "[ERR] monotonic clock did not advance\n")
 		return 2
 	end
-	local wal_rc: i64 = run_wal_roundtrip()
+	local wal_rc: i64 = run_wal_roundtrip(envp)
 	if wal_rc ~= 0 then
 		return wal_rc
 	end
@@ -201,7 +233,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--smoke") ~= 0 then
-		return cmd_smoke()
+		return cmd_smoke(envp)
 	end
 
 	local ticks_arg: *const u8 = cli.find_flag(argc, argv, "--ticks")

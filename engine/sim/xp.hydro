@@ -272,17 +272,29 @@ region text
 		return atk_roll, den
 	end
 
-	// Pure integer cross-multiplication hit check (ZERO float rounding).
-	// Evaluates u < num / den using the top 32 bits of rng_u64 (u = r32 / 2^32).
+	// Exact upper 64 bits of 64x64->128-bit unsigned product (a * b) >> 64.
+	function mul_u64_hi(a: u64, b: u64): u64
+		local a_lo: u64 = a & 0xFFFFFFFF
+		local a_hi: u64 = a >> 32
+		local b_lo: u64 = b & 0xFFFFFFFF
+		local b_hi: u64 = b >> 32
+
+		local p00: u64 = a_lo * b_lo
+		local p01: u64 = a_lo * b_hi
+		local p10: u64 = a_hi * b_lo
+		local p11: u64 = a_hi * b_hi
+
+		local mid: u64 = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+		return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+	end
+
+	// Pure integer 128-bit cross-multiplication hit check (ZERO float rounding, ZERO modulo bias).
+	// Evaluates (rng_u64 / 2^64) < (num / den)  <=>  ((rng_u64 * den) >> 64) < num.
 	export function roll_hit_check(atk_roll: u64, def_roll: u64, rng_u64: u64): bool
 		local num, den = hit_chance_num_den(atk_roll, def_roll)
 		if num == 0 then
 			return false
 		end
-		if den < 0x100000000 then
-			local r32: u64 = rng_u64 >> 32
-			return (r32 * den) < (num << 32)
-		end
-		return (rng_u64 % den) < num
+		return mul_u64_hi(rng_u64, den) < num
 	end
 end

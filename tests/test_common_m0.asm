@@ -516,6 +516,37 @@ main:
 				goto .done
 			end
 
+			// Large rolls (100,000+ and > 2^32) must not overflow u64 or lose uniformity
+			movi @a0, 150000
+			movi @a1, 150000
+			a2 = 1
+			a2 <<= 63
+			invoke xp.roll_hit_check
+			if r0 ~= 0 then
+				r0 = 66
+				goto .done
+			end
+
+			movi @a0, 5000000000
+			movi @a1, 5000000000
+			a2 = 1
+			a2 <<= 62
+			invoke xp.roll_hit_check
+			if r0 ~= 1 then
+				r0 = 67
+				goto .done
+			end
+
+			movi @a0, 5000000000
+			movi @a1, 5000000000
+			a2 = 1
+			a2 <<= 63
+			invoke xp.roll_hit_check
+			if r0 ~= 0 then
+				r0 = 68
+				goto .done
+			end
+
 			// ---- All tests passed: print banner & exit 0 ----
 			a0 = io.STDOUT_FD
 			addr.near @a1, msg_pass
