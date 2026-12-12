@@ -1,0 +1,485 @@
+// engine/sim/container.hydro — Atomic ContainerTransaction Inventory/Equipment/Bank Engine
+// Matches RuneScape 2009 Game Design Spec §5.1.2, §5.2, §5.6.
+// 100% deterministic integer-only math (ZERO f32/f64).
+
+export const INT32_MAX: u32 = 2147483647
+export const INV_SLOTS: u32 = 28
+export const EQUIP_SLOTS: u32 = 11
+export const BANK_SLOTS: u32 = 468
+export const BANK_TABS: u32 = 9
+export const TX_MAX_OPS: u32 = 32
+export const TX_OP_ADD: u8 = 1
+export const TX_OP_REMOVE: u8 = 2
+
+export struct ItemSlot
+	item_id: u32
+	amount:  u32
+end
+const assert(sizeof(ItemSlot) == 8)
+const assert(alignof(ItemSlot) == 4)
+const assert(offsetof(ItemSlot, item_id) == 0)
+const assert(offsetof(ItemSlot, amount) == 4)
+
+export struct Container
+	slots:        *ItemSlot
+	capacity:     u32
+	always_stack: u8
+	_pad:         [3]u8
+	used_slots:   u32
+	revision:     u32
+end
+const assert(sizeof(Container) == 24)
+const assert(alignof(Container) == 8)
+const assert(offsetof(Container, slots) == 0)
+const assert(offsetof(Container, capacity) == 8)
+const assert(offsetof(Container, always_stack) == 12)
+const assert(offsetof(Container, used_slots) == 16)
+const assert(offsetof(Container, revision) == 20)
+
+export struct TxOp
+	target:    *Container
+	item_id:   u32
+	amount:    u32
+	op_kind:   u8
+	stackable: u8
+	_pad:      [6]u8
+end
+const assert(sizeof(TxOp) == 24)
+const assert(alignof(TxOp) == 8)
+const assert(offsetof(TxOp, target) == 0)
+const assert(offsetof(TxOp, item_id) == 8)
+const assert(offsetof(TxOp, amount) == 12)
+const assert(offsetof(TxOp, op_kind) == 16)
+const assert(offsetof(TxOp, stackable) == 17)
+
+export struct ContainerTx
+	op_count: u32
+	aborted:  u32
+	ops:      [32]TxOp
+end
+const assert(sizeof(ContainerTx) == 776)
+const assert(alignof(ContainerTx) == 8)
+const assert(offsetof(ContainerTx, op_count) == 0)
+const assert(offsetof(ContainerTx, aborted) == 4)
+const assert(offsetof(ContainerTx, ops) == 8)
+
+region text
+
+	export function container_init(c: *Container, slots: *ItemSlot, capacity: u32, always_stack: u8)
+		c.slots = slots
+		c.capacity = capacity
+		c.always_stack = always_stack
+		c._pad[0] = 0
+		c._pad[1] = 0
+		c._pad[2] = 0
+		c.used_slots = 0
+		c.revision = 0
+		local i: u32 = 0
+		while i < capacity do
+			slots[i].item_id = 0
+			slots[i].amount = 0
+			i += 1
+		end
+	end
+
+	export function container_count(c: *const Container, item_id: u32): u64
+		local slots: *ItemSlot = c.slots
+		local cap: u32 = c.capacity
+		local total: u64 = 0
+		local i: u32 = 0
+		while i < cap do
+			local amt: u32 = slots[i].amount
+			if amt > 0 and slots[i].item_id == item_id then
+				total += amt as u64
+			end
+			i += 1
+		end
+		return total
+	end
+
+	export function container_free_slots(c: *const Container): u32
+		if c.used_slots >= c.capacity then
+			return 0
+		end
+		return c.capacity - c.used_slots
+	end
+
+	export function container_can_add(c: *const Container, item_id: u32, amount: u32, stackable: bool): bool
+		if amount == 0 then
+			return true
+		end
+		if amount > INT32_MAX then
+			return false
+		end
+		local is_stacked: bool = stackable or (c.always_stack ~= 0)
+		if is_stacked then
+			local slots: *ItemSlot = c.slots
+			local cap: u32 = c.capacity
+			local i: u32 = 0
+			while i < cap do
+				local amt: u32 = slots[i].amount
+				if amt > 0 and slots[i].item_id == item_id then
+					local sum: u64 = (amt as u64) + (amount as u64)
+					return sum <= (INT32_MAX as u64)
+				end
+				i += 1
+			end
+			return container_free_slots(c) >= 1
+		end
+		return amount <= container_free_slots(c)
+	end
+
+	export function container_add(c: *Container, item_id: u32, amount: u32, stackable: bool): bool
+		if amount == 0 then
+			return true
+		end
+		if not container_can_add(c, item_id, amount, stackable) then
+			return false
+		end
+		local slots: *ItemSlot = c.slots
+		local cap: u32 = c.capacity
+		local is_stacked: bool = stackable or (c.always_stack ~= 0)
+		if is_stacked then
+			local i: u32 = 0
+			while i < cap do
+				local amt: u32 = slots[i].amount
+				if amt > 0 and slots[i].item_id == item_id then
+					slots[i].amount = amt + amount
+					c.revision += 1
+					return true
+				end
+				i += 1
+			end
+			i = 0
+			while i < cap do
+				if slots[i].amount == 0 then
+					slots[i].item_id = item_id
+					slots[i].amount = amount
+					c.used_slots += 1
+					c.revision += 1
+					return true
+				end
+				i += 1
+			end
+			return false
+		end
+
+		local placed: u32 = 0
+		local i: u32 = 0
+		while i < cap and placed < amount do
+			if slots[i].amount == 0 then
+				slots[i].item_id = item_id
+				slots[i].amount = 1
+				placed += 1
+			end
+			i += 1
+		end
+		c.used_slots += placed
+		c.revision += 1
+		return true
+	end
+
+	export function container_remove(c: *Container, item_id: u32, amount: u32): bool
+		if amount == 0 then
+			return true
+		end
+		if container_count(c, item_id) < (amount as u64) then
+			return false
+		end
+		local slots: *ItemSlot = c.slots
+		local cap: u32 = c.capacity
+		local rem: u32 = amount
+		local i: u32 = 0
+		while i < cap and rem > 0 do
+			local amt: u32 = slots[i].amount
+			if amt > 0 and slots[i].item_id == item_id then
+				if amt <= rem then
+					rem -= amt
+					slots[i].item_id = 0
+					slots[i].amount = 0
+					c.used_slots -= 1
+				else
+					slots[i].amount = amt - rem
+					rem = 0
+				end
+			end
+			i += 1
+		end
+		c.revision += 1
+		return true
+	end
+
+	export function container_swap(c: *Container, slot_a: u32, slot_b: u32): bool
+		if slot_a >= c.capacity or slot_b >= c.capacity then
+			return false
+		end
+		if slot_a == slot_b then
+			return true
+		end
+		local slots: *ItemSlot = c.slots
+		local tmp_id: u32 = slots[slot_a].item_id
+		local tmp_amt: u32 = slots[slot_a].amount
+		slots[slot_a].item_id = slots[slot_b].item_id
+		slots[slot_a].amount = slots[slot_b].amount
+		slots[slot_b].item_id = tmp_id
+		slots[slot_b].amount = tmp_amt
+		c.revision += 1
+		return true
+	end
+
+	export function tx_begin(tx: *ContainerTx)
+		tx.op_count = 0
+		tx.aborted = 0
+	end
+
+	export function tx_rollback(tx: *ContainerTx)
+		tx.op_count = 0
+		tx.aborted = 1
+	end
+
+	export function tx_stage_remove(tx: *ContainerTx, c: *Container, item_id: u32, amount: u32): bool
+		if tx.aborted ~= 0 or tx.op_count >= TX_MAX_OPS then
+			tx.aborted = 1
+			return false
+		end
+		if (c as u64) == 0 then
+			tx.aborted = 1
+			return false
+		end
+		local idx: u32 = tx.op_count
+		tx.ops[idx].target = c
+		tx.ops[idx].item_id = item_id
+		tx.ops[idx].amount = amount
+		tx.ops[idx].op_kind = TX_OP_REMOVE
+		tx.ops[idx].stackable = 0
+		tx.op_count = idx + 1
+		return true
+	end
+
+	export function tx_stage_add(tx: *ContainerTx, c: *Container, item_id: u32, amount: u32, stackable: bool): bool
+		if tx.aborted ~= 0 or tx.op_count >= TX_MAX_OPS then
+			tx.aborted = 1
+			return false
+		end
+		if (c as u64) == 0 then
+			tx.aborted = 1
+			return false
+		end
+		local idx: u32 = tx.op_count
+		tx.ops[idx].target = c
+		tx.ops[idx].item_id = item_id
+		tx.ops[idx].amount = amount
+		tx.ops[idx].op_kind = TX_OP_ADD
+		if stackable then
+			tx.ops[idx].stackable = 1
+		else
+			tx.ops[idx].stackable = 0
+		end
+		tx.op_count = idx + 1
+		return true
+	end
+
+	// Atomic two-phase commit:
+	// Phase 1: Aggregate all ops per (container, item_id) and per container, verifying exact
+	//          ownership for all removes, exact freed slots, u64 INT32_MAX overflow bounds,
+	//          and net slot capacity BEFORE mutating any container.
+	// Phase 2: Execute all removes first (freeing slots), then all adds.
+	export function tx_commit(tx: *ContainerTx): bool
+		if tx.aborted ~= 0 then
+			return false
+		end
+		local count: u32 = tx.op_count
+		if count == 0 then
+			return true
+		end
+		if count > TX_MAX_OPS then
+			tx.aborted = 1
+			return false
+		end
+
+		// Per-(container, item_id) aggregation tables (max 32 entries)
+		local key_target: [32]u64
+		local key_item:   [32]u32
+		local key_rem:    [32]u64
+		local key_add:    [32]u64
+		local key_stack:  [32]u8
+		local key_count:  u32 = 0
+
+		// Per-container slot delta tables (max 32 entries)
+		local c_ptr:    [32]u64
+		local c_freed:  [32]u64
+		local c_needed: [32]u64
+		local c_count:  u32 = 0
+
+		// Step 1a: Aggregate all staged ops
+		local i: u32 = 0
+		while i < count do
+			local target: *Container = tx.ops[i].target
+			local target_u: u64 = target as u64
+			if target_u == 0 then
+				tx.aborted = 1
+				return false
+			end
+			local item_id: u32 = tx.ops[i].item_id
+			local amt: u64 = tx.ops[i].amount as u64
+			local kind: u8 = tx.ops[i].op_kind
+			if kind ~= TX_OP_ADD and kind ~= TX_OP_REMOVE then
+				tx.aborted = 1
+				return false
+			end
+
+			// Find or insert container entry
+			local ci: u32 = 0
+			while ci < c_count do
+				if c_ptr[ci] == target_u then
+					break
+				end
+				ci += 1
+			end
+			if ci == c_count then
+				c_ptr[c_count] = target_u
+				c_freed[c_count] = 0
+				c_needed[c_count] = 0
+				c_count += 1
+			end
+
+			// Find or insert (container, item_id) entry
+			local ki: u32 = 0
+			while ki < key_count do
+				if key_target[ki] == target_u and key_item[ki] == item_id then
+					break
+				end
+				ki += 1
+			end
+			if ki == key_count then
+				key_target[key_count] = target_u
+				key_item[key_count] = item_id
+				key_rem[key_count] = 0
+				key_add[key_count] = 0
+				key_stack[key_count] = target.always_stack
+				key_count += 1
+			end
+
+			if kind == TX_OP_REMOVE then
+				key_rem[ki] += amt
+			else
+				key_add[ki] += amt
+				if tx.ops[i].stackable ~= 0 then
+					key_stack[ki] = 1
+				end
+			end
+			i += 1
+		end
+
+		// Step 1b: Validate removes, compute freed slots & post-remove stack state, validate adds
+		local ki: u32 = 0
+		while ki < key_count do
+			local target_u: u64 = key_target[ki]
+			local c: *Container = target_u as *Container
+			local item_id: u32 = key_item[ki]
+			local rem_total: u64 = key_rem[ki]
+			local add_total: u64 = key_add[ki]
+
+			// Locate container index
+			local ci: u32 = 0
+			while ci < c_count do
+				if c_ptr[ci] == target_u then
+					break
+				end
+				ci += 1
+			end
+
+			// Simulate removes on (c, item_id) without mutating c
+			local slots: *ItemSlot = c.slots
+			local cap: u32 = c.capacity
+			local rem_left: u64 = rem_total
+			local freed: u64 = 0
+			local has_surviving_slot: bool = false
+			local surviving_amt: u64 = 0
+
+			local si: u32 = 0
+			while si < cap do
+				local slot_amt: u64 = slots[si].amount as u64
+				if slot_amt > 0 and slots[si].item_id == item_id then
+					local after_amt: u64 = slot_amt
+					if rem_left > 0 then
+						if slot_amt <= rem_left then
+							rem_left -= slot_amt
+							after_amt = 0
+							freed += 1
+						else
+							after_amt = slot_amt - rem_left
+							rem_left = 0
+						end
+					end
+					if after_amt > 0 and not has_surviving_slot then
+						has_surviving_slot = true
+						surviving_amt = after_amt
+					end
+				end
+				si += 1
+			end
+
+			// Insufficient items to remove
+			if rem_left > 0 then
+				tx.aborted = 1
+				return false
+			end
+			c_freed[ci] += freed
+
+			// Validate adds for (c, item_id)
+			if add_total > 0 then
+				if add_total > (INT32_MAX as u64) then
+					tx.aborted = 1
+					return false
+				end
+				if key_stack[ki] ~= 0 then
+					if has_surviving_slot then
+						if surviving_amt + add_total > (INT32_MAX as u64) then
+							tx.aborted = 1
+							return false
+						end
+					else
+						c_needed[ci] += 1
+					end
+				else
+					c_needed[ci] += add_total
+				end
+			end
+
+			ki += 1
+		end
+
+		// Step 1c: Validate net free slot capacity on every touched container
+		local ci: u32 = 0
+		while ci < c_count do
+			local c: *Container = c_ptr[ci] as *Container
+			local avail: u64 = (container_free_slots(c) as u64) + c_freed[ci]
+			if c_needed[ci] > avail then
+				tx.aborted = 1
+				return false
+			end
+			ci += 1
+		end
+
+		// Phase 2: All checks passed — apply removes first, then adds
+		i = 0
+		while i < count do
+			if tx.ops[i].op_kind == TX_OP_REMOVE then
+				container_remove(tx.ops[i].target, tx.ops[i].item_id, tx.ops[i].amount)
+			end
+			i += 1
+		end
+		i = 0
+		while i < count do
+			if tx.ops[i].op_kind == TX_OP_ADD then
+				local stackable: bool = tx.ops[i].stackable ~= 0
+				container_add(tx.ops[i].target, tx.ops[i].item_id, tx.ops[i].amount, stackable)
+			end
+			i += 1
+		end
+
+		tx.op_count = 0
+		return true
+	end
+end

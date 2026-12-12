@@ -1,0 +1,114 @@
+// engine/sim/varp.hydro — 32-bit Varp & Bit-Sliced Varbit Quest & World-State Engine
+// Matches RuneScape 2009 Game Design Spec §7.1.1.
+// 100% deterministic integer-only math (ZERO f32/f64).
+
+export const VARP_COUNT: u32 = 2048
+export const VARP_DIRTY_WORDS: u32 = 64
+
+export struct VarbitDef
+	varp_id: u16
+	lsb:     u8
+	msb:     u8
+end
+const assert(sizeof(VarbitDef) == 4)
+const assert(alignof(VarbitDef) == 2)
+const assert(offsetof(VarbitDef, varp_id) == 0)
+const assert(offsetof(VarbitDef, lsb) == 2)
+const assert(offsetof(VarbitDef, msb) == 3)
+
+export struct VarpStore
+	values: [2048]u32
+	dirty:  [64]u32
+end
+const assert(sizeof(VarpStore) == 8448)
+const assert(alignof(VarpStore) == 4)
+const assert(offsetof(VarpStore, values) == 0)
+const assert(offsetof(VarpStore, dirty) == 8192)
+
+region text
+
+	export function varp_init(store: *VarpStore)
+		local i: u32 = 0
+		while i < VARP_COUNT do
+			store.values[i] = 0
+			i += 1
+		end
+		i = 0
+		while i < VARP_DIRTY_WORDS do
+			store.dirty[i] = 0
+			i += 1
+		end
+	end
+
+	export function varp_get(store: *const VarpStore, varp_id: u32): u32
+		if varp_id >= VARP_COUNT then
+			return 0
+		end
+		return store.values[varp_id]
+	end
+
+	// Sets Varp value and marks dirty bit ONLY when value actually changes.
+	export function varp_set(store: *VarpStore, varp_id: u32, value: u32): bool
+		if varp_id >= VARP_COUNT then
+			return false
+		end
+		if store.values[varp_id] ~= value then
+			store.values[varp_id] = value
+			local word: u32 = varp_id >> 5
+			local bit: u32 = varp_id & 31
+			store.dirty[word] = store.dirty[word] | ((1 as u32) << bit)
+		end
+		return true
+	end
+
+	export function varp_is_dirty(store: *const VarpStore, varp_id: u32): bool
+		if varp_id >= VARP_COUNT then
+			return false
+		end
+		local word: u32 = varp_id >> 5
+		local bit: u32 = varp_id & 31
+		return ((store.dirty[word] >> bit) & 1) ~= 0
+	end
+
+	export function varp_clear_dirty_all(store: *VarpStore)
+		local i: u32 = 0
+		while i < VARP_DIRTY_WORDS do
+			store.dirty[i] = 0
+			i += 1
+		end
+	end
+
+	export function varbit_get(store: *const VarpStore, def: *const VarbitDef): u32
+		local vid: u32 = def.varp_id as u32
+		local lsb: u32 = def.lsb as u32
+		local msb: u32 = def.msb as u32
+		if vid >= VARP_COUNT or lsb > msb or msb > 31 then
+			return 0
+		end
+		local width: u32 = msb - lsb + 1
+		local mask: u32 = 0xFFFFFFFF
+		if width < 32 then
+			mask = ((1 as u32) << width) - 1
+		end
+		return (store.values[vid] >> lsb) & mask
+	end
+
+	export function varbit_set(store: *VarpStore, def: *const VarbitDef, val: u32): bool
+		local vid: u32 = def.varp_id as u32
+		local lsb: u32 = def.lsb as u32
+		local msb: u32 = def.msb as u32
+		if vid >= VARP_COUNT or lsb > msb or msb > 31 then
+			return false
+		end
+		local width: u32 = msb - lsb + 1
+		local mask: u32 = 0xFFFFFFFF
+		if width < 32 then
+			mask = ((1 as u32) << width) - 1
+		end
+		local old_val: u32 = store.values[vid]
+		local shifted_mask: u32 = mask << lsb
+		local cleared: u32 = old_val & (shifted_mask ^ 0xFFFFFFFF)
+		local new_val: u32 = cleared | ((val & mask) << lsb)
+		return varp_set(store, vid, new_val)
+	end
+end
