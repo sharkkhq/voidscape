@@ -182,25 +182,29 @@ region text
 
 	// Sets CLIP_LOC (+ CLIP_LOC_PROJ if blocks_proj) across [lx..lx+size_x-1] x [ly..ly+size_y-1].
 	export function clip_add_solid_loc(grid: *CollisionPlane, lx: u32, ly: u32, size_x: u32, size_y: u32, blocks_proj: bool)
-		if lx >= PLANE_SIZE or ly >= PLANE_SIZE or size_x == 0 or size_y == 0 then
+		if grid == (0 as *CollisionPlane) or lx >= PLANE_SIZE or ly >= PLANE_SIZE or size_x == 0 or size_y == 0 then
 			return
+		end
+		local max_dx: u32 = PLANE_SIZE - lx
+		if size_x < max_dx then
+			max_dx = size_x
+		end
+		local max_dy: u32 = PLANE_SIZE - ly
+		if size_y < max_dy then
+			max_dy = size_y
 		end
 		local mask: u32 = types.CLIP_LOC
 		if blocks_proj then
 			mask = mask | types.CLIP_LOC_PROJ
 		end
 		local dx: u32 = 0
-		while dx < size_x do
+		while dx < max_dx do
 			local tx: u32 = lx + dx
-			if tx < PLANE_SIZE then
-				local dy: u32 = 0
-				while dy < size_y do
-					local ty: u32 = ly + dy
-					if ty < PLANE_SIZE then
-						clip_add_flag(grid, tx, ty, mask)
-					end
-					dy += 1
-				end
+			local dy: u32 = 0
+			while dy < max_dy do
+				local ty: u32 = ly + dy
+				clip_add_flag(grid, tx, ty, mask)
+				dy += 1
 			end
 			dx += 1
 		end

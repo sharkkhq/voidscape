@@ -222,11 +222,14 @@ region text
 	end
 
 	export function camera_project(cam: *const OrbitCamera, wx: f32, wy: f32, wz: f32, out_ndc: *f32): bool
+		if (cam as u64) == 0 or (out_ndc as u64) == 0 then
+			return false
+		end
 		local cx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * wy + cam.view_proj[8] * wz + cam.view_proj[12]
 		local cy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * wy + cam.view_proj[9] * wz + cam.view_proj[13]
 		local cz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * wy + cam.view_proj[10] * wz + cam.view_proj[14]
 		local cw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * wy + cam.view_proj[11] * wz + cam.view_proj[15]
-		if cw <= 0.0001 or cz < 0.0 then
+		if not (cw > 0.0001 and cz >= 0.0 and 1.0e15 >= cw) then
 			return false
 		end
 		local inv_w: f32 = 1.0 / cw

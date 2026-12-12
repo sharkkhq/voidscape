@@ -33,11 +33,19 @@ if_abi win64
 	emit pe_exe.headers(machine=pe.PE_HOST_MACHINE, entry=_start, text_start=text_start, text_end=text_end, rdata_start=rdata_start, rdata_end=rdata_end, data_start=data_start, data_vsize=0x1000, import_rva=idt_start, import_size=idt_end - idt_start, iat_rva=iat_start, iat_size=iat_end - iat_start)
 
 text_start:
+	contract _start
+		inputs    none
+		outputs   abi.ret0
+		clobbers  abi.volatile, abi.lr, flags
+		stack_net 0
+	end
+
 	align 4
 _start:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
 		frame save abi.lr, outargs 32, align 16
+			invoke osnet.init
 			a0 = 0
 			a1 = 0
 			a2 = 0

@@ -180,6 +180,9 @@ region text
 		if cs == (0 as *noise.NoiseCipher) or dst == (0 as *u8) then
 			return 0
 		end
+		if cs.has_key == 0 then
+			return 0
+		end
 		if pt_len > NOISE_MAX_FRAME_PT then
 			return 0
 		end
@@ -193,7 +196,7 @@ region text
 
 		local out_ct: *u8 = ((dst as u64) + (NOISE_PREFIX_SIZE as u64)) as *u8
 		local ct_len, ok = noise.cipher_encrypt(cs, 0 as *const u8, 0, pt, pt_len, out_ct)
-		if not ok then
+		if not ok or ct_len ~= pt_len + NOISE_TAG_SIZE then
 			return 0
 		end
 		if ct_len > NOISE_MAX_FRAME_CT then
@@ -215,6 +218,9 @@ region text
 		if cs == (0 as *noise.NoiseCipher) or src == (0 as *const u8) or dst == (0 as *u8) then
 			return -1
 		end
+		if cs.has_key == 0 then
+			return -1
+		end
 		if src_len < NOISE_PREFIX_SIZE + NOISE_TAG_SIZE then
 			return -1
 		end
@@ -233,7 +239,7 @@ region text
 
 		local ct_ptr: *const u8 = ((src as u64) + (NOISE_PREFIX_SIZE as u64)) as *const u8
 		local pt_len, ok = noise.cipher_decrypt(cs, 0 as *const u8, 0, ct_ptr, ct_len, dst)
-		if not ok then
+		if not ok or pt_len ~= max_pt then
 			return -1
 		end
 		return pt_len as isize

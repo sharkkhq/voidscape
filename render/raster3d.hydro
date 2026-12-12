@@ -89,7 +89,7 @@ region text
 		end
 		local w: u32 = rt.width
 		local h: u32 = rt.height
-		if w == 0 or h == 0 or rt.stride_px < w then
+		if w == 0 or h == 0 or w > 32768 or h > 32768 or rt.stride_px < w then
 			return
 		end
 		local stride: usize = rt.stride_px as usize
@@ -114,28 +114,11 @@ region text
 		end
 	end
 
-	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
-		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
-			return
-		end
-		if rt.width == 0 or rt.height == 0 or rt.stride_px < rt.width then
-			return
-		end
+	function clip_finite(v: f32): bool
+		return v >= -1.0e15 and 1.0e15 >= v
+	end
 
-		local ndc0: [4]f32
-		local ndc1: [4]f32
-		local ndc2: [4]f32
-
-		if not cam_mod.camera_project(cam, verts_xyz[0], verts_xyz[1], verts_xyz[2], &ndc0[0]) then
-			return
-		end
-		if not cam_mod.camera_project(cam, verts_xyz[3], verts_xyz[4], verts_xyz[5], &ndc1[0]) then
-			return
-		end
-		if not cam_mod.camera_project(cam, verts_xyz[6], verts_xyz[7], verts_xyz[8], &ndc2[0]) then
-			return
-		end
-
+	function raster_ndc_tri(rt: *RenderTarget3D, ndc0: *const f32, ndc1: *const f32, ndc2: *const f32, final_col: u32, pick_id: u32)
 		local wf: f32 = rt.width as f32
 		local hf: f32 = rt.height as f32
 
@@ -151,9 +134,10 @@ region text
 		local sy2: f32 = (0.5 - ndc2[1] * 0.5) * hf
 		local sz2: f32 = ndc2[2]
 
-		// Backface cull: CCW front-facing triangles in Y-up world have negative area in Y-down screen space
+		// Backface + zero-area + NaN/Inf cull: CCW front-facing triangles in Y-up world have negative area in Y-down screen space
 		local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
-		if area >= -0.0001 then
+		local neg_area: f32 = -area
+		if not (neg_area >= 0.0001 and 1.0e15 >= neg_area) then
 			return
 		end
 
@@ -172,7 +156,7 @@ region text
 		if sy1 > max_y then max_y = sy1 end
 		if sy2 > max_y then max_y = sy2 end
 
-		if max_x < 0.0 or min_x >= wf or max_y < 0.0 or min_y >= hf then
+		if not (max_x >= 0.0 and wf > min_x and max_y >= 0.0 and hf > min_y) then
 			return
 		end
 
@@ -195,23 +179,6 @@ region text
 		if iy1 > ih then iy1 = ih end
 		if ix0 >= ix1 or iy0 >= iy1 then
 			return
-		end
-
-		// RS2 distance fog from triangle centroid to camera eye
-		local cx: f32 = (verts_xyz[0] + verts_xyz[3] + verts_xyz[6]) * 0.33333334 - cam.eye_x
-		local cy: f32 = (verts_xyz[1] + verts_xyz[4] + verts_xyz[7]) * 0.33333334 - cam.eye_y
-		local cz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
-		local dist_sq: f32 = cx * cx + cy * cy + cz * cz
-		local final_col: u32 = rgba
-		if dist_sq > 324.0 then
-			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
-			if fog_f > 1.0 then
-				fog_f = 1.0
-			end
-			if fog_f > 0.0 then
-				final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
-			end
 		end
 
 		local inv_area: f32 = 1.0 / area
@@ -241,10 +208,10 @@ region text
 			local row_base: usize = (py as usize) * stride
 			local px: i32 = ix0
 			while px < ix1 do
-				if w0 <= 0.0 and w1 <= 0.0 and w2 <= 0.0 then
+				if 0.0 >= w0 and 0.0 >= w1 and 0.0 >= w2 then
 					local z: f32 = (w0 * sz0 + w1 * sz1 + w2 * sz2) * inv_area
 					local idx: usize = row_base + (px as usize)
-					if z >= 0.0 and z < depth[idx] then
+					if z >= 0.0 and depth[idx] > z then
 						depth[idx] = z
 						color[idx] = final_col
 						pick[idx] = pick_id
@@ -262,9 +229,155 @@ region text
 		end
 	end
 
+	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
+		if (cam as u64) == 0 or (verts_xyz as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
+			return
+		end
+
+		// RS2 distance fog from triangle centroid to camera eye
+		local fcx: f32 = (verts_xyz[0] + verts_xyz[3] + verts_xyz[6]) * 0.33333334 - cam.eye_x
+		local fcy: f32 = (verts_xyz[1] + verts_xyz[4] + verts_xyz[7]) * 0.33333334 - cam.eye_y
+		local fcz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
+		local dist_sq: f32 = fcx * fcx + fcy * fcy + fcz * fcz
+		local final_col: u32 = rgba
+		if dist_sq > 324.0 and 1.0e15 >= dist_sq then
+			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
+			if fog_f > 1.0 then
+				fog_f = 1.0
+			end
+			if fog_f > 0.0 then
+				final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
+			end
+		end
+
+		local ndc0: [4]f32
+		local ndc1: [4]f32
+		local ndc2: [4]f32
+		local ok0: bool = cam_mod.camera_project(cam, verts_xyz[0], verts_xyz[1], verts_xyz[2], &ndc0[0])
+		local ok1: bool = cam_mod.camera_project(cam, verts_xyz[3], verts_xyz[4], verts_xyz[5], &ndc1[0])
+		local ok2: bool = cam_mod.camera_project(cam, verts_xyz[6], verts_xyz[7], verts_xyz[8], &ndc2[0])
+
+		// Fast path: all 3 vertices strictly in front of near plane (cz >= 0, cw > 0.0001)
+		if ok0 and ok1 and ok2 then
+			raster_ndc_tri(rt, &ndc0[0], &ndc1[0], &ndc2[0], final_col, pick_id)
+			return
+		end
+
+		// All 3 vertices behind near plane (or non-finite): trivial reject
+		if not ok0 and not ok1 and not ok2 then
+			return
+		end
+
+		// Near-plane straddling path: Sutherland-Hodgman clip in 4D homogeneous clip space against cz >= 0.0
+		local in_c: [12]f32
+		local vi: usize = 0
+		while vi < 3 do
+			local wx: f32 = verts_xyz[vi * 3 + 0]
+			local wy: f32 = verts_xyz[vi * 3 + 1]
+			local wz: f32 = verts_xyz[vi * 3 + 2]
+			local cx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * wy + cam.view_proj[8] * wz + cam.view_proj[12]
+			local cy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * wy + cam.view_proj[9] * wz + cam.view_proj[13]
+			local cz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * wy + cam.view_proj[10] * wz + cam.view_proj[14]
+			local cw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * wy + cam.view_proj[11] * wz + cam.view_proj[15]
+			if not (clip_finite(cx) and clip_finite(cy) and clip_finite(cz) and clip_finite(cw)) then
+				return
+			end
+			in_c[vi * 4 + 0] = cx
+			in_c[vi * 4 + 1] = cy
+			in_c[vi * 4 + 2] = cz
+			in_c[vi * 4 + 3] = cw
+			vi += 1
+		end
+
+		local out_c: [16]f32
+		local out_n: usize = 0
+		local ei: usize = 0
+		while ei < 3 do
+			local ni: usize = ei + 1
+			if ni == 3 then
+				ni = 0
+			end
+			local ax: f32 = in_c[ei * 4 + 0]
+			local ay: f32 = in_c[ei * 4 + 1]
+			local az: f32 = in_c[ei * 4 + 2]
+			local aw: f32 = in_c[ei * 4 + 3]
+			local bx: f32 = in_c[ni * 4 + 0]
+			local by: f32 = in_c[ni * 4 + 1]
+			local bz: f32 = in_c[ni * 4 + 2]
+			local bw: f32 = in_c[ni * 4 + 3]
+
+			local a_in: bool = az >= 0.0
+			local b_in: bool = bz >= 0.0
+
+			if a_in and out_n < 4 then
+				out_c[out_n * 4 + 0] = ax
+				out_c[out_n * 4 + 1] = ay
+				out_c[out_n * 4 + 2] = az
+				out_c[out_n * 4 + 3] = aw
+				out_n += 1
+			end
+
+			if a_in ~= b_in and out_n < 4 then
+				local denom: f32 = az - bz
+				local t: f32 = 0.0
+				if denom > 0.000001 or -denom > 0.000001 then
+					t = az / denom
+				end
+				if t < 0.0 then t = 0.0 end
+				if t > 1.0 then t = 1.0 end
+				out_c[out_n * 4 + 0] = ax + t * (bx - ax)
+				out_c[out_n * 4 + 1] = ay + t * (by - ay)
+				out_c[out_n * 4 + 2] = 0.0
+				out_c[out_n * 4 + 3] = aw + t * (bw - aw)
+				out_n += 1
+			end
+			ei += 1
+		end
+
+		if out_n < 3 then
+			return
+		end
+
+		// Perspective divide all clipped vertices (guaranteed cz >= 0; guard cw > 0.0001)
+		local cndc: [16]f32
+		local ci: usize = 0
+		while ci < out_n do
+			local cw: f32 = out_c[ci * 4 + 3]
+			if not (cw > 0.0001 and 1.0e15 >= cw) then
+				return
+			end
+			local inv_w: f32 = 1.0 / cw
+			cndc[ci * 4 + 0] = out_c[ci * 4 + 0] * inv_w
+			cndc[ci * 4 + 1] = out_c[ci * 4 + 1] * inv_w
+			cndc[ci * 4 + 2] = out_c[ci * 4 + 2] * inv_w
+			cndc[ci * 4 + 3] = inv_w
+			ci += 1
+		end
+
+		raster_ndc_tri(rt, &cndc[0], &cndc[4], &cndc[8], final_col, pick_id)
+		if out_n == 4 then
+			raster_ndc_tri(rt, &cndc[0], &cndc[8], &cndc[12], final_col, pick_id)
+		end
+	end
+
 	export function render_terrain_visible(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, tick: u32)
-		local cx: i32 = cam.target_x as i32
-		local cz: i32 = cam.target_z as i32
+		if (rt as u64) == 0 or (cam as u64) == 0 or (chunk as u64) == 0 then
+			return
+		end
+		local tx_f: f32 = cam.target_x
+		local tz_f: f32 = cam.target_z
+		if not (tx_f >= -1024.0 and 1024.0 >= tx_f and tz_f >= -1024.0 and 1024.0 >= tz_f) then
+			return
+		end
+		local cx: i32 = tx_f as i32
+		local cz: i32 = tz_f as i32
 
 		local tx0: i32 = cx - TERRAIN_VIEW_RADIUS
 		local tx1: i32 = cx + TERRAIN_VIEW_RADIUS
@@ -369,6 +482,12 @@ region text
 	end
 
 	export function render_box_entity(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, pos_size_6f: *const f32, rgba: u32, pick_id: u32)
+		if (rt as u64) == 0 or (cam as u64) == 0 or (pos_size_6f as u64) == 0 then
+			return
+		end
+		if not (pos_size_6f[3] > 0.0 and pos_size_6f[4] > 0.0 and pos_size_6f[5] > 0.0) then
+			return
+		end
 		local cx: f32 = pos_size_6f[0]
 		local by: f32 = pos_size_6f[1]
 		local cz: f32 = pos_size_6f[2]

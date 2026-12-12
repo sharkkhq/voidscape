@@ -22,7 +22,8 @@ else
   SIGN_FLAGS :=
 endif
 
-CHECK_TARGETS ?= sysv_x64,aapcs64,darwin_a64
+CHECK_TARGETS       ?= sysv_x64,aapcs64,darwin_a64,darwin_x64
+CHECK_TARGETS_CROSS ?= $(CHECK_TARGETS),win64_a64
 BUILD_DIR     := build/$(HOST_ABI)
 GEN_DIR       := build/gen
 
@@ -74,9 +75,9 @@ $(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/wo
 
 # ---- Static Contract, Lint & Format Checks ----
 check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_common_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_kahlua_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_render_m1.asm
@@ -84,9 +85,9 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_pathfind_m2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_net_m2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_loopback_m2.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
 
 # ---- Milestone Test Binaries ----
 $(BUILD_DIR)/test_common_m0: tests/test_common_m0.asm $(GEN_DIR)/common/types.hydro.asm $(GEN_DIR)/engine/sim/xp.hydro.asm | $(BUILD_DIR)

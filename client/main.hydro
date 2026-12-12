@@ -218,7 +218,7 @@ region text
     end
 
     function point_in_compass(px: i32, py: i32, hud: *const fb.HudLayout): bool
-        if hud.minimap_size < 24 then
+        if px < 0 or py < 0 or hud.minimap_size < 24 then
             return false
         end
         local mm_r: i32 = (hud.minimap_size as i32) / 2
@@ -226,11 +226,11 @@ region text
         if comp_r < 6 then
             comp_r = 6
         end
-        local cx: i32 = (hud.minimap_x as i32) + comp_r
-        local cy: i32 = (hud.minimap_y as i32) + comp_r
-        local dx: i32 = px - cx
-        local dy: i32 = py - cy
-        local hit_r: i32 = comp_r + 2
+        local cx: i64 = ((hud.minimap_x as i32) + comp_r) as i64
+        local cy: i64 = ((hud.minimap_y as i32) + comp_r) as i64
+        local dx: i64 = (px as i64) - cx
+        local dy: i64 = (py as i64) - cy
+        local hit_r: i64 = (comp_r + 2) as i64
         return (dx * dx + dy * dy) <= (hit_r * hit_r)
     end
 

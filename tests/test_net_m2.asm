@@ -565,6 +565,33 @@ main:
 				sv2 += 1
 			end
 
+			// ---- Test 3: Adversarial edge cases (unkeyed NoiseCipher & huge GPI len wraparound) ----
+			// Zero srv_rx.has_key and verify noise_open_frame rejects unkeyed cipher (< 0) without OOB write
+			t0 = 0
+			mem64[stack + frame.srv_rx + noise.NoiseCipher.has_key] = t0
+			addr_stack @a0, frame.srv_rx
+			addr_stack @a1, frame.buf_a
+			a2 = 24
+			addr_stack @a3, frame.buf_c
+			a4 = 8
+			invoke proto.noise_open_frame
+			if r0 >=s 0 then
+				r0 = 52
+				goto .done
+			end
+
+			// Verify gpi_decode_local rejects oversized len (prevents (len << 3) u64 wraparound)
+			addr_stack @a0, frame.buf_c
+			movi @a1, 0x2000000000000008
+			addr_stack @a2, frame.self_out
+			a3 = 0
+			a4 = 0
+			invoke sync.gpi_decode_local
+			if r0 >=s 0 then
+				r0 = 53
+				goto .done
+			end
+
 			// ---- All tests passed: print banner & exit 0 ----
 			a0 = io.STDOUT_FD
 			addr.near @a1, msg_pass

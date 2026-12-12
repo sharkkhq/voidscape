@@ -78,6 +78,9 @@ region text
 			has_mask = 1
 		end
 		local mk: u8 = d.move_kind
+		if mk > MOVE_TELE then
+			return false
+		end
 		if mk == MOVE_NONE and has_mask == 0 then
 			return bs.write_msb(bw, 0, 1)
 		end
@@ -245,7 +248,7 @@ region text
 		end
 		local flags: u16 = src[p] as u16
 		p += 1
-		if (flags & (~(MASK_ANIMATION | MASK_HIT_1) & 0xFFFF)) ~= 0 then
+		if flags == 0 or (flags & (~(MASK_ANIMATION | MASK_HIT_1) & 0xFFFF)) ~= 0 then
 			return false
 		end
 		out.mask_flags = flags
@@ -337,7 +340,7 @@ region text
 	// Decodes a bit-packed GPI packet into out_self and out_others[0..count).
 	// Returns decoded nearby player count (0..255) on success, or < 0 on malformed packet.
 	export function gpi_decode_local(src: *const u8, len: usize, out_self: *PlayerSyncDelta, out_others: *PlayerSyncDelta, max_others: u32): i32
-		if src == (0 as *const u8) or out_self == (0 as *PlayerSyncDelta) or len == 0 then
+		if src == (0 as *const u8) or out_self == (0 as *PlayerSyncDelta) or len == 0 or len > 65535 then
 			return -1
 		end
 
@@ -468,6 +471,9 @@ region text
 				return 0
 			end
 			local mk: u8 = n.move_kind
+			if mk > MOVE_TELE then
+				return 0
+			end
 			if mk == MOVE_NONE and has_mask == 0 then
 				if not bs.write_msb(bw, 0, 1) then
 					return 0
@@ -540,7 +546,7 @@ region text
 
 	// Decodes a bit-packed GNI packet into out_npcs[0..count).
 	export function gni_decode_local(src: *const u8, len: usize, out_npcs: *NpcSyncDelta, max_npcs: u32): i32
-		if src == (0 as *const u8) or len == 0 then
+		if src == (0 as *const u8) or len == 0 or len > 65535 then
 			return -1
 		end
 

@@ -272,10 +272,13 @@ region text
 
 	// Runs Smart BFS pathfinder into player.steps and updates run toggle.
 	export function world_queue_walk(w: *WorldState, pid: u32, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
-		if pid == 0 or pid >= MAX_PLAYERS then
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS then
 			return false
 		end
 		if w.players[pid].active == 0 then
+			return false
+		end
+		if (dest_x as u32) >= col.PLANE_SIZE or (dest_y as u32) >= col.PLANE_SIZE then
 			return false
 		end
 		if run_ctrl ~= 0 then
@@ -290,6 +293,9 @@ region text
 
 	// Executes one deterministic authoritative 600ms world tick.
 	export function world_step_tick(w: *WorldState)
+		if w == (0 as *WorldState) then
+			return
+		end
 		// 1. Step active NPCs using RS2 greedy dumb pathfinder
 		local ni: u32 = 0
 		while ni < MAX_NPCS do
@@ -316,7 +322,7 @@ region text
 			ni += 1
 		end
 
-		// 2. Step active Players (1 step walk, 2 steps run with energy drain/regen)
+		// 2. Step active Players (1 step walk, 2 steps run with per-step collision re-validation & energy drain/regen)
 		local pi: u32 = 1
 		while pi < MAX_PLAYERS do
 			if w.players[pi].active ~= 0 then
@@ -327,33 +333,52 @@ region text
 				p.dir1 = 0
 				p.dir2 = 0
 
+				if p.steps.count > pathfind.STEP_QUEUE_CAP then
+					p.steps.count = 0
+					p.steps.head = 0
+				end
+
 				if p.steps.head < p.steps.count then
 					local h1: u32 = p.steps.head
 					local nx1: u16 = p.steps.xs[h1]
 					local ny1: u16 = p.steps.ys[h1]
-					p.steps.head = h1 + 1
-
 					local dx1: i32 = (nx1 as i32) - (p.x as i32)
 					local dy1: i32 = (ny1 as i32) - (p.y as i32)
-					p.dir1 = dir_from_delta(dx1, dy1)
-					p.x = nx1
-					p.y = ny1
-					p.move_kind = sync.MOVE_WALK
 
-					if p.run_enabled ~= 0 and p.run_energy > 0 and p.steps.head < p.steps.count then
-						local h2: u32 = p.steps.head
-						local nx2: u16 = p.steps.xs[h2]
-						local ny2: u16 = p.steps.ys[h2]
-						p.steps.head = h2 + 1
+					if col.clip_can_step(&w.grid, p.x as u32, p.y as u32, dx1, dy1) then
+						p.steps.head = h1 + 1
+						p.dir1 = dir_from_delta(dx1, dy1)
+						p.x = nx1
+						p.y = ny1
+						p.move_kind = sync.MOVE_WALK
 
-						local dx2: i32 = (nx2 as i32) - (p.x as i32)
-						local dy2: i32 = (ny2 as i32) - (p.y as i32)
-						p.dir2 = dir_from_delta(dx2, dy2)
-						p.x = nx2
-						p.y = ny2
-						p.move_kind = sync.MOVE_RUN
-						p.run_energy -= 1
+						if p.run_enabled ~= 0 and p.run_energy > 0 and p.steps.head < p.steps.count then
+							local h2: u32 = p.steps.head
+							local nx2: u16 = p.steps.xs[h2]
+							local ny2: u16 = p.steps.ys[h2]
+							local dx2: i32 = (nx2 as i32) - (p.x as i32)
+							local dy2: i32 = (ny2 as i32) - (p.y as i32)
+
+							if col.clip_can_step(&w.grid, p.x as u32, p.y as u32, dx2, dy2) then
+								p.steps.head = h2 + 1
+								p.dir2 = dir_from_delta(dx2, dy2)
+								p.x = nx2
+								p.y = ny2
+								p.move_kind = sync.MOVE_RUN
+								p.run_energy -= 1
+							else
+								p.steps.head = p.steps.count
+								if p.run_energy < 100 then
+									p.run_energy += 1
+								end
+							end
+						else
+							if p.run_energy < 100 then
+								p.run_energy += 1
+							end
+						end
 					else
+						p.steps.head = p.steps.count
 						if p.run_energy < 100 then
 							p.run_energy += 1
 						end

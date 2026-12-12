@@ -122,6 +122,9 @@ region text
 	// Routes to exact (tx, ty) or closest reachable tile (lowest Manhattan distance, tie-broken by lowest path cost).
 	// Enforces 25-checkpoint turn cap and 64-step StepQueue cap. Zero heap/stack array allocation.
 	export function bfs_find_path(grid: *const col.CollisionPlane, scratch: *BfsScratch, src_xy: u32, dst_xy: u32, out_steps: *StepQueue): bool
+		if grid == (0 as *const col.CollisionPlane) or scratch == (0 as *BfsScratch) or out_steps == (0 as *StepQueue) then
+			return false
+		end
 		local sx: u32 = (src_xy >> 16) & 0xFFFF
 		local sy: u32 = src_xy & 0xFFFF
 		local tx: u32 = (dst_xy >> 16) & 0xFFFF
@@ -282,7 +285,7 @@ region text
 	// Tries diagonal (sgn_x, sgn_y) first, then ALWAYS East-West (sgn_x, 0) BEFORE North-South (0, sgn_y).
 	// Writes packed (new_sw_x << 16) | new_sw_y to *out_xy on move; returns false if blocked/safespotted.
 	export function npc_dumb_step(grid: *const col.CollisionPlane, sw_xy: u32, size: u32, target_xy: u32, out_xy: *u32): bool
-		if out_xy == (0 as *u32) then
+		if grid == (0 as *const col.CollisionPlane) or out_xy == (0 as *u32) then
 			return false
 		end
 		local sw_x: u32 = (sw_xy >> 16) & 0xFFFF

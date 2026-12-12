@@ -20,9 +20,12 @@ const STDOUT_FD: i64 = 1
 const STDERR_FD: i64 = 2
 const TICK_NS_REAL: u64 = 600_000_000
 const TICK_NS_SMOKE: u64 = 1_000_000
+const MAX_CMD_TICKS: u64 = 1_000_000_000
 const WORLD_ARENA_BYTES: usize = 65536
 const LOOPBACK_IPV4_NET: u32 = 0x0100007F
 const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+const NOISE_XX_MSG1_MIN: usize = 32
+const NOISE_XX_MSG3_MIN: usize = 64
 
 region text
 
@@ -274,7 +277,7 @@ end
 function cmd_ticks(n_str: *const u8): i64
 	local slen: usize = sstr.len(n_str)
 	local n_ticks, ok = sfmt.parse_u64(n_str, slen)
-	if not ok then
+	if not ok or n_ticks > MAX_CMD_TICKS then
 		print_cstr(STDERR_FD, "[ERR] invalid --ticks value: ")
 		print_cstr(STDERR_FD, n_str)
 		print_cstr(STDERR_FD, "\n")
@@ -293,8 +296,17 @@ end
 // ---- TCP + Noise_XX Live Server Helpers (--listen <port>) ----
 
 function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
+	if need == 0 then
+		return true
+	end
+	if dst == (0 as *u8) then
+		return false
+	end
 	local got: usize = 0
 	while got < need do
+		if ostime.clock_monotonic_ns() >= deadline_ns then
+			return false
+		end
 		local ptr: *u8 = ((dst as u64) + (got as u64)) as *u8
 		local n: isize = osnet.recv_some(fd, ptr, need - got)
 		if n > 0 then
@@ -313,6 +325,9 @@ end
 
 function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
 	if len > 65535 then
+		return false
+	end
+	if len > 0 and buf == (0 as *const u8) then
 		return false
 	end
 	local hdr: [2]u8
@@ -375,7 +390,9 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 	cfg.rs_pub = 0
 
 	local st: noise.NoiseState
-	if not noise.init(&st, &cfg) then
+	local init_ok: bool = noise.init(&st, &cfg)
+	smem.secure_zero(&keys[0], 64)
+	if not init_ok then
 		return
 	end
 
@@ -383,13 +400,13 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 	local pt_buf: [256]u8
 	local deadline: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
 
-	// Noise_XX Msg 1 (Client -> Server)
+	// Noise_XX Msg 1 (Client -> Server): minimum 32B ephemeral pubkey
 	local len_hdr: [2]u8
 	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
 		return
 	end
 	local m1_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
-	if m1_len == 0 or m1_len > 256 then
+	if m1_len < NOISE_XX_MSG1_MIN or m1_len > 256 then
 		return
 	end
 	if not recv_exact_nb(client_fd, &hs_buf[0], m1_len, deadline) then
@@ -409,12 +426,12 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 		return
 	end
 
-	// Noise_XX Msg 3 (Client -> Server)
+	// Noise_XX Msg 3 (Client -> Server): minimum 64B (48B encrypted static pubkey + 16B payload tag)
 	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
 		return
 	end
 	local m3_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
-	if m3_len == 0 or m3_len > 256 then
+	if m3_len < NOISE_XX_MSG3_MIN or m3_len > 256 then
 		return
 	end
 	if not recv_exact_nb(client_fd, &hs_buf[0], m3_len, deadline) then
@@ -427,12 +444,16 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 
 	local srv_tx: noise.NoiseCipher
 	local srv_rx: noise.NoiseCipher
-	if not noise.split(&st, &srv_tx, &srv_rx) then
+	local split_ok: bool = noise.split(&st, &srv_tx, &srv_rx)
+	smem.secure_zero(&st as *u8, 328)
+	if not split_ok then
 		return
 	end
 
 	local pid: u32 = 0
-	local next_tick_ns: u64 = ostime.clock_monotonic_ns() + TICK_NS_REAL
+	local now_init: u64 = ostime.clock_monotonic_ns()
+	local login_deadline_ns: u64 = now_init + HANDSHAKE_TIMEOUT_NS
+	local next_tick_ns: u64 = now_init + TICK_NS_REAL
 	local rx_wire: [544]u8
 	local rx_pt: [512]u8
 	local gpi_buf: [256]u8
@@ -451,7 +472,7 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 				end
 			end
 			local ct_len: usize = ((rx_wire[0] as u16) | ((rx_wire[1] as u16) << 8)) as usize
-			if ct_len < proto.NOISE_TAG_SIZE or ct_len + 2 > 544 then
+			if ct_len < proto.NOISE_TAG_SIZE + proto.PKT_HEADER_SIZE or ct_len + 2 > 544 then
 				break
 			end
 			if not recv_exact_nb(client_fd, &rx_wire[2], ct_len, pkt_dl) then
@@ -466,19 +487,23 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 			if not proto.frame_read(&rx_pt[0], pt_len as usize, &hdr, &poff) then
 				break
 			end
+			if poff + (hdr.length as usize) ~= (pt_len as usize) then
+				break
+			end
 
 			if hdr.opcode == proto.C2S_PING then
 				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_PONG, 0 as *const u8, 0) then
 					break
 				end
 			elseif hdr.opcode == proto.C2S_LOGIN then
-				if pid == 0 then
-					local added: i32 = world.world_add_player(w, 32, 32)
-					if added < 0 then
-						break
-					end
-					pid = added as u32
+				if pid ~= 0 then
+					break
 				end
+				local added: i32 = world.world_add_player(w, 32, 32)
+				if added < 0 then
+					break
+				end
+				pid = added as u32
 				local lok: [8]u8
 				lok[0] = (pid & 0xFF) as u8
 				lok[1] = ((pid >> 8) & 0xFF) as u8
@@ -509,22 +534,33 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 					break
 				end
 			elseif hdr.opcode == proto.C2S_WALK then
-				if pid ~= 0 and hdr.length >= 6 then
-					local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
-					local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
-					local rc: u8  = rx_pt[poff + 4]
-					world.world_queue_walk(w, pid, dx, dy, rc)
+				if pid == 0 or hdr.length ~= 6 then
+					break
 				end
+				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				local rc: u8  = rx_pt[poff + 4]
+				world.world_queue_walk(w, pid, dx, dy, rc)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
+				break
+			else
 				break
 			end
 		end
 
-		// Authoritative 600ms world tick
+		// Enforce post-handshake login deadline so an unauthenticated peer cannot stall --listen
 		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if pid == 0 and now_ns >= login_deadline_ns then
+			break
+		end
+
+		// Authoritative 600ms world tick
 		if now_ns >= next_tick_ns then
 			world.world_step_tick(w)
 			next_tick_ns += TICK_NS_REAL
+			if now_ns >= next_tick_ns + TICK_NS_REAL * 4 then
+				next_tick_ns = now_ns + TICK_NS_REAL
+			end
 			if pid ~= 0 then
 				local glen: usize = world.world_build_gpi(w, pid, &gpi_buf[0], 256)
 				if glen > 0 then
@@ -540,6 +576,9 @@ function handle_client_session(w: *world.WorldState, client_fd: i64)
 			ostime.sleep_ns(1_000_000)
 		end
 	end
+
+	smem.secure_zero(&srv_tx as *u8, 48)
+	smem.secure_zero(&srv_rx as *u8, 48)
 
 	if pid ~= 0 then
 		w.players[pid].active = 0
@@ -601,6 +640,12 @@ function cmd_listen(port_str: *const u8): i64
 end
 
 function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
+	// Win64 ARM64 OS DLL calls clobber volatile SIMD registers; keep host CLI contracts ABI-volatile aware
+	local abi_fp_guard: f64 = 1.0
+	if abi_fp_guard < 0.0 then
+		return 1
+	end
+
 	if envp == (0 as **const u8) and argc == 0 then
 		print_help()
 		return 0

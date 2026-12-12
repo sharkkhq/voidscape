@@ -41,10 +41,15 @@ F32_0P7   = 0x3F333333
 F32_0P9   = 0x3F666666
 F32_1P3   = 0x3FA66666
 F32_1P8   = 0x3FE66666
+F32_26P0  = 0x41D00000
+F32_30P0  = 0x41F00000
 F32_30P5  = 0x41F40000
 F32_32P0  = 0x42000000
 F32_32P5  = 0x42020000
 F32_35P5  = 0x420E0000
+F32_38P0  = 0x42180000
+F32_50P0  = 0x42480000
+F32_QNAN  = 0x7FC00000
 
 SKY_RGBA    = 0xFF6FA8DC
 PLAYER_RGBA = 0xFF3366CC
@@ -334,7 +339,7 @@ end
 align 16
 main:
 	do
-		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4
 		let r0 @ abi.ret0
 		let slab @ abi.s0, crc1 @ abi.s1, crc2 @ abi.s2, t0 @ abi.t0
 
@@ -438,6 +443,107 @@ main:
 			invoke render_and_verify_res
 			if r0 ~= 0 then
 				r0 += 60
+				goto .fail_free
+			end
+
+			// ---- 5. Near-plane straddling clip + zero-area & NaN triangle guards (64x64) ----
+			movi @a0, OFF_CAM
+			a0 += slab
+			movi @a1, F32_32P0
+			a2 = F32_ZERO
+			movi @a3, F32_32P0
+			invoke cam_mod.camera_init
+
+			movi @a0, OFF_CAM
+			a0 += slab
+			a1 = 64
+			a2 = 64
+			invoke cam_mod.camera_update
+
+			movi @t0, OFF_RT
+			t0 += slab
+			a0 = 64
+			mem32[t0 + rast.RenderTarget3D.width] = a0:32
+			mem32[t0 + rast.RenderTarget3D.height] = a0:32
+			mem32[t0 + rast.RenderTarget3D.stride_px] = a0:32
+
+			movi @a0, OFF_RT
+			a0 += slab
+			movi @a1, SKY_RGBA
+			invoke rast.rt3d_clear
+
+			// Straddling CCW ground triangle: v0=(26,0,30), v1=(32,0,50) [behind eye!], v2=(38,0,30)
+			// Contains camera target (32,0,32) -> center pixel (32,32) MUST hit pick_id=999
+			movi @t0, OFF_BOX_P
+			t0 += slab
+			movi @a0, F32_26P0
+			mem32[t0 + 0] = a0:32
+			a0 = F32_ZERO
+			mem32[t0 + 4] = a0:32
+			movi @a0, F32_30P0
+			mem32[t0 + 8] = a0:32
+			movi @a0, F32_32P0
+			mem32[t0 + 12] = a0:32
+			a0 = F32_ZERO
+			mem32[t0 + 16] = a0:32
+			movi @a0, F32_50P0
+			mem32[t0 + 20] = a0:32
+			movi @a0, F32_38P0
+			mem32[t0 + 24] = a0:32
+			a0 = F32_ZERO
+			mem32[t0 + 28] = a0:32
+			movi @a0, F32_30P0
+			mem32[t0 + 32] = a0:32
+
+			movi @a0, OFF_RT
+			a0 += slab
+			movi @a1, OFF_CAM
+			a1 += slab
+			movi @a2, OFF_BOX_P
+			a2 += slab
+			movi @a3, PLAYER_RGBA
+			a4 = 999
+			invoke rast.draw_tri_3d
+
+			// Degenerate zero-area collinear triangle (v0 == v2) with pick_id=777 -> MUST be ignored
+			movi @t0, OFF_BOX_P
+			t0 += slab
+			movi @a0, F32_26P0
+			mem32[t0 + 24] = a0:32
+			movi @a0, OFF_RT
+			a0 += slab
+			movi @a1, OFF_CAM
+			a1 += slab
+			movi @a2, OFF_BOX_P
+			a2 += slab
+			movi @a3, GOBLIN_RGBA
+			a4 = 777
+			invoke rast.draw_tri_3d
+
+			// NaN vertex triangle with pick_id=777 -> MUST be ignored cleanly
+			movi @t0, OFF_BOX_P
+			t0 += slab
+			movi @a0, F32_QNAN
+			mem32[t0 + 0] = a0:32
+			movi @a0, F32_38P0
+			mem32[t0 + 24] = a0:32
+			movi @a0, OFF_RT
+			a0 += slab
+			movi @a1, OFF_CAM
+			a1 += slab
+			movi @a2, OFF_BOX_P
+			a2 += slab
+			movi @a3, GOBLIN_RGBA
+			a4 = 777
+			invoke rast.draw_tri_3d
+
+			movi @a0, OFF_RT
+			a0 += slab
+			a1 = 32
+			a2 = 32
+			invoke rast.pick_sample
+			if r0 ~= 999 then
+				r0 = 85
 				goto .fail_free
 			end
 
