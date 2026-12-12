@@ -1,0 +1,453 @@
+// client/input.hydro — Authentic 2009 RS2 Input Router, Deterministic Priority Context Menu,
+// Viewport Clamping, 4px Inventory Drag-and-Drop, Hotkeys, and Rotated Minimap Unprojection.
+// Matches RS2009 Engine Architecture Spec §3.2.2–3.2.6 & Game Design Spec §8.1.5.
+
+// ---- Action Codes ----
+
+export const ACT_USE_WITH:  u16 = 1
+export const ACT_INTERACT:  u16 = 2
+export const ACT_ATTACK:    u16 = 3
+export const ACT_TAKE:      u16 = 4
+export const ACT_WALK_HERE: u16 = 5
+export const ACT_EXAMINE:   u16 = 6
+export const ACT_CANCEL:    u16 = 7
+
+// ---- Canonical 2009 Priority Base Weights (lower value = higher in menu) ----
+
+export const PRIO_USE_WITH:       u16 = 10
+export const PRIO_INTERACT:       u16 = 20
+export const PRIO_ATTACK_NORMAL:  u16 = 30
+export const PRIO_TAKE:           u16 = 40
+export const PRIO_WALK_HERE:      u16 = 50
+export const PRIO_ATTACK_DEMOTED: u16 = 60 // Assigned when npc_combat > player_combat
+export const PRIO_EXAMINE:        u16 = 70
+export const PRIO_CANCEL:         u16 = 80
+
+// ---- Target Kinds ----
+
+export const TARGET_NONE:   u8 = 0
+export const TARGET_TILE:   u8 = 1
+export const TARGET_NPC:    u8 = 2
+export const TARGET_PLAYER: u8 = 3
+export const TARGET_LOC:    u8 = 4
+export const TARGET_ITEM:   u8 = 5
+
+// ---- 2009 Stone Tab Indices ----
+
+export const TAB_COMBAT:    u8 = 0
+export const TAB_SKILLS:    u8 = 1
+export const TAB_QUEST:     u8 = 2
+export const TAB_INVENTORY: u8 = 3
+export const TAB_EQUIPMENT: u8 = 4
+export const TAB_PRAYER:    u8 = 5
+export const TAB_MAGIC:     u8 = 6
+
+// ---- Evdev Keycodes ----
+
+export const KEY_ESC: u32 = 1
+export const KEY_F1:  u32 = 59
+export const KEY_F2:  u32 = 60
+export const KEY_F3:  u32 = 61
+export const KEY_F4:  u32 = 62
+export const KEY_F5:  u32 = 63
+
+// ---- Context Menu & Drag Constants ----
+
+export const CTX_MENU_MAX:             u32 = 16
+export const CTX_MENU_HDR_H:           i32 = 19
+export const CTX_MENU_ROW_H:           i32 = 15
+export const CTX_MENU_MIN_W:           i32 = 128
+export const CTX_MENU_PAD:             i32 = 4
+export const DRAG_DEFAULT_DEADZONE_PX: u32 = 4
+
+// ---- Structs ----
+
+export struct ContextMenuEntry
+	action_code: u16
+	priority:    u16
+	target_kind: u8
+	target_sub:  u8
+	_pad:        u16
+	target_id:   u32
+	label_id:    u32
+end
+const assert(sizeof(ContextMenuEntry) == 16)
+const assert(alignof(ContextMenuEntry) == 4)
+const assert(offsetof(ContextMenuEntry, action_code) == 0)
+const assert(offsetof(ContextMenuEntry, priority) == 2)
+const assert(offsetof(ContextMenuEntry, target_kind) == 4)
+const assert(offsetof(ContextMenuEntry, target_id) == 8)
+const assert(offsetof(ContextMenuEntry, label_id) == 12)
+
+export struct DragState
+	active:        u8
+	started:       u8
+	src_container: u8
+	src_slot:      u8
+	start_x:       i32
+	start_y:       i32
+	cur_x:         i32
+	cur_y:         i32
+	item_id:       u32
+	deadzone_px:   u32
+end
+const assert(sizeof(DragState) == 28)
+const assert(alignof(DragState) == 4)
+const assert(offsetof(DragState, active) == 0)
+const assert(offsetof(DragState, started) == 1)
+const assert(offsetof(DragState, start_x) == 4)
+const assert(offsetof(DragState, deadzone_px) == 24)
+
+export struct InputRouter
+	cursor_x:        i32
+	cursor_y:        i32
+	menu_open:       u8
+	one_button_mode: u8
+	active_tab:      u8
+	use_active:      u8
+	menu_x:          i32
+	menu_y:          i32
+	menu_w:          i32
+	menu_h:          i32
+	menu_count:      u32
+	menu:            [16]ContextMenuEntry
+	drag:            DragState
+	use_src_slot:    u32
+	use_item_id:     u32
+end
+const assert(sizeof(InputRouter) == 324)
+const assert(alignof(InputRouter) == 4)
+const assert(offsetof(InputRouter, menu_open) == 8)
+const assert(offsetof(InputRouter, active_tab) == 10)
+const assert(offsetof(InputRouter, menu_x) == 12)
+const assert(offsetof(InputRouter, menu_count) == 28)
+const assert(offsetof(InputRouter, menu) == 32)
+const assert(offsetof(InputRouter, drag) == 288)
+const assert(offsetof(InputRouter, use_src_slot) == 316)
+const assert(offsetof(InputRouter, use_item_id) == 320)
+
+region text
+
+	function sin_f32(angle: f32): f32
+		local pi: f32 = 3.14159265
+		local two_pi: f32 = 6.28318530
+		local half_pi: f32 = 1.57079633
+		local inv_two_pi: f32 = 0.15915494
+
+		local x: f32 = angle
+		local turns: i32 = (x * inv_two_pi) as i32
+		x -= (turns as f32) * two_pi
+		if x > pi then
+			x -= two_pi
+		elseif x < -pi then
+			x += two_pi
+		end
+		if x > half_pi then
+			x = pi - x
+		elseif x < -half_pi then
+			x = -pi - x
+		end
+		local x2: f32 = x * x
+		local p: f32 = 0.0000027557319
+		p = -0.000198412698 + x2 * p
+		p = 0.00833333333 + x2 * p
+		p = -0.166666667 + x2 * p
+		return x * (1.0 + x2 * p)
+	end
+
+	function cos_f32(angle: f32): f32
+		return sin_f32(angle + 1.57079633)
+	end
+
+	function round_f32_to_i32(x: f32): i32
+		if x >= 0.0 then
+			return (x + 0.5) as i32
+		else
+			return (x - 0.5) as i32
+		end
+	end
+
+	export function input_init(r: *InputRouter)
+		r.cursor_x = 0
+		r.cursor_y = 0
+		r.menu_open = 0
+		r.one_button_mode = 0
+		r.active_tab = TAB_INVENTORY
+		r.use_active = 0
+		r.menu_x = 0
+		r.menu_y = 0
+		r.menu_w = 0
+		r.menu_h = 0
+		r.menu_count = 0
+		r.drag.active = 0
+		r.drag.started = 0
+		r.drag.src_container = 0
+		r.drag.src_slot = 0
+		r.drag.start_x = 0
+		r.drag.start_y = 0
+		r.drag.cur_x = 0
+		r.drag.cur_y = 0
+		r.drag.item_id = 0
+		r.drag.deadzone_px = DRAG_DEFAULT_DEADZONE_PX
+		r.use_src_slot = 0
+		r.use_item_id = 0
+	end
+
+	export function ctx_menu_clear(r: *InputRouter)
+		r.menu_count = 0
+		r.menu_open = 0
+		r.menu_x = 0
+		r.menu_y = 0
+		r.menu_w = 0
+		r.menu_h = 0
+	end
+
+	export function ctx_menu_push(r: *InputRouter, entry: *const ContextMenuEntry): bool
+		local count: u32 = r.menu_count
+		if count >= CTX_MENU_MAX then
+			return false
+		end
+		r.menu[count].action_code = entry.action_code
+		r.menu[count].priority = entry.priority
+		r.menu[count].target_kind = entry.target_kind
+		r.menu[count].target_sub = entry.target_sub
+		r.menu[count]._pad = 0
+		r.menu[count].target_id = entry.target_id
+		r.menu[count].label_id = entry.label_id
+		r.menu_count = count + 1
+		return true
+	end
+
+	// Automatically assigns PRIO_ATTACK_DEMOTED when npc_combat > player_combat (RS2009 rule).
+	export function ctx_menu_add_attack(r: *InputRouter, npc_id: u32, npc_combat: u32, player_combat: u32): bool
+		local prio: u16 = PRIO_ATTACK_NORMAL
+		if npc_combat > player_combat then
+			prio = PRIO_ATTACK_DEMOTED
+		end
+		local e: ContextMenuEntry
+		e.action_code = ACT_ATTACK
+		e.priority = prio
+		e.target_kind = TARGET_NPC
+		e.target_sub = 0
+		e._pad = 0
+		e.target_id = npc_id
+		e.label_id = npc_combat
+		return ctx_menu_push(r, &e)
+	end
+
+	// Stable insertion sort by priority (ascending) + strict viewport clamping [0..vp_w-w] x [0..vp_h-h].
+	export function ctx_menu_sort_and_open(r: *InputRouter, click_x: i32, click_y: i32, vp_w: i32, vp_h: i32)
+		local n: u32 = r.menu_count
+		if n > CTX_MENU_MAX then
+			n = CTX_MENU_MAX
+			r.menu_count = n
+		end
+
+		// Stable insertion sort by priority ascending
+		local i: u32 = 1
+		while i < n do
+			local key_act: u16 = r.menu[i].action_code
+			local key_prio: u16 = r.menu[i].priority
+			local key_kind: u8 = r.menu[i].target_kind
+			local key_sub: u8 = r.menu[i].target_sub
+			local key_tid: u32 = r.menu[i].target_id
+			local key_lid: u32 = r.menu[i].label_id
+
+			local j: u32 = i
+			while j > 0 do
+				local prev: u32 = j - 1
+				if r.menu[prev].priority <= key_prio then
+					break
+				end
+				r.menu[j].action_code = r.menu[prev].action_code
+				r.menu[j].priority = r.menu[prev].priority
+				r.menu[j].target_kind = r.menu[prev].target_kind
+				r.menu[j].target_sub = r.menu[prev].target_sub
+				r.menu[j]._pad = 0
+				r.menu[j].target_id = r.menu[prev].target_id
+				r.menu[j].label_id = r.menu[prev].label_id
+				j = prev
+			end
+
+			r.menu[j].action_code = key_act
+			r.menu[j].priority = key_prio
+			r.menu[j].target_kind = key_kind
+			r.menu[j].target_sub = key_sub
+			r.menu[j]._pad = 0
+			r.menu[j].target_id = key_tid
+			r.menu[j].label_id = key_lid
+			i = i + 1
+		end
+
+		// Compute menu dimensions clamped to viewport
+		local w: i32 = CTX_MENU_MIN_W
+		if vp_w <= 0 then
+			w = 0
+		elseif w > vp_w then
+			w = vp_w
+		end
+
+		local h: i32 = CTX_MENU_HDR_H + (n as i32) * CTX_MENU_ROW_H + CTX_MENU_PAD
+		if vp_h <= 0 then
+			h = 0
+		elseif h > vp_h then
+			h = vp_h
+		end
+
+		// Clamp (menu_x, menu_y) strictly inside [0..vp_w - w] x [0..vp_h - h]
+		local mx: i32 = click_x - (w / 2)
+		local max_x: i32 = vp_w - w
+		if max_x < 0 then
+			max_x = 0
+		end
+		if mx > max_x then
+			mx = max_x
+		end
+		if mx < 0 then
+			mx = 0
+		end
+
+		local my: i32 = click_y - 10
+		local max_y: i32 = vp_h - h
+		if max_y < 0 then
+			max_y = 0
+		end
+		if my > max_y then
+			my = max_y
+		end
+		if my < 0 then
+			my = 0
+		end
+
+		r.menu_x = mx
+		r.menu_y = my
+		r.menu_w = w
+		r.menu_h = h
+		if n > 0 then
+			r.menu_open = 1
+		else
+			r.menu_open = 0
+		end
+	end
+
+	export function ctx_menu_hit_row(r: *const InputRouter, px: i32, py: i32): i32
+		if r.menu_open == 0 or r.menu_count == 0 then
+			return -1
+		end
+		if px < r.menu_x or px >= r.menu_x + r.menu_w then
+			return -1
+		end
+		if py >= r.menu_y + r.menu_h then
+			return -1
+		end
+		local rel_y: i32 = py - (r.menu_y + CTX_MENU_HDR_H)
+		if rel_y < 0 then
+			return -1
+		end
+		local row: i32 = rel_y / CTX_MENU_ROW_H
+		if row < 0 or (row as u32) >= r.menu_count then
+			return -1
+		end
+		return row
+	end
+
+	export function drag_begin(r: *InputRouter, container: u8, slot: u8, item_id: u32, px: i32, py: i32)
+		r.drag.active = 1
+		r.drag.started = 0
+		r.drag.src_container = container
+		r.drag.src_slot = slot
+		r.drag.start_x = px
+		r.drag.start_y = py
+		r.drag.cur_x = px
+		r.drag.cur_y = py
+		r.drag.item_id = item_id
+		if r.drag.deadzone_px == 0 then
+			r.drag.deadzone_px = DRAG_DEFAULT_DEADZONE_PX
+		end
+	end
+
+	export function drag_update(r: *InputRouter, px: i32, py: i32): bool
+		if r.drag.active == 0 then
+			return false
+		end
+		r.drag.cur_x = px
+		r.drag.cur_y = py
+		if r.drag.started ~= 0 then
+			return true
+		end
+		local dx: i64 = (px as i64) - (r.drag.start_x as i64)
+		local dy: i64 = (py as i64) - (r.drag.start_y as i64)
+		local dz: i64 = r.drag.deadzone_px as i64
+		if dx * dx + dy * dy >= dz * dz then
+			r.drag.started = 1
+			return true
+		end
+		return false
+	end
+
+	// Mandatory abort on EV_FOCUS(0), EV_RESIZE, modal open, or container slot mutation.
+	export function drag_abort(r: *InputRouter)
+		r.drag.active = 0
+		r.drag.started = 0
+		r.drag.src_container = 0
+		r.drag.src_slot = 0
+		r.drag.start_x = 0
+		r.drag.start_y = 0
+		r.drag.cur_x = 0
+		r.drag.cur_y = 0
+		r.drag.item_id = 0
+	end
+
+	// Maps canonical 2009 evdev hotkeys F1..F5 & Esc.
+	export function input_handle_hotkey(r: *InputRouter, evdev_key: u32): bool
+		if evdev_key == KEY_F1 then
+			r.active_tab = TAB_COMBAT
+			return true
+		elseif evdev_key == KEY_F2 then
+			r.active_tab = TAB_INVENTORY
+			return true
+		elseif evdev_key == KEY_F3 then
+			r.active_tab = TAB_PRAYER
+			return true
+		elseif evdev_key == KEY_F4 then
+			r.active_tab = TAB_MAGIC
+			return true
+		elseif evdev_key == KEY_F5 then
+			r.active_tab = TAB_EQUIPMENT
+			return true
+		elseif evdev_key == KEY_ESC then
+			if r.use_active ~= 0 then
+				r.use_active = 0
+			elseif r.menu_open ~= 0 then
+				r.menu_open = 0
+			elseif r.drag.active ~= 0 then
+				drag_abort(r)
+			else
+				r.active_tab = TAB_INVENTORY
+			end
+			return true
+		end
+		return false
+	end
+
+	// Exact rotated minimap click-to-walk unprojection (Spec §3.2.3):
+	//   u = click_dx_px / px_per_tile, v = -click_dy_px / px_per_tile
+	//   world_dx =  u * cos(yaw) + v * sin(yaw)
+	//   world_dy = -u * sin(yaw) + v * cos(yaw)
+	// Returns (target_tx, target_ty) directly in (abi.ret0, abi.ret1) to fit Hydro's 6-param ABI.
+	export function minimap_click_to_tile(click_dx_px: f32, click_dy_px: f32, px_per_tile: f32, cam_yaw_rad: f32, player_tx: i32, player_ty: i32): (i32, i32)
+		if px_per_tile <= 0.0 then
+			return player_tx, player_ty
+		end
+		local u: f32 = click_dx_px / px_per_tile
+		local v: f32 = -click_dy_px / px_per_tile
+		local c: f32 = cos_f32(cam_yaw_rad)
+		local s: f32 = sin_f32(cam_yaw_rad)
+		local world_dx: f32 = u * c + v * s
+		local world_dy: f32 = -u * s + v * c
+		local tx: i32 = player_tx + round_f32_to_i32(world_dx)
+		local ty: i32 = player_ty + round_f32_to_i32(world_dy)
+		return tx, ty
+	end
+
+end
