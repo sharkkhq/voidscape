@@ -1,0 +1,333 @@
+// engine/sim/prayer.hydro — December 2009 Prayer & Ancient Curses Drain & Exclusion Engine
+// 100% integer-only arithmetic (zero floating-point) for bit-exact x86_64 == aarch64 replay parity.
+// Matches RuneScape 2009 Game Design Spec §3.1, §3.2 (27 Standard Prayers), §3.3 (20 Ancient Curses).
+
+export const BOOK_STANDARD: u8 = 0
+export const BOOK_CURSES: u8 = 1
+
+export const STANDARD_PRAYER_COUNT: u32 = 27
+export const ANCIENT_CURSE_COUNT: u32 = 20
+
+// ---- Standard Prayer bit indices (0..26, Spec §3.2.2) ----
+export const PRAY_THICK_SKIN: u32 = 0
+export const PRAY_BURST_OF_STRENGTH: u32 = 1
+export const PRAY_CLARITY_OF_THOUGHT: u32 = 2
+export const PRAY_SHARP_EYE: u32 = 3
+export const PRAY_MYSTIC_WILL: u32 = 4
+export const PRAY_ROCK_SKIN: u32 = 5
+export const PRAY_SUPERHUMAN_STRENGTH: u32 = 6
+export const PRAY_IMPROVED_REFLEXES: u32 = 7
+export const PRAY_RAPID_RESTORE: u32 = 8
+export const PRAY_RAPID_HEAL: u32 = 9
+export const PRAY_PROTECT_ITEM: u32 = 10
+export const PRAY_HAWK_EYE: u32 = 11
+export const PRAY_MYSTIC_LORE: u32 = 12
+export const PRAY_STEEL_SKIN: u32 = 13
+export const PRAY_ULTIMATE_STRENGTH: u32 = 14
+export const PRAY_INCREDIBLE_REFLEXES: u32 = 15
+export const PRAY_PROTECT_SUMMONING: u32 = 16
+export const PRAY_PROTECT_MAGIC: u32 = 17
+export const PRAY_PROTECT_MISSILES: u32 = 18
+export const PRAY_PROTECT_MELEE: u32 = 19
+export const PRAY_EAGLE_EYE: u32 = 20
+export const PRAY_MYSTIC_MIGHT: u32 = 21
+export const PRAY_RETRIBUTION: u32 = 22
+export const PRAY_REDEMPTION: u32 = 23
+export const PRAY_SMITE: u32 = 24
+export const PRAY_CHIVALRY: u32 = 25
+export const PRAY_PIETY: u32 = 26
+
+// ---- Ancient Curses bit indices (0..19, Dec 3 2009 Launch Spec §3.3.3) ----
+export const CURSE_PROTECT_ITEM: u32 = 0
+export const CURSE_SAP_WARRIOR: u32 = 1
+export const CURSE_SAP_RANGER: u32 = 2
+export const CURSE_SAP_MAGE: u32 = 3
+export const CURSE_SAP_SPIRIT: u32 = 4
+export const CURSE_BERSERKER: u32 = 5
+export const CURSE_DEFLECT_SUMMONING: u32 = 6
+export const CURSE_DEFLECT_MAGIC: u32 = 7
+export const CURSE_DEFLECT_MISSILES: u32 = 8
+export const CURSE_DEFLECT_MELEE: u32 = 9
+export const CURSE_LEECH_ATTACK: u32 = 10
+export const CURSE_LEECH_RANGED: u32 = 11
+export const CURSE_LEECH_MAGIC: u32 = 12
+export const CURSE_LEECH_DEFENCE: u32 = 13
+export const CURSE_LEECH_STRENGTH: u32 = 14
+export const CURSE_LEECH_ENERGY: u32 = 15
+export const CURSE_LEECH_SPECIAL: u32 = 16
+export const CURSE_WRATH: u32 = 17
+export const CURSE_SOUL_SPLIT: u32 = 18
+export const CURSE_TURMOIL: u32 = 19
+
+// ---- Key Canonical Drain Effect Constants (Spec §3.2.2 & §3.3.3) ----
+export const DRAIN_PROTECT_ITEM: u32 = 2
+export const DRAIN_PROTECT_SUMMONING: u32 = 12
+export const DRAIN_PROTECT_MELEE: u32 = 12
+export const DRAIN_SMITE: u32 = 18
+export const DRAIN_PIETY: u32 = 24
+
+export const DRAIN_CURSE_PROTECT_ITEM: u32 = 2
+export const DRAIN_DEFLECT_MELEE: u32 = 12
+export const DRAIN_SOUL_SPLIT: u32 = 18
+export const DRAIN_TURMOIL: u32 = 18
+
+// ---- Standard Prayer Mutual Exclusion Group Bitmasks ----
+const STD_DEF_MASK: u32        = (1 << 0) | (1 << 5) | (1 << 13)
+const STD_STR_MASK: u32        = (1 << 1) | (1 << 6) | (1 << 14)
+const STD_ATK_MASK: u32        = (1 << 2) | (1 << 7) | (1 << 15)
+const STD_RNG_MASK: u32        = (1 << 3) | (1 << 11) | (1 << 20)
+const STD_MAG_MASK: u32        = (1 << 4) | (1 << 12) | (1 << 21)
+const STD_CHIV_PIETY_MASK: u32 = (1 << 25) | (1 << 26)
+const STD_OVR_SUM_MASK: u32    = (1 << 16)
+const STD_OVR_CMB_MASK: u32    = (1 << 17) | (1 << 18) | (1 << 19)
+const STD_OVR_SPEC_MASK: u32   = (1 << 22) | (1 << 23) | (1 << 24)
+
+// ---- Ancient Curses Mutual Exclusion Group Bitmasks ----
+const CURSE_SAP_MASK: u32         = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)
+const CURSE_DEFLECT_SUM_MASK: u32 = (1 << 6)
+const CURSE_DEFLECT_CMB_MASK: u32 = (1 << 7) | (1 << 8) | (1 << 9)
+const CURSE_LEECH_MASK: u32       = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16)
+const CURSE_OVR_SPEC_MASK: u32    = (1 << 17) | (1 << 18)
+const CURSE_TURM_MASK: u32        = (1 << 19)
+
+export struct PrayerState
+	book:          u8
+	points:        u8
+	max_points:    u8
+	_pad:          u8
+	active_mask:   u32
+	drain_counter: u32
+	prayer_bonus:  i32
+end
+const assert(sizeof(PrayerState) == 16)
+const assert(alignof(PrayerState) == 4)
+const assert(offsetof(PrayerState, book) == 0)
+const assert(offsetof(PrayerState, points) == 1)
+const assert(offsetof(PrayerState, max_points) == 2)
+const assert(offsetof(PrayerState, _pad) == 3)
+const assert(offsetof(PrayerState, active_mask) == 4)
+const assert(offsetof(PrayerState, drain_counter) == 8)
+const assert(offsetof(PrayerState, prayer_bonus) == 12)
+
+region text
+
+	// Drain effect per tick for Standard Prayers (0..26).
+	function standard_drain_effect(idx: u32): u32
+		match idx
+		when 0 then return 3   // Thick Skin
+		when 1 then return 3   // Burst of Strength
+		when 2 then return 3   // Clarity of Thought
+		when 3 then return 3   // Sharp Eye
+		when 4 then return 3   // Mystic Will
+		when 5 then return 6   // Rock Skin
+		when 6 then return 6   // Superhuman Strength
+		when 7 then return 6   // Improved Reflexes
+		when 8 then return 1   // Rapid Restore
+		when 9 then return 2   // Rapid Heal
+		when 10 then return DRAIN_PROTECT_ITEM
+		when 11 then return 6  // Hawk Eye
+		when 12 then return 6  // Mystic Lore
+		when 13 then return 12 // Steel Skin
+		when 14 then return 12 // Ultimate Strength
+		when 15 then return 12 // Incredible Reflexes
+		when 16 then return DRAIN_PROTECT_SUMMONING
+		when 17 then return 12 // Protect from Magic
+		when 18 then return 12 // Protect from Missiles
+		when 19 then return DRAIN_PROTECT_MELEE
+		when 20 then return 12 // Eagle Eye
+		when 21 then return 12 // Mystic Might
+		when 22 then return 3  // Retribution
+		when 23 then return 6  // Redemption
+		when 24 then return DRAIN_SMITE
+		when 25 then return 20 // Chivalry
+		when 26 then return DRAIN_PIETY
+		else return 0
+		end
+	end
+
+	// Drain effect per tick for Ancient Curses (0..19).
+	function curse_drain_effect(idx: u32): u32
+		match idx
+		when 0 then return DRAIN_CURSE_PROTECT_ITEM
+		when 1 then return 15  // Sap Warrior
+		when 2 then return 15  // Sap Ranger
+		when 3 then return 15  // Sap Mage
+		when 4 then return 15  // Sap Spirit
+		when 5 then return 2   // Berserker
+		when 6 then return 12  // Deflect Summoning
+		when 7 then return 12  // Deflect Magic
+		when 8 then return 12  // Deflect Missiles
+		when 9 then return DRAIN_DEFLECT_MELEE
+		when 10 then return 10 // Leech Attack
+		when 11 then return 10 // Leech Ranged
+		when 12 then return 10 // Leech Magic
+		when 13 then return 10 // Leech Defence
+		when 14 then return 10 // Leech Strength
+		when 15 then return 10 // Leech Energy
+		when 16 then return 10 // Leech Special Attack
+		when 17 then return 3  // Wrath
+		when 18 then return DRAIN_SOUL_SPLIT
+		when 19 then return DRAIN_TURMOIL
+		else return 0
+		end
+	end
+
+	// Returns bitmask of Standard Prayers to clear when activating prayer `idx`.
+	function standard_exclusion_mask(idx: u32): u32
+		match idx
+		when 0, 5, 13 then
+			return STD_DEF_MASK | STD_CHIV_PIETY_MASK
+		when 1, 6, 14 then
+			return STD_STR_MASK | STD_RNG_MASK | STD_MAG_MASK | STD_CHIV_PIETY_MASK
+		when 2, 7, 15 then
+			return STD_ATK_MASK | STD_RNG_MASK | STD_MAG_MASK | STD_CHIV_PIETY_MASK
+		when 3, 11, 20, 4, 12, 21 then
+			return STD_ATK_MASK | STD_STR_MASK | STD_RNG_MASK | STD_MAG_MASK | STD_CHIV_PIETY_MASK
+		when 16 then
+			return STD_OVR_SUM_MASK | STD_OVR_SPEC_MASK
+		when 17, 18, 19 then
+			return STD_OVR_CMB_MASK | STD_OVR_SPEC_MASK
+		when 22, 23, 24 then
+			return STD_OVR_CMB_MASK | STD_OVR_SUM_MASK | STD_OVR_SPEC_MASK
+		when 25, 26 then
+			return STD_DEF_MASK | STD_STR_MASK | STD_ATK_MASK | STD_RNG_MASK | STD_MAG_MASK | STD_CHIV_PIETY_MASK
+		else
+			return 0
+		end
+	end
+
+	// Returns bitmask of Ancient Curses to clear when activating curse `idx`.
+	function curse_exclusion_mask(idx: u32): u32
+		match idx
+		when 1, 2, 3, 4 then
+			return CURSE_LEECH_MASK | CURSE_TURM_MASK
+		when 6 then
+			return CURSE_DEFLECT_SUM_MASK | CURSE_OVR_SPEC_MASK
+		when 7, 8, 9 then
+			return CURSE_DEFLECT_CMB_MASK | CURSE_OVR_SPEC_MASK
+		when 10, 11, 12, 13, 14, 15, 16 then
+			return CURSE_SAP_MASK | CURSE_TURM_MASK
+		when 17, 18 then
+			return CURSE_DEFLECT_CMB_MASK | CURSE_DEFLECT_SUM_MASK | CURSE_OVR_SPEC_MASK
+		when 19 then
+			return CURSE_SAP_MASK | CURSE_LEECH_MASK
+		else
+			return 0
+		end
+	end
+
+	// Initialize PrayerState for a given book, max prayer points, and equipment prayer bonus.
+	export function prayer_init(ps: *PrayerState, book: u8, max_pts: u8, bonus: i32)
+		ps.book = book
+		ps.points = max_pts
+		ps.max_points = max_pts
+		ps._pad = 0
+		ps.active_mask = 0
+		ps.drain_counter = 0
+		ps.prayer_bonus = bonus
+	end
+
+	// Toggle prayer/curse at `bit_idx`. Returns true if now active, false if deactivated or rejected.
+	// Applies exact Dec 2009 mutual exclusion rules on activation.
+	export function prayer_toggle(ps: *PrayerState, bit_idx: u32): bool
+		if ps.book == BOOK_STANDARD then
+			if bit_idx >= STANDARD_PRAYER_COUNT then
+				return false
+			end
+		elseif ps.book == BOOK_CURSES then
+			if bit_idx >= ANCIENT_CURSE_COUNT then
+				return false
+			end
+		else
+			return false
+		end
+
+		local bit: u32 = 1 << bit_idx
+		if (ps.active_mask & bit) ~= 0 then
+			ps.active_mask = ps.active_mask & (bit ^ 0xFFFFFFFF)
+			return false
+		end
+
+		if ps.points == 0 then
+			return false
+		end
+
+		local excl: u32 = 0
+		if ps.book == BOOK_STANDARD then
+			excl = standard_exclusion_mask(bit_idx)
+		else
+			excl = curse_exclusion_mask(bit_idx)
+		end
+
+		ps.active_mask = (ps.active_mask & (excl ^ 0xFFFFFFFF)) | bit
+		return true
+	end
+
+	// Resolve 1 game tick (0.6s) of fractional prayer drain (Spec §3.1.1).
+	// drain_resistance = 60 + 2 * prayer_bonus (clamped >= 1).
+	// Returns the number of prayer points drained on this tick.
+	export function prayer_tick_drain(ps: *PrayerState): u32
+		if ps.points == 0 then
+			ps.active_mask = 0
+			ps.drain_counter = 0
+			return 0
+		end
+		if ps.active_mask == 0 then
+			return 0
+		end
+
+		local count: u32 = STANDARD_PRAYER_COUNT
+		if ps.book == BOOK_CURSES then
+			count = ANCIENT_CURSE_COUNT
+		elseif ps.book ~= BOOK_STANDARD then
+			return 0
+		end
+
+		local total_drain: u32 = 0
+		local mask: u32 = ps.active_mask
+		local i: u32 = 0
+		while i < count do
+			if ((mask >> i) & 1) ~= 0 then
+				if ps.book == BOOK_STANDARD then
+					total_drain += standard_drain_effect(i)
+				else
+					total_drain += curse_drain_effect(i)
+				end
+			end
+			i += 1
+		end
+
+		if total_drain == 0 then
+			return 0
+		end
+
+		local res_i32: i32 = 60 + (ps.prayer_bonus * 2)
+		local res: u32 = 1
+		if res_i32 > 1 then
+			res = res_i32 as u32
+		end
+
+		ps.drain_counter += total_drain
+		local drained: u32 = 0
+		while ps.drain_counter >= res do
+			ps.drain_counter -= res
+			drained += 1
+			if ps.points <= 1 then
+				ps.points = 0
+				ps.active_mask = 0
+				ps.drain_counter = 0
+				break
+			else
+				ps.points = ps.points - 1
+			end
+		end
+
+		return drained
+	end
+
+	// Soul Split heal / PvP prayer drain: floor(dmg_dealt / 5) (Spec §3.3.4).
+	export function soul_split_heal(dmg_dealt: u32): u32
+		return dmg_dealt / 5
+	end
+
+end

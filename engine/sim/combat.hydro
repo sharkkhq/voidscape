@@ -1,0 +1,345 @@
+// engine/sim/combat.hydro — December 2009 RuneScape Deterministic Combat Math Kernel
+// 100% integer-only arithmetic (zero floating-point) for bit-exact x86_64 == aarch64 replay parity.
+// Matches RuneScape 2009 Game Design Spec §2.3, §2.6, §2.9.4, §4.3.6.
+
+export const SALVE_NONE: u8 = 0
+export const SALVE_NORMAL: u8 = 1
+export const SALVE_ENCHANTED: u8 = 2
+
+export const RECOIL_MAX_CHARGES: u32 = 40
+
+// Melee combat calculation inputs (Spec §2.3.2).
+// For Turmoil, set pray_atk_pct = 115, pray_str_pct = 123, and pass the dynamic
+// enemy-steal bonuses (0..14 Atk, 0..9 Str) in turmoil_atk_bonus / turmoil_str_bonus.
+export struct MeleeInput
+	atk_lvl:           u32
+	str_lvl:           u32
+	stance_atk:        u32
+	stance_str:        u32
+	equip_atk:         i32
+	equip_str:         i32
+	pray_atk_pct:      u32
+	pray_str_pct:      u32
+	turmoil_atk_bonus: u32
+	turmoil_str_bonus: u32
+	void_melee:        u8
+	slayer_mask:       u8
+	salve_tier:        u8
+	_pad:              u8
+end
+const assert(sizeof(MeleeInput) == 44)
+const assert(alignof(MeleeInput) == 4)
+const assert(offsetof(MeleeInput, atk_lvl) == 0)
+const assert(offsetof(MeleeInput, str_lvl) == 4)
+const assert(offsetof(MeleeInput, stance_atk) == 8)
+const assert(offsetof(MeleeInput, stance_str) == 12)
+const assert(offsetof(MeleeInput, equip_atk) == 16)
+const assert(offsetof(MeleeInput, equip_str) == 20)
+const assert(offsetof(MeleeInput, pray_atk_pct) == 24)
+const assert(offsetof(MeleeInput, pray_str_pct) == 28)
+const assert(offsetof(MeleeInput, turmoil_atk_bonus) == 32)
+const assert(offsetof(MeleeInput, turmoil_str_bonus) == 36)
+const assert(offsetof(MeleeInput, void_melee) == 40)
+const assert(offsetof(MeleeInput, slayer_mask) == 41)
+const assert(offsetof(MeleeInput, salve_tier) == 42)
+const assert(offsetof(MeleeInput, _pad) == 43)
+
+// Dragon Claws ("Slice and Dice") 4-hit output splats (Spec §2.6).
+export struct ClawHits
+	h0: u32
+	h1: u32
+	h2: u32
+	h3: u32
+end
+const assert(sizeof(ClawHits) == 16)
+const assert(alignof(ClawHits) == 4)
+const assert(offsetof(ClawHits, h0) == 0)
+const assert(offsetof(ClawHits, h1) == 4)
+const assert(offsetof(ClawHits, h2) == 8)
+const assert(offsetof(ClawHits, h3) == 12)
+
+region text
+
+	// Non-stacking highest-applies Slayer / Undead modifier for Melee (Spec §2.3.2):
+	// Salve (e) 1.20 > Black Mask / Slayer Helm 7/6 (1.1667) > Salve 1.15.
+	function apply_melee_slayer_salve_u64(val: u64, slayer_mask: u8, salve_tier: u8): u64
+		if salve_tier >= SALVE_ENCHANTED then
+			return (val * 6) / 5
+		elseif slayer_mask ~= 0 then
+			return (val * 7) / 6
+		elseif salve_tier == SALVE_NORMAL then
+			return (val * 23) / 20
+		end
+		return val
+	end
+
+	// Dec 3, 2009 Turmoil effective Atk / Str / Def helpers (Spec §2.3.2 & §3.3.4).
+	// Base boost: +15% Atk, +23% Str, +15% Def.
+	// Dynamic target steal (capped): +min(14, floor(targetAtk*0.15)), +min(9, floor(targetStr*0.10)),
+	// +min(14, floor(targetDef*0.15)). For 99 vs 99+ -> (127, 130, 127).
+	export function turmoil_eff_atk(cur_atk: u32, target_base_atk: u32): u32
+		local steal: u32 = (target_base_atk * 15) / 100
+		if steal > 14 then
+			steal = 14
+		end
+		return cur_atk + (cur_atk * 15) / 100 + steal
+	end
+
+	export function turmoil_eff_str(cur_str: u32, target_base_str: u32): u32
+		local steal: u32 = (target_base_str * 10) / 100
+		if steal > 9 then
+			steal = 9
+		end
+		return cur_str + (cur_str * 23) / 100 + steal
+	end
+
+	export function turmoil_eff_def(cur_def: u32, target_base_def: u32): u32
+		local steal: u32 = (target_base_def * 15) / 100
+		if steal > 14 then
+			steal = 14
+		end
+		return cur_def + (cur_def * 15) / 100 + steal
+	end
+
+	// Computes all 3 Turmoil effective levels from 3-element u32 arrays [atk, str, def].
+	export function turmoil_bonuses(
+		cur_3u32: *const u32,
+		target_base_3u32: *const u32,
+		out_eff_3u32: *u32
+	)
+		out_eff_3u32[0] = turmoil_eff_atk(cur_3u32[0], target_base_3u32[0])
+		out_eff_3u32[1] = turmoil_eff_str(cur_3u32[1], target_base_3u32[1])
+		out_eff_3u32[2] = turmoil_eff_def(cur_3u32[2], target_base_3u32[2])
+	end
+
+	// Melee Max Hit (Spec §2.3.2).
+	// BaseMaxHit = floor(0.5 + EffStr * (EquipStr + 64) / 640) = (320 + EffStr * (EquipStr + 64)) / 640.
+	export function melee_max_hit(inp: *const MeleeInput): u32
+		local pray_pct: u32 = inp.pray_str_pct
+		if pray_pct == 0 then
+			pray_pct = 100
+		end
+		local eff_str: u32 = (inp.str_lvl * pray_pct) / 100 + inp.turmoil_str_bonus + inp.stance_str + 8
+		if inp.void_melee ~= 0 then
+			eff_str = (eff_str * 11) / 10
+		end
+		local str_term: i64 = (inp.equip_str as i64) + 64
+		if str_term <= 0 then
+			return 0
+		end
+		local base: u64 = (320 + (eff_str as u64) * (str_term as u64)) / 640
+		local final_hit: u64 = apply_melee_slayer_salve_u64(base, inp.slayer_mask, inp.salve_tier)
+		return final_hit as u32
+	end
+
+	// Melee Attack Roll (Spec §2.3.2).
+	export function melee_attack_roll(inp: *const MeleeInput): u64
+		local pray_pct: u32 = inp.pray_atk_pct
+		if pray_pct == 0 then
+			pray_pct = 100
+		end
+		local eff_atk: u32 = (inp.atk_lvl * pray_pct) / 100 + inp.turmoil_atk_bonus + inp.stance_atk + 8
+		if inp.void_melee ~= 0 then
+			eff_atk = (eff_atk * 11) / 10
+		end
+		local atk_term: i64 = (inp.equip_atk as i64) + 64
+		if atk_term <= 0 then
+			return 0
+		end
+		local roll: u64 = (eff_atk as u64) * (atk_term as u64)
+		return apply_melee_slayer_salve_u64(roll, inp.slayer_mask, inp.salve_tier)
+	end
+
+	// Ranged Max Hit — 2009 Ranged Strength system (Spec §2.3.3).
+	// Note: Black Mask / Slayer Helm / Salve Amulet do NOT boost Ranged in 2009.
+	export function ranged_max_hit(
+		rng_lvl: u32,
+		pray_pct: u32,
+		stance_bonus: u32,
+		rng_str_bonus: i32,
+		void_rng: u8
+	): u32
+		local p: u32 = pray_pct
+		if p == 0 then
+			p = 100
+		end
+		local eff_rng: u32 = (rng_lvl * p) / 100 + stance_bonus + 8
+		if void_rng ~= 0 then
+			eff_rng = (eff_rng * 11) / 10
+		end
+		local str_term: i64 = (rng_str_bonus as i64) + 64
+		if str_term <= 0 then
+			return 0
+		end
+		local max_hit: u64 = (320 + (eff_rng as u64) * (str_term as u64)) / 640
+		return max_hit as u32
+	end
+
+	// Magic Attack Roll with 2009 Void Magic +30% accuracy (Spec §2.3.4).
+	export function magic_attack_roll(
+		mag_lvl: u32,
+		pray_pct: u32,
+		equip_mag_atk: i32,
+		void_mag: u8
+	): u64
+		local p: u32 = pray_pct
+		if p == 0 then
+			p = 100
+		end
+		local eff_mag: u32 = (mag_lvl * p) / 100 + 8
+		if void_mag ~= 0 then
+			eff_mag = (eff_mag * 13) / 10
+		end
+		local atk_term: i64 = (equip_mag_atk as i64) + 64
+		if atk_term <= 0 then
+			return 0
+		end
+		return (eff_mag as u64) * (atk_term as u64)
+	end
+
+	// Player Magic Defence Roll — asymmetric 70% Magic + 30% Defence rule (Spec §2.3.4).
+	export function magic_player_def_roll(mag_lvl: u32, def_lvl: u32, equip_mag_def: i32): u64
+		local eff_mag_def: u64 = ((def_lvl as u64) * 3) / 10 + ((mag_lvl as u64) * 7) / 10 + 8
+		local def_term: i64 = (equip_mag_def as i64) + 64
+		if def_term <= 0 then
+			return 0
+		end
+		return eff_mag_def * (def_term as u64)
+	end
+
+	// Dragon Claws ("Slice and Dice") exact 5-branch cascading resolver (Spec §2.6).
+	// hit_mask bits 0..3 represent whether accuracy rolls 1..4 succeeded.
+	// roll_val selects deterministically within the branch's uniform integer interval
+	// (and bit 0 selects [0,0,1,1] vs [0,0,0,0] when all 4 rolls miss).
+	export function dragon_claws_resolve(max_hit: u32, hit_mask: u32, roll_val: u32, out: *ClawHits)
+		if max_hit == 0 then
+			out.h0 = 0
+			out.h1 = 0
+			out.h2 = 0
+			out.h3 = 0
+			return
+		end
+
+		if (hit_mask & 1) ~= 0 then
+			// Branch 1: Roll 1 HIT -> h1 in [floor(M/2), M-1], [h1, h1/2, h1/4, h1/4 + 1]
+			local lo: u32 = max_hit / 2
+			local hi: u32 = max_hit - 1
+			local h1: u32 = lo
+			if hi > lo then
+				local span: u32 = hi - lo + 1
+				h1 = lo + (roll_val % span)
+			end
+			local h2: u32 = h1 / 2
+			local h3: u32 = h2 / 2
+			out.h0 = h1
+			out.h1 = h2
+			out.h2 = h3
+			out.h3 = h3 + 1
+		elseif (hit_mask & 2) ~= 0 then
+			// Branch 2: Roll 2 HIT -> h2 in [floor(3M/8), floor(7M/8)], [0, h2, h2/2, h2/2 + 1]
+			local lo: u32 = (3 * max_hit) / 8
+			local hi: u32 = (7 * max_hit) / 8
+			local h2: u32 = lo
+			if hi > lo then
+				local span: u32 = hi - lo + 1
+				h2 = lo + (roll_val % span)
+			end
+			local h3: u32 = h2 / 2
+			out.h0 = 0
+			out.h1 = h2
+			out.h2 = h3
+			out.h3 = h3 + 1
+		elseif (hit_mask & 4) ~= 0 then
+			// Branch 3: Roll 3 HIT -> h3 in [floor(M/4), floor(3M/4)], [0, 0, h3, h3 + 1]
+			local lo: u32 = max_hit / 4
+			local hi: u32 = (3 * max_hit) / 4
+			local h3: u32 = lo
+			if hi > lo then
+				local span: u32 = hi - lo + 1
+				h3 = lo + (roll_val % span)
+			end
+			out.h0 = 0
+			out.h1 = 0
+			out.h2 = h3
+			out.h3 = h3 + 1
+		elseif (hit_mask & 8) ~= 0 then
+			// Branch 4: Roll 4 HIT -> h4 in [floor(M/4), floor(5M/4)], [0, 0, 0, h4]
+			local lo: u32 = max_hit / 4
+			local hi: u32 = (5 * max_hit) / 4
+			local h4: u32 = lo
+			if hi > lo then
+				local span: u32 = hi - lo + 1
+				h4 = lo + (roll_val % span)
+			end
+			out.h0 = 0
+			out.h1 = 0
+			out.h2 = 0
+			out.h3 = h4
+		else
+			// Branch 5: All 4 missed -> 50% [0,0,1,1], 50% [0,0,0,0]
+			out.h0 = 0
+			out.h1 = 0
+			if (roll_val & 1) ~= 0 then
+				out.h2 = 1
+				out.h3 = 1
+			else
+				out.h2 = 0
+				out.h3 = 0
+			end
+		end
+	end
+
+	// Ring of Recoil (Spec §2.9.4):
+	// raw = floor(dmg / 10) + 1; recoil = min(rem, raw); resets rem_charges to 40 on shatter.
+	export function ring_of_recoil_apply(dmg_dealt: u32, rem_charges: *u32): u32
+		if dmg_dealt == 0 then
+			return 0
+		end
+		local rem: u32 = rem_charges[0]
+		if rem == 0 then
+			return 0
+		end
+		local raw: u32 = (dmg_dealt / 10) + 1
+		local recoil: u32 = raw
+		if recoil > rem then
+			recoil = rem
+		end
+		rem = rem - recoil
+		if rem == 0 then
+			rem = RECOIL_MAX_CHARGES
+		end
+		rem_charges[0] = rem
+		return recoil
+	end
+
+	// Saradomin Brew (Spec §4.3.6):
+	// Overheal delta = floor(15 * base_hp / 100) + 2 (+16 at 99 HP -> 115/99).
+	export function sara_brew_heal(base_hp: u32): u32
+		return (base_hp * 15) / 100 + 2
+	end
+
+	// Defence boost delta = floor(20 * base_def / 100) + 2 (+21 at 99 Def -> 120/99).
+	export function sara_brew_def_boost(base_def: u32): u32
+		return (base_def * 20) / 100 + 2
+	end
+
+	// Drains current Atk/Str/Mag/Rng by floor(10 * cur_stat / 100) + 2, clamped to min 1.
+	// At cur_stat = 99 -> 99 - 11 = 88.
+	export function sara_brew_drain(cur_stat: u32): u32
+		if cur_stat <= 1 then
+			return 1
+		end
+		local drain: u32 = (cur_stat * 10) / 100 + 2
+		if cur_stat <= drain + 1 then
+			return 1
+		end
+		return cur_stat - drain
+	end
+
+	// Super Restore (Spec §4.3.6):
+	// Restores drained stats & Prayer by floor(25 * base_lvl / 100) + 8 (+32 at 99).
+	export function super_restore_amount(base_lvl: u32): u32
+		return (base_lvl * 25) / 100 + 8
+	end
+
+end
