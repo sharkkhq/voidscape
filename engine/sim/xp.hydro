@@ -262,14 +262,23 @@ region text
 	// Universal RS2 Hit Chance exact rational (num, den) (Spec §2.3.1):
 	//   A > D  =>  1 - (D + 2) / (2 * (A + 1)) = (2*A - D) / (2 * (A + 1))
 	//   A <= D =>  A / (2 * (D + 1))
+	// Clamps rolls above 2^63 - 2 so 2 * (roll + 1) never overflows u64.
 	export function hit_chance_num_den(atk_roll: u64, def_roll: u64): (u64, u64)
-		if atk_roll > def_roll then
-			local den: u64 = (atk_roll + 1) << 1
-			local num: u64 = (atk_roll << 1) - def_roll
+		local a: u64 = atk_roll
+		local d: u64 = def_roll
+		if a > 0x7FFFFFFFFFFFFFFE then
+			a = 0x7FFFFFFFFFFFFFFE
+		end
+		if d > 0x7FFFFFFFFFFFFFFE then
+			d = 0x7FFFFFFFFFFFFFFE
+		end
+		if a > d then
+			local den: u64 = (a + 1) << 1
+			local num: u64 = (a << 1) - d
 			return num, den
 		end
-		local den: u64 = (def_roll + 1) << 1
-		return atk_roll, den
+		local den: u64 = (d + 1) << 1
+		return a, den
 	end
 
 	// Exact upper 64 bits of 64x64->128-bit unsigned product (a * b) >> 64.

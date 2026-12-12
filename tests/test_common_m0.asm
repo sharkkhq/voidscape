@@ -547,6 +547,20 @@ main:
 				goto .done
 			end
 
+			// Extreme u64::MAX rolls must clamp cleanly without u64 shift wraparound
+			a0 = 0
+			a0 -= 1
+			a1 = 0
+			invoke xp.hit_chance_num_den
+			if r1 == 0 then
+				r0 = 69
+				goto .done
+			end
+			if r0 >=u r1 then
+				r0 = 69
+				goto .done
+			end
+
 			// ---- All tests passed: print banner & exit 0 ----
 			a0 = io.STDOUT_FD
 			addr.near @a1, msg_pass

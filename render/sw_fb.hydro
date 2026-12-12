@@ -237,8 +237,8 @@ region text
         if s > 768 then
             s = 768
         end
-        local max_sx: u32 = (w * 256) / 900
-        local max_sy: u32 = (h * 256) / 600
+        local max_sx: u32 = (((w as u64) * 256) / 900) as u32
+        local max_sy: u32 = (((h as u64) * 256) / 600) as u32
         local cap_s: u32 = min_u32(max_sx, max_sy)
         if cap_s < s then
             s = cap_s
@@ -254,8 +254,8 @@ region text
         local mm_sz: u32 = clamp_u32(scale_px(156, s), min_u32(32, mm_max), mm_max)
 
         // 2. Bottom-right 14-Tab Stone Control Panel
-        local pnl_w_max: u32 = (w * 35) / 100
-        local pnl_h_max: u32 = (h * 55) / 100
+        local pnl_w_max: u32 = (((w as u64) * 35) / 100) as u32
+        local pnl_h_max: u32 = (((h as u64) * 55) / 100) as u32
         local pnl_w: u32 = clamp_u32(scale_px(236, s), min_u32(48, pnl_w_max), pnl_w_max)
         local pnl_h: u32 = clamp_u32(scale_px(304, s), min_u32(64, pnl_h_max), pnl_h_max)
 
@@ -279,7 +279,7 @@ region text
             chat_w_avail = w - pnl_w - margin * 2 - gap
         end
         local chat_w: u32 = clamp_u32(scale_px(496, s), min_u32(48, chat_w_avail), chat_w_avail)
-        local chat_h_max: u32 = (h * 30) / 100
+        local chat_h_max: u32 = (((h as u64) * 30) / 100) as u32
         local chat_h: u32 = clamp_u32(scale_px(148, s), min_u32(40, chat_h_max), chat_h_max)
 
         // Anchored coordinates
@@ -301,7 +301,7 @@ region text
     // Renders an arbitrary-resolution Voidscape RS2-HD bootstrap frame with zero OOB writes.
     // cursor_xy packs cursor_x (i32) in bits 0..31 and cursor_y (i32) in bits 32..63 (via pack_cursor).
     export function render_m0_frame(pixels: *u32, w: u32, h: u32, stride_px: u32, tick: u32, cursor_xy: u64)
-        if (pixels as u64) == 0 or w == 0 or h == 0 or stride_px < w then
+        if (pixels as u64) == 0 or w == 0 or h == 0 or w > 32768 or h > 32768 or stride_px < w then
             return
         end
 
@@ -511,7 +511,7 @@ region text
         // 5. Live Cursor Crosshair
         local cursor_x: i32 = (cursor_xy & 0xFFFFFFFF) as i32
         local cursor_y: i32 = (cursor_xy >> 32) as i32
-        if cursor_x >= 0 and cursor_y >= 0 then
+        if cursor_x >= 0 and cursor_y >= 0 and (cursor_x as u32) < w and (cursor_y as u32) < h then
             fill_rect(&fb, cursor_x - 7, cursor_y - 1, 15, 3, COL_CURSOR_OUT)
             fill_rect(&fb, cursor_x - 1, cursor_y - 7, 3, 15, COL_CURSOR_OUT)
             fill_rect(&fb, cursor_x - 6, cursor_y, 13, 1, COL_CURSOR_IN)

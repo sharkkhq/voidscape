@@ -151,7 +151,7 @@ text_start:
 _start:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
-		frame outargs 32, align 16
+		frame save abi.lr, outargs 32, align 16
 			a0 = 0
 			a1 = 0
 			a2 = 0

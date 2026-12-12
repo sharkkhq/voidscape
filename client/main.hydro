@@ -248,6 +248,14 @@ region text
             end
 
             local needed_now: usize = (cur_w as usize) * (cur_h as usize) * 4
+            if needed_now > fb_cap and cur_w > 0 and cur_h > 0 then
+                local new_cap: usize = ((needed_now + 4194303) >> 22) << 22
+                local grown: *u8 = vm.remap(fb_buf, fb_cap, new_cap)
+                if (grown as u64) ~= 0 then
+                    fb_buf = grown
+                    fb_cap = new_cap
+                end
+            end
             if needed_now <= fb_cap and cur_w > 0 and cur_h > 0 then
                 local cur_packed: u64 = fb.pack_cursor(cursor_x, cursor_y)
                 fb.render_m0_frame(fb_buf as *u32, cur_w, cur_h, cur_w, tick, cur_packed)

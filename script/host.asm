@@ -98,7 +98,7 @@ end
 contract domain_eval
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
 	outputs   abi.ret0, abi.ret1
-	clobbers  abi.volatile_gp, abi.lr, flags
+	clobbers  abi.volatile, abi.lr, flags
 	stack_net 0
 end
 
@@ -106,7 +106,7 @@ end
 contract domain_call_global
 	inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4, abi.arg5
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.lr, flags
+	clobbers  abi.volatile, abi.lr, flags
 	stack_net 0
 end
 
@@ -593,6 +593,11 @@ domain_eval:
 		let a0 @ abi.arg0
 		let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0
 		let s_dom @ abi.s0
+		if a0 == 0 then
+			r0 = 0
+			r1 = KAHLUA_ERR_RT
+			ret
+		end
 		frame save abi.lr, abi.s0, align 16
 			s_dom := a0
 			invoke klua.kahlua_eval
@@ -614,6 +619,10 @@ domain_call_global:
 	do
 		let a0 @ abi.arg0, r0 @ abi.ret0, t0 @ abi.t0
 		let s_dom @ abi.s0
+		if a0 == 0 then
+			r0 = KAHLUA_ERR_RT
+			ret
+		end
 		frame save abi.lr, abi.s0, align 16
 			s_dom := a0
 			invoke klua.kahlua_call_global
