@@ -1,0 +1,520 @@
+// render/sw_fb.hydro — Voidscape Arbitrary-Resolution Software Framebuffer & RS2 HD HUD Layout
+// Target-agnostic portable Hydro (zero OS dependencies, pure integer ARGB8888 0xAARRGGBB).
+
+export struct HudLayout
+    viewport_w:   u32
+    viewport_h:   u32
+    ui_scale_q8:  u32
+    minimap_x:    u32
+    minimap_y:    u32
+    minimap_size: u32
+    chat_x:       u32
+    chat_y:       u32
+    chat_w:       u32
+    chat_h:       u32
+    panel_x:      u32
+    panel_y:      u32
+    panel_w:      u32
+    panel_h:      u32
+end
+const assert(sizeof(HudLayout) == 56)
+
+struct FbTarget
+    pixels:    *u32
+    w:         u32
+    h:         u32
+    stride_px: u32
+    _pad:      u32
+end
+const assert(sizeof(FbTarget) == 24)
+
+// ---- RS2 HD Palette (0xAARRGGBB, opaque premultiplied) ----
+const COL_STONE_DARK:    u32 = 0xFF2B241C
+const COL_STONE_MID:     u32 = 0xFF3E3529
+const COL_STONE_BORDER:  u32 = 0xFF6B5D4A
+const COL_STONE_HI:      u32 = 0xFF8C7A5B
+const COL_CHAT_BG:       u32 = 0xFF241E17
+const COL_CHAT_LINE:     u32 = 0xFF4C4133
+const COL_TAB_BG:        u32 = 0xFF4A3F31
+const COL_TAB_ACTIVE:    u32 = 0xFF8E3B2E
+const COL_SLOT_BG:       u32 = 0xFF332B21
+const COL_MINIMAP_GRASS: u32 = 0xFF3A6B35
+const COL_MINIMAP_ROAD:  u32 = 0xFF7B6F5B
+const COL_MINIMAP_WATER: u32 = 0xFF2A5C8A
+const COL_MINIMAP_RIM:   u32 = 0xFF7A684D
+const COL_PLAYER_DOT:    u32 = 0xFFFFFFFF
+const COL_COMPASS_GOLD:  u32 = 0xFFD9A638
+const COL_ORB_HP:        u32 = 0xFFD62828
+const COL_ORB_PRAYER:    u32 = 0xFF2EC4D6
+const COL_ORB_RUN:       u32 = 0xFFE8B923
+const COL_ORB_SUMMON:    u32 = 0xFF1F9D8B
+const COL_ORB_RIM:       u32 = 0xFF5A4E3F
+const COL_CURSOR_OUT:    u32 = 0xFF101010
+const COL_CURSOR_IN:     u32 = 0xFFF5D76E
+
+region text
+
+    function min_u32(a: u32, b: u32): u32
+        if a < b then
+            return a
+        end
+        return b
+    end
+
+    function max_u32(a: u32, b: u32): u32
+        if a > b then
+            return a
+        end
+        return b
+    end
+
+    function clamp_u32(v: u32, lo: u32, hi: u32): u32
+        if v < lo then
+            return lo
+        end
+        if v > hi then
+            return hi
+        end
+        return v
+    end
+
+    function scale_px(base_px: u32, scale_q8: u32): u32
+        return (base_px * scale_q8) >> 8
+    end
+
+    export function pack_cursor(cx: i32, cy: i32): u64
+        local lo: u64 = (cx as u32) as u64
+        local hi: u64 = ((cy as u32) as u64) << 32
+        return lo | hi
+    end
+
+    function fill_rect(fb: *const FbTarget, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
+        if rw <= 0 or rh <= 0 then
+            return
+        end
+        local x0: i32 = rx
+        local y0: i32 = ry
+        local x1: i32 = rx + rw
+        local y1: i32 = ry + rh
+        local iw: i32 = fb.w as i32
+        local ih: i32 = fb.h as i32
+        if x0 < 0 then
+            x0 = 0
+        end
+        if y0 < 0 then
+            y0 = 0
+        end
+        if x1 > iw then
+            x1 = iw
+        end
+        if y1 > ih then
+            y1 = ih
+        end
+        if x0 >= x1 or y0 >= y1 then
+            return
+        end
+
+        local pixels: *u32 = fb.pixels
+        local stride: usize = fb.stride_px as usize
+        local y: i32 = y0
+        while y < y1 do
+            local row_base: usize = (y as usize) * stride
+            local x: i32 = x0
+            while x < x1 do
+                pixels[row_base + (x as usize)] = col
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    function draw_rect_border(fb: *const FbTarget, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
+        if rw <= 0 or rh <= 0 then
+            return
+        end
+        fill_rect(fb, rx, ry, rw, 1, col)
+        fill_rect(fb, rx, ry + rh - 1, rw, 1, col)
+        fill_rect(fb, rx, ry, 1, rh, col)
+        fill_rect(fb, rx + rw - 1, ry, 1, rh, col)
+    end
+
+    function draw_rect_border2(fb: *const FbTarget, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
+        if rw <= 2 or rh <= 2 then
+            return
+        end
+        fill_rect(fb, rx, ry, rw, 2, col)
+        fill_rect(fb, rx, ry + rh - 2, rw, 2, col)
+        fill_rect(fb, rx, ry, 2, rh, col)
+        fill_rect(fb, rx + rw - 2, ry, 2, rh, col)
+    end
+
+    function fill_disc(fb: *const FbTarget, cx: i32, cy: i32, radius: i32, fill_col: u32, rim_col: u32)
+        if radius <= 0 then
+            return
+        end
+        local x0: i32 = cx - radius
+        local y0: i32 = cy - radius
+        local x1: i32 = cx + radius + 1
+        local y1: i32 = cy + radius + 1
+        local iw: i32 = fb.w as i32
+        local ih: i32 = fb.h as i32
+        if x0 < 0 then
+            x0 = 0
+        end
+        if y0 < 0 then
+            y0 = 0
+        end
+        if x1 > iw then
+            x1 = iw
+        end
+        if y1 > ih then
+            y1 = ih
+        end
+        if x0 >= x1 or y0 >= y1 then
+            return
+        end
+
+        local r2: i64 = (radius as i64) * (radius as i64)
+        local inner_r: i64 = (radius - 2) as i64
+        if inner_r < 0 then
+            inner_r = 0
+        end
+        local inner_r2: i64 = inner_r * inner_r
+
+        local pixels: *u32 = fb.pixels
+        local stride: usize = fb.stride_px as usize
+        local y: i32 = y0
+        while y < y1 do
+            local dy: i64 = (y - cy) as i64
+            local dy2: i64 = dy * dy
+            local row_base: usize = (y as usize) * stride
+            local x: i32 = x0
+            while x < x1 do
+                local dx: i64 = (x - cx) as i64
+                local d2: i64 = dx * dx + dy2
+                if d2 <= r2 then
+                    if d2 >= inner_r2 then
+                        pixels[row_base + (x as usize)] = rim_col
+                    else
+                        pixels[row_base + (x as usize)] = fill_col
+                    end
+                end
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    // Computes non-overlapping RS2 HD anchored HUD rectangles for ANY resolution
+    // (640x480, 1280x720, 1920x1080, 3440x1440, 3840x2160@2x, portrait 900x1600, etc.)
+    export function compute_hud_layout(w: u32, h: u32, backing_scale_q8: u32, out: *HudLayout)
+        if (out as u64) == 0 then
+            return
+        end
+        out.viewport_w = w
+        out.viewport_h = h
+        if w < 64 or h < 64 then
+            out.ui_scale_q8  = 256
+            out.minimap_x    = 0
+            out.minimap_y    = 0
+            out.minimap_size = 0
+            out.chat_x       = 0
+            out.chat_y       = 0
+            out.chat_w       = 0
+            out.chat_h       = 0
+            out.panel_x      = 0
+            out.panel_y      = 0
+            out.panel_w      = 0
+            out.panel_h      = 0
+            return
+        end
+
+        // Effective UI scale in Q24.8 (256 = 1.0x), clamped to viewport capacity
+        local s: u32 = backing_scale_q8
+        if s < 128 then
+            s = 256
+        end
+        if s > 768 then
+            s = 768
+        end
+        local max_sx: u32 = (w * 256) / 900
+        local max_sy: u32 = (h * 256) / 600
+        local cap_s: u32 = min_u32(max_sx, max_sy)
+        if cap_s < s then
+            s = cap_s
+        end
+        s = clamp_u32(s, 64, 768)
+        out.ui_scale_q8 = s
+
+        local margin: u32 = clamp_u32(scale_px(10, s), 4, min_u32(w / 32, h / 32))
+        local gap: u32 = max_u32(scale_px(8, s), 4)
+
+        // 1. Top-right Minimap (square)
+        local mm_max: u32 = min_u32(w / 3, h / 3)
+        local mm_sz: u32 = clamp_u32(scale_px(156, s), min_u32(32, mm_max), mm_max)
+
+        // 2. Bottom-right 14-Tab Stone Control Panel
+        local pnl_w_max: u32 = (w * 35) / 100
+        local pnl_h_max: u32 = (h * 55) / 100
+        local pnl_w: u32 = clamp_u32(scale_px(236, s), min_u32(48, pnl_w_max), pnl_w_max)
+        local pnl_h: u32 = clamp_u32(scale_px(304, s), min_u32(64, pnl_h_max), pnl_h_max)
+
+        // Guarantee vertical separation between top-right minimap and bottom-right panel
+        local avail_v: u32 = 0
+        if h > margin * 2 + gap then
+            avail_v = h - margin * 2 - gap
+        end
+        if mm_sz + pnl_h > avail_v then
+            if avail_v > mm_sz then
+                pnl_h = avail_v - mm_sz
+            else
+                mm_sz = avail_v / 2
+                pnl_h = avail_v - mm_sz
+            end
+        end
+
+        // 3. Bottom-left Chatbox
+        local chat_w_avail: u32 = 16
+        if w > pnl_w + margin * 2 + gap + 16 then
+            chat_w_avail = w - pnl_w - margin * 2 - gap
+        end
+        local chat_w: u32 = clamp_u32(scale_px(496, s), min_u32(48, chat_w_avail), chat_w_avail)
+        local chat_h_max: u32 = (h * 30) / 100
+        local chat_h: u32 = clamp_u32(scale_px(148, s), min_u32(40, chat_h_max), chat_h_max)
+
+        // Anchored coordinates
+        out.minimap_x    = w - margin - mm_sz
+        out.minimap_y    = margin
+        out.minimap_size = mm_sz
+
+        out.panel_x      = w - margin - pnl_w
+        out.panel_y      = h - margin - pnl_h
+        out.panel_w      = pnl_w
+        out.panel_h      = pnl_h
+
+        out.chat_x       = margin
+        out.chat_y       = h - margin - chat_h
+        out.chat_w       = chat_w
+        out.chat_h       = chat_h
+    end
+
+    // Renders an arbitrary-resolution Voidscape RS2-HD bootstrap frame with zero OOB writes.
+    // cursor_xy packs cursor_x (i32) in bits 0..31 and cursor_y (i32) in bits 32..63 (via pack_cursor).
+    export function render_m0_frame(pixels: *u32, w: u32, h: u32, stride_px: u32, tick: u32, cursor_xy: u64)
+        if (pixels as u64) == 0 or w == 0 or h == 0 or stride_px < w then
+            return
+        end
+
+        local fb: FbTarget
+        fb.pixels = pixels
+        fb.w = w
+        fb.h = h
+        fb.stride_px = stride_px
+        fb._pad = 0
+
+        local hud: HudLayout
+        compute_hud_layout(w, h, 256, &hud)
+
+        // 1. Sky / Horizon / Isometric Terrain Gradient
+        local horizon_y: u32 = (h * 38) / 100
+        if horizon_y == 0 then
+            horizon_y = 1
+        end
+        local ground_h: u32 = h - horizon_y
+        if ground_h == 0 then
+            ground_h = 1
+        end
+        local anim: u32 = (tick * 2) & 63
+
+        local y: u32 = 0
+        while y < h do
+            local row_base: usize = (y as usize) * (stride_px as usize)
+            if y < horizon_y then
+                // Twilight-to-dawn sky gradient: #141E34 -> #4A688A
+                local t: u32 = (y * 255) / horizon_y
+                local r: u32 = 20 + ((54 * t) >> 8)
+                local g: u32 = 30 + ((74 * t) >> 8)
+                local b: u32 = 52 + ((86 * t) >> 8)
+                local sky_col: u32 = 0xFF000000 | (r << 16) | (g << 8) | b
+                local x: u32 = 0
+                while x < w do
+                    pixels[row_base + (x as usize)] = sky_col
+                    x = x + 1
+                end
+            else
+                // Verdant Lumbridge-inspired terrain + isometric diamond tile grid
+                local gy: u32 = y - horizon_y
+                local t: u32 = (gy * 255) / ground_h
+                local r: u32 = 46 - ((18 * t) >> 8)
+                local g: u32 = 82 - ((30 * t) >> 8)
+                local b: u32 = 42 - ((14 * t) >> 8)
+                local grass_col: u32 = 0xFF000000 | (r << 16) | (g << 8) | b
+                local grid_col: u32  = 0xFF000000 | ((r + 12) << 16) | ((g + 16) << 8) | (b + 10)
+                local y2: u32 = (gy * 2) + anim
+                local x: u32 = 0
+                while x < w do
+                    local d1: u32 = (x + y2) & 63
+                    local d2: u32 = (x - y2) & 63
+                    if d1 < 2 or d2 < 2 then
+                        pixels[row_base + (x as usize)] = grid_col
+                    else
+                        pixels[row_base + (x as usize)] = grass_col
+                    end
+                    x = x + 1
+                end
+            end
+            y = y + 1
+        end
+
+        // Subtle horizon highlight band
+        fill_rect(&fb, 0, (horizon_y as i32) - 1, w as i32, 2, 0xFF6B85A3)
+
+        // 2. Bottom-Left Chatbox Frame
+        if hud.chat_w > 8 and hud.chat_h > 8 then
+            local cx: i32 = hud.chat_x as i32
+            local cy: i32 = hud.chat_y as i32
+            local cw: i32 = hud.chat_w as i32
+            local ch: i32 = hud.chat_h as i32
+            fill_rect(&fb, cx, cy, cw, ch, COL_CHAT_BG)
+            draw_rect_border2(&fb, cx, cy, cw, ch, COL_STONE_BORDER)
+            draw_rect_border(&fb, cx + 2, cy + 2, cw - 4, ch - 4, COL_STONE_HI)
+
+            // 5 Chat filter tabs along the bottom strip
+            local tab_h: i32 = ch / 6
+            if tab_h < 14 then
+                tab_h = 14
+            end
+            local tab_y: i32 = cy + ch - tab_h - 3
+            local tab_w: i32 = (cw - 12) / 5
+            if tab_w > 6 then
+                local ti: i32 = 0
+                while ti < 5 do
+                    local tx: i32 = cx + 4 + ti * tab_w
+                    local tcol: u32 = COL_TAB_BG
+                    if ti == 0 then
+                        tcol = COL_TAB_ACTIVE
+                    end
+                    fill_rect(&fb, tx, tab_y, tab_w - 3, tab_h, tcol)
+                    draw_rect_border(&fb, tx, tab_y, tab_w - 3, tab_h, COL_STONE_BORDER)
+                    ti = ti + 1
+                end
+            end
+
+            // Chat input divider line
+            fill_rect(&fb, cx + 5, tab_y - 16, cw - 10, 1, COL_CHAT_LINE)
+        end
+
+        // 3. Bottom-Right 14-Tab Stone Control Panel (7 top tabs + 7 bottom tabs + 4x7 inventory grid)
+        if hud.panel_w > 16 and hud.panel_h > 32 then
+            local px: i32 = hud.panel_x as i32
+            local py: i32 = hud.panel_y as i32
+            local pw: i32 = hud.panel_w as i32
+            local ph: i32 = hud.panel_h as i32
+
+            fill_rect(&fb, px, py, pw, ph, COL_STONE_DARK)
+            draw_rect_border2(&fb, px, py, pw, ph, COL_STONE_BORDER)
+            draw_rect_border(&fb, px + 2, py + 2, pw - 4, ph - 4, COL_STONE_HI)
+
+            local tab_h: i32 = ph / 10
+            if tab_h < 14 then
+                tab_h = 14
+            end
+            local tab_w: i32 = (pw - 8) / 7
+            if tab_w > 4 then
+                local ti: i32 = 0
+                while ti < 7 do
+                    local tx: i32 = px + 4 + ti * tab_w
+                    // Top 7 stone tabs (tab 3 = Backpack highlighted)
+                    local top_col: u32 = COL_TAB_BG
+                    if ti == 3 then
+                        top_col = COL_TAB_ACTIVE
+                    end
+                    fill_rect(&fb, tx, py + 4, tab_w - 2, tab_h, top_col)
+                    draw_rect_border(&fb, tx, py + 4, tab_w - 2, tab_h, COL_STONE_BORDER)
+
+                    // Bottom 7 stone tabs
+                    fill_rect(&fb, tx, py + ph - tab_h - 4, tab_w - 2, tab_h, COL_TAB_BG)
+                    draw_rect_border(&fb, tx, py + ph - tab_h - 4, tab_w - 2, tab_h, COL_STONE_BORDER)
+                    ti = ti + 1
+                end
+            end
+
+            // Inner 4x7 Inventory Slot Grid
+            local gx0: i32 = px + 8
+            local gy0: i32 = py + tab_h + 10
+            local gw: i32 = pw - 16
+            local gh: i32 = ph - (tab_h * 2) - 20
+            if gw > 16 and gh > 28 then
+                local cell_w: i32 = gw / 4
+                local cell_h: i32 = gh / 7
+                local row: i32 = 0
+                while row < 7 do
+                    local col_i: i32 = 0
+                    while col_i < 4 do
+                        local sx: i32 = gx0 + col_i * cell_w + 2
+                        local sy: i32 = gy0 + row * cell_h + 2
+                        fill_rect(&fb, sx, sy, cell_w - 4, cell_h - 4, COL_SLOT_BG)
+                        col_i = col_i + 1
+                    end
+                    row = row + 1
+                end
+            end
+        end
+
+        // 4. Top-Right Minimap Circle + Compass + 4 Data Orbs (HP, Prayer, Run, Summoning)
+        if hud.minimap_size >= 24 then
+            local mm_r: i32 = (hud.minimap_size as i32) / 2
+            local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+            local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+
+            // Minimap terrain disc
+            fill_disc(&fb, mm_cx, mm_cy, mm_r, COL_MINIMAP_GRASS, COL_MINIMAP_RIM)
+
+            // Stylized road & river bands clipped inside minimap
+            local road_w: i32 = mm_r / 5
+            if road_w < 2 then
+                road_w = 2
+            end
+            fill_rect(&fb, mm_cx - (mm_r / 2), mm_cy - (road_w / 2), mm_r, road_w, COL_MINIMAP_ROAD)
+            fill_rect(&fb, mm_cx + (mm_r / 4), mm_cy - (mm_r / 2), road_w + 2, mm_r, COL_MINIMAP_WATER)
+
+            // Player white center dot
+            fill_rect(&fb, mm_cx - 2, mm_cy - 2, 5, 5, COL_PLAYER_DOT)
+
+            // Golden Compass ring at top-left of minimap
+            local comp_r: i32 = mm_r / 5
+            if comp_r < 6 then
+                comp_r = 6
+            end
+            fill_disc(&fb, (hud.minimap_x as i32) + comp_r, (hud.minimap_y as i32) + comp_r, comp_r, COL_STONE_MID, COL_COMPASS_GOLD)
+
+            // 4 Data Orbs along left arc of minimap: HP (red), Prayer (cyan), Run (yellow), Summoning (teal)
+            local orb_r: i32 = mm_r / 6
+            if orb_r < 6 then
+                orb_r = 6
+            end
+            local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
+            if orb_x < orb_r + 2 then
+                orb_x = orb_r + 2
+            end
+            local step_y: i32 = (hud.minimap_size as i32) / 4
+            local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
+
+            fill_disc(&fb, orb_x,     base_oy,              orb_r, COL_ORB_HP,     COL_ORB_RIM)
+            fill_disc(&fb, orb_x - 4, base_oy + step_y,     orb_r, COL_ORB_PRAYER, COL_ORB_RIM)
+            fill_disc(&fb, orb_x - 4, base_oy + step_y * 2, orb_r, COL_ORB_RUN,    COL_ORB_RIM)
+            fill_disc(&fb, orb_x + 2, base_oy + step_y * 3, orb_r, COL_ORB_SUMMON, COL_ORB_RIM)
+        end
+
+        // 5. Live Cursor Crosshair
+        local cursor_x: i32 = (cursor_xy & 0xFFFFFFFF) as i32
+        local cursor_y: i32 = (cursor_xy >> 32) as i32
+        if cursor_x >= 0 and cursor_y >= 0 then
+            fill_rect(&fb, cursor_x - 7, cursor_y - 1, 15, 3, COL_CURSOR_OUT)
+            fill_rect(&fb, cursor_x - 1, cursor_y - 7, 3, 15, COL_CURSOR_OUT)
+            fill_rect(&fb, cursor_x - 6, cursor_y, 13, 1, COL_CURSOR_IN)
+            fill_rect(&fb, cursor_x, cursor_y - 6, 1, 13, COL_CURSOR_IN)
+        end
+    end
+
+end

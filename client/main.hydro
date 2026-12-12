@@ -1,0 +1,289 @@
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint
+// Supports:
+//   --version         prints "voidscape-client 0.1.0 (m0)" and exits 0
+//   --headless-smoke  tests 640x480, 1920x1080, 3440x1440 HUD + SW FB + CRC32C and exits 0
+//   (default)         opens a resizable OS desktop window (1280x720) via std/os/window.asm
+
+import "std/abi/window.asm" as wabi
+import "std/os/window.asm" as win
+import "std/os/vm.asm" as vm
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/hash/crc32c.asm" as crc32c
+import "std/cli.asm" as cli
+import "build/gen/render/sw_fb.hydro.asm" as fb
+
+const INITIAL_FB_BYTES: usize = 16777216 // 16 MiB
+const BACKEND_BYTES:    usize = 65536    // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
+const EVDEV_KEY_ESC:    i32   = 1
+const EVDEV_KEY_Q:      i32   = 16
+
+region text
+
+    function cstr_len(s: *const u8): usize
+        local n: usize = 0
+        while s[n] ~= 0 do
+            n = n + 1
+        end
+        return n
+    end
+
+    function write_stdout(s: *const u8)
+        local n: usize = cstr_len(s)
+        local off: usize = 0
+        while off < n do
+            local wr: isize = osfs.write(1, &s[off], n - off)
+            if wr <= 0 then
+                break
+            end
+            off = off + (wr as usize)
+        end
+    end
+
+    function rects_overlap_xy(ax0: u32, ax1: u32, bx0: u32, bx1: u32): bool
+        if ax1 <= bx0 or bx1 <= ax0 then
+            return false
+        end
+        return true
+    end
+
+    function verify_hud_layout(w: u32, h: u32, hud: *const fb.HudLayout): bool
+        if hud.viewport_w ~= w or hud.viewport_h ~= h then
+            return false
+        end
+        if hud.minimap_size == 0 or hud.chat_w == 0 or hud.chat_h == 0 or hud.panel_w == 0 or hud.panel_h == 0 then
+            return false
+        end
+        // Bounds check: every panel strictly inside [0, w) x [0, h)
+        if hud.minimap_x + hud.minimap_size > w or hud.minimap_y + hud.minimap_size > h then
+            return false
+        end
+        if hud.chat_x + hud.chat_w > w or hud.chat_y + hud.chat_h > h then
+            return false
+        end
+        if hud.panel_x + hud.panel_w > w or hud.panel_y + hud.panel_h > h then
+            return false
+        end
+        // Non-overlapping AABB checks
+        if rects_overlap_xy(hud.minimap_x, hud.minimap_x + hud.minimap_size, hud.panel_x, hud.panel_x + hud.panel_w) and rects_overlap_xy(hud.minimap_y, hud.minimap_y + hud.minimap_size, hud.panel_y, hud.panel_y + hud.panel_h) then
+            return false
+        end
+        if rects_overlap_xy(hud.chat_x, hud.chat_x + hud.chat_w, hud.panel_x, hud.panel_x + hud.panel_w) and rects_overlap_xy(hud.chat_y, hud.chat_y + hud.chat_h, hud.panel_y, hud.panel_y + hud.panel_h) then
+            return false
+        end
+        if rects_overlap_xy(hud.minimap_x, hud.minimap_x + hud.minimap_size, hud.chat_x, hud.chat_x + hud.chat_w) and rects_overlap_xy(hud.minimap_y, hud.minimap_y + hud.minimap_size, hud.chat_y, hud.chat_y + hud.chat_h) then
+            return false
+        end
+        return true
+    end
+
+    function smoke_one_res(buf_ptr: **u8, cap_ptr: *usize, w: u32, h: u32): bool
+        local need: usize = (w as usize) * (h as usize) * 4
+        local buf: *u8 = buf_ptr[0]
+        local cap: usize = cap_ptr[0]
+
+        if need > cap then
+            // Round up to next 4 MiB boundary and grow via vm.remap
+            local new_cap: usize = ((need + 4194303) >> 22) << 22
+            local grown: *u8 = vm.remap(buf, cap, new_cap)
+            if (grown as u64) == 0 then
+                return false
+            end
+            buf = grown
+            cap = new_cap
+            buf_ptr[0] = buf
+            cap_ptr[0] = cap
+        end
+
+        local hud: fb.HudLayout
+        fb.compute_hud_layout(w, h, 256, &hud)
+        if not verify_hud_layout(w, h, &hud) then
+            return false
+        end
+
+        local cur: u64 = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
+        fb.render_m0_frame(buf as *u32, w, h, w, 1, cur)
+        local crc1: u32 = crc32c.hash(buf as *const u8, need)
+        if crc1 == 0 then
+            return false
+        end
+
+        // Second render with identical inputs must produce bit-exact identical CRC32C
+        fb.render_m0_frame(buf as *u32, w, h, w, 1, cur)
+        local crc2: u32 = crc32c.hash(buf as *const u8, need)
+        if crc1 ~= crc2 then
+            return false
+        end
+        return true
+    end
+
+    function run_headless_smoke(): i64
+        local cap: usize = INITIAL_FB_BYTES
+        local buf: *u8 = vm.alloc_rw(cap)
+        if (buf as u64) == 0 then
+            write_stdout("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
+            return 1
+        end
+
+        if not smoke_one_res(&buf, &cap, 640, 480) then
+            vm.free(buf, cap)
+            write_stdout("[FAIL] voidscape-client headless-smoke: 640x480 failed\n")
+            return 2
+        end
+        if not smoke_one_res(&buf, &cap, 1920, 1080) then
+            vm.free(buf, cap)
+            write_stdout("[FAIL] voidscape-client headless-smoke: 1920x1080 failed\n")
+            return 3
+        end
+        if not smoke_one_res(&buf, &cap, 3440, 1440) then
+            vm.free(buf, cap)
+            write_stdout("[FAIL] voidscape-client headless-smoke: 3440x1440 failed\n")
+            return 4
+        end
+
+        vm.free(buf, cap)
+        write_stdout("[PASS] voidscape-client headless-smoke: 640x480, 1920x1080, 3440x1440 ok\n")
+        return 0
+    end
+
+    function run_interactive(platform_ctx: u64): i64
+        local backend: *u8 = vm.alloc_rw(BACKEND_BYTES)
+        if (backend as u64) == 0 then
+            return 1
+        end
+
+        local fb_cap: usize = INITIAL_FB_BYTES
+        local fb_buf: *u8 = vm.alloc_rw(fb_cap)
+        if (fb_buf as u64) == 0 then
+            vm.free(backend, BACKEND_BYTES)
+            return 1
+        end
+
+        local window: wabi.Window
+        window.backend_storage = backend as u64
+        window.backend_bytes   = BACKEND_BYTES as u64
+        window.queue_ptr       = 0
+        window.client_w        = 0
+        window.client_h        = 0
+        window.state           = 0
+        window.backend_id      = 0
+        window.blur_active     = 0
+        window.cfg_flags       = 0
+
+        local cfg: wabi.WinConfig
+        cfg.size          = 48
+        cfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT
+        cfg.width         = 1280
+        cfg.height        = 720
+        cfg.title_utf8_z  = ("Voidscape (2009 RS2 HD)" as *const u8) as u64
+        cfg.app_id_utf8_z = ("voidscape-client" as *const u8) as u64
+        cfg.platform_ctx  = platform_ctx
+        cfg.backdrop      = wabi.WIN_BLUR_NONE
+        cfg.titlebar_h    = 0
+
+        local evq: wabi.WinEventQueue
+        local rc: i64 = win.open(&window, &cfg, &evq)
+        if rc < 0 then
+            vm.free(fb_buf, fb_cap)
+            vm.free(backend, BACKEND_BYTES)
+            return 1
+        end
+
+        // Backing scale / frame-dt tracking (f64 ensures abi.volatile FP clobbers match OS windowing ABI)
+        local frame_dt_ms: f64 = 16.0
+        local cur_w: u32 = window.client_w
+        local cur_h: u32 = window.client_h
+        if cur_w == 0 and frame_dt_ms > 0.0 then
+            cur_w = 1280
+        end
+        if cur_h == 0 then
+            cur_h = 720
+        end
+
+        local cursor_x: i32 = (cur_w / 2) as i32
+        local cursor_y: i32 = (cur_h / 2) as i32
+        local tick: u32 = 0
+        local running: bool = true
+
+        local ev: wabi.InputEvent
+        local surf: wabi.Surface
+
+        while running do
+            win.pump(&window)
+
+            while win.next_event(&window, &ev) > 0 do
+                if ev.kind == wabi.EV_CLOSE then
+                    running = false
+                elseif ev.kind == wabi.EV_KEY then
+                    if (ev.flags & wabi.EVF_PRESS) ~= 0 then
+                        if ev.a == EVDEV_KEY_ESC or ev.a == EVDEV_KEY_Q then
+                            running = false
+                        end
+                    end
+                elseif ev.kind == wabi.EV_POINTER_MOTION then
+                    cursor_x = ev.a
+                    cursor_y = ev.b
+                elseif ev.kind == wabi.EV_POINTER_BUTTON then
+                    cursor_x = ev.a
+                    cursor_y = ev.b
+                elseif ev.kind == wabi.EV_RESIZE then
+                    if ev.a > 0 and ev.b > 0 then
+                        cur_w = ev.a as u32
+                        cur_h = ev.b as u32
+                        local need: usize = (cur_w as usize) * (cur_h as usize) * 4
+                        if need > fb_cap then
+                            local new_cap: usize = ((need + 4194303) >> 22) << 22
+                            local grown: *u8 = vm.remap(fb_buf, fb_cap, new_cap)
+                            if (grown as u64) ~= 0 then
+                                fb_buf = grown
+                                fb_cap = new_cap
+                            end
+                        end
+                    end
+                end
+            end
+
+            if not running then
+                break
+            end
+
+            local needed_now: usize = (cur_w as usize) * (cur_h as usize) * 4
+            if needed_now <= fb_cap and cur_w > 0 and cur_h > 0 then
+                local cur_packed: u64 = fb.pack_cursor(cursor_x, cursor_y)
+                fb.render_m0_frame(fb_buf as *u32, cur_w, cur_h, cur_w, tick, cur_packed)
+
+                surf.pixels       = fb_buf as u64
+                surf.width        = cur_w
+                surf.height       = cur_h
+                surf.stride_bytes = cur_w * 4
+                surf._reserved    = 0
+                surf.byte_len     = fb_cap as u64
+                win.present(&window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
+            end
+
+            tick = tick + 1
+            ostime.sleep_ns(16000000)
+        end
+
+        win.close(&window)
+        vm.free(fb_buf, fb_cap)
+        vm.free(backend, BACKEND_BYTES)
+        return 0
+    end
+
+    export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
+        if cli.has_flag(argc, argv, "--version") ~= 0 then
+            write_stdout("voidscape-client 0.1.0 (m0)\n")
+            return 0
+        end
+        if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
+            return run_headless_smoke()
+        end
+        return run_interactive(platform_ctx)
+    end
+
+    export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64
+        return client_run(argc, argv, envp, envp as u64)
+    end
+
+end

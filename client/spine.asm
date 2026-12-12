@@ -1,0 +1,201 @@
+// client/spine.asm — Voidscape Native Zero-Linker Executable Spine (voidscape-client)
+// Targets:
+//   - darwin (darwin_a64, darwin_x64): std/macho64_exe.asm (hdr_cocoa_bss + got_cocoa + fixups_cocoa + start_main)
+//   - linux  (sysv_x64, aapcs64):      std/elf64_exe.asm   (wx)
+//   - win64  (win64_x64, win64_a64):   std/pe64_exe.asm    (headers)
+
+import "std/abi/window.asm" as wabi
+import "std/os/window.asm" as win
+import "std/os/vm.asm" as vm
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/hash/crc32c.asm" as crc32c
+import "std/cli.asm" as cli
+import "build/gen/render/sw_fb.hydro.asm" as fb
+import "build/gen/client/main.hydro.asm" as cmain
+
+if_abi darwin
+	import "std/macho64_exe.asm" as mo_exe
+	import "std/abi/darwin.asm" as dar
+	import "std/os/macos_window.asm" as mac
+
+	org 0x100000000
+
+mach_hdr:
+	emit mo_exe.hdr_cocoa_bss(entry=mo_exe._start, base=mach_hdr, text_end=text_end, data_seg=data_seg, linkedit_seg=linkedit_seg, linkedit_end=linkedit_end, bss_size=4096)
+
+	emit mo_exe.start_main(entry_fn=_client_entry)
+
+	contract _client_entry
+		inputs    abi.arg0, abi.arg1, abi.arg2
+		outputs   abi.ret0
+		clobbers  abi.volatile, abi.lr, flags
+		stack_net 0
+	end
+
+	align 4
+_client_entry:
+	do
+		let a3 @ abi.arg3
+		frame save abi.lr, align 16
+			addr.near @a3, data_seg
+			invoke cmain.client_run
+		end
+		ret
+	end
+
+	emit fb.text
+	emit cmain.text
+	emit cmain.rodata
+	emit win.text
+	emit mac.text
+	emit vm.text
+	emit osfs.text
+	emit ostime.text
+	emit crc32c.text
+	emit crc32c.rodata
+	emit cli.text
+
+text_end:
+	if_arch aarch64
+		align 0x4000
+	else
+		align 0x1000
+	end
+data_seg:
+	emit mo_exe.got_cocoa
+linkedit_seg:
+	emit mo_exe.fixups_cocoa(base=mach_hdr, data_seg=data_seg, linkedit_seg=linkedit_seg)
+linkedit_end:
+
+elseif_abi linux
+	import "std/elf64_exe.asm" as elf_exe
+	import "std/abi/linux.asm" as lsys
+	import "std/mem.asm" as mem
+	import "std/os/linux.asm" as sys
+	import "std/os/wayland.asm" as wl
+	import "std/os/x11.asm" as x11_os
+	import "std/os/linux_window.asm" as lwin
+
+	org 0x400000
+	emit elf_exe.wx(entry=_start, text_end=text_end, mem_end=mem_end)
+
+	contract _sys_exit_group
+		inputs    abi.arg0
+		outputs   none
+		clobbers  abi.syscall_clobbers, flags
+		stack_max 0
+		noreturn
+	end
+
+	align 4
+_sys_exit_group:
+	do
+		sys_trap lsys.SYS_EXIT_GROUP
+	end
+
+	align 4
+_start:
+	if_arch x86_64
+		mov rdi, [rsp]
+		lea rsi, [rsp + 8]
+		lea rdx, [rsi + rdi * 8 + 8]
+		and rsp, -16
+		call cmain.client_main
+		mov rdi, rax
+		call _sys_exit_group
+	elseif_arch aarch64
+		ldr x0, [sp]
+		add x1, sp, 8
+		add x2, x0, 1
+		add x2, x1, x2, lsl 3
+		mov x9, sp
+		and x9, x9, -16
+		mov sp, x9
+		bl cmain.client_main
+		bl _sys_exit_group
+	end
+
+	emit fb.text
+	emit cmain.text
+	emit cmain.rodata
+	emit win.text
+	emit mem.text
+	emit sys.text
+	emit sys.ipc
+	emit sys.net
+	emit wl.text
+	emit x11_os.text
+	emit lwin.text
+	emit vm.text
+	emit osfs.text
+	emit ostime.text
+	emit crc32c.text
+	emit crc32c.rodata
+	emit cli.text
+
+text_end:
+	align 0x1000
+mem_end:
+
+elseif_abi win64
+	import "std/pe64_exe.asm" as pe_exe
+	import "std/abi/pe64.asm" as pe
+	import "std/os/win32_csd.asm" as wcsd
+
+	org 0
+	emit pe_exe.headers(machine=pe.PE_HOST_MACHINE, entry=_start, text_start=text_start, text_end=text_end, rdata_start=rdata_start, rdata_end=rdata_end, data_start=data_start, data_vsize=0x1000, import_rva=idt_start, import_size=idt_end - idt_start, iat_rva=iat_start, iat_size=iat_end - iat_start)
+
+text_start:
+	align 4
+_start:
+	do
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
+		frame outargs 32, align 16
+			a0 = 0
+			a1 = 0
+			a2 = 0
+			a3 = 0
+			invoke cmain.client_run
+		end
+		ret
+	end
+
+	emit fb.text
+	emit cmain.text
+	emit win.text
+	emit wcsd.text
+	emit vm.text
+	emit osfs.text
+	emit ostime.text
+	emit crc32c.text
+	emit cli.text
+
+	align 0x1000
+text_end:
+
+rdata_start:
+	emit cmain.rodata
+	emit crc32c.rodata
+	emit vm.rdata
+	emit osfs.rdata
+	emit ostime.rdata
+	align 8
+iat_start:
+	emit vm.iat
+	emit osfs.iat
+	emit ostime.iat
+iat_end:
+	align 4
+idt_start:
+	emit vm.idt
+	emit osfs.idt
+	emit ostime.idt
+	fill 20, 0
+idt_end:
+	align 0x1000
+rdata_end:
+
+data_start:
+	fill 0x1000, 0
+end
