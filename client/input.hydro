@@ -129,6 +129,9 @@ const assert(offsetof(InputRouter, use_item_id) == 320)
 region text
 
 	function sin_f32(angle: f32): f32
+		if not (angle >= -1048576.0 and angle <= 1048576.0) then
+			return 0.0
+		end
 		local pi: f32 = 3.14159265
 		local two_pi: f32 = 6.28318530
 		local half_pi: f32 = 1.57079633
@@ -156,10 +159,16 @@ region text
 	end
 
 	function cos_f32(angle: f32): f32
+		if not (angle >= -1048576.0 and angle <= 1048576.0) then
+			return 1.0
+		end
 		return sin_f32(angle + 1.57079633)
 	end
 
 	function round_f32_to_i32(x: f32): i32
+		if not (x >= -2147483520.0 and x <= 2147483520.0) then
+			return 0
+		end
 		if x >= 0.0 then
 			return (x + 0.5) as i32
 		else
@@ -295,32 +304,32 @@ region text
 		end
 
 		// Clamp (menu_x, menu_y) strictly inside [0..vp_w - w] x [0..vp_h - h]
-		local mx: i32 = click_x - (w / 2)
-		local max_x: i32 = vp_w - w
+		local mx64: i64 = (click_x as i64) - ((w / 2) as i64)
+		local max_x: i64 = (vp_w as i64) - (w as i64)
 		if max_x < 0 then
 			max_x = 0
 		end
-		if mx > max_x then
-			mx = max_x
+		if mx64 > max_x then
+			mx64 = max_x
 		end
-		if mx < 0 then
-			mx = 0
+		if mx64 < 0 then
+			mx64 = 0
 		end
 
-		local my: i32 = click_y - 10
-		local max_y: i32 = vp_h - h
+		local my64: i64 = (click_y as i64) - 10
+		local max_y: i64 = (vp_h as i64) - (h as i64)
 		if max_y < 0 then
 			max_y = 0
 		end
-		if my > max_y then
-			my = max_y
+		if my64 > max_y then
+			my64 = max_y
 		end
-		if my < 0 then
-			my = 0
+		if my64 < 0 then
+			my64 = 0
 		end
 
-		r.menu_x = mx
-		r.menu_y = my
+		r.menu_x = mx64 as i32
+		r.menu_y = my64 as i32
 		r.menu_w = w
 		r.menu_h = h
 		if n > 0 then
@@ -331,24 +340,30 @@ region text
 	end
 
 	export function ctx_menu_hit_row(r: *const InputRouter, px: i32, py: i32): i32
-		if r.menu_open == 0 or r.menu_count == 0 then
+		if r.menu_open == 0 or r.menu_count == 0 or r.menu_w <= 0 or r.menu_h <= 0 then
 			return -1
 		end
-		if px < r.menu_x or px >= r.menu_x + r.menu_w then
+		local px64: i64 = px as i64
+		local py64: i64 = py as i64
+		local mx64: i64 = r.menu_x as i64
+		local my64: i64 = r.menu_y as i64
+		local mw64: i64 = r.menu_w as i64
+		local mh64: i64 = r.menu_h as i64
+		if px64 < mx64 or px64 >= mx64 + mw64 then
 			return -1
 		end
-		if py >= r.menu_y + r.menu_h then
+		if py64 < my64 or py64 >= my64 + mh64 then
 			return -1
 		end
-		local rel_y: i32 = py - (r.menu_y + CTX_MENU_HDR_H)
+		local rel_y: i64 = py64 - (my64 + (CTX_MENU_HDR_H as i64))
 		if rel_y < 0 then
 			return -1
 		end
-		local row: i32 = rel_y / CTX_MENU_ROW_H
-		if row < 0 or (row as u32) >= r.menu_count then
+		local row: i64 = rel_y / (CTX_MENU_ROW_H as i64)
+		if row < 0 or (row as u64) >= (r.menu_count as u64) then
 			return -1
 		end
-		return row
+		return row as i32
 	end
 
 	export function drag_begin(r: *InputRouter, container: u8, slot: u8, item_id: u32, px: i32, py: i32)
@@ -377,12 +392,26 @@ region text
 		end
 		local dx: i64 = (px as i64) - (r.drag.start_x as i64)
 		local dy: i64 = (py as i64) - (r.drag.start_y as i64)
-		local dz: i64 = r.drag.deadzone_px as i64
-		if dx >= dz or dx <= -dz or dy >= dz or dy <= -dz then
+		local adx: u64 = 0
+		if dx < 0 then
+			adx = (-dx) as u64
+		else
+			adx = dx as u64
+		end
+		local ady: u64 = 0
+		if dy < 0 then
+			ady = (-dy) as u64
+		else
+			ady = dy as u64
+		end
+		local udz: u64 = r.drag.deadzone_px as u64
+		if adx >= udz or ady >= udz then
 			r.drag.started = 1
 			return true
 		end
-		if dx * dx + dy * dy >= dz * dz then
+		local dx2: u64 = adx * adx
+		local sq_sum: u64 = dx2 + ady * ady
+		if sq_sum < dx2 or sq_sum >= udz * udz then
 			r.drag.started = 1
 			return true
 		end
@@ -440,18 +469,37 @@ region text
 	//   world_dy = -u * sin(yaw) + v * cos(yaw)
 	// Returns (target_tx, target_ty) directly in (abi.ret0, abi.ret1) to fit Hydro's 6-param ABI.
 	export function minimap_click_to_tile(click_dx_px: f32, click_dy_px: f32, px_per_tile: f32, cam_yaw_rad: f32, player_tx: i32, player_ty: i32): (i32, i32)
-		if not (px_per_tile > 0.0) then
+		if not (px_per_tile > 0.0 and px_per_tile <= 1048576.0) then
+			return player_tx, player_ty
+		end
+		if not (cam_yaw_rad >= -1048576.0 and cam_yaw_rad <= 1048576.0) then
+			return player_tx, player_ty
+		end
+		if not (click_dx_px >= -1048576.0 and click_dx_px <= 1048576.0 and click_dy_px >= -1048576.0 and click_dy_px <= 1048576.0) then
 			return player_tx, player_ty
 		end
 		local u: f32 = click_dx_px / px_per_tile
 		local v: f32 = -click_dy_px / px_per_tile
+		if not (u >= -32768.0 and u <= 32768.0 and v >= -32768.0 and v <= 32768.0) then
+			return player_tx, player_ty
+		end
 		local c: f32 = cos_f32(cam_yaw_rad)
 		local s: f32 = sin_f32(cam_yaw_rad)
 		local world_dx: f32 = u * c + v * s
 		local world_dy: f32 = -u * s + v * c
-		local tx: i32 = player_tx + round_f32_to_i32(world_dx)
-		local ty: i32 = player_ty + round_f32_to_i32(world_dy)
-		return tx, ty
+		local tx64: i64 = (player_tx as i64) + (round_f32_to_i32(world_dx) as i64)
+		local ty64: i64 = (player_ty as i64) + (round_f32_to_i32(world_dy) as i64)
+		if tx64 > 2147483647 then
+			tx64 = 2147483647
+		elseif tx64 < -2147483648 then
+			tx64 = -2147483648
+		end
+		if ty64 > 2147483647 then
+			ty64 = 2147483647
+		elseif ty64 < -2147483648 then
+			ty64 = -2147483648
+		end
+		return tx64 as i32, ty64 as i32
 	end
 
 end

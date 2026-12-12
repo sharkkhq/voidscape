@@ -78,7 +78,7 @@ contract main
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
 	clobbers  abi.volatile, abi.lr, flags
-	stack_max 256
+	stack_max 3072
 	stack_net 0
 end
 
@@ -311,6 +311,118 @@ main:
 			invoke rpak.rpak_validate_archive
 			if r0 ~= 0 then
 				r0 = 31
+				goto .cleanup
+			end
+
+			// Duplicate (chunk_type, chunk_id): copy slot0 type/id into slot1 + recompute BLAKE3 -> must reject
+			t0 = mem16[s_arch + 64]
+			mem16[s_arch + 112] = t0
+			t0 = mem32[s_arch + 68]
+			mem32[s_arch + 116] = t0
+			a0 := s_arch
+			a0 += 64
+			a1 := s_arch_len
+			a1 -= 64
+			a2 := s_arch
+			a2 += 32
+			a3 = 32
+			invoke blake3.hash
+
+			a0 := s_arch
+			a1 := s_arch_len
+			invoke rpak.rpak_validate_archive
+			if r0 >=s 0 then
+				r0 = 32
+				goto .cleanup
+			end
+
+			// Synthetic 1-chunk uncompressed (flags == 0) archive in OFF_EXT_BUF (64 hdr + 48 toc + 4 raw = 116 B)
+			movi @t0, OFF_EXT_BUF
+			s_envp := s_arena
+			s_envp += t0
+			a0 := s_envp
+			a1 = 128
+			invoke smem.zero
+
+			movi @t0, 0x44332211
+			mem32[s_envp + 112] = t0
+			a0 := s_envp
+			a0 += 112
+			a1 = 4
+			invoke crc32c.hash
+			mem32[s_envp + 64 + rpak.RpakTocEntry.crc32c] = r0:32
+
+			t0 = rpak.RPAK_TYPE_ITEMS
+			mem16[s_envp + 64 + rpak.RpakTocEntry.chunk_type] = t0
+			t0 = 0
+			mem16[s_envp + 64 + rpak.RpakTocEntry.flags] = t0
+			t0 = 99
+			mem32[s_envp + 64 + rpak.RpakTocEntry.chunk_id] = t0
+			t0 = 112
+			mem64[s_envp + 64 + rpak.RpakTocEntry.offset] = t0
+			t0 = 4
+			mem32[s_envp + 64 + rpak.RpakTocEntry.comp_size] = t0
+			mem32[s_envp + 64 + rpak.RpakTocEntry.raw_size] = t0
+
+			movi @t0, rpak.RPAK_MAGIC
+			mem32[s_envp + rpak.RpakHeader.magic] = t0
+			t0 = rpak.RPAK_VERSION
+			mem16[s_envp + rpak.RpakHeader.version] = t0
+			t0 = 0
+			mem16[s_envp + rpak.RpakHeader.flags] = t0
+			t0 = 1
+			mem32[s_envp + rpak.RpakHeader.chunk_count] = t0
+			t0 = 64
+			mem32[s_envp + rpak.RpakHeader.toc_offset] = t0
+			t0 = 116
+			mem64[s_envp + rpak.RpakHeader.total_bytes] = t0
+
+			a0 := s_envp
+			a0 += 64
+			a1 = 52
+			a2 := s_envp
+			a2 += 32
+			a3 = 32
+			invoke blake3.hash
+
+			a0 := s_envp
+			a1 = 116
+			invoke rpak.rpak_validate_archive
+			if r0 ~= 0 then
+				r0 = 33
+				goto .cleanup
+			end
+
+			a0 := s_envp
+			a1 = 116
+			a2 := s_envp
+			a2 += 64
+			movi @t0, OFF_ORIG_BUF
+			a3 := s_arena
+			a3 += t0
+			a4 = 16
+			invoke rpak.rpak_extract_chunk
+			if r0 ~= 4 then
+				r0 = 34
+				goto .cleanup
+			end
+
+			// Corrupt raw_size (8 != comp_size 4) on flags == 0 chunk + rehash BLAKE3 -> must reject
+			t0 = 8
+			mem32[s_envp + 64 + rpak.RpakTocEntry.raw_size] = t0
+			a0 := s_envp
+			a0 += 64
+			a1 = 52
+			a2 := s_envp
+			a2 += 32
+			a3 = 32
+			invoke blake3.hash
+
+			a0 := s_envp
+			a1 = 116
+			invoke rpak.rpak_validate_archive
+			if r0 >=s 0 then
+				r0 = 35
 				goto .cleanup
 			end
 

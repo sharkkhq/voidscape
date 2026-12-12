@@ -325,6 +325,10 @@ region text
 				tx.aborted = 1
 				return false
 			end
+			if target.capacity > 0 and (target.slots as u64) == 0 then
+				tx.aborted = 1
+				return false
+			end
 			local item_id: u32 = tx.ops[i].item_id
 			local amt: u64 = tx.ops[i].amount as u64
 			local kind: u8 = tx.ops[i].op_kind
@@ -337,11 +341,16 @@ region text
 				return false
 			end
 
-			// Find or insert container entry
+			// Find or insert container entry (rejecting aliased slot buffers across distinct Container headers)
 			local ci: u32 = 0
+			local target_slots_u: u64 = target.slots as u64
 			while ci < c_count do
 				if c_ptr[ci] == target_u then
 					break
+				end
+				if target_slots_u ~= 0 and ((c_ptr[ci] as *Container).slots as u64) == target_slots_u then
+					tx.aborted = 1
+					return false
 				end
 				ci += 1
 			end
@@ -365,7 +374,11 @@ region text
 				key_item[key_count] = item_id
 				key_rem[key_count] = 0
 				key_add[key_count] = 0
-				key_stack[key_count] = target.always_stack
+				if target.always_stack ~= 0 then
+					key_stack[key_count] = 1
+				else
+					key_stack[key_count] = 0
+				end
 				key_add_seen[key_count] = 0
 				key_add_stack[key_count] = 0
 				key_count += 1
@@ -374,16 +387,20 @@ region text
 			if kind == TX_OP_REMOVE then
 				key_rem[ki] += amt
 			else
+				local op_stk: u8 = 0
+				if tx.ops[i].stackable ~= 0 then
+					op_stk = 1
+				end
 				if amt > 0 and target.always_stack == 0 then
-					if key_add_seen[ki] ~= 0 and key_add_stack[ki] ~= tx.ops[i].stackable then
+					if key_add_seen[ki] ~= 0 and key_add_stack[ki] ~= op_stk then
 						tx.aborted = 1
 						return false
 					end
 					key_add_seen[ki] = 1
-					key_add_stack[ki] = tx.ops[i].stackable
+					key_add_stack[ki] = op_stk
 				end
 				key_add[ki] += amt
-				if tx.ops[i].stackable ~= 0 then
+				if amt > 0 and op_stk ~= 0 then
 					key_stack[ki] = 1
 				end
 			end

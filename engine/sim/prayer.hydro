@@ -283,8 +283,14 @@ region text
 			return 0
 		end
 
+		local valid_mask: u32 = ((1 as u32) << count) - 1
+		local mask: u32 = ps.active_mask & valid_mask
+		ps.active_mask = mask
+		if mask == 0 then
+			return 0
+		end
+
 		local total_drain: u32 = 0
-		local mask: u32 = ps.active_mask
 		local i: u32 = 0
 		while i < count do
 			if ((mask >> i) & 1) ~= 0 then
@@ -302,25 +308,26 @@ region text
 		end
 
 		local res_i64: i64 = 60 + (ps.prayer_bonus as i64) * 2
-		local res: u32 = 1
+		local res: u64 = 1
 		if res_i64 > 1 then
-			res = res_i64 as u32
+			res = res_i64 as u64
 		end
 
-		ps.drain_counter += total_drain
+		local counter: u64 = (ps.drain_counter as u64) + (total_drain as u64)
 		local drained: u32 = 0
-		while ps.drain_counter >= res do
-			ps.drain_counter -= res
+		while counter >= res do
+			counter -= res
 			drained += 1
 			if ps.points <= 1 then
 				ps.points = 0
 				ps.active_mask = 0
-				ps.drain_counter = 0
+				counter = 0
 				break
 			else
 				ps.points = ps.points - 1
 			end
 		end
+		ps.drain_counter = counter as u32
 
 		return drained
 	end

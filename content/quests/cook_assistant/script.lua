@@ -19,7 +19,7 @@ local function has_all_ingredients(has_egg: boolean, has_milk: boolean, has_flou
 	return has_egg and has_milk and has_flour
 end
 
-local function on_talk_cook(stage: QuestStage, has_egg: boolean, has_milk: boolean, has_flour: boolean): (QuestStage, string, integer)
+local function on_talk_cook(stage: QuestStage, has_egg: boolean, has_milk: boolean, has_flour: boolean): QuestStage
 	if stage == STAGE_NOT_STARTED then
 		return STAGE_STARTED, "What am I to do? I need an egg, a bucket of milk, and a pot of flour for the Duke's birthday cake!", 0
 	elseif stage == STAGE_STARTED then
@@ -31,7 +31,7 @@ local function on_talk_cook(stage: QuestStage, has_egg: boolean, has_milk: boole
 	return STAGE_COMPLETE, "Thanks again for helping me bake the Duke's cake!", 0
 end
 
-local function quest_meta_summary(): (integer, integer, integer, integer)
+local function quest_meta_summary(): integer
 	return ITEM_EGG, ITEM_BUCKET_OF_MILK, ITEM_POT_OF_FLOUR, REWARD_QUEST_POINTS
 end
 

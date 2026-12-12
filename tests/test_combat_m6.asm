@@ -192,6 +192,16 @@ main:
 				goto .done
 			end
 
+			// Salve Amulet normal (1.15) + Slayer Helm (7/6): Slayer Helm wins (35, non-stacking)
+			t0 = 1
+			mem8[melee + combat.MeleeInput.slayer_mask] = t0
+			a0 := melee
+			invoke combat.melee_max_hit
+			if r0 ~= 35 then
+				r0 = 18
+				goto .done
+			end
+
 			// Ranged Max Hit (2009 Ranged Strength): 99 Rng, Eagle Eye 115%, Accurate +3, +117 Str
 			a0 = 99
 			a1 = 115
@@ -629,6 +639,21 @@ main:
 				goto .done
 			end
 
+			// Invalid bit_idx >= 20 on Curses -> rejected without mutating active_mask
+			a0 := ps
+			a1 = 20
+			invoke prayer.prayer_toggle
+			if r0 ~= 0 then
+				r0 = 79
+				goto .done
+			end
+			t0 = mem32[ps + prayer.PrayerState.active_mask]
+			movi @t1, 0xC0000
+			if t0 ~= t1 then
+				r0 = 79
+				goto .done
+			end
+
 			// Fractional Prayer Drain:
 			// +20 Prayer Bonus -> drain_resistance = 60 + 2*20 = 100
 			// Piety (drain = 24): ticks 1..4 drain 0 pts (counter 24,48,72,96),
@@ -638,6 +663,21 @@ main:
 			a2 = 99
 			a3 = 20
 			invoke prayer.prayer_init
+
+			// Invalid bit_idx >= 27 on Standard -> rejected; tick_drain with active_mask == 0 -> 0
+			a0 := ps
+			a1 = 27
+			invoke prayer.prayer_toggle
+			if r0 ~= 0 then
+				r0 = 79
+				goto .done
+			end
+			a0 := ps
+			invoke prayer.prayer_tick_drain
+			if r0 ~= 0 then
+				r0 = 79
+				goto .done
+			end
 
 			a0 := ps
 			a1 = prayer.PRAY_PIETY

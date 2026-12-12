@@ -92,7 +92,7 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_sim_m5.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_combat_m6.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
 
 # ---- Milestone Test Binaries ----

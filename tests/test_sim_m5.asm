@@ -553,6 +553,68 @@ main:
 			end
 
 			// ================================================================
+			// Test 3c: Anti-duplication corner cases (0-amt stackable poison, OOB swap, Bank stack)
+			// ================================================================
+			// container_remove(amount == 0) -> true, container_swap(slot_b == 28) -> false
+			a0 := inv_a
+			movi @a1, ITEM_WHIP
+			a2 = 0
+			invoke ctr.container_remove
+			if r0 ~= 1 then
+				r0 = 56
+				goto .done
+			end
+			a0 := inv_a
+			a1 = 0
+			a2 = 28
+			invoke ctr.container_swap
+			if r0 ~= 0 then
+				r0 = 57
+				goto .done
+			end
+
+			// 0-amount stackable=1 add followed by 5 non-stackable Sharks into 27/28 inv_b MUST abort
+			// (inv_b currently has 1M coins in slot 0 + 27 Sharks = 28/28 full; remove 1 Shark -> 27/28 = 1 free slot)
+			a0 := inv_b
+			movi @a1, ITEM_SHARK
+			a2 = 1
+			invoke ctr.container_remove
+
+			a0 := tx
+			invoke ctr.tx_begin
+			a0 := tx
+			a1 := inv_a
+			movi @a2, ITEM_WHIP
+			a3 = 1
+			invoke ctr.tx_stage_remove
+			a0 := tx
+			a1 := inv_b
+			movi @a2, ITEM_SHARK
+			a3 = 0
+			a4 = 1
+			invoke ctr.tx_stage_add
+			a0 := tx
+			a1 := inv_b
+			movi @a2, ITEM_SHARK
+			a3 = 5
+			a4 = 0
+			invoke ctr.tx_stage_add
+			a0 := tx
+			invoke ctr.tx_commit
+			if r0 ~= 0 then
+				r0 = 58
+				goto .done
+			end
+			// Player A MUST still own their Whip!
+			a0 := inv_a
+			movi @a1, ITEM_WHIP
+			invoke ctr.container_count
+			if r0 ~= 1 then
+				r0 = 59
+				goto .done
+			end
+
+			// ================================================================
 			// Test 4: Multi-Varbit packing in Varp #100 + [0..31] + dirty bits
 			// ================================================================
 			a0 := vstore

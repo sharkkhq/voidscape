@@ -80,6 +80,9 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 	if hdr.version ~= RPAK_VERSION then
 		return -3
 	end
+	if (hdr.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+		return -3
+	end
 	if hdr.total_bytes ~= (len as u64) then
 		return -4
 	end
@@ -137,6 +140,28 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
 		if calc_crc ~= entry.crc32c then
 			return -8
+		end
+
+		if (entry.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+			return -9
+		end
+		if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
+			if (entry.raw_size == 0 and entry.comp_size ~= 0) or (entry.raw_size > 0 and entry.comp_size == 0) then
+				return -9
+			end
+		else
+			if entry.comp_size ~= entry.raw_size then
+				return -9
+			end
+		end
+
+		local prev_idx: u64 = 0
+		while prev_idx < idx do
+			local prev: *const RpakTocEntry = (base + toc_off + (prev_idx * 48)) as *const RpakTocEntry
+			if prev.chunk_type == entry.chunk_type and prev.chunk_id == entry.chunk_id then
+				return -10
+			end
+			prev_idx += 1
 		end
 
 		idx += 1
@@ -201,6 +226,9 @@ export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const Rpa
 	if dst_cap < raw_sz then
 		return -3
 	end
+	if (entry.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+		return -6
+	end
 
 	local chunk_ptr: *const u8 = ((buf as u64) + data_off) as *const u8
 	local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
@@ -209,6 +237,9 @@ export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const Rpa
 	end
 
 	if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
+		if (raw_sz == 0 and comp_sz ~= 0) or (raw_sz > 0 and comp_sz == 0) then
+			return -5
+		end
 		local out_len, ok = lz4.decompress(chunk_ptr, comp_sz as usize, dst, raw_sz)
 		if not ok or out_len ~= raw_sz then
 			return -5
@@ -219,7 +250,9 @@ export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const Rpa
 	if comp_sz ~= (raw_sz as u64) then
 		return -6
 	end
-	local _ = smem.copy(dst, chunk_ptr, raw_sz)
+	if raw_sz > 0 then
+		local _ = smem.copy(dst, chunk_ptr, raw_sz)
+	end
 	return raw_sz as i64
 end
 

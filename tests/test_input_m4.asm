@@ -29,6 +29,9 @@ F32_YAW_0      = 0x00000000 //  0 deg   (0.0 rad)
 F32_YAW_90     = 0x3FC90FDB //  90 deg  (pi/2 rad)
 F32_YAW_180    = 0x40490FDB //  180 deg (pi rad)
 F32_YAW_270    = 0x4096CBE4 //  270 deg (3*pi/2 rad)
+F32_NAN        = 0x7FC00000 //  quiet NaN
+F32_INF        = 0x7F800000 //  +Inf
+F32_HUGE       = 0x70000000 //  huge finite f32 (> 1e29)
 
 PLAYER_TX = 3222
 PLAYER_TY = 3218
@@ -213,6 +216,33 @@ main:
 			a0 := router
 			a1 := mx
 			a1 -= 1
+			a2 := my
+			a2 += inp.CTX_MENU_HDR_H + 5
+			invoke inp.ctx_menu_hit_row
+			t0 = -1
+			if r0:32 ~= t0:32 then
+				r0 = 20
+				goto .done
+			end
+
+			// Extreme negative py -> -1 (no i32 underflow)
+			a0 := router
+			a1 := mx
+			a1 += 10
+			movi @a2, 0x80000005
+			invoke inp.ctx_menu_hit_row
+			t0 = -1
+			if r0:32 ~= t0:32 then
+				r0 = 20
+				goto .done
+			end
+
+			// Closed menu -> ctx_menu_hit_row MUST return -1
+			t0 = 0
+			mem8[router + inp.InputRouter.menu_open] = t0
+			a0 := router
+			a1 := mx
+			a1 += 10
 			a2 := my
 			a2 += inp.CTX_MENU_HDR_H + 5
 			invoke inp.ctx_menu_hit_row
@@ -427,6 +457,61 @@ main:
 			end
 			if r1:32 ~= t1:32 then
 				r0 = 47
+				goto .done
+			end
+
+			// 3E: NaN / +Inf cam_yaw_rad and huge click_dx_px -> safely return (PLAYER_TX, PLAYER_TY)
+			a0 = F32_ZERO
+			movi @a1, F32_NEG16
+			movi @a2, F32_4P0
+			movi @a3, F32_NAN
+			movi @a4, PLAYER_TX
+			movi @a5, PLAYER_TY
+			invoke inp.minimap_click_to_tile
+			movi @t0, PLAYER_TX
+			movi @t1, PLAYER_TY
+			if r0:32 ~= t0:32 then
+				r0 = 48
+				goto .done
+			end
+			if r1:32 ~= t1:32 then
+				r0 = 48
+				goto .done
+			end
+
+			a0 = F32_ZERO
+			movi @a1, F32_NEG16
+			movi @a2, F32_4P0
+			movi @a3, F32_INF
+			movi @a4, PLAYER_TX
+			movi @a5, PLAYER_TY
+			invoke inp.minimap_click_to_tile
+			movi @t0, PLAYER_TX
+			movi @t1, PLAYER_TY
+			if r0:32 ~= t0:32 then
+				r0 = 49
+				goto .done
+			end
+			if r1:32 ~= t1:32 then
+				r0 = 49
+				goto .done
+			end
+
+			movi @a0, F32_HUGE
+			movi @a1, F32_NEG16
+			movi @a2, F32_4P0
+			a3 = F32_YAW_0
+			movi @a4, PLAYER_TX
+			movi @a5, PLAYER_TY
+			invoke inp.minimap_click_to_tile
+			movi @t0, PLAYER_TX
+			movi @t1, PLAYER_TY
+			if r0:32 ~= t0:32 then
+				r0 = 49
+				goto .done
+			end
+			if r1:32 ~= t1:32 then
+				r0 = 49
 				goto .done
 			end
 
