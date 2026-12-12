@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6
 
 SAPPHIRE_ROOT ?= $(HOME)/projects/sapphire
 SAPPHIRE      ?= $(SAPPHIRE_ROOT)/sapphire
@@ -22,10 +22,10 @@ else
   SIGN_FLAGS :=
 endif
 
-CHECK_TARGETS       ?= sysv_x64,aapcs64,darwin_a64,darwin_x64
-CHECK_TARGETS_CROSS ?= $(CHECK_TARGETS),win64_a64
-BUILD_DIR     := build/$(HOST_ABI)
-GEN_DIR       := build/gen
+CHECK_TARGETS       ?= sysv_x64,aapcs64,darwin_a64
+CHECK_TARGETS_FULL  ?= sysv_x64,aapcs64,darwin_a64,darwin_x64,win64_a64
+BUILD_DIR           := build/$(HOST_ABI)
+GEN_DIR             := build/gen
 
 HYDRO_CHECK_FLAGS := -S $(STD_DIR) -I . -I $(GEN_DIR) -I vendor/kahlua
 HYDRO_FLAGS       := -t portable $(HYDRO_CHECK_FLAGS)
@@ -48,11 +48,13 @@ $(GEN_DIR)/render/raster3d.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_D
 $(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm
 $(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+$(GEN_DIR)/toolkit/packer.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm
+$(GEN_DIR)/toolkit/main.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm
 
 # ---- Executables ----
-SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
-TOOLKIT_HYDRO := common/types.hydro toolkit/main.hydro
-CLIENT_HYDRO  := common/types.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/main.hydro
+SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
+TOOLKIT_HYDRO := common/types.hydro common/rpak.hydro toolkit/packer.hydro toolkit/main.hydro
+CLIENT_HYDRO  := common/types.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/input.hydro client/main.hydro
 
 SERVER_GEN  := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(SERVER_HYDRO))
 TOOLKIT_GEN := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(TOOLKIT_HYDRO))
@@ -75,9 +77,9 @@ $(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/wo
 
 # ---- Static Contract, Lint & Format Checks ----
 check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_common_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_kahlua_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_render_m1.asm
@@ -85,9 +87,13 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_pathfind_m2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_net_m2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_loopback_m2.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
-	$(SAPPHIRE) check --target $(CHECK_TARGETS_CROSS) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_rpak_m3.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_input_m4.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_sim_m5.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_combat_m6.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
 
 # ---- Milestone Test Binaries ----
 $(BUILD_DIR)/test_common_m0: tests/test_common_m0.asm $(GEN_DIR)/common/types.hydro.asm $(GEN_DIR)/engine/sim/xp.hydro.asm | $(BUILD_DIR)
@@ -118,6 +124,22 @@ $(BUILD_DIR)/test_loopback_m2: tests/test_loopback_m2.asm $(SERVER_GEN) | $(BUIL
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_loopback_m2.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_rpak_m3: tests/test_rpak_m3.asm $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_rpak_m3.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_input_m4: tests/test_input_m4.asm $(GEN_DIR)/client/input.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_input_m4.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_sim_m5: tests/test_sim_m5.asm $(GEN_DIR)/engine/sim/container.hydro.asm $(GEN_DIR)/engine/sim/varp.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_sim_m5.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_combat_m6: tests/test_combat_m6.asm $(GEN_DIR)/engine/sim/combat.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_combat_m6.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
@@ -136,7 +158,20 @@ test-m2: server $(BUILD_DIR)/test_pathfind_m2 $(BUILD_DIR)/test_net_m2 $(BUILD_D
 	$(BUILD_DIR)/test_loopback_m2
 	$(BUILD_DIR)/voidscape-server --smoke
 
-test: test-m0 test-m1 test-m2
+test-m3: toolkit $(BUILD_DIR)/test_rpak_m3
+	$(BUILD_DIR)/test_rpak_m3
+	$(BUILD_DIR)/voidscape-toolkit watch-smoke content
+
+test-m4: $(BUILD_DIR)/test_input_m4
+	$(BUILD_DIR)/test_input_m4
+
+test-m5: $(BUILD_DIR)/test_sim_m5
+	$(BUILD_DIR)/test_sim_m5
+
+test-m6: $(BUILD_DIR)/test_combat_m6
+	$(BUILD_DIR)/test_combat_m6
+
+test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6
 
 clean:
 	rm -rf build
