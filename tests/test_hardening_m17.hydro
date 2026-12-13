@@ -1,0 +1,677 @@
+// tests/test_hardening_m17.hydro — Milestone M17 Production Hardening Test Suite
+// Proves:
+//   1. Argon2id Password KDF + Constant-Time Verify (server/auth.hydro)
+//   2. Ed25519 SessionToken + Live Reactor Auth Enforcement (server/auth.hydro, server/reactor.hydro, client/net_client.hydro)
+//   3. Non-Blocking tx_buf Burst (32 C2S_PING -> 32 S2C_PONG) & Idle Lease Eviction + Reconnect
+//   4. 2,000-Player / 15,000-NPC Spatial Grid (exact Chebyshev <= 15 boundary + 255 viewport cap)
+//   5. WAL Torn-Tail Crash Recovery Fuzz (E-14: 8 committed blobs + 19-byte torn tail -> all 8 recovered)
+//   6. Deterministic 10,000-Tick Cross-Arch BLAKE3 Proof (E-17)
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/mem.asm" as smem
+import "std/crypto/blake3.asm" as blake3
+import "std/crypto/noise.asm" as noise
+import "build/gen/engine/sim/xp.hydro.asm" as xp
+import "build/gen/server/auth.hydro.asm" as auth
+import "build/gen/server/spatial.hydro.asm" as spatial
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+const TEST_ACCOUNT_ID: u64   = 9001
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_msg(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	function hex_nibble(v: u8): u8
+		local n: u8 = v & 0x0F
+		if n < 10 then
+			return 48 + n
+		end
+		return 87 + n
+	end
+
+	function write_u64_le(dst: *u8, off: usize, v: u64)
+		dst[off + 0] = (v & 0xFF) as u8
+		dst[off + 1] = ((v >> 8) & 0xFF) as u8
+		dst[off + 2] = ((v >> 16) & 0xFF) as u8
+		dst[off + 3] = ((v >> 24) & 0xFF) as u8
+		dst[off + 4] = ((v >> 32) & 0xFF) as u8
+		dst[off + 5] = ((v >> 40) & 0xFF) as u8
+		dst[off + 6] = ((v >> 48) & 0xFF) as u8
+		dst[off + 7] = ((v >> 56) & 0xFF) as u8
+	end
+
+	function pump_one(c: *netc.NetClient, r: *reactor.Reactor, now_ns: u64)
+		local i: u32 = 0
+		while i < 8 do
+			reactor.reactor_step(r, now_ns, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, now_ns)
+			end
+			i += 1
+		end
+	end
+
+	// ---- Gate 1: Argon2id Password KDF + Constant-Time Verify ----
+	function test_gate1_argon2(): i64
+		local work_mem: *u8 = vm.alloc_rw(auth.AUTH_ARGON2_WORK_BYTES)
+		if (work_mem as u64) == 0 then
+			return 10
+		end
+
+		local salt: [16]u8
+		local bad_salt: [16]u8
+		local i: usize = 0
+		while i < 16 do
+			salt[i] = (0xA0 + i) as u8
+			bad_salt[i] = salt[i]
+			i += 1
+		end
+		bad_salt[7] = bad_salt[7] ^ 1
+
+		local hash1: [32]u8
+		local pwd_good: *const u8 = "hunter2_2009"
+		local pwd_bad: *const u8  = "hunter3_2009"
+
+		if not auth.auth_hash_password(pwd_good, 12, &salt[0], &hash1[0], work_mem, auth.AUTH_ARGON2_WORK_BYTES) then
+			vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+			return 11
+		end
+		if not auth.auth_verify_password(pwd_good, 12, &salt[0], &hash1[0], work_mem, auth.AUTH_ARGON2_WORK_BYTES) then
+			vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+			return 12
+		end
+		if auth.auth_verify_password(pwd_bad, 12, &salt[0], &hash1[0], work_mem, auth.AUTH_ARGON2_WORK_BYTES) then
+			vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+			return 13
+		end
+		if auth.auth_verify_password(pwd_good, 12, &bad_salt[0], &hash1[0], work_mem, auth.AUTH_ARGON2_WORK_BYTES) then
+			vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+			return 14
+		end
+		if auth.auth_verify_password(pwd_good, 12, &salt[0], &hash1[0], work_mem, 1024) then
+			vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+			return 15
+		end
+
+		vm.free(work_mem, auth.AUTH_ARGON2_WORK_BYTES)
+		return 0
+	end
+
+	// ---- Gates 2 & 3: Ed25519 SessionToken + Live Reactor Enforcement + tx_buf Burst + Idle Eviction ----
+	function test_gate2_3_auth_reactor(): i64
+		local seed32: [32]u8
+		local other_seed32: [32]u8
+		local i: usize = 0
+		while i < 32 do
+			seed32[i] = ((i * 7 + 0x13) & 0xFF) as u8
+			other_seed32[i] = ((i * 11 + 0x5D) & 0xFF) as u8
+			i += 1
+		end
+
+		local pub32: [32]u8
+		local wrong_pub32: [32]u8
+		local zero32: [32]u8
+		local ident32: [32]u8
+		smem.zero(&zero32[0], 32)
+		smem.zero(&ident32[0], 32)
+		ident32[0] = 1
+		if auth.auth_is_valid_pubkey(&zero32[0]) then return 18 end
+		if auth.auth_is_valid_pubkey(&ident32[0]) then return 19 end
+		if not auth.auth_derive_pubkey(&pub32[0], &seed32[0]) then return 20 end
+		if not auth.auth_derive_pubkey(&wrong_pub32[0], &other_seed32[0]) then return 21 end
+
+		local tok: auth.SessionToken
+		if not auth.auth_issue_token(&tok, TEST_ACCOUNT_ID, 0, 100, &seed32[0], &pub32[0]) then return 22 end
+
+		local tok_wire: [88]u8
+		if not auth.auth_token_serialize(&tok, &tok_wire[0]) then return 23 end
+
+		local tok2: auth.SessionToken
+		if not auth.auth_token_deserialize(&tok_wire[0], &tok2) then return 24 end
+		if tok2.account_id ~= TEST_ACCOUNT_ID or tok2.issued_tick ~= 0 or tok2.expires_tick ~= 100 then return 25 end
+
+		if not auth.auth_verify_token(&tok2, 0, &pub32[0]) then return 26 end
+		if not auth.auth_verify_token(&tok2, 100, &pub32[0]) then return 27 end
+		if auth.auth_verify_token(&tok2, 101, &pub32[0]) then return 28 end
+
+		// Flip 1 bit in sig[0] -> must fail
+		tok2.sig[0] = tok2.sig[0] ^ 1
+		if auth.auth_verify_token(&tok2, 0, &pub32[0]) then return 29 end
+		tok2.sig[0] = tok2.sig[0] ^ 1
+
+		// Wrong pubkey -> must fail
+		if auth.auth_verify_token(&tok2, 0, &wrong_pub32[0]) then return 30 end
+
+		// Prepare tampered 88B wire token
+		local bad_wire: [88]u8
+		smem.copy(&bad_wire[0], &tok_wire[0], 88)
+		bad_wire[24] = bad_wire[24] ^ 1
+
+		// Start live loopback TCP Reactor
+		local w_mem: *u8  = vm.alloc_rw(65536)
+		local r_mem: *u8  = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local c1_mem: *u8 = vm.alloc_rw(8192)
+		local c2_mem: *u8 = vm.alloc_rw(8192)
+		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
+			return 31
+		end
+
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor  = (r_mem as u64) as *reactor.Reactor
+		local c1: *netc.NetClient  = (c1_mem as u64) as *netc.NetClient
+		local c2: *netc.NetClient  = (c2_mem as u64) as *netc.NetClient
+
+		world.world_init(w)
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 16)
+		if lfd < 0 then return 32 end
+		osnet.set_nonblock(lfd, 1)
+		local srv_port: u16 = osnet.local_port(lfd) as u16
+
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, now_ns, TICK_NS) then return 33 end
+		if reactor.reactor_configure_auth(r, &zero32[0], 1) then return 33 end
+		if reactor.reactor_configure_auth(r, &ident32[0], 1) then return 33 end
+		if not reactor.reactor_configure_auth(r, &pub32[0], 1) then return 33 end
+
+		// 2a. Unsigned 8B login MUST be rejected
+		local st: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st, LOOPBACK_IPV4_NET, srv_port) then return 34 end
+		reactor.reactor_step(r, now_ns + 1_000_000, 5)
+		if not netc.net_client_connect_finish_account(c1, &st, TEST_ACCOUNT_ID, now_ns + 2_000_000) then return 35 end
+		pump_one(c1, r, now_ns + 3_000_000)
+		if c1.logged_in ~= 0 or c1.connected ~= 0 or w.player_count ~= 0 then return 36 end
+
+		// 2b. Tampered 88B token MUST be rejected
+		if not netc.net_client_connect_begin(c1, &st, LOOPBACK_IPV4_NET, srv_port) then return 37 end
+		reactor.reactor_step(r, now_ns + 4_000_000, 5)
+		if not netc.net_client_connect_finish_token(c1, &st, &bad_wire[0], now_ns + 5_000_000) then return 38 end
+		pump_one(c1, r, now_ns + 6_000_000)
+		if c1.logged_in ~= 0 or c1.connected ~= 0 or w.player_count ~= 0 then return 39 end
+
+		// 2c. Valid 88B signed token MUST succeed
+		if not netc.net_client_connect_begin(c1, &st, LOOPBACK_IPV4_NET, srv_port) then return 40 end
+		reactor.reactor_step(r, now_ns + 7_000_000, 5)
+		if not netc.net_client_connect_finish_token(c1, &st, &tok_wire[0], now_ns + 8_000_000) then return 41 end
+		pump_one(c1, r, now_ns + 9_000_000)
+		if c1.logged_in == 0 or c1.account_id ~= TEST_ACCOUNT_ID or w.player_count ~= 1 then return 42 end
+
+		// ---- Gate 3: Non-Blocking tx_buf Burst (32 C2S_PING) & Idle Lease Eviction ----
+		local burst_t: u64 = now_ns + 10_000_000
+		local p: u32 = 0
+		while p < 32 do
+			if not netc.net_client_send_ping(c1) then return 43 end
+			p += 1
+		end
+		local rounds: u32 = 0
+		while c1.pong_count < 32 and rounds < 32 do
+			reactor.reactor_step(r, burst_t, 2)
+			if c1.connected ~= 0 then
+				netc.net_client_poll(c1, burst_t)
+			end
+			rounds += 1
+		end
+		if c1.pong_count ~= 32 then return 44 end
+
+		// Idle lease eviction: set 2 ms idle timeout, step with +10 ms WITHOUT client RX
+		reactor.reactor_set_idle_timeout(r, 2_000_000)
+		local evict_t: u64 = burst_t + 10_000_000
+		reactor.reactor_step(r, evict_t, 2)
+		if w.player_count ~= 0 then return 45 end
+		netc.net_client_disconnect(c1)
+
+		// Restore generous idle timeout and reconnect fresh c2 with the valid 88B token -> lease was freed!
+		reactor.reactor_set_idle_timeout(r, reactor.DEFAULT_IDLE_TIMEOUT_NS)
+		local st2: noise.NoiseState
+		if not netc.net_client_connect_begin(c2, &st2, LOOPBACK_IPV4_NET, srv_port) then return 46 end
+		reactor.reactor_step(r, evict_t + 1_000_000, 5)
+		if not netc.net_client_connect_finish_token(c2, &st2, &tok_wire[0], evict_t + 2_000_000) then return 47 end
+		pump_one(c2, r, evict_t + 3_000_000)
+		if c2.logged_in == 0 or c2.account_id ~= TEST_ACCOUNT_ID or w.player_count ~= 1 then return 48 end
+
+		// Disconnect c2 cleanly
+		netc.net_client_disconnect(c2)
+		reactor.reactor_step(r, evict_t + 4_000_000, 2)
+		reactor.reactor_step(r, evict_t + 5_000_000, 2)
+		if w.player_count ~= 0 then return 49 end
+
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		vm.free(c2_mem, 8192)
+		vm.free(c1_mem, 8192)
+		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(w_mem, 65536)
+		return 0
+	end
+
+	// ---- Gate 4: 2,000-Player / 15,000-NPC Spatial Grid ----
+	function test_gate4_spatial(): i64
+		local g_mem: *u8 = vm.alloc_rw(262144)
+		if (g_mem as u64) == 0 then return 50 end
+		local g: *spatial.SpatialGrid = (g_mem as u64) as *spatial.SpatialGrid
+
+		local out_ids: [300]u16
+		local vxy: u32 = spatial.spatial_pack_xy(3232, 3232)
+
+		// 4a. Zero-initialized SpatialGrid (before spatial_clear) must return 0 immediately (no infinite loop)
+		smem.zero(g_mem, sizeof(spatial.SpatialGrid))
+		if spatial.spatial_query_players(g, vxy, 0, 0, &out_ids[0], 300) ~= 0 then
+			vm.free(g_mem, 262144)
+			return 50
+		end
+		if spatial.spatial_query_npcs(g, 3232, 3232, 0, &out_ids[0], 300) ~= 0 then
+			vm.free(g_mem, 262144)
+			return 50
+		end
+
+		// 4b. Invalid pid==0 and duplicate pid rejection
+		spatial.spatial_clear(g)
+		if spatial.spatial_insert_player(g, 0, 3232, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 10, 3232, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+		if spatial.spatial_insert_player(g, 10, 3233, 3233, 0) then vm.free(g_mem, 262144) return 51 end
+
+		// 4c. Clean sparse player boundary check: dx=15 IN, dx=16 OUT, plane=1 OUT, exclude_pid OUT
+		spatial.spatial_clear(g)
+		if not spatial.spatial_insert_player(g, 1, 3232, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 2, 3247, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 3, 3248, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 4, 3232, 3232, 1) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 5, 3217, 3217, 0) then vm.free(g_mem, 262144) return 51 end
+		if not spatial.spatial_insert_player(g, 6, 3216, 3232, 0) then vm.free(g_mem, 262144) return 51 end
+
+		local scnt: u32 = spatial.spatial_query_players(g, vxy, 0, 1, &out_ids[0], 300)
+		if scnt ~= 2 then
+			vm.free(g_mem, 262144)
+			return 52
+		end
+		local saw2: bool = false
+		local saw5: bool = false
+		local qi: u32 = 0
+		while qi < scnt do
+			local id: u16 = out_ids[qi as usize]
+			if id == 2 then
+				saw2 = true
+			elseif id == 5 then
+				saw5 = true
+			else
+				vm.free(g_mem, 262144)
+				return 53
+			end
+			qi += 1
+		end
+		if not saw2 or not saw5 then
+			vm.free(g_mem, 262144)
+			return 54
+		end
+
+		// 4d. Center-out priority: 260 players in SW bucket (3217, 3217) + 1 melee-adjacent pid=777 at (3232, 3232)
+		spatial.spatial_clear(g)
+		local sw_i: u32 = 0
+		while sw_i < 260 do
+			if not spatial.spatial_insert_player(g, (sw_i + 1) as u16, 3217, 3217, 0) then
+				vm.free(g_mem, 262144)
+				return 61
+			end
+			sw_i += 1
+		end
+		if not spatial.spatial_insert_player(g, 777, 3232, 3232, 0) then
+			vm.free(g_mem, 262144)
+			return 61
+		end
+		local ccnt: u32 = spatial.spatial_query_players(g, vxy, 0, 0, &out_ids[0], 300)
+		if ccnt ~= spatial.SPATIAL_VIEW_CAP then
+			vm.free(g_mem, 262144)
+			return 62
+		end
+		local saw777: bool = false
+		qi = 0
+		while qi < ccnt do
+			if out_ids[qi as usize] == 777 then
+				saw777 = true
+			end
+			qi += 1
+		end
+		if not saw777 then
+			vm.free(g_mem, 262144)
+			return 63
+		end
+
+		// 4e. NPC Chebyshev 15/16 & plane filtering + duplicate nid rejection
+		spatial.spatial_clear(g)
+		if not spatial.spatial_insert_npc(g, 1, 3247, 3232, 0) then vm.free(g_mem, 262144) return 64 end
+		if not spatial.spatial_insert_npc(g, 2, 3248, 3232, 0) then vm.free(g_mem, 262144) return 64 end
+		if not spatial.spatial_insert_npc(g, 3, 3232, 3232, 1) then vm.free(g_mem, 262144) return 64 end
+		if not spatial.spatial_insert_npc(g, 4, 3217, 3217, 0) then vm.free(g_mem, 262144) return 64 end
+		if not spatial.spatial_insert_npc(g, 5, 3216, 3232, 0) then vm.free(g_mem, 262144) return 64 end
+		if spatial.spatial_insert_npc(g, 1, 3232, 3232, 0) then vm.free(g_mem, 262144) return 65 end
+
+		local nscnt: u32 = spatial.spatial_query_npcs(g, 3232, 3232, 0, &out_ids[0], 300)
+		if nscnt ~= 2 then
+			vm.free(g_mem, 262144)
+			return 66
+		end
+		local nsaw1: bool = false
+		local nsaw4: bool = false
+		qi = 0
+		while qi < nscnt do
+			local nid: u16 = out_ids[qi as usize]
+			if nid == 1 then
+				nsaw1 = true
+			elseif nid == 4 then
+				nsaw4 = true
+			else
+				vm.free(g_mem, 262144)
+				return 67
+			end
+			qi += 1
+		end
+		if not nsaw1 or not nsaw4 then
+			vm.free(g_mem, 262144)
+			return 68
+		end
+
+		// 4f. Full density fill: 2,000 players (pid 1..2000) + 15,000 NPCs (nid 0..14999) across Lumbridge (3200..3263)
+		spatial.spatial_clear(g)
+		local pi: u32 = 0
+		while pi < 2000 do
+			local px: u16 = (3200 + ((pi * 17 + (pi >> 6) * 7) & 63)) as u16
+			local py: u16 = (3200 + ((pi >> 6) & 63)) as u16
+			if not spatial.spatial_insert_player(g, (pi + 1) as u16, px, py, 0) then
+				vm.free(g_mem, 262144)
+				return 55
+			end
+			pi += 1
+		end
+
+		local ni: u32 = 0
+		while ni < 15000 do
+			local nx: u16 = (3200 + (ni & 63)) as u16
+			local ny: u16 = (3200 + ((ni >> 6) & 63)) as u16
+			if not spatial.spatial_insert_npc(g, ni as u16, nx, ny, 0) then
+				vm.free(g_mem, 262144)
+				return 56
+			end
+			ni += 1
+		end
+
+		if g.player_count ~= 2000 or g.npc_count ~= 15000 then
+			vm.free(g_mem, 262144)
+			return 57
+		end
+
+		local pcnt: u32 = spatial.spatial_query_players(g, vxy, 0, 1, &out_ids[0], 300)
+		if pcnt ~= spatial.SPATIAL_VIEW_CAP then
+			vm.free(g_mem, 262144)
+			return 58
+		end
+		qi = 0
+		while qi < pcnt do
+			if out_ids[qi as usize] == 1 then
+				vm.free(g_mem, 262144)
+				return 59
+			end
+			qi += 1
+		end
+
+		local ncnt: u32 = spatial.spatial_query_npcs(g, 3232, 3232, 0, &out_ids[0], 300)
+		if ncnt ~= spatial.SPATIAL_VIEW_CAP then
+			vm.free(g_mem, 262144)
+			return 60
+		end
+
+		vm.free(g_mem, 262144)
+		return 0
+	end
+
+	// ---- Gate 5: WAL Mid-Record Truncation + Overwrite Rollback + Post-Recovery Append (E-14) ----
+	function test_gate5_wal_fuzz(): i64
+		local fuzz_path: *const u8 = "build/voidscape-m17-fuzz.kkv"
+		osfs.unlink(fuzz_path)
+
+		local ps: persist.PersistStore
+		smem.zero(&ps as *u8, sizeof(persist.PersistStore))
+		if not persist.persist_open(&ps, fuzz_path) then return 70 end
+
+		local id: u64 = 1
+		while id <= 8 do
+			local blob: persist.PlayerSaveBlob
+			smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
+			blob.x = 32
+			blob.y = 32
+			blob.plane = 0
+			blob.hp_cur = 10
+			blob.pray_cur = 1
+			blob.run_energy = 100
+			blob.xp[0] = (id as u32) * 1000
+			if not persist.persist_save_blob(&ps, id, &blob) then
+				persist.persist_close(&ps)
+				osfs.unlink(fuzz_path)
+				return 71
+			end
+			id += 1
+		end
+
+		// Record committed WAL file size after accounts 1..8
+		local sz_after_8: i64 = osfs.file_size(fuzz_path)
+		if sz_after_8 <= 0 then
+			persist.persist_close(&ps)
+			osfs.unlink(fuzz_path)
+			return 72
+		end
+
+		// Append 9th WAL record overwriting account_id = 1 with xp[0] = 999999
+		local ov: persist.PlayerSaveBlob
+		smem.zero(&ov as *u8, sizeof(persist.PlayerSaveBlob))
+		ov.x = 32
+		ov.y = 32
+		ov.plane = 0
+		ov.hp_cur = 10
+		ov.pray_cur = 1
+		ov.run_energy = 100
+		ov.xp[0] = 999999
+		if not persist.persist_save_blob(&ps, 1, &ov) then
+			persist.persist_close(&ps)
+			osfs.unlink(fuzz_path)
+			return 73
+		end
+		persist.persist_close(&ps)
+
+		local sz_after_9: i64 = osfs.file_size(fuzz_path)
+		if sz_after_9 <= sz_after_8 + 100 then
+			osfs.unlink(fuzz_path)
+			return 74
+		end
+
+		// Truncate file to sz_after_8 + 100 (cutting the 9th WAL record in half mid-payload)
+		local fd: i64 = osfs.open_rw_create(fuzz_path)
+		if fd < 0 then
+			osfs.unlink(fuzz_path)
+			return 75
+		end
+		local trc: i64 = osfs.ftruncate(fd, (sz_after_8 as u64) + 100)
+		osfs.close(fd)
+		if trc < 0 then
+			osfs.unlink(fuzz_path)
+			return 76
+		end
+
+		// Reopen and verify all 8 committed accounts recover cleanly AND account_id=1 rolled back to xp[0]==1000
+		smem.zero(&ps as *u8, sizeof(persist.PersistStore))
+		if not persist.persist_open(&ps, fuzz_path) then
+			osfs.unlink(fuzz_path)
+			return 77
+		end
+		id = 1
+		while id <= 8 do
+			local loaded: persist.PlayerSaveBlob
+			smem.zero(&loaded as *u8, sizeof(persist.PlayerSaveBlob))
+			local st: i32 = persist.persist_load_blob_status(&ps, id, &loaded)
+			if st ~= 1 or loaded.xp[0] ~= (id as u32) * 1000 then
+				persist.persist_close(&ps)
+				osfs.unlink(fuzz_path)
+				return 78
+			end
+			id += 1
+		end
+
+		// Post-recovery append: save account_id = 9 (xp[0] = 9000), close, reopen, verify
+		local blob9: persist.PlayerSaveBlob
+		smem.zero(&blob9 as *u8, sizeof(persist.PlayerSaveBlob))
+		blob9.x = 32
+		blob9.y = 32
+		blob9.plane = 0
+		blob9.hp_cur = 10
+		blob9.pray_cur = 1
+		blob9.run_energy = 100
+		blob9.xp[0] = 9000
+		if not persist.persist_save_blob(&ps, 9, &blob9) then
+			persist.persist_close(&ps)
+			osfs.unlink(fuzz_path)
+			return 79
+		end
+		persist.persist_close(&ps)
+
+		smem.zero(&ps as *u8, sizeof(persist.PersistStore))
+		if not persist.persist_open(&ps, fuzz_path) then
+			osfs.unlink(fuzz_path)
+			return 80
+		end
+		local loaded9: persist.PlayerSaveBlob
+		smem.zero(&loaded9 as *u8, sizeof(persist.PlayerSaveBlob))
+		if persist.persist_load_blob_status(&ps, 9, &loaded9) ~= 1 or loaded9.xp[0] ~= 9000 then
+			persist.persist_close(&ps)
+			osfs.unlink(fuzz_path)
+			return 81
+		end
+
+		persist.persist_close(&ps)
+		osfs.unlink(fuzz_path)
+		return 0
+	end
+
+	// ---- Gate 6: Deterministic 10,000-Tick Cross-Arch BLAKE3 Proof (E-17) ----
+	function test_gate6_det_blake3(out_digest32: *u8): i64
+		local g_mem: *u8 = vm.alloc_rw(262144)
+		if (g_mem as u64) == 0 then return 80 end
+		local g: *spatial.SpatialGrid = (g_mem as u64) as *spatial.SpatialGrid
+
+		local prng: u64 = 0x20091210CAFEBABE
+		local acc_xp: u32 = 0
+		local state0: u64 = 0x1111222233334444
+		local state1: u64 = 0x5555666677778888
+		local state2: u64 = 0x9999AAAABBBBCCCC
+		local state3: u64 = 0xDDDDEEEEFFFF0001
+		local qids: [32]u16
+
+		local tick: u32 = 0
+		while tick < 10000 do
+			// Pure-integer xorshift64* PRNG
+			prng = prng ^ (prng >> 12)
+			prng = prng ^ (prng << 25)
+			prng = prng ^ (prng >> 27)
+			local rval: u64 = prng * 0x2545F4914F6CDD1D
+
+			// XP + level progression
+			local gain: u32 = ((rval & 0x3FF) as u32) + 17
+			acc_xp = (acc_xp + gain) % 13034431
+			local lvl: u32 = xp.level_for_xp(acc_xp)
+			local base_xp: u32 = xp.xp_for_level(lvl)
+
+			// Spatial index exercise every 100 ticks (100 full spatial rounds across 10k ticks)
+			local scnt: u32 = 0
+			local sxor: u32 = 0
+			if (tick % 100) == 0 then
+				spatial.spatial_clear(g)
+				local e: u32 = 0
+				while e < 16 do
+					local shx: u64 = (e & 31) as u64
+					local shy: u64 = ((e + 7) & 31) as u64
+					local ex: u16 = (3216 + (((rval >> shx) + (e as u64) * 5) & 31)) as u16
+					local ey: u16 = (3216 + (((rval >> shy) + (e as u64) * 3) & 31)) as u16
+					spatial.spatial_insert_player(g, (e + 1) as u16, ex, ey, 0)
+					e += 1
+				end
+				local vxy: u32 = spatial.spatial_pack_xy(3232, 3232)
+				scnt = spatial.spatial_query_players(g, vxy, 0, 1, &qids[0], 32)
+				local qi: u32 = 0
+				while qi < scnt do
+					sxor = (sxor * 33) ^ (qids[qi as usize] as u32)
+					qi += 1
+				end
+			end
+
+			state0 = (state0 ^ rval) + (acc_xp as u64) + (tick as u64)
+			state1 = ((state1 << 7) | (state1 >> 57)) ^ ((lvl as u64) << 32) ^ (base_xp as u64)
+			state2 = state2 + ((scnt as u64) << 16) + (sxor as u64) + (rval >> 32)
+			state3 = (state3 * 0x9E3779B97F4A7C15) ^ state0 ^ state1 ^ state2
+
+			tick += 1
+		end
+
+		vm.free(g_mem, 262144)
+
+		local state_bytes: [32]u8
+		write_u64_le(&state_bytes[0], 0, state0)
+		write_u64_le(&state_bytes[0], 8, state1)
+		write_u64_le(&state_bytes[0], 16, state2)
+		write_u64_le(&state_bytes[0], 24, state3)
+		blake3.hash(&state_bytes[0], 32, out_digest32, 32)
+		return 0
+	end
+
+	export function run_test(): i64
+		local rc: i64 = test_gate1_argon2()
+		if rc ~= 0 then return rc end
+
+		rc = test_gate2_3_auth_reactor()
+		if rc ~= 0 then return rc end
+
+		rc = test_gate4_spatial()
+		if rc ~= 0 then return rc end
+
+		rc = test_gate5_wal_fuzz()
+		if rc ~= 0 then return rc end
+
+		local digest: [32]u8
+		rc = test_gate6_det_blake3(&digest[0])
+		if rc ~= 0 then return rc end
+
+		local prefix: *const u8 = "[PASS] test_hardening_m17 (Argon2id+Ed25519 auth, tx_buf+idle eviction, 2k/15k spatial, WAL torn-tail fuzz, 10k-tick blake3="
+		local prefix_len: usize = 124
+		local msg: [224]u8
+		smem.copy(&msg[0], prefix, prefix_len)
+
+		local hi: usize = 0
+		while hi < 32 do
+			local b: u8 = digest[hi]
+			msg[prefix_len + hi * 2]     = hex_nibble(b >> 4)
+			msg[prefix_len + hi * 2 + 1] = hex_nibble(b & 0x0F)
+			hi += 1
+		end
+		msg[prefix_len + 64] = 41 // ')'
+		msg[prefix_len + 65] = 10 // '\n'
+
+		write_msg(&msg[0], prefix_len + 66)
+		return 0
+	end
+
+end

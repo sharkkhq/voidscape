@@ -153,7 +153,7 @@ region text
 
 		// ---- 3. Allocate WorldState, Reactor, and 2 NetClients ----
 		local w_mem: *u8 = vm.alloc_rw(65536)
-		local r_mem: *u8 = vm.alloc_rw(32768)
+		local r_mem: *u8 = vm.alloc_rw(262144)
 		local c1_mem: *u8 = vm.alloc_rw(4096)
 		local c2_mem: *u8 = vm.alloc_rw(4096)
 		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
@@ -365,7 +365,7 @@ region text
 		osnet.close(lfd as i32)
 		vm.free(c2_mem, 4096)
 		vm.free(c1_mem, 4096)
-		vm.free(r_mem, 32768)
+		vm.free(r_mem, 262144)
 		vm.free(w_mem, 65536)
 
 		write_msg("[PASS] test_multiplayer_m10 (2 concurrent Noise_XX clients, GPI/GNI, 600ms interp, eviction)\n", 93)

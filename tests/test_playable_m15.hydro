@@ -69,7 +69,7 @@ region text
 
 		// ---- 1. Allocate server & client arenas ----
 		local w_mem: *u8  = vm.alloc_rw(65536)
-		local r_mem: *u8  = vm.alloc_rw(32768)
+		local r_mem: *u8  = vm.alloc_rw(262144)
 		local s_mem: *u8  = vm.alloc_rw(262144)
 		local q_mem: *u8  = vm.alloc_rw(8192)
 		local cs_mem: *u8 = vm.alloc_rw(8192)
@@ -226,7 +226,7 @@ region text
 		vm.free(cs_mem, 8192)
 		vm.free(q_mem, 8192)
 		vm.free(s_mem, 262144)
-		vm.free(r_mem, 32768)
+		vm.free(r_mem, 262144)
 		vm.free(w_mem, 65536)
 
 		write_msg("[PASS] test_playable_m15 (account login/lease, full sync, equip/quest/hitsplat, GE refund+KKV reconnect, 5x7 font)\n", 115)
