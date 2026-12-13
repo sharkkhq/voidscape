@@ -62,12 +62,22 @@ contract crash_record_init
 end
 
 // hydro: function crash_record_write_fd(fd: i64, rec: *const u8): i64
-contract crash_record_write_fd
-	inputs    abi.arg0, abi.arg1
-	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.lr, flags
-	stack_max 64
-	stack_net 0
+if_abi win64
+	contract crash_record_write_fd
+		inputs    abi.arg0, abi.arg1
+		outputs   abi.ret0
+		clobbers  abi.volatile, abi.lr, flags
+		stack_max 160
+		stack_net 0
+	end
+else
+	contract crash_record_write_fd
+		inputs    abi.arg0, abi.arg1
+		outputs   abi.ret0
+		clobbers  abi.volatile_gp, abi.lr, flags
+		stack_max 64
+		stack_net 0
+	end
 end
 
 // ---- Executable Code Region (0 bytes emitted until `emit crash.text`) ----

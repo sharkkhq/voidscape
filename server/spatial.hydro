@@ -1,0 +1,297 @@
+// server/spatial.hydro — Voidscape Zero-Allocation Spatial Index (Milestone M17)
+// 100% deterministic pure-integer math (ZERO f32/f64, zero OS dependencies).
+// Supports 2,000+ players and 15,000+ NPCs with RS2009 Chebyshev <= 15-tile viewport
+// culling and 255-entity visibility cap across arbitrary 16-bit world coordinates.
+//
+// Bucket geometry:
+//   - Each bucket covers a 16x16 tile cell on a specific plane (0..3): bx = x >> 4, by = y >> 4.
+//   - Bucket hash: (((plane & 3) << 8) | ((bx & 15) << 4) | (by & 15)) into 1024 intrusive list heads.
+//   - For any viewer at (vx, vy, vplane), |x - vx| <= 15 implies bx in {vbx-1, vbx, vbx+1}
+//     and by in {vby-1, vby, vby+1} on `vplane`: at most 9 buckets scanned in center-out
+//     order, zero false negatives, zero cross-plane aliasing, and because 3 consecutive
+//     integers are always distinct mod 16, no bucket is ever visited twice.
+
+export const SPATIAL_MAX_PLAYERS: u32 = 2048
+export const SPATIAL_MAX_NPCS: u32    = 16384
+export const SPATIAL_GRID_DIM: u32    = 16
+export const SPATIAL_BUCKETS: u32     = 1024
+export const SPATIAL_VIEW_RADIUS: i32 = 15
+export const SPATIAL_VIEW_CAP: u32    = 255
+export const SPATIAL_NONE: u16        = 0xFFFF
+
+const SPATIAL_MAX_BUCKET_COORD: i32  = 4095
+const SPATIAL_PLAYER_SEEN_BYTES: u32 = 256
+const SPATIAL_NPC_SEEN_BYTES: u32    = 2048
+
+export struct SpatialNode
+	entity_id: u16
+	next_node: u16
+	x:         u16
+	y:         u16
+	plane:     u8
+	active:    u8
+	_pad:      u16
+end
+const assert(sizeof(SpatialNode) == 12)
+const assert(alignof(SpatialNode) == 2)
+const assert(offsetof(SpatialNode, entity_id) == 0)
+const assert(offsetof(SpatialNode, next_node) == 2)
+const assert(offsetof(SpatialNode, x) == 4)
+const assert(offsetof(SpatialNode, y) == 6)
+const assert(offsetof(SpatialNode, plane) == 8)
+const assert(offsetof(SpatialNode, active) == 9)
+const assert(offsetof(SpatialNode, _pad) == 10)
+
+export struct SpatialGrid
+	player_head:  [1024]u16
+	npc_head:     [1024]u16
+	player_seen:  [256]u8
+	npc_seen:     [2048]u8
+	players:      [2048]SpatialNode
+	npcs:         [16384]SpatialNode
+	player_count: u32
+	npc_count:    u32
+end
+const assert(sizeof(SpatialGrid) == 227592)
+const assert(sizeof(SpatialGrid) <= 262144)
+const assert(alignof(SpatialGrid) == 4)
+const assert(offsetof(SpatialGrid, player_head) == 0)
+const assert(offsetof(SpatialGrid, npc_head) == 2048)
+const assert(offsetof(SpatialGrid, player_seen) == 4096)
+const assert(offsetof(SpatialGrid, npc_seen) == 4352)
+const assert(offsetof(SpatialGrid, players) == 6400)
+const assert(offsetof(SpatialGrid, npcs) == 30976)
+const assert(offsetof(SpatialGrid, player_count) == 227584)
+const assert(offsetof(SpatialGrid, npc_count) == 227588)
+
+region text
+
+	function bucket_from_coords(plane: u8, bx: u32, by: u32): u32
+		return (((plane as u32) & 3) << 8) | ((bx & 15) << 4) | (by & 15)
+	end
+
+	function bucket_from_tile(plane: u8, x: u16, y: u16): u32
+		local bx: u32 = (x as u32) >> 4
+		local by: u32 = (y as u32) >> 4
+		return bucket_from_coords(plane, bx, by)
+	end
+
+	// Center-out 3x3 bucket scan offsets:
+	//   0:(0,0), 1:(-1,0), 2:(+1,0), 3:(0,-1), 4:(0,+1),
+	//   5:(-1,-1), 6:(+1,-1), 7:(-1,+1), 8:(+1,+1)
+	function scan_dx(step: u32): i32
+		if step == 1 or step == 5 or step == 7 then
+			return -1
+		elseif step == 2 or step == 6 or step == 8 then
+			return 1
+		end
+		return 0
+	end
+
+	function scan_dy(step: u32): i32
+		if step == 3 or step == 5 or step == 6 then
+			return -1
+		elseif step == 4 or step == 7 or step == 8 then
+			return 1
+		end
+		return 0
+	end
+
+	// Per-tick reset of all bucket heads, duplicate-ID bitmaps, and entity counts.
+	export function spatial_clear(g: *SpatialGrid)
+		if g == (0 as *SpatialGrid) then
+			return
+		end
+		local i: u32 = 0
+		while i < SPATIAL_BUCKETS do
+			g.player_head[i] = SPATIAL_NONE
+			g.npc_head[i] = SPATIAL_NONE
+			i += 1
+		end
+		local pb: u32 = 0
+		while pb < SPATIAL_PLAYER_SEEN_BYTES do
+			g.player_seen[pb] = 0
+			pb += 1
+		end
+		local nb: u32 = 0
+		while nb < SPATIAL_NPC_SEEN_BYTES do
+			g.npc_seen[nb] = 0
+			nb += 1
+		end
+		g.player_count = 0
+		g.npc_count = 0
+	end
+
+	// O(1) player insertion into the plane-aware intrusive bucket list with duplicate rejection.
+	export function spatial_insert_player(g: *SpatialGrid, pid: u16, x: u16, y: u16, plane: u8): bool
+		if g == (0 as *SpatialGrid) or plane >= 4 or pid == 0 or (pid as u32) >= SPATIAL_MAX_PLAYERS or g.player_count >= SPATIAL_MAX_PLAYERS then
+			return false
+		end
+		local byte_idx: u32 = (pid as u32) >> 3
+		local bit_mask: u8 = (1 << ((pid as u32) & 7)) as u8
+		if (g.player_seen[byte_idx] & bit_mask) ~= 0 then
+			return false
+		end
+		g.player_seen[byte_idx] = g.player_seen[byte_idx] | bit_mask
+		local slot: u32 = g.player_count
+		local b: u32 = bucket_from_tile(plane, x, y)
+		g.players[slot].entity_id = pid
+		g.players[slot].next_node = g.player_head[b]
+		g.players[slot].x = x
+		g.players[slot].y = y
+		g.players[slot].plane = plane
+		g.players[slot].active = 1
+		g.players[slot]._pad = 0
+		g.player_head[b] = slot as u16
+		g.player_count = slot + 1
+		return true
+	end
+
+	// O(1) NPC insertion into the plane-aware intrusive bucket list with duplicate rejection.
+	export function spatial_insert_npc(g: *SpatialGrid, nid: u16, x: u16, y: u16, plane: u8): bool
+		if g == (0 as *SpatialGrid) or plane >= 4 or (nid as u32) >= SPATIAL_MAX_NPCS or g.npc_count >= SPATIAL_MAX_NPCS then
+			return false
+		end
+		local byte_idx: u32 = (nid as u32) >> 3
+		local bit_mask: u8 = (1 << ((nid as u32) & 7)) as u8
+		if (g.npc_seen[byte_idx] & bit_mask) ~= 0 then
+			return false
+		end
+		g.npc_seen[byte_idx] = g.npc_seen[byte_idx] | bit_mask
+		local slot: u32 = g.npc_count
+		local b: u32 = bucket_from_tile(plane, x, y)
+		g.npcs[slot].entity_id = nid
+		g.npcs[slot].next_node = g.npc_head[b]
+		g.npcs[slot].x = x
+		g.npcs[slot].y = y
+		g.npcs[slot].plane = plane
+		g.npcs[slot].active = 1
+		g.npcs[slot]._pad = 0
+		g.npc_head[b] = slot as u16
+		g.npc_count = slot + 1
+		return true
+	end
+
+	// Packs 16-bit (x, y) tile coordinates into a single u32 for 6-param ABI calls.
+	export function spatial_pack_xy(x: u16, y: u16): u32
+		return ((x as u32) << 16) | (y as u32)
+	end
+
+	// Queries visible players within Chebyshev <= 15 tiles on the same plane,
+	// scanning buckets center-out, excluding `exclude_pid`, capped at min(out_cap, SPATIAL_VIEW_CAP).
+	// `vxy` packs (vx << 16) | vy via `spatial_pack_xy` to satisfy Hydro's 6-param ABI limit.
+	export function spatial_query_players(g: *const SpatialGrid, vxy: u32, vplane: u8, exclude_pid: u16, out_ids: *u16, out_cap: u32): u32
+		if g == (0 as *const SpatialGrid) or out_ids == (0 as *u16) or out_cap == 0 or vplane >= 4 then
+			return 0
+		end
+		local cap: u32 = out_cap
+		if cap > SPATIAL_VIEW_CAP then
+			cap = SPATIAL_VIEW_CAP
+		end
+		local limit: u32 = g.player_count
+		if limit > SPATIAL_MAX_PLAYERS then
+			limit = SPATIAL_MAX_PLAYERS
+		end
+
+		local vx: u16 = (vxy >> 16) as u16
+		local vy: u16 = (vxy & 0xFFFF) as u16
+		local vxi: i32 = vx as i32
+		local vyi: i32 = vy as i32
+		local vbx: i32 = ((vx as u32) >> 4) as i32
+		local vby: i32 = ((vy as u32) >> 4) as i32
+		local count: u32 = 0
+
+		local step: u32 = 0
+		while step < 9 do
+			local bx: i32 = vbx + scan_dx(step)
+			local by: i32 = vby + scan_dy(step)
+			if bx >= 0 and bx <= SPATIAL_MAX_BUCKET_COORD and by >= 0 and by <= SPATIAL_MAX_BUCKET_COORD then
+				local b: u32 = bucket_from_coords(vplane, bx as u32, by as u32)
+				local idx: u16 = g.player_head[b]
+				while idx ~= SPATIAL_NONE do
+					local u_idx: u32 = idx as u32
+					if u_idx >= limit then
+						break
+					end
+					local node: *const SpatialNode = &g.players[u_idx]
+					local next_idx: u16 = node.next_node
+					if node.active ~= 0 and node.plane == vplane and node.entity_id ~= exclude_pid then
+						local ndx: i32 = (node.x as i32) - vxi
+						local ndy: i32 = (node.y as i32) - vyi
+						if ndx >= -SPATIAL_VIEW_RADIUS and ndx <= SPATIAL_VIEW_RADIUS and ndy >= -SPATIAL_VIEW_RADIUS and ndy <= SPATIAL_VIEW_RADIUS then
+							out_ids[count] = node.entity_id
+							count += 1
+							if count >= cap then
+								return count
+							end
+						end
+					end
+					if next_idx ~= SPATIAL_NONE and (next_idx as u32) >= u_idx then
+						break
+					end
+					idx = next_idx
+				end
+			end
+			step += 1
+		end
+		return count
+	end
+
+	// Queries visible NPCs within Chebyshev <= 15 tiles on the same plane,
+	// scanning buckets center-out, capped at min(out_cap, SPATIAL_VIEW_CAP).
+	export function spatial_query_npcs(g: *const SpatialGrid, vx: u16, vy: u16, vplane: u8, out_ids: *u16, out_cap: u32): u32
+		if g == (0 as *const SpatialGrid) or out_ids == (0 as *u16) or out_cap == 0 or vplane >= 4 then
+			return 0
+		end
+		local cap: u32 = out_cap
+		if cap > SPATIAL_VIEW_CAP then
+			cap = SPATIAL_VIEW_CAP
+		end
+		local limit: u32 = g.npc_count
+		if limit > SPATIAL_MAX_NPCS then
+			limit = SPATIAL_MAX_NPCS
+		end
+
+		local vxi: i32 = vx as i32
+		local vyi: i32 = vy as i32
+		local vbx: i32 = ((vx as u32) >> 4) as i32
+		local vby: i32 = ((vy as u32) >> 4) as i32
+		local count: u32 = 0
+
+		local step: u32 = 0
+		while step < 9 do
+			local bx: i32 = vbx + scan_dx(step)
+			local by: i32 = vby + scan_dy(step)
+			if bx >= 0 and bx <= SPATIAL_MAX_BUCKET_COORD and by >= 0 and by <= SPATIAL_MAX_BUCKET_COORD then
+				local b: u32 = bucket_from_coords(vplane, bx as u32, by as u32)
+				local idx: u16 = g.npc_head[b]
+				while idx ~= SPATIAL_NONE do
+					local u_idx: u32 = idx as u32
+					if u_idx >= limit then
+						break
+					end
+					local node: *const SpatialNode = &g.npcs[u_idx]
+					local next_idx: u16 = node.next_node
+					if node.active ~= 0 and node.plane == vplane then
+						local ndx: i32 = (node.x as i32) - vxi
+						local ndy: i32 = (node.y as i32) - vyi
+						if ndx >= -SPATIAL_VIEW_RADIUS and ndx <= SPATIAL_VIEW_RADIUS and ndy >= -SPATIAL_VIEW_RADIUS and ndy <= SPATIAL_VIEW_RADIUS then
+							out_ids[count] = node.entity_id
+							count += 1
+							if count >= cap then
+								return count
+							end
+						end
+					end
+					if next_idx ~= SPATIAL_NONE and (next_idx as u32) >= u_idx then
+						break
+					end
+					idx = next_idx
+				end
+			end
+			step += 1
+		end
+		return count
+	end
+
+end

@@ -1,0 +1,272 @@
+// server/auth.hydro — Zero-Libc, Zero-Heap Cryptographic Account Authentication (Milestone M17)
+// Password hashing via RFC 9106 Argon2id (std/crypto/argon2.asm) and
+// stateless session token signing/verification via RFC 8032 Ed25519 (std/crypto/ed25519.asm).
+// Pure integer arithmetic, zero floating-point, zero OS dependencies.
+
+import "std/mem.asm" as smem
+import "std/crypto/argon2.asm" as argon2
+import "std/crypto/ed25519.asm" as ed25519
+
+// ---- Cryptographic & Token Constants ----
+
+export const AUTH_HASH_LEN: usize          = 32
+export const AUTH_SALT_LEN: usize          = 16
+export const AUTH_SEED_LEN: usize          = 32
+export const AUTH_PUBKEY_LEN: usize        = 32
+export const AUTH_SIG_LEN: usize           = 64
+export const AUTH_TOKEN_BYTES: usize       = 88
+export const AUTH_ARGON2_WORK_BYTES: usize = 65536  // m_cost = 64 KiB, lanes = 1, t_cost = 2
+
+// ---- Stateless Signed Session Token (88 bytes, exact C layout) ----
+
+export struct SessionToken
+	account_id:   u64
+	issued_tick:  u64
+	expires_tick: u64
+	sig:          [64]u8
+end
+const assert(sizeof(SessionToken) == 88)
+const assert(alignof(SessionToken) == 8)
+const assert(offsetof(SessionToken, account_id) == 0)
+const assert(offsetof(SessionToken, issued_tick) == 8)
+const assert(offsetof(SessionToken, expires_tick) == 16)
+const assert(offsetof(SessionToken, sig) == 24)
+
+// ---- Authentication Implementation (Zero-Byte-On-Import Region) ----
+
+region text
+
+	function _write_u64_le(dst: *u8, off: usize, v: u64)
+		dst[off + 0] = (v & 0xFF) as u8
+		dst[off + 1] = ((v >> 8) & 0xFF) as u8
+		dst[off + 2] = ((v >> 16) & 0xFF) as u8
+		dst[off + 3] = ((v >> 24) & 0xFF) as u8
+		dst[off + 4] = ((v >> 32) & 0xFF) as u8
+		dst[off + 5] = ((v >> 40) & 0xFF) as u8
+		dst[off + 6] = ((v >> 48) & 0xFF) as u8
+		dst[off + 7] = ((v >> 56) & 0xFF) as u8
+	end
+
+	function _read_u64_le(src: *const u8, off: usize): u64
+		local b0: u64 = src[off + 0] as u64
+		local b1: u64 = (src[off + 1] as u64) << 8
+		local b2: u64 = (src[off + 2] as u64) << 16
+		local b3: u64 = (src[off + 3] as u64) << 24
+		local b4: u64 = (src[off + 4] as u64) << 32
+		local b5: u64 = (src[off + 5] as u64) << 40
+		local b6: u64 = (src[off + 6] as u64) << 48
+		local b7: u64 = (src[off + 7] as u64) << 56
+		return b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+	end
+
+	function _scrub_32(buf: *u8)
+		local i: usize = 0
+		while i < 32 do
+			buf[i] = 0
+			i = i + 1
+		end
+	end
+
+	// Constant-time 32-byte equality comparison (null-safe, no early return).
+	export function auth_ct_eq_32(a: *const u8, b: *const u8): bool
+		if a == nil or b == nil then
+			return false
+		end
+		local diff: u32 = 0
+		local i: usize = 0
+		while i < AUTH_HASH_LEN do
+			diff = diff | ((a[i] ^ b[i]) as u32)
+			i = i + 1
+		end
+		return diff == 0
+	end
+
+	// Derives a 32-byte RFC 9106 Argon2id password hash using caller-supplied working memory.
+	// Parameters: type = ARGON2_ID, m_cost = 64 KiB, t_cost = 2, lanes = 1, out_len = 32, salt_len = 16.
+	export function auth_hash_password(pwd: *const u8, pwd_len: usize, salt16: *const u8, out32: *u8, work_mem: *u8, work_bytes: usize): bool
+		if (pwd_len > 0 and pwd == nil) or salt16 == nil or out32 == nil or work_mem == nil then
+			return false
+		end
+		if pwd_len > 128 or work_bytes < AUTH_ARGON2_WORK_BYTES then
+			return false
+		end
+
+		local params: argon2.Argon2Params
+		params.pwd        = pwd as u64
+		params.pwd_len    = pwd_len as u32
+		params.salt_len   = AUTH_SALT_LEN as u32
+		params.salt       = salt16 as u64
+		params.secret     = 0
+		params.secret_len = 0
+		params.ad_len     = 0
+		params.ad         = 0
+		params.out        = out32 as u64
+		params.out_len    = AUTH_HASH_LEN as u32
+		params.t_cost     = 2
+		params.m_cost     = 64
+		params.lanes      = 1
+		params.type       = argon2.ARGON2_ID as u32
+		params.pad0       = 0
+
+		local ok: bool = argon2.hash(&params, work_mem, work_bytes)
+		smem.zero(work_mem, work_bytes)
+		return ok
+	end
+
+	// Verifies a password against an expected 32-byte Argon2id hash in constant time,
+	// scrubbing the intermediate stack digest and working memory before returning.
+	export function auth_verify_password(pwd: *const u8, pwd_len: usize, salt16: *const u8, expected32: *const u8, work_mem: *u8, work_bytes: usize): bool
+		if expected32 == nil then
+			if work_mem ~= nil and work_bytes > 0 then
+				smem.zero(work_mem, work_bytes)
+			end
+			return false
+		end
+
+		local computed: [32]u8
+		if not auth_hash_password(pwd, pwd_len, salt16, &computed[0], work_mem, work_bytes) then
+			_scrub_32(&computed[0])
+			if work_mem ~= nil and work_bytes > 0 then
+				smem.zero(work_mem, work_bytes)
+			end
+			return false
+		end
+
+		local ok: bool = auth_ct_eq_32(&computed[0], expected32)
+		_scrub_32(&computed[0])
+		smem.zero(work_mem, work_bytes)
+		return ok
+	end
+
+	// Validates a compressed 32-byte Ed25519 public key: rejects nil, all-zero,
+	// non-canonical y >= p, and all canonical small-order (8-torsion) points.
+	export function auth_is_valid_pubkey(pub32: *const u8): bool
+		if pub32 == nil then
+			return false
+		end
+		local w0: u64 = _read_u64_le(pub32, 0)
+		local w1: u64 = _read_u64_le(pub32, 8)
+		local w2: u64 = _read_u64_le(pub32, 16)
+		local w3: u64 = _read_u64_le(pub32, 24) & 0x7FFFFFFFFFFFFFFF
+
+		// Reject y == 0 (all-zero / order-4) and y == 1 (identity, sign bit 0 or 1).
+		if w0 <= 1 and w1 == 0 and w2 == 0 and w3 == 0 then
+			return false
+		end
+		// Reject y == p - 1 (order-2) and non-canonical y >= p.
+		if w0 >= 0xFFFFFFFFFFFFFFEC and w1 == 0xFFFFFFFFFFFFFFFF and w2 == 0xFFFFFFFFFFFFFFFF and w3 == 0x7FFFFFFFFFFFFFFF then
+			return false
+		end
+		// Reject order-8 torsion point y-coordinates (sign bit masked).
+		if w0 == 0x4FD84D3D706A17C7 and w1 == 0x0F67100D760B3CBA and w2 == 0xC6CC392CFA53202A and w3 == 0x7A03AC9277FDC74E then
+			return false
+		end
+		if w0 == 0xB027B2C28F95E826 and w1 == 0xF098EFF289F4C345 and w2 == 0x3933C6D305ACDFD5 and w3 == 0x05FC536D880238B1 then
+			return false
+		end
+		return true
+	end
+
+	// Null-safe wrapper deriving a 32-byte Ed25519 public key from a 32-byte secret seed.
+	export function auth_derive_pubkey(out_pub32: *u8, seed32: *const u8): bool
+		if out_pub32 == nil or seed32 == nil then
+			return false
+		end
+		ed25519.pubkey(out_pub32, seed32)
+		return true
+	end
+
+	// Encodes the canonical 24-byte little-endian token header payload:
+	// account_id (u64 LE) || issued_tick (u64 LE) || expires_tick (u64 LE).
+	export function auth_token_encode_msg(out_msg24: *u8, account_id: u64, issued_tick: u64, expires_tick: u64)
+		if out_msg24 == nil then
+			return
+		end
+		_write_u64_le(out_msg24, 0, account_id)
+		_write_u64_le(out_msg24, 8, issued_tick)
+		_write_u64_le(out_msg24, 16, expires_tick)
+	end
+
+	// Encodes the 32-byte domain-separated signing message:
+	// "VSC1AUTH" (8 bytes) || account_id (u64 LE) || issued_tick (u64 LE) || expires_tick (u64 LE).
+	function _encode_token_sign_msg(out_msg32: *u8, account_id: u64, issued_tick: u64, expires_tick: u64)
+		out_msg32[0] = 0x56
+		out_msg32[1] = 0x53
+		out_msg32[2] = 0x43
+		out_msg32[3] = 0x31
+		out_msg32[4] = 0x41
+		out_msg32[5] = 0x55
+		out_msg32[6] = 0x54
+		out_msg32[7] = 0x48
+		_write_u64_le(out_msg32, 8, account_id)
+		_write_u64_le(out_msg32, 16, issued_tick)
+		_write_u64_le(out_msg32, 24, expires_tick)
+	end
+
+	// Issues a signed SessionToken for `account_id` valid over [issued_tick, expires_tick].
+	export function auth_issue_token(out_tok: *SessionToken, account_id: u64, issued_tick: u64, expires_tick: u64, seed32: *const u8, pub32: *const u8): bool
+		if out_tok == nil or seed32 == nil or not auth_is_valid_pubkey(pub32) then
+			return false
+		end
+		if account_id == 0 or expires_tick < issued_tick then
+			return false
+		end
+
+		out_tok.account_id   = account_id
+		out_tok.issued_tick  = issued_tick
+		out_tok.expires_tick = expires_tick
+
+		local msg: [32]u8
+		_encode_token_sign_msg(&msg[0], account_id, issued_tick, expires_tick)
+		ed25519.sign(&out_tok.sig[0], &msg[0], 32, seed32, pub32)
+		return true
+	end
+
+	// Verifies a SessionToken's tick bounds and RFC 8032 Ed25519 signature against `pub32`.
+	export function auth_verify_token(tok: *const SessionToken, now_tick: u64, pub32: *const u8): bool
+		if tok == nil or not auth_is_valid_pubkey(pub32) then
+			return false
+		end
+		if tok.account_id == 0 or tok.expires_tick < tok.issued_tick then
+			return false
+		end
+		if now_tick < tok.issued_tick or now_tick > tok.expires_tick then
+			return false
+		end
+
+		local msg: [32]u8
+		_encode_token_sign_msg(&msg[0], tok.account_id, tok.issued_tick, tok.expires_tick)
+		return ed25519.verify(&tok.sig[0], &msg[0], 32, pub32)
+	end
+
+	// Serializes a SessionToken into 88 canonical little-endian wire bytes (no unaligned casts).
+	export function auth_token_serialize(tok: *const SessionToken, out88: *u8): bool
+		if tok == nil or out88 == nil then
+			return false
+		end
+		auth_token_encode_msg(out88, tok.account_id, tok.issued_tick, tok.expires_tick)
+		local i: usize = 0
+		while i < AUTH_SIG_LEN do
+			out88[24 + i] = tok.sig[i]
+			i = i + 1
+		end
+		return true
+	end
+
+	// Deserializes 88 canonical little-endian wire bytes into a SessionToken (no unaligned casts).
+	export function auth_token_deserialize(in88: *const u8, out_tok: *SessionToken): bool
+		if in88 == nil or out_tok == nil then
+			return false
+		end
+		out_tok.account_id   = _read_u64_le(in88, 0)
+		out_tok.issued_tick  = _read_u64_le(in88, 8)
+		out_tok.expires_tick = _read_u64_le(in88, 16)
+		local i: usize = 0
+		while i < AUTH_SIG_LEN do
+			out_tok.sig[i] = in88[24 + i]
+			i = i + 1
+		end
+		return true
+	end
+
+end
