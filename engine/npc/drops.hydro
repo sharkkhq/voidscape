@@ -1,0 +1,146 @@
+// engine/npc/drops.hydro — December 2009 RuneScape 4-Layer Drop Table Engine
+// 100% deterministic integer-only arithmetic (zero floating-point).
+// Matches RuneScape 2009 Game Design Spec §6.2 & §6.3.7.
+
+export const CHARM_NONE: u8 = 0
+export const CHARM_GOLD: u8 = 1
+export const CHARM_GREEN: u8 = 2
+export const CHARM_CRIMSON: u8 = 3
+export const CHARM_BLUE: u8 = 4
+
+export const RDT_SLOTS: u32 = 128
+export const GEM_SLOTS_BASE: u32 = 128
+export const GEM_SLOTS_ROW: u32 = 65
+export const MEGA_SLOTS_BASE: u32 = 128
+export const MEGA_SLOTS_ROW: u32 = 15
+
+export const CHARM_BASIS: u32 = 10000
+export const BARROWS_MAX_BROTHERS: u32 = 6
+export const BARROWS_RP_RUNE_OPT: u32 = 880
+export const BARROWS_RP_MAX: u32 = 1012
+
+// Weighted drop table entry (Spec §6.2.1).
+export struct DropEntry
+	item_id: u32
+	qty_min: u16
+	qty_max: u16
+	weight:  u32
+end
+const assert(sizeof(DropEntry) == 12)
+const assert(alignof(DropEntry) == 4)
+const assert(offsetof(DropEntry, item_id) == 0)
+const assert(offsetof(DropEntry, qty_min) == 4)
+const assert(offsetof(DropEntry, qty_max) == 6)
+const assert(offsetof(DropEntry, weight) == 8)
+
+region text
+
+	// Weighted integer drop table roll (Spec §6.2.1).
+	// Computes r = rng_u32 % total_weight and walks cumulative weights until r < sum(w).
+	// Returns matched entry index [0..count-1], or -1 if empty / unmatched.
+	export function drop_roll_weighted(
+		entries: *const DropEntry,
+		count: u32,
+		total_weight: u32,
+		rng_u32: u32
+	): i32
+		if count == 0 or total_weight == 0 then
+			return -1
+		end
+		local r: u64 = (rng_u32 % total_weight) as u64
+		local acc: u64 = 0
+		local i: u32 = 0
+		while i < count do
+			acc = acc + (entries[i].weight as u64)
+			if r < acc then
+				return i as i32
+			end
+			i = i + 1
+		end
+		return -1
+	end
+
+	// Gem Drop Table denominator (Spec §6.2.2 B & D):
+	// Ring of Wealth removes all 63 empty "Nothing" slots (128 -> 65).
+	// Boss Main Drop Table unique denominators are unaffected by RoW in 2009.
+	export function drop_gem_table_denom(wearing_row: bool): u32
+		if wearing_row then
+			return GEM_SLOTS_ROW
+		end
+		return GEM_SLOTS_BASE
+	end
+
+	// Mega-Rare Drop Table denominator (Spec §6.2.2 C & D):
+	// Ring of Wealth removes all 113 empty "Nothing" slots (128 -> 15).
+	export function drop_mega_rare_denom(wearing_row: bool): u32
+		if wearing_row then
+			return MEGA_SLOTS_ROW
+		end
+		return MEGA_SLOTS_BASE
+	end
+
+	// Layer 3: Independent 100% Summoning Charm Roll on 10,000-basis (Spec §6.2.3).
+	// Weights are out of 10,000 (e.g., 7900 = 79.00%); remainder yields CHARM_NONE.
+	export function drop_roll_charm(
+		w_gold: u16,
+		w_green: u16,
+		w_crimson: u16,
+		w_blue: u16,
+		rng_u32: u32
+	): u8
+		local r: u32 = rng_u32 % CHARM_BASIS
+		local acc: u32 = w_gold as u32
+		if r < acc then
+			return CHARM_GOLD
+		end
+		acc = acc + (w_green as u32)
+		if r < acc then
+			return CHARM_GREEN
+		end
+		acc = acc + (w_crimson as u32)
+		if r < acc then
+			return CHARM_CRIMSON
+		end
+		acc = acc + (w_blue as u32)
+		if r < acc then
+			return CHARM_BLUE
+		end
+		return CHARM_NONE
+	end
+
+	// Layer 4: Strict 2009 1-Clue Global Ownership Cap (Spec §6.2.3).
+	// A player may own at most 1 Clue Scroll of ANY tier across inventory + bank.
+	export function drop_can_receive_clue(already_owns_clue: bool): bool
+		return not already_owns_clue
+	end
+
+	// Barrows Chest number of rolls (Spec §6.3.7):
+	// Rolls = 1 + clamp(brothers_killed, 0, 6) -> 7 rolls at 6 brothers.
+	export function barrows_chest_rolls(brothers_killed: u32): u32
+		local n: u32 = brothers_killed
+		if n > BARROWS_MAX_BROTHERS then
+			n = BARROWS_MAX_BROTHERS
+		end
+		return 1 + n
+	end
+
+	// Barrows Chest unique pre-roll denominator (Spec §6.3.7):
+	// Denom = 450 - 58 * clamp(brothers_killed, 0, 6) -> 102 at 6 brothers.
+	export function barrows_unique_denom(brothers_killed: u32): u32
+		local n: u32 = brothers_killed
+		if n > BARROWS_MAX_BROTHERS then
+			n = BARROWS_MAX_BROTHERS
+		end
+		return 450 - 58 * n
+	end
+
+	// Barrows Chest Reward Potential clamp (Spec §6.3.7):
+	// Clamped to [0..1012] (880 = max runes without bolt racks; 1012 = absolute max).
+	export function barrows_clamp_rp(rp: u32): u32
+		if rp > BARROWS_RP_MAX then
+			return BARROWS_RP_MAX
+		end
+		return rp
+	end
+
+end

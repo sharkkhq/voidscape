@@ -1,0 +1,306 @@
+// engine/npc/bosses.hydro — December 2009 RuneScape Boss Encounter State Machines
+// 100% deterministic integer-only arithmetic (zero floating-point).
+// Matches RuneScape 2009 Game Design Spec §6.3.2, §6.3.3, §6.3.4, §6.3.10.
+
+export const STYLE_MELEE: u8 = 0
+export const STYLE_RANGED: u8 = 1
+export const STYLE_MAGIC: u8 = 2
+
+export const JAD_MAX_HP: u16 = 250
+export const JAD_HEALER_COUNT: u32 = 4
+
+export const TD_MAX_HP: u16 = 326
+export const TD_SHIELD_OFF_TICKS: u16 = 100
+export const TD_PRAY_SWITCH_DMG: u16 = 31
+
+export const CORP_MAX_HP: u16 = 2000
+
+export const REV_HEAL_COOLDOWN: u8 = 15
+
+// TzHaar Fight Cave wave spawn counts (Spec §6.3.4).
+export struct WaveSpawns
+	tz_kih:    u8
+	tz_kek:    u8
+	tok_xil:   u8
+	yt_mejkot: u8
+	ket_zek:   u8
+	jad:       u8
+end
+const assert(sizeof(WaveSpawns) == 6)
+const assert(alignof(WaveSpawns) == 1)
+const assert(offsetof(WaveSpawns, tz_kih) == 0)
+const assert(offsetof(WaveSpawns, tz_kek) == 1)
+const assert(offsetof(WaveSpawns, tok_xil) == 2)
+const assert(offsetof(WaveSpawns, yt_mejkot) == 3)
+const assert(offsetof(WaveSpawns, ket_zek) == 4)
+const assert(offsetof(WaveSpawns, jad) == 5)
+
+// TzTok-Jad encounter state (Spec §6.3.4).
+export struct JadState
+	hp:              u16
+	max_hp:          u16
+	healers_spawned: u8
+	healed_to_full:  u8
+	_pad:            u16
+end
+const assert(sizeof(JadState) == 8)
+const assert(alignof(JadState) == 2)
+const assert(offsetof(JadState, hp) == 0)
+const assert(offsetof(JadState, max_hp) == 2)
+const assert(offsetof(JadState, healers_spawned) == 4)
+const assert(offsetof(JadState, healed_to_full) == 5)
+const assert(offsetof(JadState, _pad) == 6)
+
+// Tormented Demon encounter state (Spec §6.3.3).
+export struct TdState
+	hp:               u16
+	max_hp:           u16
+	shield_off_ticks: u16
+	cum_dmg:          u16
+	pray_style:       u8
+	atk_style:        u8
+	_pad:             u16
+end
+const assert(sizeof(TdState) == 12)
+const assert(alignof(TdState) == 2)
+const assert(offsetof(TdState, hp) == 0)
+const assert(offsetof(TdState, max_hp) == 2)
+const assert(offsetof(TdState, shield_off_ticks) == 4)
+const assert(offsetof(TdState, cum_dmg) == 6)
+const assert(offsetof(TdState, pray_style) == 8)
+const assert(offsetof(TdState, atk_style) == 9)
+const assert(offsetof(TdState, _pad) == 10)
+
+// Wilderness Revenant healing state (Spec §6.3.10).
+export struct RevState
+	hp:         u16
+	max_hp:     u16
+	heals_left: u8
+	heal_cd:    u8
+	_pad:       u16
+end
+const assert(sizeof(RevState) == 8)
+const assert(alignof(RevState) == 2)
+const assert(offsetof(RevState, hp) == 0)
+const assert(offsetof(RevState, max_hp) == 2)
+const assert(offsetof(RevState, heals_left) == 4)
+const assert(offsetof(RevState, heal_cd) == 5)
+const assert(offsetof(RevState, _pad) == 6)
+
+region text
+
+	// =========================================================================
+	// TzHaar Fight Cave 63-Wave Generator & TzTok-Jad (Spec §6.3.4)
+	// =========================================================================
+
+	// Generates exact Fight Cave monster counts for wave in [1..63].
+	// Waves 1..62 use greedy decomposition with thresholds [31, 15, 7, 3, 1].
+	// Wave 63 spawns 1 TzTok-Jad. Out-of-range waves zero `out` and return false.
+	export function fight_cave_generate_wave(wave: u32, out: *WaveSpawns): bool
+		out.tz_kih = 0
+		out.tz_kek = 0
+		out.tok_xil = 0
+		out.yt_mejkot = 0
+		out.ket_zek = 0
+		out.jad = 0
+
+		if wave < 1 or wave > 63 then
+			return false
+		end
+		if wave == 63 then
+			out.jad = 1
+			return true
+		end
+
+		local rem: u32 = wave
+		while rem >= 31 do
+			out.ket_zek = out.ket_zek + 1
+			rem = rem - 31
+		end
+		while rem >= 15 do
+			out.yt_mejkot = out.yt_mejkot + 1
+			rem = rem - 15
+		end
+		while rem >= 7 do
+			out.tok_xil = out.tok_xil + 1
+			rem = rem - 7
+		end
+		while rem >= 3 do
+			out.tz_kek = out.tz_kek + 1
+			rem = rem - 3
+		end
+		while rem >= 1 do
+			out.tz_kih = out.tz_kih + 1
+			rem = rem - 1
+		end
+		return true
+	end
+
+	// Initializes TzTok-Jad at canonical 250 HP with healers not yet spawned.
+	export function jad_init(j: *JadState)
+		j.hp = JAD_MAX_HP
+		j.max_hp = JAD_MAX_HP
+		j.healers_spawned = 0
+		j.healed_to_full = 0
+		j._pad = 0
+	end
+
+	// Applies damage to TzTok-Jad. Returns 4 (Yt-HurKot healer count) when Jad
+	// crosses <= 50% HP while alive and healers_spawned == 0; returns 0 otherwise.
+	export function jad_on_damage(j: *JadState, dmg: u32): u32
+		if dmg >= (j.hp as u32) then
+			j.hp = 0
+			return 0
+		end
+		j.hp = ((j.hp as u32) - dmg) as u16
+		if j.hp > 0 and ((j.hp as u32) * 2) <= (j.max_hp as u32) and j.healers_spawned == 0 then
+			j.healers_spawned = 1
+			j.healed_to_full = 0
+			return JAD_HEALER_COUNT
+		end
+		return 0
+	end
+
+	// Heals TzTok-Jad. If Jad reaches full HP (max_hp), resets healers_spawned = 0
+	// and marks healed_to_full = 1 so crossing <= 50% HP again respawns healers.
+	export function jad_on_heal(j: *JadState, amt: u32)
+		if j.hp == 0 then
+			return
+		end
+		local nhp: u32 = (j.hp as u32) + amt
+		if nhp >= (j.max_hp as u32) then
+			j.hp = j.max_hp
+			j.healers_spawned = 0
+			j.healed_to_full = 1
+		else
+			j.hp = nhp as u16
+		end
+	end
+
+	// =========================================================================
+	// Tormented Demon State Machine (Spec §6.3.3)
+	// =========================================================================
+
+	// Initializes a Tormented Demon at 326 HP with active Fire Shield.
+	export function td_init(td: *TdState, init_pray: u8, init_atk: u8)
+		td.hp = TD_MAX_HP
+		td.max_hp = TD_MAX_HP
+		td.shield_off_ticks = 0
+		td.cum_dmg = 0
+		td.pray_style = init_pray
+		td.atk_style = init_atk
+		td._pad = 0
+	end
+
+	// Advances Tormented Demon by 1 game tick (0.6s), decrementing shield_off_ticks.
+	export function td_tick(td: *TdState)
+		if td.shield_off_ticks > 0 then
+			td.shield_off_ticks = td.shield_off_ticks - 1
+		end
+	end
+
+	// Resolves an incoming hit against a Tormented Demon:
+	// - Matching overhead pray_style negates damage (returns 0).
+	// - Active Fire Shield (shield_off_ticks == 0) reduces damage by 75% (raw_dmg / 4).
+	// - Darklight hit (raw_dmg > 0) disables Fire Shield for 100 ticks (60s).
+	// - Cumulative damage >= 31 switches pray_style = style and resets cum_dmg = 0.
+	export function td_on_hit(
+		td: *TdState,
+		style: u8,
+		raw_dmg: u32,
+		is_darklight: bool
+	): u32
+		if td.hp == 0 then
+			return 0
+		end
+		if style == td.pray_style then
+			return 0
+		end
+
+		local eff: u32 = raw_dmg
+		if td.shield_off_ticks == 0 then
+			eff = eff / 4
+		end
+
+		if is_darklight and raw_dmg > 0 then
+			td.shield_off_ticks = TD_SHIELD_OFF_TICKS
+		end
+
+		if eff >= (td.hp as u32) then
+			td.hp = 0
+		else
+			td.hp = ((td.hp as u32) - eff) as u16
+		end
+
+		local new_cum: u32 = (td.cum_dmg as u32) + eff
+		if new_cum >= (TD_PRAY_SWITCH_DMG as u32) then
+			td.pray_style = style
+			td.cum_dmg = 0
+		else
+			td.cum_dmg = new_cum as u16
+		end
+
+		return eff
+	end
+
+	// =========================================================================
+	// Corporeal Beast Damage Mitigation (Spec §6.3.2)
+	// =========================================================================
+
+	// 50% non-spear damage reduction: spears deal raw_dmg; non-spears deal raw_dmg / 2.
+	export function corp_apply_weapon_damage(raw_dmg: u32, is_spear: bool): u32
+		if is_spear then
+			return raw_dmg
+		end
+		return raw_dmg / 2
+	end
+
+	// =========================================================================
+	// Wilderness Revenant Healing State Machine (Spec §6.3.10)
+	// =========================================================================
+
+	// Initializes a Wilderness Revenant with given max HP and finite heal charges.
+	export function rev_init(r: *RevState, max_hp: u16, heals_left: u8)
+		r.hp = max_hp
+		r.max_hp = max_hp
+		r.heals_left = heals_left
+		r.heal_cd = 0
+		r._pad = 0
+	end
+
+	// Advances Revenant heal cooldown by 1 game tick.
+	export function rev_tick(r: *RevState)
+		if r.heal_cd > 0 then
+			r.heal_cd = r.heal_cd - 1
+		end
+	end
+
+	// Attempts a Revenant food-heal:
+	// Triggers when hp > 0, hp * 2 <= max_hp, heals_left > 0, and heal_cd == 0.
+	// Sets heal_cd = 15, decrements heals_left, heals max_hp / 4 capped at max_hp.
+	// Returns actual HP healed (0 if did not heal).
+	export function rev_try_heal(r: *RevState): u32
+		if r.hp == 0 then
+			return 0
+		end
+		if ((r.hp as u32) * 2) > (r.max_hp as u32) then
+			return 0
+		end
+		if r.heals_left == 0 or r.heal_cd ~= 0 then
+			return 0
+		end
+
+		r.heal_cd = REV_HEAL_COOLDOWN
+		r.heals_left = r.heals_left - 1
+
+		local heal: u32 = (r.max_hp as u32) / 4
+		local nhp: u32 = (r.hp as u32) + heal
+		if nhp > (r.max_hp as u32) then
+			nhp = r.max_hp as u32
+		end
+		local actual: u32 = nhp - (r.hp as u32)
+		r.hp = nhp as u16
+		return actual
+	end
+
+end
