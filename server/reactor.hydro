@@ -23,23 +23,26 @@ export const NOISE_XX_MSG1_MIN: usize  = 32
 export const NOISE_XX_MSG3_MIN: usize  = 64
 export const NOISE_XX_MSG_MAX: usize   = 256
 export const RX_BUF_CAP: usize         = 600
-export const MAX_WIRE_FRAME: usize     = 544
+export const MAX_WIRE_FRAME: usize     = 530 // 2B len + 512B max plaintext + 16B Poly1305 tag
 export const POLLER_MEM_QWORDS: usize  = 256
 export const POLLER_MEM_BYTES: usize   = 2048
 
 const LISTEN_USER_DATA: u64 = 0xFFFF
 
 export struct ConnSlot
-	fd:          i64
-	deadline_ns: u64
-	pid:         u32
-	rx_len:      u32
-	state:       u8
-	_pad:        [7]u8
-	hs:          noise.NoiseState
-	tx:          noise.NoiseCipher
-	rx:          noise.NoiseCipher
-	rx_buf:      [600]u8
+	fd:            i64
+	deadline_ns:   u64
+	pid:           u32
+	rx_len:        u32
+	state:         u8
+	_pad0:         u8
+	known_players: u16
+	known_npcs:    u16
+	_pad1:         u16
+	hs:            noise.NoiseState
+	tx:            noise.NoiseCipher
+	rx:            noise.NoiseCipher
+	rx_buf:        [600]u8
 end
 const assert(sizeof(ConnSlot) == 1056)
 const assert(alignof(ConnSlot) == 8)
@@ -48,6 +51,8 @@ const assert(offsetof(ConnSlot, deadline_ns) == 8)
 const assert(offsetof(ConnSlot, pid) == 16)
 const assert(offsetof(ConnSlot, rx_len) == 20)
 const assert(offsetof(ConnSlot, state) == 24)
+const assert(offsetof(ConnSlot, known_players) == 26)
+const assert(offsetof(ConnSlot, known_npcs) == 28)
 const assert(offsetof(ConnSlot, hs) == 32)
 const assert(offsetof(ConnSlot, tx) == 360)
 const assert(offsetof(ConnSlot, rx) == 408)
@@ -154,6 +159,16 @@ region text
 		slot.rx_len = rem
 	end
 
+	function is_wouldblock(fd: i64, rv: isize): bool
+		if rv == -11 or rv == -35 then
+			return true
+		end
+		if rv == -1 then
+			return osnet.socket_error(fd) == 0
+		end
+		return false
+	end
+
 	function conn_close(r: *Reactor, idx: u32)
 		if idx >= MAX_CONNS then
 			return
@@ -170,6 +185,13 @@ region text
 			slot.fd = -1
 		end
 		if slot.pid ~= 0 and r.world ~= (0 as *world.WorldState) then
+			local gone_bit: u16 = ((1 as u32) << slot.pid) as u16
+			local clear_mask: u16 = gone_bit ^ 0xFFFF
+			local j: u32 = 0
+			while j < MAX_CONNS do
+				r.conns[j as usize].known_players = r.conns[j as usize].known_players & clear_mask
+				j += 1
+			end
 			world.world_remove_player(r.world, slot.pid)
 			slot.pid = 0
 		end
@@ -178,26 +200,11 @@ region text
 		smem.secure_zero(&slot.rx as *u8, 48)
 		slot.rx_len = 0
 		slot.deadline_ns = 0
+		slot.known_players = 0
+		slot.known_npcs = 0
 		slot.state = CONN_FREE
 		if r.active_conns > 0 then
 			r.active_conns -= 1
-		end
-	end
-
-	function broadcast_gpi_full_except(r: *Reactor, skip_idx: u32)
-		local gpi_buf: [256]u8
-		local j: u32 = 0
-		while j < MAX_CONNS do
-			if j ~= skip_idx and r.conns[j as usize].state == CONN_IN_WORLD and r.conns[j as usize].pid ~= 0 then
-				local peer: *ConnSlot = &r.conns[j as usize]
-				local glen: usize = world.world_build_gpi_full(r.world, peer.pid, &gpi_buf[0], 256)
-				if glen > 0 then
-					if not send_noise_pkt(peer.fd, &peer.tx, proto.S2C_GPI_SYNC, &gpi_buf[0], glen) then
-						conn_close(r, j)
-					end
-				end
-			end
-			j += 1
 		end
 	end
 
@@ -252,11 +259,15 @@ region text
 						slot.fd = cfd
 						slot.pid = 0
 						slot.rx_len = 0
+						slot.known_players = 0
+						slot.known_npcs = 0
 						slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
 						slot.state = CONN_HS_MSG1
 						r.active_conns += 1
 						if r.poller_open ~= 0 then
-							poll.add(poller_ptr(r), cfd, poll.POLL_READ, free_idx as u64)
+							if poll.add(poller_ptr(r), cfd, poll.POLL_READ, free_idx as u64) < 0 then
+								conn_close(r, free_idx)
+							end
 						end
 					end
 				end
@@ -405,22 +416,23 @@ region text
 				end
 
 				local sync_buf: [256]u8
-				local glen: usize = world.world_build_gpi_full(w, pid, &sync_buf[0], 256)
+				local new_pmask: u16 = 0
+				local glen: usize = world.world_build_gpi_masked(w, pid, 0, &new_pmask, &sync_buf[0], 256)
 				if glen > 0 then
 					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
 						return -1
 					end
 				end
+				slot.known_players = new_pmask
 
-				local nlen: usize = world.world_build_gni(w, pid, true, &sync_buf[0], 256)
+				local new_nmask: u16 = 0
+				local nlen: usize = world.world_build_gni_masked(w, pid, 0, &new_nmask, &sync_buf[0], 256)
 				if nlen > 0 then
 					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
 						return -1
 					end
 				end
-
-				// Notify all other connected players immediately of the new arrival
-				broadcast_gpi_full_except(r, idx)
+				slot.known_npcs = new_nmask
 				return 1
 			elseif hdr.opcode == proto.C2S_WALK then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
@@ -453,8 +465,11 @@ region text
 				elseif n == 0 then
 					conn_close(r, idx)
 					return
-				else
+				elseif is_wouldblock(slot.fd, n) then
 					got_eagain = true
+				else
+					conn_close(r, idx)
+					return
 				end
 			end
 
@@ -545,8 +560,25 @@ region text
 
 		// 1. Wait briefly for socket readiness if caller requested blocking wait and tick isn't due yet
 		if wait_ms > 0 and r.poller_open ~= 0 and now_ns < r.next_tick_ns then
-			local evs: [32]poll.PollEvent
-			poll.wait(poller_ptr(r), &evs[0], 32, wait_ms)
+			local rem_ms_u64: u64 = (r.next_tick_ns - now_ns) / 1_000_000
+			local eff_wait: i32 = wait_ms
+			if rem_ms_u64 < (eff_wait as u64) then
+				eff_wait = rem_ms_u64 as i32
+			end
+			if eff_wait > 0 then
+				local evs: [32]poll.PollEvent
+				local nready: i64 = poll.wait(poller_ptr(r), &evs[0], 32, eff_wait)
+				if nready > 0 then
+					local k: i64 = 0
+					while k < nready do
+						local ud: u64 = evs[k as usize].user_data
+						if ud < (MAX_CONNS as u64) and (evs[k as usize].events & poll.POLL_ERR) ~= 0 then
+							conn_close(r, ud as u32)
+						end
+						k += 1
+					end
+				end
+			end
 		end
 
 		// 2. Accept all pending non-blocking TCP connections
@@ -580,7 +612,8 @@ region text
 					local slot: *ConnSlot = &r.conns[i as usize]
 					local ok: bool = true
 
-					local glen: usize = world.world_build_gpi(r.world, slot.pid, &sync_buf[0], 256)
+					local new_pmask: u16 = 0
+					local glen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pmask, &sync_buf[0], 256)
 					if glen > 0 then
 						if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
 							ok = false
@@ -588,11 +621,16 @@ region text
 					end
 
 					if ok then
-						local nlen: usize = world.world_build_gni(r.world, slot.pid, false, &sync_buf[0], 256)
+						slot.known_players = new_pmask
+						local new_nmask: u16 = 0
+						local nlen: usize = world.world_build_gni_masked(r.world, slot.pid, slot.known_npcs, &new_nmask, &sync_buf[0], 256)
 						if nlen > 0 then
 							if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
 								ok = false
 							end
+						end
+						if ok then
+							slot.known_npcs = new_nmask
 						end
 					end
 

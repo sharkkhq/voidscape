@@ -270,7 +270,7 @@ region text
 		return -1
 	end
 
-	// Removes a player slot, clears its step queue, and decrements player_count safely.
+	// Removes a player slot, clears its step queue & any NPC aggro targeting it, and decrements player_count safely.
 	export function world_remove_player(w: *WorldState, pid: u32)
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS then
 			return
@@ -285,6 +285,13 @@ region text
 			if w.player_count > 0 then
 				w.player_count -= 1
 			end
+		end
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			if w.npcs[ni].target_player == (pid as u16) then
+				w.npcs[ni].target_player = 0
+			end
+			ni += 1
 		end
 	end
 
@@ -459,8 +466,9 @@ region text
 		return sync.gpi_encode_local(dst, cap, &self_d, &others[0], other_count)
 	end
 
-	// Encodes an initial full-snapshot S2C_GPI_SYNC payload using MOVE_TELE for self and all other active players.
-	export function world_build_gpi_full(w: *const WorldState, viewer_pid: u32, dst: *u8, cap: usize): usize
+	// Encodes per-viewer S2C_GPI_SYNC using MOVE_TELE only for players whose bit in known_mask is 0,
+	// avoiding mid-stride interpolation snaps for already-known moving peers while syncing newcomers cleanly.
+	export function world_build_gpi_masked(w: *const WorldState, viewer_pid: u32, known_mask: u16, out_new_mask: *u16, dst: *u8, cap: usize): usize
 		if w == (0 as *const WorldState) or viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
 			return 0
 		end
@@ -468,11 +476,20 @@ region text
 			return 0
 		end
 
+		local self_bit: u16 = ((1 as u32) << viewer_pid) as u16
+		local new_mask: u16 = self_bit
+
 		local self_d: sync.PlayerSyncDelta
 		self_d.player_idx = viewer_pid as u16
-		self_d.move_kind = sync.MOVE_TELE
-		self_d.dir1 = 0
-		self_d.dir2 = 0
+		if (known_mask & self_bit) == 0 then
+			self_d.move_kind = sync.MOVE_TELE
+			self_d.dir1 = 0
+			self_d.dir2 = 0
+		else
+			self_d.move_kind = w.players[viewer_pid].move_kind
+			self_d.dir1 = w.players[viewer_pid].dir1
+			self_d.dir2 = w.players[viewer_pid].dir2
+		end
 		self_d.plane = w.players[viewer_pid].plane
 		self_d.x = w.players[viewer_pid].x
 		self_d.y = w.players[viewer_pid].y
@@ -486,10 +503,18 @@ region text
 		local pi: u32 = 1
 		while pi < MAX_PLAYERS do
 			if pi ~= viewer_pid and w.players[pi].active ~= 0 then
+				local pbit: u16 = ((1 as u32) << pi) as u16
+				new_mask = new_mask | pbit
 				others[other_count].player_idx = pi as u16
-				others[other_count].move_kind = sync.MOVE_TELE
-				others[other_count].dir1 = 0
-				others[other_count].dir2 = 0
+				if (known_mask & pbit) == 0 then
+					others[other_count].move_kind = sync.MOVE_TELE
+					others[other_count].dir1 = 0
+					others[other_count].dir2 = 0
+				else
+					others[other_count].move_kind = w.players[pi].move_kind
+					others[other_count].dir1 = w.players[pi].dir1
+					others[other_count].dir2 = w.players[pi].dir2
+				end
 				others[other_count].plane = w.players[pi].plane
 				others[other_count].x = w.players[pi].x
 				others[other_count].y = w.players[pi].y
@@ -502,12 +527,19 @@ region text
 			pi += 1
 		end
 
+		if out_new_mask ~= (0 as *u16) then
+			out_new_mask[0] = new_mask
+		end
 		return sync.gpi_encode_local(dst, cap, &self_d, &others[0], other_count)
 	end
 
-	// Encodes bit-packed S2C_GNI_SYNC payload for viewer_pid via sync.gni_encode_local.
-	// When force_tele is true, uses MOVE_TELE so newly logged-in clients learn exact NPC coordinates.
-	export function world_build_gni(w: *const WorldState, viewer_pid: u32, force_tele: bool, dst: *u8, cap: usize): usize
+	// Encodes an initial full-snapshot S2C_GPI_SYNC payload using MOVE_TELE for self and all other active players.
+	export function world_build_gpi_full(w: *const WorldState, viewer_pid: u32, dst: *u8, cap: usize): usize
+		return world_build_gpi_masked(w, viewer_pid, 0, 0 as *u16, dst, cap)
+	end
+
+	// Encodes per-viewer S2C_GNI_SYNC using MOVE_TELE only for NPCs whose bit in known_mask is 0.
+	export function world_build_gni_masked(w: *const WorldState, viewer_pid: u32, known_mask: u16, out_new_mask: *u16, dst: *u8, cap: usize): usize
 		if w == (0 as *const WorldState) or viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
 			return 0
 		end
@@ -515,14 +547,17 @@ region text
 			return 0
 		end
 
+		local new_mask: u16 = 0
 		local deltas: [16]sync.NpcSyncDelta
 		local count: u32 = 0
 		local ni: u32 = 0
 		while ni < MAX_NPCS do
 			if w.npcs[ni].active ~= 0 then
+				local nbit: u16 = ((1 as u32) << ni) as u16
+				new_mask = new_mask | nbit
 				deltas[count].npc_idx = ni as u16
 				deltas[count].npc_type = (100 + ni) as u16
-				if force_tele then
+				if (known_mask & nbit) == 0 then
 					deltas[count].move_kind = sync.MOVE_TELE
 					deltas[count].dir1 = 0
 				else
@@ -541,7 +576,19 @@ region text
 			ni += 1
 		end
 
+		if out_new_mask ~= (0 as *u16) then
+			out_new_mask[0] = new_mask
+		end
 		return sync.gni_encode_local(dst, cap, &deltas[0], count)
+	end
+
+	// Encodes bit-packed S2C_GNI_SYNC payload for viewer_pid via sync.gni_encode_local.
+	// When force_tele is true, uses MOVE_TELE so newly logged-in clients learn exact NPC coordinates.
+	export function world_build_gni(w: *const WorldState, viewer_pid: u32, force_tele: bool, dst: *u8, cap: usize): usize
+		if force_tele then
+			return world_build_gni_masked(w, viewer_pid, 0, 0 as *u16, dst, cap)
+		end
+		return world_build_gni_masked(w, viewer_pid, 0xFFFF, 0 as *u16, dst, cap)
 	end
 
 end
