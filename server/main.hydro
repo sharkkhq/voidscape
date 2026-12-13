@@ -362,34 +362,56 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
 	local cs_loaded: bool = false
 	if rpak_path ~= (0 as *const u8) then
 		cs_mem = vm.alloc_rw(CONTENT_ARENA_BYTES)
-		if cs_mem ~= (0 as *u8) then
-			cs = (cs_mem as u64) as *content.ContentStore
-			if content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) and content.content_load_rpak(cs, rpak_path) then
-				cs_loaded = true
-				print_cstr(STDOUT_FD, "[OK] loaded .rpak archive: ")
-				print_cstr(STDOUT_FD, rpak_path)
-				print_cstr(STDOUT_FD, "\n")
-			else
+		if cs_mem == (0 as *u8) then
+			print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for ContentStore failed\n")
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			vm.free(qvm_mem, QVM_ARENA_BYTES)
+			vm.free(sim_mem, SIM_ARENA_BYTES)
+			vm.free(rmem, REACTOR_ARENA_BYTES)
+			vm.free(mem, WORLD_ARENA_BYTES)
+			return 6
+		end
+		cs = (cs_mem as u64) as *content.ContentStore
+		if content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) and content.content_load_rpak(cs, rpak_path) then
+			cs_loaded = true
+			print_cstr(STDOUT_FD, "[OK] loaded .rpak archive: ")
+			print_cstr(STDOUT_FD, rpak_path)
+			print_cstr(STDOUT_FD, "\n")
+		else
+			content.content_destroy(cs)
+			vm.free(cs_mem, CONTENT_ARENA_BYTES)
+			cs_mem = 0 as *u8
+			cs = 0 as *content.ContentStore
+			print_cstr(STDERR_FD, "[ERR] failed to load --rpak archive\n")
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			vm.free(qvm_mem, QVM_ARENA_BYTES)
+			vm.free(sim_mem, SIM_ARENA_BYTES)
+			vm.free(rmem, REACTOR_ARENA_BYTES)
+			vm.free(mem, WORLD_ARENA_BYTES)
+			return 6
+		end
+	end
+
+	local qvm_ok: bool = qvm_mod.quest_vm_init(qvm, QVM_HEAP_BYTES)
+	if qvm_ok then
+		local qload_ok: bool = false
+		if cs_loaded and cs.cook_lua_len > 0 then
+			qload_ok = qvm_mod.quest_vm_load_buf(qvm, &cs.cook_lua[0], cs.cook_lua_len)
+			if not qload_ok then
+				print_cstr(STDERR_FD, "[ERR] invalid Cook's Assistant Lua script inside --rpak archive\n")
+				qvm_mod.quest_vm_destroy(qvm)
 				content.content_destroy(cs)
 				vm.free(cs_mem, CONTENT_ARENA_BYTES)
-				cs_mem = 0 as *u8
-				cs = 0 as *content.ContentStore
-				print_cstr(STDERR_FD, "[ERR] failed to load --rpak archive\n")
 				reactor.reactor_close(r)
 				osnet.close(lfd as i32)
 				vm.free(qvm_mem, QVM_ARENA_BYTES)
 				vm.free(sim_mem, SIM_ARENA_BYTES)
 				vm.free(rmem, REACTOR_ARENA_BYTES)
 				vm.free(mem, WORLD_ARENA_BYTES)
-				return 6
+				return 7
 			end
-		end
-	end
-
-	local qvm_ok: bool = qvm_mod.quest_vm_init(qvm, QVM_HEAP_BYTES)
-	if qvm_ok then
-		if cs_loaded and cs.cook_lua_len > 0 then
-			qvm_mod.quest_vm_load_buf(qvm, &cs.cook_lua[0], cs.cook_lua_len)
 		else
 			qvm_mod.quest_vm_load_file(qvm, "content/quests/cook_assistant/script.lua")
 		end
@@ -459,6 +481,10 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local listen_arg: *const u8 = cli.find_flag(argc, argv, "--listen")
 	if listen_arg ~= (0 as *const u8) then
 		local rpak_arg: *const u8 = cli.find_flag(argc, argv, "--rpak")
+		if cli.has_flag(argc, argv, "--rpak") ~= 0 and (rpak_arg == (0 as *const u8) or rpak_arg[0] == 0) then
+			print_cstr(STDERR_FD, "[ERR] --rpak requires an archive path\n")
+			return 1
+		end
 		return cmd_listen(listen_arg, rpak_arg)
 	end
 

@@ -57,37 +57,45 @@ region text
 			osfs.unlink(pak_path)
 			return 5
 		end
-		if cs.loaded == 0 or cs.reload_gen ~= 1 or cs.item_count < 5 or cs.npc_count < 4 or cs.cook_lua_len == 0 then
+		if cs.loaded == 0 or cs.reload_gen ~= 1 or cs.item_count ~= 9 or cs.npc_count ~= 6 or cs.cook_lua_len == 0 then
 			content.content_destroy(cs)
 			vm.free(cs_mem, 8192)
 			osfs.unlink(pak_path)
 			return 6
 		end
 
-		// 3. Verify parsed ItemDefs & NpcDefs from starter.toml and lumbridge.toml
+		// 3. Verify parsed ItemDefs & NpcDefs (including negative crush_attack, spawn_plane, & null negative lookups)
 		local coins: *const content.ItemDef = content.content_find_item(cs, 995)
 		local bscim: *const content.ItemDef = content.content_find_item(cs, 1321)
 		local rscim: *const content.ItemDef = content.content_find_item(cs, 1333)
+		local claws: *const content.ItemDef = content.content_find_item(cs, 14484)
 		if coins == (0 as *const content.ItemDef) or coins.stackable == 0 or coins.equip_slot ~= content.EQUIP_SLOT_NONE then
 			return 7
 		end
-		if bscim == (0 as *const content.ItemDef) or bscim.equip_slot ~= content.EQUIP_SLOT_WEAPON or bscim.slash_atk ~= 7 or bscim.melee_str ~= 6 then
+		if bscim == (0 as *const content.ItemDef) or bscim.equip_slot ~= content.EQUIP_SLOT_WEAPON or bscim.slash_atk ~= 7 or bscim.crush_atk ~= -2 or bscim.melee_str ~= 6 then
 			return 8
 		end
-		if rscim == (0 as *const content.ItemDef) or rscim.value ~= 25600 then
+		if rscim == (0 as *const content.ItemDef) or rscim.value ~= 25600 or claws == (0 as *const content.ItemDef) or claws.crush_atk ~= -4 then
 			return 9
+		end
+		if content.content_find_item(cs, 999999) ~= (0 as *const content.ItemDef) then
+			return 24
 		end
 		local goblin: *const content.NpcDef = content.content_find_npc(cs, 100)
 		local cow: *const content.NpcDef = content.content_find_npc(cs, 81)
 		local hans: *const content.NpcDef = content.content_find_npc(cs, 0)
+		local duke: *const content.NpcDef = content.content_find_npc(cs, 741)
 		if goblin == (0 as *const content.NpcDef) or goblin.max_hp ~= 5 or goblin.attackable == 0 then
 			return 10
 		end
 		if cow == (0 as *const content.NpcDef) or cow.max_hp ~= 8 or cow.size ~= 2 then
 			return 11
 		end
-		if hans == (0 as *const content.NpcDef) or hans.attackable ~= 0 then
+		if hans == (0 as *const content.NpcDef) or hans.attackable ~= 0 or duke == (0 as *const content.NpcDef) or duke.spawn_plane ~= 1 then
 			return 12
+		end
+		if content.content_find_npc(cs, 999999) ~= (0 as *const content.NpcDef) then
+			return 25
 		end
 
 		// 4. Execute Kahlua Cook's Assistant loaded directly from .rpak chunk

@@ -20,10 +20,11 @@ export const EQUIP_SLOT_NECK: u8   = 2
 export const EQUIP_SLOT_WEAPON: u8 = 3
 export const EQUIP_SLOT_BODY: u8   = 4
 export const EQUIP_SLOT_SHIELD: u8 = 5
-export const EQUIP_SLOT_LEGS: u8   = 7
-export const EQUIP_SLOT_HANDS: u8  = 9
-export const EQUIP_SLOT_FEET: u8   = 10
-export const EQUIP_SLOT_RING: u8   = 12
+export const EQUIP_SLOT_LEGS: u8   = 6
+export const EQUIP_SLOT_HANDS: u8  = 7
+export const EQUIP_SLOT_FEET: u8   = 8
+export const EQUIP_SLOT_RING: u8   = 9
+export const EQUIP_SLOT_AMMO: u8   = 10
 export const EQUIP_SLOT_NONE: u8   = 255
 
 const SCRATCH_TOTAL_BYTES: usize = 32768
@@ -39,12 +40,13 @@ export struct ItemDef
 	weight_grams: i32
 	slash_atk:    i16
 	melee_str:    i16
+	crush_atk:    i16
 	attack_speed: u8
 	equip_slot:   u8
 	stackable:    u8
 	tradeable:    u8
 	members:      u8
-	_pad:         [3]u8
+	_pad:         u8
 end
 const assert(sizeof(ItemDef) == 24)
 const assert(alignof(ItemDef) == 4)
@@ -53,12 +55,13 @@ const assert(offsetof(ItemDef, value) == 4)
 const assert(offsetof(ItemDef, weight_grams) == 8)
 const assert(offsetof(ItemDef, slash_atk) == 12)
 const assert(offsetof(ItemDef, melee_str) == 14)
-const assert(offsetof(ItemDef, attack_speed) == 16)
-const assert(offsetof(ItemDef, equip_slot) == 17)
-const assert(offsetof(ItemDef, stackable) == 18)
-const assert(offsetof(ItemDef, tradeable) == 19)
-const assert(offsetof(ItemDef, members) == 20)
-const assert(offsetof(ItemDef, _pad) == 21)
+const assert(offsetof(ItemDef, crush_atk) == 16)
+const assert(offsetof(ItemDef, attack_speed) == 18)
+const assert(offsetof(ItemDef, equip_slot) == 19)
+const assert(offsetof(ItemDef, stackable) == 20)
+const assert(offsetof(ItemDef, tradeable) == 21)
+const assert(offsetof(ItemDef, members) == 22)
+const assert(offsetof(ItemDef, _pad) == 23)
 
 export struct NpcDef
 	id:            u32
@@ -72,7 +75,9 @@ export struct NpcDef
 	size:          u8
 	attackable:    u8
 	aggressive:    u8
-	_pad:          [5]u8
+	spawn_plane:   u8
+	wander_radius: u8
+	_pad:          [3]u8
 end
 const assert(sizeof(NpcDef) == 24)
 const assert(alignof(NpcDef) == 4)
@@ -87,7 +92,9 @@ const assert(offsetof(NpcDef, max_hit) == 15)
 const assert(offsetof(NpcDef, size) == 16)
 const assert(offsetof(NpcDef, attackable) == 17)
 const assert(offsetof(NpcDef, aggressive) == 18)
-const assert(offsetof(NpcDef, _pad) == 19)
+const assert(offsetof(NpcDef, spawn_plane) == 19)
+const assert(offsetof(NpcDef, wander_radius) == 20)
+const assert(offsetof(NpcDef, _pad) == 21)
 
 export struct ContentStore
 	rpak_buf:     *u8
@@ -166,6 +173,9 @@ region text
 		if sstr.span_eq(ptr, len, "ring", 4) then
 			return EQUIP_SLOT_RING
 		end
+		if sstr.span_eq(ptr, len, "ammo", 4) then
+			return EQUIP_SLOT_AMMO
+		end
 		return EQUIP_SLOT_NONE
 	end
 
@@ -208,7 +218,8 @@ region text
 	end
 
 	// Parses [[item]] tables from TOML bytes into out_items[0..CONTENT_MAX_ITEMS).
-	// Returns parsed item count (> 0) on success, or -1 on TOML/overflow error.
+	// Enforces explicit non-zero unique IDs, strict integer bounds, valid equip_slot names, and nesting depth.
+	// Returns parsed item count (> 0) on success, or -1 on TOML/validation/overflow error.
 	function parse_items_toml(data: *const u8, len: usize, out_items: *ItemDef): i32
 		if data == (0 as *const u8) or len == 0 or out_items == (0 as *ItemDef) then
 			return -1
@@ -219,6 +230,8 @@ region text
 
 		local count: usize = 0
 		local in_item: bool = false
+		local has_id: bool = false
+		local depth: u32 = 0
 		local cur: *ItemDef = 0 as *ItemDef
 
 		while true do
@@ -230,7 +243,17 @@ region text
 				return -1
 			end
 
-			if kind == toml.TOML_ARRAY_TABLE then
+			if kind == toml.TOML_ARRAY_BEGIN or kind == toml.TOML_INLINE_TABLE_BEGIN then
+				depth += 1
+			elseif kind == toml.TOML_ARRAY_END or kind == toml.TOML_INLINE_TABLE_END then
+				if depth > 0 then
+					depth -= 1
+				end
+			elseif kind == toml.TOML_ARRAY_TABLE then
+				if in_item and not has_id then
+					return -1
+				end
+				depth = 0
 				local kptr: *const u8 = ev.key_ptr as *const u8
 				local klen: usize = ev.key_len as usize
 				if sstr.span_eq(kptr, klen, "item", 4) then
@@ -242,29 +265,58 @@ region text
 					cur.equip_slot = EQUIP_SLOT_NONE
 					count += 1
 					in_item = true
+					has_id = false
 				else
 					in_item = false
+					has_id = false
 					cur = 0 as *ItemDef
 				end
 			elseif kind == toml.TOML_TABLE then
+				if in_item and not has_id then
+					return -1
+				end
+				depth = 0
 				in_item = false
+				has_id = false
 				cur = 0 as *ItemDef
-			elseif in_item and cur ~= (0 as *ItemDef) then
+			elseif depth == 0 and in_item and cur ~= (0 as *ItemDef) then
 				local kptr: *const u8 = ev.key_ptr as *const u8
 				local klen: usize = ev.key_len as usize
 				if kind == toml.TOML_KV_INT then
+					local v: i64 = ev.int_val
 					if sstr.span_eq(kptr, klen, "id", 2) then
-						cur.id = ev.int_val as u32
+						if v < 1 or v > 4294967295 then
+							return -1
+						end
+						local new_id: u32 = v as u32
+						local pi: usize = 0
+						while pi + 1 < count do
+							local prev: *const ItemDef = ((out_items as u64) + ((pi as u64) * 24)) as *const ItemDef
+							if prev.id == new_id then
+								return -1
+							end
+							pi += 1
+						end
+						cur.id = new_id
+						has_id = true
 					elseif sstr.span_eq(kptr, klen, "value", 5) then
-						cur.value = ev.int_val as u32
+						if v < 0 or v > 4294967295 then return -1 end
+						cur.value = v as u32
 					elseif sstr.span_eq(kptr, klen, "weight_grams", 12) then
-						cur.weight_grams = ev.int_val as i32
+						if v < -2147483648 or v > 2147483647 then return -1 end
+						cur.weight_grams = v as i32
 					elseif sstr.span_eq(kptr, klen, "slash_attack", 12) then
-						cur.slash_atk = ev.int_val as i16
+						if v < -32768 or v > 32767 then return -1 end
+						cur.slash_atk = v as i16
+					elseif sstr.span_eq(kptr, klen, "crush_attack", 12) then
+						if v < -32768 or v > 32767 then return -1 end
+						cur.crush_atk = v as i16
 					elseif sstr.span_eq(kptr, klen, "melee_strength", 14) then
-						cur.melee_str = ev.int_val as i16
+						if v < -32768 or v > 32767 then return -1 end
+						cur.melee_str = v as i16
 					elseif sstr.span_eq(kptr, klen, "attack_speed", 12) then
-						cur.attack_speed = ev.int_val as u8
+						if v < 0 or v > 255 then return -1 end
+						cur.attack_speed = v as u8
 					end
 				elseif kind == toml.TOML_KV_BOOL then
 					local bval: u8 = 0
@@ -280,12 +332,19 @@ region text
 					end
 				elseif kind == toml.TOML_KV_STR then
 					if sstr.span_eq(kptr, klen, "equip_slot", 10) then
-						cur.equip_slot = map_equip_slot(ev.val_ptr as *const u8, ev.val_len as usize)
+						local mapped: u8 = map_equip_slot(ev.val_ptr as *const u8, ev.val_len as usize)
+						if mapped == EQUIP_SLOT_NONE then
+							return -1
+						end
+						cur.equip_slot = mapped
 					end
 				end
 			end
 		end
 
+		if in_item and not has_id then
+			return -1
+		end
 		if count == 0 then
 			return -1
 		end
@@ -293,7 +352,8 @@ region text
 	end
 
 	// Parses [[npc]] tables from TOML bytes into out_npcs[0..CONTENT_MAX_NPCS).
-	// Returns parsed NPC count (> 0) on success, or -1 on TOML/overflow error.
+	// Enforces explicit unique IDs (>= 0), strict integer bounds, size >= 1, spawn_plane < 4, and nesting depth.
+	// Returns parsed NPC count (> 0) on success, or -1 on TOML/validation/overflow error.
 	function parse_npcs_toml(data: *const u8, len: usize, out_npcs: *NpcDef): i32
 		if data == (0 as *const u8) or len == 0 or out_npcs == (0 as *NpcDef) then
 			return -1
@@ -304,6 +364,8 @@ region text
 
 		local count: usize = 0
 		local in_npc: bool = false
+		local has_id: bool = false
+		local depth: u32 = 0
 		local cur: *NpcDef = 0 as *NpcDef
 
 		while true do
@@ -315,7 +377,17 @@ region text
 				return -1
 			end
 
-			if kind == toml.TOML_ARRAY_TABLE then
+			if kind == toml.TOML_ARRAY_BEGIN or kind == toml.TOML_INLINE_TABLE_BEGIN then
+				depth += 1
+			elseif kind == toml.TOML_ARRAY_END or kind == toml.TOML_INLINE_TABLE_END then
+				if depth > 0 then
+					depth -= 1
+				end
+			elseif kind == toml.TOML_ARRAY_TABLE then
+				if in_npc and not has_id then
+					return -1
+				end
+				depth = 0
 				local kptr: *const u8 = ev.key_ptr as *const u8
 				local klen: usize = ev.key_len as usize
 				if sstr.span_eq(kptr, klen, "npc", 3) then
@@ -327,35 +399,68 @@ region text
 					cur.size = 1
 					count += 1
 					in_npc = true
+					has_id = false
 				else
 					in_npc = false
+					has_id = false
 					cur = 0 as *NpcDef
 				end
 			elseif kind == toml.TOML_TABLE then
+				if in_npc and not has_id then
+					return -1
+				end
+				depth = 0
 				in_npc = false
+				has_id = false
 				cur = 0 as *NpcDef
-			elseif in_npc and cur ~= (0 as *NpcDef) then
+			elseif depth == 0 and in_npc and cur ~= (0 as *NpcDef) then
 				local kptr: *const u8 = ev.key_ptr as *const u8
 				local klen: usize = ev.key_len as usize
 				if kind == toml.TOML_KV_INT then
+					local v: i64 = ev.int_val
 					if sstr.span_eq(kptr, klen, "id", 2) then
-						cur.id = ev.int_val as u32
+						if v < 0 or v > 4294967295 then return -1 end
+						local new_id: u32 = v as u32
+						local pi: usize = 0
+						while pi + 1 < count do
+							local prev: *const NpcDef = ((out_npcs as u64) + ((pi as u64) * 24)) as *const NpcDef
+							if prev.id == new_id then
+								return -1
+							end
+							pi += 1
+						end
+						cur.id = new_id
+						has_id = true
 					elseif sstr.span_eq(kptr, klen, "max_hp", 6) then
-						cur.max_hp = ev.int_val as u16
+						if v < 0 or v > 65535 then return -1 end
+						cur.max_hp = v as u16
 					elseif sstr.span_eq(kptr, klen, "combat_level", 12) then
-						cur.combat_lvl = ev.int_val as u16
+						if v < 0 or v > 65535 then return -1 end
+						cur.combat_lvl = v as u16
 					elseif sstr.span_eq(kptr, klen, "spawn_x", 7) then
-						cur.spawn_x = ev.int_val as u16
+						if v < 0 or v > 65535 then return -1 end
+						cur.spawn_x = v as u16
 					elseif sstr.span_eq(kptr, klen, "spawn_y", 7) then
-						cur.spawn_y = ev.int_val as u16
+						if v < 0 or v > 65535 then return -1 end
+						cur.spawn_y = v as u16
+					elseif sstr.span_eq(kptr, klen, "spawn_plane", 11) then
+						if v < 0 or v > 3 then return -1 end
+						cur.spawn_plane = v as u8
+					elseif sstr.span_eq(kptr, klen, "wander_radius", 13) then
+						if v < 0 or v > 255 then return -1 end
+						cur.wander_radius = v as u8
 					elseif sstr.span_eq(kptr, klen, "respawn_ticks", 13) then
-						cur.respawn_ticks = ev.int_val as u16
+						if v < 0 or v > 65535 then return -1 end
+						cur.respawn_ticks = v as u16
 					elseif sstr.span_eq(kptr, klen, "attack_speed", 12) then
-						cur.attack_speed = ev.int_val as u8
+						if v < 0 or v > 255 then return -1 end
+						cur.attack_speed = v as u8
 					elseif sstr.span_eq(kptr, klen, "max_hit", 7) then
-						cur.max_hit = ev.int_val as u8
+						if v < 0 or v > 255 then return -1 end
+						cur.max_hit = v as u8
 					elseif sstr.span_eq(kptr, klen, "size", 4) then
-						cur.size = ev.int_val as u8
+						if v < 1 or v > 255 then return -1 end
+						cur.size = v as u8
 					end
 				elseif kind == toml.TOML_KV_BOOL then
 					local bval: u8 = 0
@@ -371,6 +476,9 @@ region text
 			end
 		end
 
+		if in_npc and not has_id then
+			return -1
+		end
 		if count == 0 then
 			return -1
 		end
@@ -487,6 +595,11 @@ region text
 			return false
 		end
 
+		if cs.rpak_buf ~= (0 as *u8) and len > cs.rpak_cap then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+
 		// All chunks verified & staged — commit into ContentStore
 		local root_src: *const u8 = ((buf as u64) + 32) as *const u8
 		local _ = smem.copy(&cs.root_hash[0], root_src, 32)
@@ -500,7 +613,7 @@ region text
 		cs.loaded = 1
 		cs.reload_gen += 1
 
-		if cs.rpak_buf ~= (0 as *u8) and len <= cs.rpak_cap then
+		if cs.rpak_buf ~= (0 as *u8) then
 			if (buf as u64) ~= (cs.rpak_buf as u64) then
 				smem.copy(cs.rpak_buf, buf, len)
 			end
@@ -511,7 +624,7 @@ region text
 		return true
 	end
 
-	// Reads .rpak file from disk into cs.rpak_buf (rejecting oversized files) and loads it.
+	// Reads .rpak file from disk via isolated staging buffer and loads it (fail-closed, never clobbers cs.rpak_buf).
 	export function content_load_rpak(cs: *ContentStore, path: *const u8): bool
 		if cs == (0 as *ContentStore) or path == (0 as *const u8) then
 			return false
@@ -519,15 +632,22 @@ region text
 		if cs.rpak_buf == (0 as *u8) or cs.rpak_cap < rpak.RPAK_HEADER_SIZE then
 			return false
 		end
-		local nread: isize = read_file_exact(path, cs.rpak_buf, cs.rpak_cap)
-		if nread < (rpak.RPAK_HEADER_SIZE as isize) then
+		local stage: *u8 = vm.alloc_rw(cs.rpak_cap)
+		if stage == (0 as *u8) then
 			return false
 		end
-		return content_load_rpak_buf(cs, cs.rpak_buf as *const u8, nread as usize)
+		local nread: isize = read_file_exact(path, stage, cs.rpak_cap)
+		if nread < (rpak.RPAK_HEADER_SIZE as isize) then
+			local _ = vm.free(stage, cs.rpak_cap)
+			return false
+		end
+		local ok: bool = content_load_rpak_buf(cs, stage as *const u8, nread as usize)
+		local _ = vm.free(stage, cs.rpak_cap)
+		return ok
 	end
 
 	// Fail-closed hot-reload check:
-	//   Returns  0 if archive is valid and BLAKE3 root digest matches cs.root_hash (unchanged).
+	//   Returns  0 if archive is valid and full 64-byte header + length match cs (unchanged).
 	//   Returns  1 if a new valid archive was loaded (cs.reload_gen incremented).
 	//   Returns -1 on I/O error, oversized file, or corrupt/invalid archive (preserving prior cs).
 	export function content_check_hot_reload(cs: *ContentStore, path: *const u8): i32
@@ -555,9 +675,8 @@ region text
 			return -1
 		end
 
-		if cs.loaded ~= 0 then
-			local root_ptr: *const u8 = ((stage as u64) + 32) as *const u8
-			if smem.eq(root_ptr, &cs.root_hash[0] as *const u8, 32) then
+		if cs.loaded ~= 0 and cs.rpak_buf ~= (0 as *u8) and cs.rpak_len == rlen then
+			if smem.eq(stage as *const u8, cs.rpak_buf as *const u8, rpak.RPAK_HEADER_SIZE) then
 				local _ = vm.free(stage, cs.rpak_cap)
 				return 0
 			end
