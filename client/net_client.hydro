@@ -1,0 +1,823 @@
+// client/net_client.hydro — Voidscape Live Client TCP + Noise_XX Transport & 600ms Tick Interpolation
+// Wire-compatible with server/main.hydro (Noise_XX_25519_ChaChaPoly_SHA256, prologue "RS2009_v0578").
+
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/mem.asm" as smem
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/net/sync.hydro.asm" as sync
+
+export const MAX_NET_PLAYERS: u32   = 16
+export const MAX_NET_NPCS: u32      = 16
+export const TICK_NS: u64           = 600_000_000
+export const NOISE_PROLOGUE_LEN: usize = 12
+
+const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+const NOISE_XX_MSG2_MIN: usize  = 48
+const RX_BUF_CAP: usize         = 2048
+const MAX_OPEN_CT: usize        = 1040 // 1024B max plaintext + 16B Poly1305 tag
+
+// Canonical RS2 3-bit movement direction codes (matching server/world.hydro)
+const DIR_NW: u8 = 0
+const DIR_N: u8  = 1
+const DIR_NE: u8 = 2
+const DIR_W: u8  = 3
+const DIR_E: u8  = 4
+const DIR_SW: u8 = 5
+const DIR_S: u8  = 6
+const DIR_SE: u8 = 7
+
+// ---- NetEntity (24 bytes, C-aligned) ----
+
+export struct NetEntity
+	active:       u8
+	plane:        u8
+	move_kind:    u8
+	_pad:         u8
+	entity_id:    u16
+	npc_type:     u16
+	prev_x:       u16
+	prev_y:       u16
+	curr_x:       u16
+	curr_y:       u16
+	step_tick_ns: u64
+end
+const assert(sizeof(NetEntity) == 24)
+const assert(alignof(NetEntity) == 8)
+const assert(offsetof(NetEntity, active) == 0)
+const assert(offsetof(NetEntity, plane) == 1)
+const assert(offsetof(NetEntity, move_kind) == 2)
+const assert(offsetof(NetEntity, _pad) == 3)
+const assert(offsetof(NetEntity, entity_id) == 4)
+const assert(offsetof(NetEntity, npc_type) == 6)
+const assert(offsetof(NetEntity, prev_x) == 8)
+const assert(offsetof(NetEntity, prev_y) == 10)
+const assert(offsetof(NetEntity, curr_x) == 12)
+const assert(offsetof(NetEntity, curr_y) == 14)
+const assert(offsetof(NetEntity, step_tick_ns) == 16)
+
+// ---- NetClient (2984 bytes, C-aligned; caller allocates via vm.alloc_rw) ----
+
+export struct NetClient
+	fd:             i64
+	connected:      u8
+	logged_in:      u8
+	_pad0:          u16
+	local_pid:      u16
+	region_x:       u16
+	region_y:       u16
+	hp_cur:         u8
+	hp_max:         u8
+	pray_cur:       u8
+	pray_max:       u8
+	run_energy:     u8
+	summ_cur:       u8
+	orbs_flags:     u8
+	_pad1:          u8
+	_pad2:          u16
+	rx_len:         u32
+	gpi_count:      u32
+	gni_count:      u32
+	pong_count:     u32
+	_pad3:          u32
+	tx:             noise.NoiseCipher
+	rx:             noise.NoiseCipher
+	rx_buf:         [2048]u8
+	local_player:   NetEntity
+	remote_players: [16]NetEntity
+	npcs:           [16]NetEntity
+end
+const assert(sizeof(NetClient) == 2984)
+const assert(alignof(NetClient) == 8)
+const assert(offsetof(NetClient, fd) == 0)
+const assert(offsetof(NetClient, connected) == 8)
+const assert(offsetof(NetClient, logged_in) == 9)
+const assert(offsetof(NetClient, local_pid) == 12)
+const assert(offsetof(NetClient, region_x) == 14)
+const assert(offsetof(NetClient, region_y) == 16)
+const assert(offsetof(NetClient, hp_cur) == 18)
+const assert(offsetof(NetClient, orbs_flags) == 24)
+const assert(offsetof(NetClient, rx_len) == 28)
+const assert(offsetof(NetClient, gpi_count) == 32)
+const assert(offsetof(NetClient, gni_count) == 36)
+const assert(offsetof(NetClient, pong_count) == 40)
+const assert(offsetof(NetClient, tx) == 48)
+const assert(offsetof(NetClient, rx) == 96)
+const assert(offsetof(NetClient, rx_buf) == 144)
+const assert(offsetof(NetClient, local_player) == 2192)
+const assert(offsetof(NetClient, remote_players) == 2216)
+const assert(offsetof(NetClient, npcs) == 2600)
+
+region text
+
+	// ---- Internal Helpers ----
+
+	function dir_dx(d: u8): i32
+		match d
+		when DIR_NW then return -1
+		when DIR_N  then return 0
+		when DIR_NE then return 1
+		when DIR_W  then return -1
+		when DIR_E  then return 1
+		when DIR_SW then return -1
+		when DIR_S  then return 0
+		when DIR_SE then return 1
+		else return 0
+		end
+	end
+
+	function dir_dy(d: u8): i32
+		match d
+		when DIR_NW then return 1
+		when DIR_N  then return 1
+		when DIR_NE then return 1
+		when DIR_W  then return 0
+		when DIR_E  then return 0
+		when DIR_SW then return -1
+		when DIR_S  then return -1
+		when DIR_SE then return -1
+		else return 0
+		end
+	end
+
+	function apply_dir_step(x: *u16, y: *u16, d: u8)
+		local nx: i32 = (x[0] as i32) + dir_dx(d)
+		local ny: i32 = (y[0] as i32) + dir_dy(d)
+		if nx < 0 then
+			nx = 0
+		elseif nx > 16383 then
+			nx = 16383
+		end
+		if ny < 0 then
+			ny = 0
+		elseif ny > 16383 then
+			ny = 16383
+		end
+		x[0] = nx as u16
+		y[0] = ny as u16
+	end
+
+	function apply_move_delta(ent: *NetEntity, mk: u8, dir1: u8, dir2: u8, now_ns: u64)
+		ent.move_kind = mk
+		ent.step_tick_ns = now_ns
+		if mk == sync.MOVE_WALK then
+			ent.prev_x = ent.curr_x
+			ent.prev_y = ent.curr_y
+			apply_dir_step(&ent.curr_x, &ent.curr_y, dir1)
+		elseif mk == sync.MOVE_RUN then
+			ent.prev_x = ent.curr_x
+			ent.prev_y = ent.curr_y
+			apply_dir_step(&ent.curr_x, &ent.curr_y, dir1)
+			apply_dir_step(&ent.curr_x, &ent.curr_y, dir2)
+		else
+			ent.prev_x = ent.curr_x
+			ent.prev_y = ent.curr_y
+		end
+	end
+
+	function apply_player_move(ent: *NetEntity, d: *const sync.PlayerSyncDelta, now_ns: u64)
+		if d.move_kind == sync.MOVE_TELE then
+			ent.move_kind = sync.MOVE_TELE
+			ent.step_tick_ns = now_ns
+			ent.plane = d.plane
+			ent.prev_x = d.x
+			ent.prev_y = d.y
+			ent.curr_x = d.x
+			ent.curr_y = d.y
+		else
+			apply_move_delta(ent, d.move_kind, d.dir1, d.dir2, now_ns)
+		end
+	end
+
+	function apply_npc_move(ent: *NetEntity, d: *const sync.NpcSyncDelta, now_ns: u64)
+		if d.move_kind == sync.MOVE_TELE then
+			ent.move_kind = sync.MOVE_TELE
+			ent.step_tick_ns = now_ns
+			ent.plane = d.plane
+			ent.prev_x = d.x
+			ent.prev_y = d.y
+			ent.curr_x = d.x
+			ent.curr_y = d.y
+		else
+			apply_move_delta(ent, d.move_kind, d.dir1, d.dir2, now_ns)
+		end
+	end
+
+	function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
+		if need == 0 then
+			return true
+		end
+		if dst == (0 as *u8) then
+			return false
+		end
+		local got: usize = 0
+		while got < need do
+			if ostime.clock_monotonic_ns() >= deadline_ns then
+				return false
+			end
+			local ptr: *u8 = ((dst as u64) + (got as u64)) as *u8
+			local n: isize = osnet.recv_some(fd, ptr, need - got)
+			if n > 0 then
+				got += n as usize
+			elseif n == 0 then
+				return false
+			else
+				if ostime.clock_monotonic_ns() >= deadline_ns then
+					return false
+				end
+				ostime.sleep_ns(1_000_000)
+			end
+		end
+		return true
+	end
+
+	function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
+		if len > 65535 then
+			return false
+		end
+		if len > 0 and buf == (0 as *const u8) then
+			return false
+		end
+		local hdr: [2]u8
+		local len16: u16 = len as u16
+		hdr[0] = (len16 & 0xFF) as u8
+		hdr[1] = ((len16 >> 8) & 0xFF) as u8
+		if osnet.send_all(fd, &hdr[0], 2) ~= 2 then
+			return false
+		end
+		if len > 0 then
+			if osnet.send_all(fd, buf, len) ~= (len as isize) then
+				return false
+			end
+		end
+		return true
+	end
+
+	function send_noise_pkt(nc: *NetClient, opcode: u16, payload: *const u8, plen: usize): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.fd < 0 then
+			return false
+		end
+		local pt: [64]u8
+		local wire: [96]u8
+		local flen: usize = proto.frame_write(&pt[0], 64, opcode, payload, plen)
+		if flen == 0 then
+			return false
+		end
+		local wlen: usize = proto.noise_seal_frame(&nc.tx, &pt[0], flen, &wire[0], 96)
+		if wlen == 0 then
+			return false
+		end
+		return osnet.send_all(nc.fd, &wire[0], wlen) == (wlen as isize)
+	end
+
+	function is_localhost_slice(s: *const u8, len: usize): bool
+		if len ~= 9 then
+			return false
+		end
+		local target: *const u8 = "localhost"
+		local i: usize = 0
+		while i < 9 do
+			if s[i] ~= target[i] then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
+	// ---- Public API ----
+
+	// Parses "a.b.c.d:port" or "localhost:port" into network-byte-order IPv4 u32 and host-order u16 port.
+	// Example: "127.0.0.1:43594" -> out_ipv4_net = 0x0100007F, out_port = 43594.
+	export function net_parse_host_port(s: *const u8, out_ipv4_net: *u32, out_port: *u16): bool
+		if s == (0 as *const u8) or out_ipv4_net == (0 as *u32) or out_port == (0 as *u16) then
+			return false
+		end
+
+		// Locate ':' separator
+		local colon: usize = 0
+		local found_colon: bool = false
+		while s[colon] ~= 0 do
+			if s[colon] == 58 then
+				found_colon = true
+				break
+			end
+			colon += 1
+			if colon > 64 then
+				return false
+			end
+		end
+		if not found_colon or colon == 0 then
+			return false
+		end
+
+		// Parse host part: "localhost" or dotted IPv4 "a.b.c.d"
+		local ipv4_net: u32 = 0
+		if is_localhost_slice(s, colon) then
+			ipv4_net = 0x0100007F
+		else
+			local octets: [4]u32
+			local oct_idx: usize = 0
+			local pos: usize = 0
+			while oct_idx < 4 do
+				local val: u32 = 0
+				local digits: u32 = 0
+				while pos < colon and s[pos] ~= 46 do
+					local ch: u8 = s[pos]
+					if ch < 48 or ch > 57 then
+						return false
+					end
+					val = val * 10 + ((ch - 48) as u32)
+					if val > 255 then
+						return false
+					end
+					digits += 1
+					if digits > 3 then
+						return false
+					end
+					pos += 1
+				end
+				if digits == 0 then
+					return false
+				end
+				octets[oct_idx] = val
+				if oct_idx < 3 then
+					if pos >= colon or s[pos] ~= 46 then
+						return false
+					end
+					pos += 1
+				else
+					if pos ~= colon then
+						return false
+					end
+				end
+				oct_idx += 1
+			end
+			ipv4_net = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
+		end
+
+		// Parse port part (1..65535)
+		local ppos: usize = colon + 1
+		if s[ppos] == 0 then
+			return false
+		end
+		local port_u32: u32 = 0
+		local pdigits: u32 = 0
+		while s[ppos] ~= 0 do
+			local ch: u8 = s[ppos]
+			if ch < 48 or ch > 57 then
+				return false
+			end
+			port_u32 = port_u32 * 10 + ((ch - 48) as u32)
+			if port_u32 > 65535 then
+				return false
+			end
+			pdigits += 1
+			if pdigits > 5 then
+				return false
+			end
+			ppos += 1
+		end
+		if pdigits == 0 or port_u32 == 0 then
+			return false
+		end
+
+		out_ipv4_net[0] = ipv4_net
+		out_port[0] = port_u32 as u16
+		return true
+	end
+
+	// Disconnects from server, sends C2S_LOGOUT best-effort, scrubs Noise ciphers, and closes socket.
+	export function net_client_disconnect(nc: *NetClient)
+		if nc == (0 as *NetClient) then
+			return
+		end
+		if nc.connected ~= 0 and nc.fd >= 0 then
+			send_noise_pkt(nc, proto.C2S_LOGOUT, 0 as *const u8, 0)
+			osnet.close(nc.fd as i32)
+		end
+		smem.secure_zero(&nc.tx as *u8, 48)
+		smem.secure_zero(&nc.rx as *u8, 48)
+		nc.fd = -1
+		nc.connected = 0
+		nc.logged_in = 0
+		nc.rx_len = 0
+	end
+
+	// Phase 1 of Noise_XX connection: opens TCP, initializes Noise_XX initiator state in `st`,
+	// and sends Msg 1. Used directly by net_client_connect and by single-threaded multi-client tests.
+	export function net_client_connect_begin(nc: *NetClient, st: *noise.NoiseState, ipv4_net: u32, port: u16): bool
+		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) then
+			return false
+		end
+		smem.zero(nc as *u8, sizeof(NetClient))
+		nc.fd = -1
+
+		local fd: i64 = osnet.tcp_connect(ipv4_net, port)
+		if fd < 0 then
+			return false
+		end
+		osnet.set_sockopt(fd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
+
+		local keys: [64]u8
+		if rng.fill_bytes(&keys[0], 64) ~= 0 then
+			osnet.close(fd as i32)
+			return false
+		end
+
+		local prologue: *const u8 = "RS2009_v0578"
+		local cfg: noise.NoiseConfig
+		cfg.pattern = noise.NOISE_PAT_XX
+		cfg.is_initiator = noise.NOISE_INITIATOR
+		cfg.prologue = prologue as u64
+		cfg.prologue_len = NOISE_PROLOGUE_LEN as u64
+		cfg.s_priv = (&keys[0] as u64)
+		cfg.s_pub = 0
+		cfg.e_priv = (&keys[32] as u64)
+		cfg.rs_pub = 0
+
+		local init_ok: bool = noise.init(st, &cfg)
+		smem.secure_zero(&keys[0], 64)
+		if not init_ok then
+			osnet.close(fd as i32)
+			return false
+		end
+
+		local hs_buf: [256]u8
+		// Noise_XX Msg 1 (Client -> Server): -> e
+		local m1_len, ok1 = noise.write_message(st, 0 as *const u8, 0, &hs_buf[0], 256)
+		if not ok1 or not send_u16_prefixed(fd, &hs_buf[0], m1_len) then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			return false
+		end
+
+		nc.fd = fd
+		return true
+	end
+
+	// Phase 2 of Noise_XX connection: reads Msg 2, writes Msg 3, splits transport ciphers,
+	// enables non-blocking mode, and sends C2S_LOGIN. Always scrubs `st` before returning.
+	export function net_client_connect_finish(nc: *NetClient, st: *noise.NoiseState, now_ns: u64): bool
+		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) or nc.fd < 0 then
+			return false
+		end
+		local fd: i64 = nc.fd
+		local hs_buf: [256]u8
+		local pt_buf: [256]u8
+		local deadline: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
+
+		// Noise_XX Msg 2 (Server -> Client): <- e, ee, s, es
+		local len_hdr: [2]u8
+		if not recv_exact_nb(fd, &len_hdr[0], 2, deadline) then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+		local m2_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
+		if m2_len < NOISE_XX_MSG2_MIN or m2_len > 256 then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+		if not recv_exact_nb(fd, &hs_buf[0], m2_len, deadline) then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+		local _, ok2 = noise.read_message(st, &hs_buf[0], m2_len, &pt_buf[0], 256)
+		if not ok2 then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+
+		// Noise_XX Msg 3 (Client -> Server): -> s, se
+		local m3_len, ok3 = noise.write_message(st, 0 as *const u8, 0, &hs_buf[0], 256)
+		if not ok3 or not send_u16_prefixed(fd, &hs_buf[0], m3_len) then
+			smem.secure_zero(st as *u8, 328)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+
+		// Split into bidirectional transport ciphers (initiator: tx=c1, rx=c2)
+		local split_ok: bool = noise.split(st, &nc.tx, &nc.rx)
+		smem.secure_zero(st as *u8, 328)
+		if not split_ok then
+			smem.secure_zero(&nc.tx as *u8, 48)
+			smem.secure_zero(&nc.rx as *u8, 48)
+			osnet.close(fd as i32)
+			nc.fd = -1
+			return false
+		end
+
+		osnet.set_nonblock(fd, 1)
+		nc.connected = 1
+		nc.logged_in = 0
+		nc.local_player.step_tick_ns = now_ns
+
+		if not send_noise_pkt(nc, proto.C2S_LOGIN, 0 as *const u8, 0) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	// Connects TCP, runs 3-message Noise_XX initiator handshake (prologue "RS2009_v0578"),
+	// splits transport ciphers, sets socket non-blocking, and sends C2S_LOGIN.
+	export function net_client_connect(nc: *NetClient, ipv4_net: u32, port: u16, now_ns: u64): bool
+		local st: noise.NoiseState
+		if not net_client_connect_begin(nc, &st, ipv4_net, port) then
+			return false
+		end
+		return net_client_connect_finish(nc, &st, now_ns)
+	end
+
+	export function net_client_send_ping(nc: *NetClient): bool
+		return send_noise_pkt(nc, proto.C2S_PING, 0 as *const u8, 0)
+	end
+
+	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
+		local payload: [6]u8
+		payload[0] = (dest_x & 0xFF) as u8
+		payload[1] = ((dest_x >> 8) & 0xFF) as u8
+		payload[2] = (dest_y & 0xFF) as u8
+		payload[3] = ((dest_y >> 8) & 0xFF) as u8
+		payload[4] = run_ctrl
+		payload[5] = 0
+		return send_noise_pkt(nc, proto.C2S_WALK, &payload[0], 6)
+	end
+
+	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
+	// Returns number of packets processed (>= 0), or -1 on disconnect / protocol error.
+	export function net_client_poll(nc: *NetClient, now_ns: u64): i32
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.fd < 0 then
+			return -1
+		end
+
+		// 1. Non-blocking drain from TCP socket into rx_buf
+		while (nc.rx_len as usize) < RX_BUF_CAP do
+			local avail: usize = RX_BUF_CAP - (nc.rx_len as usize)
+			local n: isize = osnet.recv_some(nc.fd, &nc.rx_buf[nc.rx_len as usize], avail)
+			if n > 0 then
+				nc.rx_len += n as u32
+			elseif n == 0 then
+				net_client_disconnect(nc)
+				return -1
+			else
+				break
+			end
+		end
+
+		// 2. Decode all complete Noise AEAD records in rx_buf
+		local pt: [1024]u8
+		local total: usize = nc.rx_len as usize
+		local off: usize = 0
+		local processed: i32 = 0
+
+		while total - off >= proto.NOISE_PREFIX_SIZE do
+			local ct_len: usize = ((nc.rx_buf[off] as u16) | ((nc.rx_buf[off + 1] as u16) << 8)) as usize
+			if ct_len < proto.NOISE_TAG_SIZE + proto.PKT_HEADER_SIZE or ct_len > MAX_OPEN_CT then
+				net_client_disconnect(nc)
+				return -1
+			end
+			local frame_bytes: usize = proto.NOISE_PREFIX_SIZE + ct_len
+			if total - off < frame_bytes then
+				break
+			end
+
+			local pt_len: isize = proto.noise_open_frame(&nc.rx, &nc.rx_buf[off], frame_bytes, &pt[0], 1024)
+			if pt_len < 0 then
+				net_client_disconnect(nc)
+				return -1
+			end
+			off += frame_bytes
+
+			local hdr: proto.PktHeader
+			local poff: usize = 0
+			if not proto.frame_read(&pt[0], pt_len as usize, &hdr, &poff) then
+				net_client_disconnect(nc)
+				return -1
+			end
+			if poff + (hdr.length as usize) ~= (pt_len as usize) then
+				net_client_disconnect(nc)
+				return -1
+			end
+
+			if hdr.opcode == proto.S2C_PONG then
+				nc.pong_count += 1
+			elseif hdr.opcode == proto.S2C_LOGIN_OK then
+				if hdr.length ~= 8 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				local pid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+				local sx: u16  = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
+				local sy: u16  = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
+				local pl: u8   = pt[poff + 6]
+				nc.logged_in = 1
+				nc.local_pid = pid
+				nc.local_player.active = 1
+				nc.local_player.entity_id = pid
+				nc.local_player.npc_type = 0
+				nc.local_player.plane = pl
+				nc.local_player.move_kind = sync.MOVE_TELE
+				nc.local_player.prev_x = sx
+				nc.local_player.prev_y = sy
+				nc.local_player.curr_x = sx
+				nc.local_player.curr_y = sy
+				nc.local_player.step_tick_ns = now_ns
+			elseif hdr.opcode == proto.S2C_REBUILD_NORMAL then
+				if hdr.length ~= 10 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.region_x = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+				nc.region_y = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
+				local px: u16 = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
+				local py: u16 = (pt[poff + 6] as u16) | ((pt[poff + 7] as u16) << 8)
+				local pl: u8  = pt[poff + 8]
+				nc.local_player.plane = pl
+				nc.local_player.prev_x = px
+				nc.local_player.prev_y = py
+				nc.local_player.curr_x = px
+				nc.local_player.curr_y = py
+				nc.local_player.step_tick_ns = now_ns
+			elseif hdr.opcode == proto.S2C_ORBS_UPDATE then
+				if hdr.length ~= 8 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.hp_cur     = pt[poff + 0]
+				nc.hp_max     = pt[poff + 1]
+				nc.pray_cur   = pt[poff + 2]
+				nc.pray_max   = pt[poff + 3]
+				nc.run_energy = pt[poff + 4]
+				nc.summ_cur   = pt[poff + 5]
+				nc.orbs_flags = pt[poff + 6]
+			elseif hdr.opcode == proto.S2C_GPI_SYNC then
+				local self_d: sync.PlayerSyncDelta
+				local others: [16]sync.PlayerSyncDelta
+				local cnt: i32 = sync.gpi_decode_local(&pt[poff], hdr.length as usize, &self_d, &others[0], MAX_NET_PLAYERS)
+				if cnt < 0 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.local_player.active = 1
+				nc.local_player.entity_id = self_d.player_idx
+				apply_player_move(&nc.local_player, &self_d, now_ns)
+
+				local seen: [16]u8
+				local si: u32 = 0
+				while si < MAX_NET_PLAYERS do
+					seen[si as usize] = 0
+					si += 1
+				end
+
+				local oi: i32 = 0
+				while oi < cnt do
+					local od: *const sync.PlayerSyncDelta = &others[oi as usize]
+					// Find existing remote slot with matching entity_id, else allocate first free slot
+					local slot: i32 = -1
+					local fi: u32 = 0
+					while fi < MAX_NET_PLAYERS do
+						if nc.remote_players[fi as usize].active ~= 0 and nc.remote_players[fi as usize].entity_id == od.player_idx then
+							slot = fi as i32
+							break
+						end
+						fi += 1
+					end
+					if slot < 0 then
+						fi = 0
+						while fi < MAX_NET_PLAYERS do
+							if nc.remote_players[fi as usize].active == 0 then
+								slot = fi as i32
+								nc.remote_players[fi as usize].active = 1
+								nc.remote_players[fi as usize].entity_id = od.player_idx
+								nc.remote_players[fi as usize].npc_type = 0
+								nc.remote_players[fi as usize].plane = od.plane
+								nc.remote_players[fi as usize].prev_x = od.x
+								nc.remote_players[fi as usize].prev_y = od.y
+								nc.remote_players[fi as usize].curr_x = od.x
+								nc.remote_players[fi as usize].curr_y = od.y
+								break
+							end
+							fi += 1
+						end
+					end
+					if slot >= 0 then
+						apply_player_move(&nc.remote_players[slot as usize], od, now_ns)
+						seen[slot as usize] = 1
+					end
+					oi += 1
+				end
+
+				si = 0
+				while si < MAX_NET_PLAYERS do
+					if seen[si as usize] == 0 then
+						nc.remote_players[si as usize].active = 0
+					end
+					si += 1
+				end
+				nc.gpi_count += 1
+			elseif hdr.opcode == proto.S2C_GNI_SYNC then
+				local npcs_in: [16]sync.NpcSyncDelta
+				local cnt: i32 = sync.gni_decode_local(&pt[poff], hdr.length as usize, &npcs_in[0], MAX_NET_NPCS)
+				if cnt < 0 then
+					net_client_disconnect(nc)
+					return -1
+				end
+
+				local seen: [16]u8
+				local si: u32 = 0
+				while si < MAX_NET_NPCS do
+					seen[si as usize] = 0
+					si += 1
+				end
+
+				local ni: i32 = 0
+				while ni < cnt do
+					local nd: *const sync.NpcSyncDelta = &npcs_in[ni as usize]
+					local slot: i32 = -1
+					local fi: u32 = 0
+					while fi < MAX_NET_NPCS do
+						if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == nd.npc_idx then
+							slot = fi as i32
+							break
+						end
+						fi += 1
+					end
+					if slot < 0 then
+						fi = 0
+						while fi < MAX_NET_NPCS do
+							if nc.npcs[fi as usize].active == 0 then
+								slot = fi as i32
+								nc.npcs[fi as usize].active = 1
+								nc.npcs[fi as usize].entity_id = nd.npc_idx
+								nc.npcs[fi as usize].npc_type = nd.npc_type
+								nc.npcs[fi as usize].plane = nd.plane
+								nc.npcs[fi as usize].prev_x = nd.x
+								nc.npcs[fi as usize].prev_y = nd.y
+								nc.npcs[fi as usize].curr_x = nd.x
+								nc.npcs[fi as usize].curr_y = nd.y
+								break
+							end
+							fi += 1
+						end
+					end
+					if slot >= 0 then
+						nc.npcs[slot as usize].npc_type = nd.npc_type
+						apply_npc_move(&nc.npcs[slot as usize], nd, now_ns)
+						seen[slot as usize] = 1
+					end
+					ni += 1
+				end
+
+				si = 0
+				while si < MAX_NET_NPCS do
+					if seen[si as usize] == 0 then
+						nc.npcs[si as usize].active = 0
+					end
+					si += 1
+				end
+				nc.gni_count += 1
+			end
+
+			processed += 1
+		end
+
+		// 3. Compact unconsumed tail bytes in rx_buf
+		if off > 0 then
+			local rem: usize = total - off
+			if rem > 0 then
+				smem.move(&nc.rx_buf[0], &nc.rx_buf[off], rem)
+			end
+			nc.rx_len = rem as u32
+		end
+
+		return processed
+	end
+
+	// Smooth 600ms linear tile interpolation: returns tile center in world coords (tile + 0.5).
+	export function net_client_interp_f32(prev_tile: u16, curr_tile: u16, step_tick_ns: u64, now_ns: u64): f32
+		local t: f32 = 0.0
+		if now_ns > step_tick_ns then
+			local elapsed: u64 = now_ns - step_tick_ns
+			if elapsed >= TICK_NS then
+				t = 1.0
+			else
+				t = (elapsed as f32) / 600000000.0
+			end
+		end
+		local delta: i32 = (curr_tile as i32) - (prev_tile as i32)
+		return (prev_tile as f32) + (delta as f32) * t + 0.5
+	end
+
+end

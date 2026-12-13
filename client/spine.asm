@@ -9,14 +9,26 @@ import "std/os/window.asm" as win
 import "std/os/vm.asm" as vm
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
+import "std/os/net.asm" as osnet
+import "std/mem.asm" as mem
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
+import "std/crypto/fe25519.asm" as fe
+import "std/crypto/x25519.asm" as x25519
+import "std/crypto/chacha20_poly1305.asm" as cc
+import "std/crypto/sha256.asm" as sha
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "std/enc/bitstream.asm" as bs
 import "render/rhi.asm" as rhi
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/input.hydro.asm" as inp
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/net/sync.hydro.asm" as sync
+import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/main.hydro.asm" as cmain
 
 if_abi darwin
@@ -56,13 +68,26 @@ _client_entry:
 	emit inp.text
 	emit rhi.text
 	emit rhi.rodata
+	emit proto.text
+	emit sync.text
+	emit netc.text
+	emit netc.rodata
 	emit cmain.text
 	emit cmain.rodata
 	emit win.text
 	emit mac.text
+	emit mem.text
 	emit vm.text
 	emit osfs.text
 	emit ostime.text
+	emit osnet.text
+	emit fe.text
+	emit x25519.text
+	emit cc.text
+	emit sha.text
+	emit noise.text
+	emit rng.text
+	emit bs.text
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -82,7 +107,6 @@ linkedit_end:
 elseif_abi linux
 	import "std/elf64_exe.asm" as elf_exe
 	import "std/abi/linux.asm" as lsys
-	import "std/mem.asm" as mem
 	import "std/os/linux.asm" as sys
 	import "std/os/wayland.asm" as wl
 	import "std/os/x11.asm" as x11_os
@@ -134,6 +158,10 @@ _start:
 	emit inp.text
 	emit rhi.text
 	emit rhi.rodata
+	emit proto.text
+	emit sync.text
+	emit netc.text
+	emit netc.rodata
 	emit cmain.text
 	emit cmain.rodata
 	emit win.text
@@ -147,6 +175,14 @@ _start:
 	emit vm.text
 	emit osfs.text
 	emit ostime.text
+	emit osnet.text
+	emit fe.text
+	emit x25519.text
+	emit cc.text
+	emit sha.text
+	emit noise.text
+	emit rng.text
+	emit bs.text
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -176,6 +212,7 @@ _start:
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 		frame save abi.lr, outargs 32, align 16
+			invoke osnet.init
 			a0 = 0
 			a1 = 0
 			a2 = 0
@@ -191,12 +228,24 @@ _start:
 	emit rast.text
 	emit inp.text
 	emit rhi.text
+	emit proto.text
+	emit sync.text
+	emit netc.text
 	emit cmain.text
 	emit win.text
 	emit wcsd.text
+	emit mem.text
 	emit vm.text
 	emit osfs.text
 	emit ostime.text
+	emit osnet.text
+	emit fe.text
+	emit x25519.text
+	emit cc.text
+	emit sha.text
+	emit noise.text
+	emit rng.text
+	emit bs.text
 	emit crc32c.text
 	emit cli.text
 
@@ -205,22 +254,29 @@ text_end:
 
 rdata_start:
 	emit rhi.rodata
+	emit netc.rodata
 	emit cmain.rodata
 	emit crc32c.rodata
 	emit vm.rdata
 	emit osfs.rdata
 	emit ostime.rdata
+	emit osnet.rdata
+	emit rng.rdata
 	align 8
 iat_start:
 	emit vm.iat
 	emit osfs.iat
 	emit ostime.iat
+	emit osnet.iat
+	emit rng.iat
 iat_end:
 	align 4
 idt_start:
 	emit vm.idt
 	emit osfs.idt
 	emit ostime.idt
+	emit osnet.idt
+	emit rng.idt
 	fill 20, 0
 idt_end:
 	align 0x1000

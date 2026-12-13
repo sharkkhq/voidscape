@@ -18,10 +18,12 @@ import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/input.hydro.asm" as inp
+import "build/gen/client/net_client.hydro.asm" as netc
 
-const INITIAL_BUF_BYTES: usize = 8388608 // 8 MiB per buffer (color, depth, pick)
-const BACKEND_BYTES:     usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
-const CHUNK_ALLOC_BYTES: usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
+const INITIAL_BUF_BYTES: usize      = 8388608 // 8 MiB per buffer (color, depth, pick)
+const BACKEND_BYTES:     usize      = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
+const CHUNK_ALLOC_BYTES: usize      = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
+const NET_CLIENT_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(NetClient) == 2984)
 
 // Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
 const EVDEV_KEY_ESC:   i32 = 1
@@ -32,13 +34,15 @@ const EVDEV_KEY_RIGHT: i32 = 106
 const EVDEV_KEY_DOWN:  i32 = 108
 
 // 3D Scene Palette (0xAARRGGBB)
-const SKY_RGBA:         u32 = 0xFF6FA8DC
-const PLAYER_BODY_RGBA: u32 = 0xFF3366CC
-const PLAYER_HEAD_RGBA: u32 = 0xFFE0B896
-const GOBLIN_RGBA:      u32 = 0xFF44AA44
-const CASTLE_STONE_COL: u32 = 0xFF969084
-const TREE_TRUNK_COL:   u32 = 0xFF6B4423
-const TREE_CANOPY_COL:  u32 = 0xFF2D6E2E
+const SKY_RGBA:                u32 = 0xFF6FA8DC
+const PLAYER_BODY_RGBA:        u32 = 0xFF3366CC
+const PLAYER_HEAD_RGBA:        u32 = 0xFFE0B896
+const REMOTE_PLAYER_BODY_RGBA: u32 = 0xFF2E8B57
+const REMOTE_PLAYER_TRIM_RGBA: u32 = 0xFFD4AF37
+const GOBLIN_RGBA:             u32 = 0xFF44AA44
+const CASTLE_STONE_COL:        u32 = 0xFF969084
+const TREE_TRUNK_COL:          u32 = 0xFF6B4423
+const TREE_CANOPY_COL:         u32 = 0xFF2D6E2E
 
 struct FrameBuffers
     color:     *u8
@@ -56,6 +60,7 @@ struct WorldState
     tick:      u32
     _pad:      u32
     cursor_xy: u64
+    now_ns:    u64
 end
 
 region text
@@ -444,16 +449,21 @@ region text
     end
 
     // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay + context menu
-    function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter)
+    function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient)
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
         rast.rt3d_clear(rt, SKY_RGBA)
 
         // 2. Render visible Lumbridge 64x64 terrain tiles
         rast.render_terrain_visible(rt, cam, chunk, ws.tick)
 
-        // 3. Render Player avatar (PICK_PLAYER, index 1)
+        // 3. Render Local Player avatar (PICK_PLAYER)
         local hp: f32 = terr_mod.terrain_height_at(chunk, ws.player_x as u32, ws.player_z as u32)
-        local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, 1, 0)
+        local local_idx: u32 = 1
+        local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
+        if online and nc.local_pid ~= 0 then
+            local_idx = nc.local_pid as u32
+        end
+        local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, local_idx, 0)
         local box: [6]f32
         box[0] = ws.player_x
         box[1] = hp
@@ -471,16 +481,72 @@ region text
         box[5] = 0.42
         rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, player_pid)
 
-        // 4. Render Goblin NPC (PICK_NPC, index 42)
-        local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
-        local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
-        box[0] = 35.5
-        box[1] = hg
-        box[2] = 30.5
-        box[3] = 0.6
-        box[4] = 1.3
-        box[5] = 0.6
-        rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, goblin_pid)
+        // 4. Render Remote Players & NPCs (live synced when online, or offline Goblin)
+        if online then
+            local ri: u32 = 0
+            while ri < netc.MAX_NET_PLAYERS do
+                if nc.remote_players[ri as usize].active ~= 0 then
+                    local rx: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_x, nc.remote_players[ri as usize].curr_x, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
+                    local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
+                    local rh: f32 = terr_mod.terrain_height_at(chunk, rx as u32, rz as u32)
+                    local rpid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, nc.remote_players[ri as usize].entity_id as u32, 0)
+
+                    box[0] = rx
+                    box[1] = rh
+                    box[2] = rz
+                    box[3] = 0.65
+                    box[4] = 1.30
+                    box[5] = 0.65
+                    rast.render_box_entity(rt, cam, &box[0], REMOTE_PLAYER_BODY_RGBA, rpid)
+
+                    box[0] = rx
+                    box[1] = rh + 1.30
+                    box[2] = rz
+                    box[3] = 0.68
+                    box[4] = 0.16
+                    box[5] = 0.68
+                    rast.render_box_entity(rt, cam, &box[0], REMOTE_PLAYER_TRIM_RGBA, rpid)
+
+                    box[0] = rx
+                    box[1] = rh + 1.46
+                    box[2] = rz
+                    box[3] = 0.42
+                    box[4] = 0.42
+                    box[5] = 0.42
+                    rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, rpid)
+                end
+                ri = ri + 1
+            end
+
+            local ni: u32 = 0
+            while ni < netc.MAX_NET_NPCS do
+                if nc.npcs[ni as usize].active ~= 0 then
+                    local nx: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                    local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                    local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
+                    local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
+
+                    box[0] = nx
+                    box[1] = nh
+                    box[2] = nz
+                    box[3] = 0.6
+                    box[4] = 1.3
+                    box[5] = 0.6
+                    rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, npid)
+                end
+                ni = ni + 1
+            end
+        else
+            local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
+            local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
+            box[0] = 35.5
+            box[1] = hg
+            box[2] = 30.5
+            box[3] = 0.6
+            box[4] = 1.3
+            box[5] = 0.6
+            rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, goblin_pid)
+        end
 
         // 5. Render decorative Lumbridge Castle pillars & meadow trees (PICK_LOC)
         draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
@@ -536,9 +602,10 @@ region text
         ws.tick      = 1
         ws._pad      = 0
         ws.cursor_xy = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
+        ws.now_ns    = 0
         local router: inp.InputRouter
         inp.input_init(&router)
-        render_world_frame(&rt, cam, chunk, &ws, &router)
+        render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
 
         // Verify R32_UINT picking hits Player (PICK_PLAYER, index 1)
         local ndc: [4]f32
@@ -580,7 +647,7 @@ region text
             return false
         end
 
-        render_world_frame(&rt, cam, chunk, &ws, &router)
+        render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
         local crc2: u32 = crc32c.hash(fbs.color as *const u8, need)
         if crc1 ~= crc2 then
             return false
@@ -647,15 +714,45 @@ region text
         return 0
     end
 
-    function run_interactive(platform_ctx: u64): i64
+    function run_interactive(platform_ctx: u64, connect_arg: *const u8): i64
+        local nc_mem: *u8 = nil
+        local nc: *netc.NetClient = 0 as *netc.NetClient
+        if connect_arg ~= (0 as *const u8) then
+            local srv_ip: u32 = 0
+            local srv_port: u16 = 0
+            if not netc.net_parse_host_port(connect_arg, &srv_ip, &srv_port) then
+                write_stdout("[FAIL] voidscape-client: invalid --connect address (expected ip:port)\n")
+                return 1
+            end
+            nc_mem = vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)
+            if (nc_mem as u64) == 0 then
+                write_stdout("[FAIL] voidscape-client: vm.alloc_rw for NetClient failed\n")
+                return 1
+            end
+            nc = nc_mem as *netc.NetClient
+            if not netc.net_client_connect(nc, srv_ip, srv_port, ostime.clock_monotonic_ns()) then
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+                write_stdout("[FAIL] voidscape-client: failed to connect/handshake with server\n")
+                return 1
+            end
+        end
+
         local backend: *u8 = vm.alloc_rw(BACKEND_BYTES)
         if (backend as u64) == 0 then
+            if nc ~= (0 as *netc.NetClient) then
+                netc.net_client_disconnect(nc)
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+            end
             return 1
         end
 
         local fbs: FrameBuffers
         if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
             vm.free(backend, BACKEND_BYTES)
+            if nc ~= (0 as *netc.NetClient) then
+                netc.net_client_disconnect(nc)
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+            end
             return 1
         end
 
@@ -663,6 +760,10 @@ region text
         if (chunk_mem as u64) == 0 then
             fb_free(&fbs)
             vm.free(backend, BACKEND_BYTES)
+            if nc ~= (0 as *netc.NetClient) then
+                netc.net_client_disconnect(nc)
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+            end
             return 1
         end
         local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
@@ -696,6 +797,10 @@ region text
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
             vm.free(backend, BACKEND_BYTES)
+            if nc ~= (0 as *netc.NetClient) then
+                netc.net_client_disconnect(nc)
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+            end
             return 1
         end
 
@@ -742,6 +847,14 @@ region text
         inp.input_init(&router)
 
         while running do
+            local now_ns: u64 = ostime.clock_monotonic_ns()
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                if netc.net_client_poll(nc, now_ns) < 0 then
+                    running = false
+                    break
+                end
+            end
+
             win.pump(&window)
 
             while win.next_event(&window, &ev) > 0 do
@@ -861,11 +974,19 @@ region text
                                     local pt: u32 = router.menu[ridx].target_id
                                     local wtx: u32 = (pt >> 6) & 63
                                     local wtz: u32 = pt & 63
-                                    target_x = (wtx as f32) + 0.5
-                                    target_z = (wtz as f32) + 0.5
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                        netc.net_client_send_walk(nc, wtx as u16, wtz as u16, 1)
+                                    else
+                                        target_x = (wtx as f32) + 0.5
+                                        target_z = (wtz as f32) + 0.5
+                                    end
                                 elseif act == inp.ACT_ATTACK then
-                                    target_x = 35.5
-                                    target_z = 30.5
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                        netc.net_client_send_walk(nc, 35, 30, 1)
+                                    else
+                                        target_x = 35.5
+                                        target_z = 30.5
+                                    end
                                 end
                             end
                             inp.ctx_menu_clear(&router)
@@ -889,8 +1010,12 @@ region text
                                 elseif mtz > 62 then
                                     mtz = 62
                                 end
-                                target_x = (mtx as f32) + 0.5
-                                target_z = (mtz as f32) + 0.5
+                                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                    netc.net_client_send_walk(nc, mtx as u16, mtz as u16, 1)
+                                else
+                                    target_x = (mtx as f32) + 0.5
+                                    target_z = (mtz as f32) + 0.5
+                                end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                     local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
@@ -898,8 +1023,12 @@ region text
                                         local packed_tile: u32 = (pid >> 12) & 0x1FFFF
                                         local ttx: u32 = (packed_tile >> 6) & 63
                                         local ttz: u32 = packed_tile & 63
-                                        target_x = (ttx as f32) + 0.5
-                                        target_z = (ttz as f32) + 0.5
+                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                            netc.net_client_send_walk(nc, ttx as u16, ttz as u16, 1)
+                                        else
+                                            target_x = (ttx as f32) + 0.5
+                                            target_z = (ttz as f32) + 0.5
+                                        end
                                     end
                                 end
                             end
@@ -943,20 +1072,27 @@ region text
                 cam_mod.camera_orbit(&cam, 0.0, -0.03)
             end
 
-            // Smooth player avatar + camera pivot glide toward clicked walk tile
-            local wx_d: f32 = target_x - player_x
-            local wz_d: f32 = target_z - player_z
-            local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
-            if dist_sq > 0.0025 then
-                local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-                local step: f32 = 0.08
-                if dist <= step then
-                    player_x = target_x
-                    player_z = target_z
-                else
-                    local inv: f32 = step / dist
-                    player_x = player_x + wx_d * inv
-                    player_z = player_z + wz_d * inv
+            // Update player avatar position: 600ms server-tick interpolation when online, else offline glide
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                if nc.local_player.active ~= 0 then
+                    player_x = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
+                    player_z = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
+                end
+            else
+                local wx_d: f32 = target_x - player_x
+                local wz_d: f32 = target_z - player_z
+                local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
+                if dist_sq > 0.0025 then
+                    local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+                    local step: f32 = 0.08
+                    if dist <= step then
+                        player_x = target_x
+                        player_z = target_z
+                    else
+                        local inv: f32 = step / dist
+                        player_x = player_x + wx_d * inv
+                        player_z = player_z + wz_d * inv
+                    end
                 end
             end
 
@@ -981,7 +1117,8 @@ region text
                 ws.tick      = tick
                 ws._pad      = 0
                 ws.cursor_xy = fb.pack_cursor(cursor_x, cursor_y)
-                render_world_frame(&rt, &cam, chunk, &ws, &router)
+                ws.now_ns    = now_ns
+                render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
                 surf.pixels       = fbs.color as u64
@@ -1001,6 +1138,10 @@ region text
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
         vm.free(backend, BACKEND_BYTES)
+        if nc ~= (0 as *netc.NetClient) then
+            netc.net_client_disconnect(nc)
+            vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+        end
         return 0
     end
 
@@ -1012,7 +1153,8 @@ region text
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
             return run_headless_smoke()
         end
-        return run_interactive(platform_ctx)
+        local connect_arg: *const u8 = cli.find_flag(argc, argv, "--connect")
+        return run_interactive(platform_ctx, connect_arg)
     end
 
     export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64
