@@ -22,7 +22,8 @@ default_regions = [12850, 12851, 12594, 12595]
 [content]
 format_version = 1
 schema = "voidscape.m0"
-items_table = "content/defs/items.toml"
-npcs_table = "content/defs/npcs.toml"
-objects_table = "content/defs/objects.toml"
-scripts_root = "content/scripts"
+items_table = "content/items/starter.toml"
+npcs_table = "content/npcs/lumbridge.toml"
+quests_root = "content/quests"
+cook_assistant_meta = "content/quests/cook_assistant/quest.toml"
+cook_assistant_script = "content/quests/cook_assistant/script.lua"

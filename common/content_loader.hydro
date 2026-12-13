@@ -1,0 +1,614 @@
+// common/content_loader.hydro — Runtime .rpak Content Archive Loader & Fail-Closed Hot-Reload Engine
+// Portable Hydro module across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_x64, win64_a64.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "std/str.asm" as sstr
+import "std/toml.asm" as toml
+import "build/gen/common/rpak.hydro.asm" as rpak
+
+export const CONTENT_MAX_ITEMS: usize        = 64
+export const CONTENT_MAX_NPCS: usize         = 32
+export const CONTENT_LUA_CAP: usize          = 4096
+export const CONTENT_TOML_CAP: usize         = 16384
+export const CONTENT_RPAK_DEFAULT_CAP: usize = 262144
+
+export const EQUIP_SLOT_HEAD: u8   = 0
+export const EQUIP_SLOT_CAPE: u8   = 1
+export const EQUIP_SLOT_NECK: u8   = 2
+export const EQUIP_SLOT_WEAPON: u8 = 3
+export const EQUIP_SLOT_BODY: u8   = 4
+export const EQUIP_SLOT_SHIELD: u8 = 5
+export const EQUIP_SLOT_LEGS: u8   = 7
+export const EQUIP_SLOT_HANDS: u8  = 9
+export const EQUIP_SLOT_FEET: u8   = 10
+export const EQUIP_SLOT_RING: u8   = 12
+export const EQUIP_SLOT_NONE: u8   = 255
+
+const SCRATCH_TOTAL_BYTES: usize = 32768
+const SCRATCH_ITEMS_OFF: u64     = 16384
+const SCRATCH_NPCS_OFF: u64      = 17920
+const SCRATCH_LUA_OFF: u64       = 18688
+
+// ---- Public Structs ----
+
+export struct ItemDef
+	id:           u32
+	value:        u32
+	weight_grams: i32
+	slash_atk:    i16
+	melee_str:    i16
+	attack_speed: u8
+	equip_slot:   u8
+	stackable:    u8
+	tradeable:    u8
+	members:      u8
+	_pad:         [3]u8
+end
+const assert(sizeof(ItemDef) == 24)
+const assert(alignof(ItemDef) == 4)
+const assert(offsetof(ItemDef, id) == 0)
+const assert(offsetof(ItemDef, value) == 4)
+const assert(offsetof(ItemDef, weight_grams) == 8)
+const assert(offsetof(ItemDef, slash_atk) == 12)
+const assert(offsetof(ItemDef, melee_str) == 14)
+const assert(offsetof(ItemDef, attack_speed) == 16)
+const assert(offsetof(ItemDef, equip_slot) == 17)
+const assert(offsetof(ItemDef, stackable) == 18)
+const assert(offsetof(ItemDef, tradeable) == 19)
+const assert(offsetof(ItemDef, members) == 20)
+const assert(offsetof(ItemDef, _pad) == 21)
+
+export struct NpcDef
+	id:            u32
+	max_hp:        u16
+	combat_lvl:    u16
+	spawn_x:       u16
+	spawn_y:       u16
+	respawn_ticks: u16
+	attack_speed:  u8
+	max_hit:       u8
+	size:          u8
+	attackable:    u8
+	aggressive:    u8
+	_pad:          [5]u8
+end
+const assert(sizeof(NpcDef) == 24)
+const assert(alignof(NpcDef) == 4)
+const assert(offsetof(NpcDef, id) == 0)
+const assert(offsetof(NpcDef, max_hp) == 4)
+const assert(offsetof(NpcDef, combat_lvl) == 6)
+const assert(offsetof(NpcDef, spawn_x) == 8)
+const assert(offsetof(NpcDef, spawn_y) == 10)
+const assert(offsetof(NpcDef, respawn_ticks) == 12)
+const assert(offsetof(NpcDef, attack_speed) == 14)
+const assert(offsetof(NpcDef, max_hit) == 15)
+const assert(offsetof(NpcDef, size) == 16)
+const assert(offsetof(NpcDef, attackable) == 17)
+const assert(offsetof(NpcDef, aggressive) == 18)
+const assert(offsetof(NpcDef, _pad) == 19)
+
+export struct ContentStore
+	rpak_buf:     *u8
+	rpak_cap:     usize
+	rpak_len:     usize
+	root_hash:    [32]u8
+	reload_gen:   u32
+	loaded:       u8
+	_pad0:        [3]u8
+	item_count:   u32
+	npc_count:    u32
+	cook_lua_len: usize
+	items:        [64]ItemDef
+	npcs:         [32]NpcDef
+	cook_lua:     [4096]u8
+end
+const assert(sizeof(ContentStore) == 6480)
+const assert(alignof(ContentStore) == 8)
+const assert(offsetof(ContentStore, rpak_buf) == 0)
+const assert(offsetof(ContentStore, rpak_cap) == 8)
+const assert(offsetof(ContentStore, rpak_len) == 16)
+const assert(offsetof(ContentStore, root_hash) == 24)
+const assert(offsetof(ContentStore, reload_gen) == 56)
+const assert(offsetof(ContentStore, loaded) == 60)
+const assert(offsetof(ContentStore, _pad0) == 61)
+const assert(offsetof(ContentStore, item_count) == 64)
+const assert(offsetof(ContentStore, npc_count) == 68)
+const assert(offsetof(ContentStore, cook_lua_len) == 72)
+const assert(offsetof(ContentStore, items) == 80)
+const assert(offsetof(ContentStore, npcs) == 1616)
+const assert(offsetof(ContentStore, cook_lua) == 2384)
+
+region text
+
+	// Uncalled helper: std/toml.asm, vm, and osfs clobber volatile FP/SIMD regs on Win64;
+	// keeps Hydro's emitted contracts ABI-volatile aware without executing runtime FP math.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function map_equip_slot(ptr: *const u8, len: usize): u8
+		if ptr == (0 as *const u8) or len == 0 then
+			return EQUIP_SLOT_NONE
+		end
+		if sstr.span_eq(ptr, len, "weapon", 6) then
+			return EQUIP_SLOT_WEAPON
+		end
+		if sstr.span_eq(ptr, len, "head", 4) then
+			return EQUIP_SLOT_HEAD
+		end
+		if sstr.span_eq(ptr, len, "cape", 4) then
+			return EQUIP_SLOT_CAPE
+		end
+		if sstr.span_eq(ptr, len, "neck", 4) then
+			return EQUIP_SLOT_NECK
+		end
+		if sstr.span_eq(ptr, len, "body", 4) then
+			return EQUIP_SLOT_BODY
+		end
+		if sstr.span_eq(ptr, len, "shield", 6) then
+			return EQUIP_SLOT_SHIELD
+		end
+		if sstr.span_eq(ptr, len, "legs", 4) then
+			return EQUIP_SLOT_LEGS
+		end
+		if sstr.span_eq(ptr, len, "hands", 5) then
+			return EQUIP_SLOT_HANDS
+		end
+		if sstr.span_eq(ptr, len, "feet", 4) then
+			return EQUIP_SLOT_FEET
+		end
+		if sstr.span_eq(ptr, len, "ring", 4) then
+			return EQUIP_SLOT_RING
+		end
+		return EQUIP_SLOT_NONE
+	end
+
+	// Reads an entire file into dst[0..cap), probing 1 byte past cap to reject oversized files.
+	// Returns byte count (> 0) on success, or -1 on open/read/empty/oversized error.
+	function read_file_exact(path: *const u8, dst: *u8, cap: usize): isize
+		if path == (0 as *const u8) or dst == (0 as *u8) or cap == 0 then
+			return -1
+		end
+		local fd: i64 = osfs.open_ro(path)
+		if fd < 0 then
+			return -1
+		end
+		local total: usize = 0
+		while total < cap do
+			local chunk_dst: *u8 = ((dst as u64) + (total as u64)) as *u8
+			local n: isize = osfs.read(fd, chunk_dst, cap - total)
+			if n < 0 then
+				local _ = osfs.close(fd)
+				return -1
+			end
+			if n == 0 then
+				break
+			end
+			total += n as usize
+		end
+		if total == cap then
+			local extra: [1]u8
+			local more: isize = osfs.read(fd, &extra[0], 1)
+			if more ~= 0 then
+				local _ = osfs.close(fd)
+				return -1
+			end
+		end
+		local _ = osfs.close(fd)
+		if total == 0 then
+			return -1
+		end
+		return total as isize
+	end
+
+	// Parses [[item]] tables from TOML bytes into out_items[0..CONTENT_MAX_ITEMS).
+	// Returns parsed item count (> 0) on success, or -1 on TOML/overflow error.
+	function parse_items_toml(data: *const u8, len: usize, out_items: *ItemDef): i32
+		if data == (0 as *const u8) or len == 0 or out_items == (0 as *ItemDef) then
+			return -1
+		end
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, data, len)
+
+		local count: usize = 0
+		local in_item: bool = false
+		local cur: *ItemDef = 0 as *ItemDef
+
+		while true do
+			local kind: i64 = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				break
+			end
+			if kind == toml.TOML_ERR then
+				return -1
+			end
+
+			if kind == toml.TOML_ARRAY_TABLE then
+				local kptr: *const u8 = ev.key_ptr as *const u8
+				local klen: usize = ev.key_len as usize
+				if sstr.span_eq(kptr, klen, "item", 4) then
+					if count >= CONTENT_MAX_ITEMS then
+						return -1
+					end
+					cur = ((out_items as u64) + ((count as u64) * 24)) as *ItemDef
+					local _ = smem.zero(cur as *u8, 24)
+					cur.equip_slot = EQUIP_SLOT_NONE
+					count += 1
+					in_item = true
+				else
+					in_item = false
+					cur = 0 as *ItemDef
+				end
+			elseif kind == toml.TOML_TABLE then
+				in_item = false
+				cur = 0 as *ItemDef
+			elseif in_item and cur ~= (0 as *ItemDef) then
+				local kptr: *const u8 = ev.key_ptr as *const u8
+				local klen: usize = ev.key_len as usize
+				if kind == toml.TOML_KV_INT then
+					if sstr.span_eq(kptr, klen, "id", 2) then
+						cur.id = ev.int_val as u32
+					elseif sstr.span_eq(kptr, klen, "value", 5) then
+						cur.value = ev.int_val as u32
+					elseif sstr.span_eq(kptr, klen, "weight_grams", 12) then
+						cur.weight_grams = ev.int_val as i32
+					elseif sstr.span_eq(kptr, klen, "slash_attack", 12) then
+						cur.slash_atk = ev.int_val as i16
+					elseif sstr.span_eq(kptr, klen, "melee_strength", 14) then
+						cur.melee_str = ev.int_val as i16
+					elseif sstr.span_eq(kptr, klen, "attack_speed", 12) then
+						cur.attack_speed = ev.int_val as u8
+					end
+				elseif kind == toml.TOML_KV_BOOL then
+					local bval: u8 = 0
+					if ev.int_val ~= 0 then
+						bval = 1
+					end
+					if sstr.span_eq(kptr, klen, "stackable", 9) then
+						cur.stackable = bval
+					elseif sstr.span_eq(kptr, klen, "tradeable", 9) then
+						cur.tradeable = bval
+					elseif sstr.span_eq(kptr, klen, "members", 7) then
+						cur.members = bval
+					end
+				elseif kind == toml.TOML_KV_STR then
+					if sstr.span_eq(kptr, klen, "equip_slot", 10) then
+						cur.equip_slot = map_equip_slot(ev.val_ptr as *const u8, ev.val_len as usize)
+					end
+				end
+			end
+		end
+
+		if count == 0 then
+			return -1
+		end
+		return count as i32
+	end
+
+	// Parses [[npc]] tables from TOML bytes into out_npcs[0..CONTENT_MAX_NPCS).
+	// Returns parsed NPC count (> 0) on success, or -1 on TOML/overflow error.
+	function parse_npcs_toml(data: *const u8, len: usize, out_npcs: *NpcDef): i32
+		if data == (0 as *const u8) or len == 0 or out_npcs == (0 as *NpcDef) then
+			return -1
+		end
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, data, len)
+
+		local count: usize = 0
+		local in_npc: bool = false
+		local cur: *NpcDef = 0 as *NpcDef
+
+		while true do
+			local kind: i64 = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				break
+			end
+			if kind == toml.TOML_ERR then
+				return -1
+			end
+
+			if kind == toml.TOML_ARRAY_TABLE then
+				local kptr: *const u8 = ev.key_ptr as *const u8
+				local klen: usize = ev.key_len as usize
+				if sstr.span_eq(kptr, klen, "npc", 3) then
+					if count >= CONTENT_MAX_NPCS then
+						return -1
+					end
+					cur = ((out_npcs as u64) + ((count as u64) * 24)) as *NpcDef
+					local _ = smem.zero(cur as *u8, 24)
+					cur.size = 1
+					count += 1
+					in_npc = true
+				else
+					in_npc = false
+					cur = 0 as *NpcDef
+				end
+			elseif kind == toml.TOML_TABLE then
+				in_npc = false
+				cur = 0 as *NpcDef
+			elseif in_npc and cur ~= (0 as *NpcDef) then
+				local kptr: *const u8 = ev.key_ptr as *const u8
+				local klen: usize = ev.key_len as usize
+				if kind == toml.TOML_KV_INT then
+					if sstr.span_eq(kptr, klen, "id", 2) then
+						cur.id = ev.int_val as u32
+					elseif sstr.span_eq(kptr, klen, "max_hp", 6) then
+						cur.max_hp = ev.int_val as u16
+					elseif sstr.span_eq(kptr, klen, "combat_level", 12) then
+						cur.combat_lvl = ev.int_val as u16
+					elseif sstr.span_eq(kptr, klen, "spawn_x", 7) then
+						cur.spawn_x = ev.int_val as u16
+					elseif sstr.span_eq(kptr, klen, "spawn_y", 7) then
+						cur.spawn_y = ev.int_val as u16
+					elseif sstr.span_eq(kptr, klen, "respawn_ticks", 13) then
+						cur.respawn_ticks = ev.int_val as u16
+					elseif sstr.span_eq(kptr, klen, "attack_speed", 12) then
+						cur.attack_speed = ev.int_val as u8
+					elseif sstr.span_eq(kptr, klen, "max_hit", 7) then
+						cur.max_hit = ev.int_val as u8
+					elseif sstr.span_eq(kptr, klen, "size", 4) then
+						cur.size = ev.int_val as u8
+					end
+				elseif kind == toml.TOML_KV_BOOL then
+					local bval: u8 = 0
+					if ev.int_val ~= 0 then
+						bval = 1
+					end
+					if sstr.span_eq(kptr, klen, "attackable", 10) then
+						cur.attackable = bval
+					elseif sstr.span_eq(kptr, klen, "aggressive", 10) then
+						cur.aggressive = bval
+					end
+				end
+			end
+		end
+
+		if count == 0 then
+			return -1
+		end
+		return count as i32
+	end
+
+	// Initializes ContentStore, zeroing all fields and allocating rpak_buf via vm.alloc_rw.
+	export function content_init(cs: *ContentStore, rpak_cap: usize): bool
+		if cs == (0 as *ContentStore) then
+			return false
+		end
+		local cap: usize = rpak_cap
+		if cap == 0 then
+			cap = CONTENT_RPAK_DEFAULT_CAP
+		end
+		if cap < rpak.RPAK_HEADER_SIZE then
+			return false
+		end
+
+		local _ = smem.zero(cs as *u8, sizeof(ContentStore))
+		local buf: *u8 = vm.alloc_rw(cap)
+		if buf == (0 as *u8) then
+			return false
+		end
+		cs.rpak_buf = buf
+		cs.rpak_cap = cap
+		cs.rpak_len = 0
+		cs.reload_gen = 0
+		cs.loaded = 0
+		return true
+	end
+
+	// Releases rpak_buf and resets ContentStore loaded state.
+	export function content_destroy(cs: *ContentStore)
+		if cs == (0 as *ContentStore) then
+			return
+		end
+		if cs.rpak_buf ~= (0 as *u8) and cs.rpak_cap > 0 then
+			local _ = vm.free(cs.rpak_buf, cs.rpak_cap)
+		end
+		cs.rpak_buf = 0 as *u8
+		cs.rpak_cap = 0
+		cs.rpak_len = 0
+		cs.loaded = 0
+		cs.item_count = 0
+		cs.npc_count = 0
+		cs.cook_lua_len = 0
+	end
+
+	// Validates an in-memory .rpak archive, extracts & parses all required chunks into a
+	// temporary 32 KiB vm.alloc_rw staging buffer, and atomically commits into cs on success.
+	// Fail-closed: if any validation, extraction, or TOML parse fails, cs is left untouched.
+	export function content_load_rpak_buf(cs: *ContentStore, buf: *const u8, len: usize): bool
+		if cs == (0 as *ContentStore) or buf == (0 as *const u8) or len < rpak.RPAK_HEADER_SIZE then
+			return false
+		end
+		if rpak.rpak_validate_archive(buf, len) ~= 0 then
+			return false
+		end
+
+		local scratch: *u8 = vm.alloc_rw(SCRATCH_TOTAL_BYTES)
+		if scratch == (0 as *u8) then
+			return false
+		end
+
+		local base: u64 = scratch as u64
+		local toml_buf: *u8 = scratch
+		local staged_items: *ItemDef = (base + SCRATCH_ITEMS_OFF) as *ItemDef
+		local staged_npcs: *NpcDef = (base + SCRATCH_NPCS_OFF) as *NpcDef
+		local staged_lua: *u8 = (base + SCRATCH_LUA_OFF) as *u8
+
+		local entry: rpak.RpakTocEntry
+
+		// 1. Extract and parse RPAK_TYPE_ITEMS (chunk_id = 1)
+		if not rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_ITEMS, 1, &entry) then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+		local items_raw: i64 = rpak.rpak_extract_chunk(buf, len, &entry, toml_buf, CONTENT_TOML_CAP)
+		if items_raw <= 0 then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+		local item_cnt: i32 = parse_items_toml(toml_buf as *const u8, items_raw as usize, staged_items)
+		if item_cnt <= 0 then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+
+		// 2. Extract and parse RPAK_TYPE_NPCS (chunk_id = 2)
+		if not rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_NPCS, 2, &entry) then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+		local npcs_raw: i64 = rpak.rpak_extract_chunk(buf, len, &entry, toml_buf, CONTENT_TOML_CAP)
+		if npcs_raw <= 0 then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+		local npc_cnt: i32 = parse_npcs_toml(toml_buf as *const u8, npcs_raw as usize, staged_npcs)
+		if npc_cnt <= 0 then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+
+		// 3. Extract RPAK_TYPE_KAHLUA_SRC (chunk_id = 1, Cook's Assistant Lua source)
+		if not rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_KAHLUA_SRC, 1, &entry) then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+		local lua_raw: i64 = rpak.rpak_extract_chunk(buf, len, &entry, staged_lua, CONTENT_LUA_CAP)
+		if lua_raw <= 0 then
+			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+			return false
+		end
+
+		// All chunks verified & staged — commit into ContentStore
+		local root_src: *const u8 = ((buf as u64) + 32) as *const u8
+		local _ = smem.copy(&cs.root_hash[0], root_src, 32)
+		smem.copy((&cs.items[0] as u64) as *u8, staged_items as *const u8, CONTENT_MAX_ITEMS * 24)
+		smem.copy((&cs.npcs[0] as u64) as *u8, staged_npcs as *const u8, CONTENT_MAX_NPCS * 24)
+		smem.copy(&cs.cook_lua[0], staged_lua as *const u8, CONTENT_LUA_CAP)
+
+		cs.item_count = item_cnt as u32
+		cs.npc_count = npc_cnt as u32
+		cs.cook_lua_len = lua_raw as usize
+		cs.loaded = 1
+		cs.reload_gen += 1
+
+		if cs.rpak_buf ~= (0 as *u8) and len <= cs.rpak_cap then
+			if (buf as u64) ~= (cs.rpak_buf as u64) then
+				smem.copy(cs.rpak_buf, buf, len)
+			end
+			cs.rpak_len = len
+		end
+
+		vm.free(scratch, SCRATCH_TOTAL_BYTES)
+		return true
+	end
+
+	// Reads .rpak file from disk into cs.rpak_buf (rejecting oversized files) and loads it.
+	export function content_load_rpak(cs: *ContentStore, path: *const u8): bool
+		if cs == (0 as *ContentStore) or path == (0 as *const u8) then
+			return false
+		end
+		if cs.rpak_buf == (0 as *u8) or cs.rpak_cap < rpak.RPAK_HEADER_SIZE then
+			return false
+		end
+		local nread: isize = read_file_exact(path, cs.rpak_buf, cs.rpak_cap)
+		if nread < (rpak.RPAK_HEADER_SIZE as isize) then
+			return false
+		end
+		return content_load_rpak_buf(cs, cs.rpak_buf as *const u8, nread as usize)
+	end
+
+	// Fail-closed hot-reload check:
+	//   Returns  0 if archive is valid and BLAKE3 root digest matches cs.root_hash (unchanged).
+	//   Returns  1 if a new valid archive was loaded (cs.reload_gen incremented).
+	//   Returns -1 on I/O error, oversized file, or corrupt/invalid archive (preserving prior cs).
+	export function content_check_hot_reload(cs: *ContentStore, path: *const u8): i32
+		if cs == (0 as *ContentStore) or path == (0 as *const u8) then
+			return -1
+		end
+		if cs.rpak_cap < rpak.RPAK_HEADER_SIZE then
+			return -1
+		end
+
+		local stage: *u8 = vm.alloc_rw(cs.rpak_cap)
+		if stage == (0 as *u8) then
+			return -1
+		end
+
+		local nread: isize = read_file_exact(path, stage, cs.rpak_cap)
+		if nread < (rpak.RPAK_HEADER_SIZE as isize) then
+			local _ = vm.free(stage, cs.rpak_cap)
+			return -1
+		end
+
+		local rlen: usize = nread as usize
+		if rpak.rpak_validate_archive(stage as *const u8, rlen) ~= 0 then
+			local _ = vm.free(stage, cs.rpak_cap)
+			return -1
+		end
+
+		if cs.loaded ~= 0 then
+			local root_ptr: *const u8 = ((stage as u64) + 32) as *const u8
+			if smem.eq(root_ptr, &cs.root_hash[0] as *const u8, 32) then
+				local _ = vm.free(stage, cs.rpak_cap)
+				return 0
+			end
+		end
+
+		local ok: bool = content_load_rpak_buf(cs, stage as *const u8, rlen)
+		local _ = vm.free(stage, cs.rpak_cap)
+		if not ok then
+			return -1
+		end
+		return 1
+	end
+
+	// Looks up an item definition by ID in cs.items[0..cs.item_count).
+	// Returns null pointer if cs is unloaded or item_id is not found.
+	export function content_find_item(cs: *const ContentStore, item_id: u32): *const ItemDef
+		if cs == (0 as *const ContentStore) or cs.loaded == 0 then
+			return 0 as *const ItemDef
+		end
+		local n: u32 = cs.item_count
+		if (n as usize) > CONTENT_MAX_ITEMS then
+			n = CONTENT_MAX_ITEMS as u32
+		end
+		local i: u32 = 0
+		while i < n do
+			if cs.items[i as usize].id == item_id then
+				return &cs.items[i as usize] as *const ItemDef
+			end
+			i += 1
+		end
+		return 0 as *const ItemDef
+	end
+
+	// Looks up an NPC definition by ID in cs.npcs[0..cs.npc_count).
+	// Returns null pointer if cs is unloaded or npc_id is not found.
+	export function content_find_npc(cs: *const ContentStore, npc_id: u32): *const NpcDef
+		if cs == (0 as *const ContentStore) or cs.loaded == 0 then
+			return 0 as *const NpcDef
+		end
+		local n: u32 = cs.npc_count
+		if (n as usize) > CONTENT_MAX_NPCS then
+			n = CONTENT_MAX_NPCS as u32
+		end
+		local i: u32 = 0
+		while i < n do
+			if cs.npcs[i as usize].id == npc_id then
+				return &cs.npcs[i as usize] as *const NpcDef
+			end
+			i += 1
+		end
+		return 0 as *const NpcDef
+	end
+
+end
