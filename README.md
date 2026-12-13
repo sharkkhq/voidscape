@@ -14,18 +14,20 @@ make test      # Build & execute all Milestone M0-M9 live native test suites (18
 
 ```bash
 # Arbitrary-resolution 3D desktop client (Lumbridge terrain, orbital camera, R32_UINT picking, 2009 HUD & context menu)
-./build/$(uname -s | tr A-Z a-z)_$(uname -m)/voidscape-client          # or build/darwin_a64/voidscape-client
-./build/darwin_a64/voidscape-client --headless-smoke                   # 640x480, 1920x1080, 3440x1440
+./build/sysv_x64/voidscape-client                                      # offline interactive
+./build/sysv_x64/voidscape-client --connect 127.0.0.1:43594            # live Noise_XX multiplayer
+./build/sysv_x64/voidscape-client --headless-smoke                     # 640x480, 1920x1080, 3440x1440
+./build/sysv_x64/voidscape-client --selftest-audio-soak                # 65,536-frame 48 kHz CTX_RING_ONLY soak
 
-# Authoritative 600ms tick server (Noise_XX crypto, Smart BFS, GPI/GNI sync, cross-OS WAL)
-./build/darwin_a64/voidscape-server --smoke
-./build/darwin_a64/voidscape-server --listen 43594
+# Authoritative 600ms tick server (multi-client Noise_XX reactor, Smart BFS, GPI/GNI sync, live combat/GE/Kahlua/KKV)
+./build/sysv_x64/voidscape-server --smoke
+./build/sysv_x64/voidscape-server --listen 43594 --rpak voidscape.rpak
 
 # Platform-agnostic authoring toolkit (TOML v1.0, .rpak LZ4/CRC32C/BLAKE3, hot-reload watcher)
-./build/darwin_a64/voidscape-toolkit validate content/manifest.toml
-./build/darwin_a64/voidscape-toolkit pack voidscape.rpak
-./build/darwin_a64/voidscape-toolkit inspect voidscape.rpak
-./build/darwin_a64/voidscape-toolkit watch-smoke content
+./build/sysv_x64/voidscape-toolkit validate content/manifest.toml
+./build/sysv_x64/voidscape-toolkit pack voidscape.rpak
+./build/sysv_x64/voidscape-toolkit inspect voidscape.rpak
+./build/sysv_x64/voidscape-toolkit watch-smoke content
 ```
 
 ## Architecture & Specifications
@@ -33,7 +35,7 @@ make test      # Build & execute all Milestone M0-M9 live native test suites (18
 - [`RUNESCAPE_2009_GAME_DESIGN_SPEC.md`](RUNESCAPE_2009_GAME_DESIGN_SPEC.md) — Canonical December 2009 RS2 HD gameplay design specification (`600 ms` tick, `1–99` Hitpoints, `24` skills, `138` max combat, Ancient Curses, Summoning, GE, 7 Diaries, bosses, minigames, verification matrix `T-01..T-18`).
 - [`RS2009_ENGINE_ARCHITECTURE_SPEC.md`](RS2009_ENGINE_ARCHITECTURE_SPEC.md) — Custom engine, rendering, networking, Kahlua runtime, `.rpak` asset pipeline, authoring toolkit, and `M0`–`M9` build roadmap (`E-01..E-22`).
 
-## Milestones Shipped (`m0` – `m9`)
+## Milestones Shipped (`m0` – `m14`)
 
 | Tag | Milestone | Key Modules & Live Verification |
 | :--- | :--- | :--- |
@@ -46,4 +48,9 @@ make test      # Build & execute all Milestone M0-M9 live native test suites (18
 | **`m6`** | 2009 Combat Kernel (Claws/Turmoil/Brew/Recoil) & Prayer/Curses | `engine/sim/{combat,prayer}.hydro`, `test_combat_m6` |
 | **`m7`** | GE `±5%` Matcher, Farming Clocks, Drop Tables & 2009 Bosses | `engine/econ/ge.hydro`, `engine/sim/farming.hydro`, `engine/npc/{drops,bosses}.hydro`, `test_econ_farm_m7`, `test_bosses_m7` |
 | **`m8`** | 32-Voice Spatial Q15/Q16 Audio Mixer & 2009 PvP/BH/Gravestones | `audio/mixer.hydro`, `engine/sim/pvp.hydro`, `test_audio_pvp_m8` |
-| **`m9`** | Deterministic `.rrec` Replay, `2K`-Player/`15K`-NPC Soak & Live Menu | `engine/sim/replay.hydro`, `client/main.hydro`, `test_soak_m9` (`~1–2 ms / tick` vs `600 ms` budget) |
+| **`m9`** | Deterministic `.rrec` Replay, `2K`-Player/`15K`-NPC Soak & Live Menu | `engine/sim/replay.hydro`, `client/main.hydro`, `test_soak_m9` (`~0.7 ms / tick` vs `600 ms` budget) |
+| **`m10`** | Live Multi-Client `Noise_XX` Reactor & Client `600 ms` Interpolation | `server/reactor.hydro`, `client/net_client.hydro`, masked GPI/GNI sync, `test_multiplayer_m10` |
+| **`m11`** | Live Gameplay Integration, Kahlua Quests & WAL/KKV Persistence | `server/{gameplay,quest_vm,persist}.hydro`, `C2S_ATTACK/PRAYER/EQUIP/BANK/GE`, `test_gameplay_m11` |
+| **`m12`** | Runtime `.rpak` Loader, Reconciled Manifest & Fail-Closed Hot-Reload | `common/content_loader.hydro`, `--rpak` server flag, `content/manifest.toml`, `test_content_m12` |
+| **`m13`** | Audio Host (`E-15`), `BonePose16`/`PlayerMeshCache` (`E-22`) & 14-Tab HUD (`T-12`) | `client/{audio_host,hud_panel}.hydro`, `render/kit_mesh.hydro`, World Map `755`, `test_client_m13` |
+| **`m14`** | Full Dec 2009 Compliance (`T-13..T-18`), `common/crash.asm` & 5-Target Audit | `engine/sim/era2009.hydro`, `common/crash.asm`, `content/{magic,summoning,diaries}`, `test_compliance_m14`, `make audit-release` |

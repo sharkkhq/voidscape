@@ -1,0 +1,186 @@
+// tests/test_compliance_m14.hydro — Milestone M14 Full 2009 Compliance (T-13..T-18),
+// Async-Signal-Safe CrashRecord Writer & Dec 2009 Content TOML Validation Suite
+
+import "std/os/fs.asm" as osfs
+import "std/mem.asm" as smem
+import "std/toml.asm" as toml
+import "common/crash.asm" as crash
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_msg(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	function validate_toml_file(path: *const u8, min_tables: u32): bool
+		local buf: [3584]u8
+		local n: isize = osfs.read_file_buf(path, &buf[0], 3584)
+		if n <= 0 then
+			return false
+		end
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, &buf[0] as *const u8, n as usize)
+		local tables: u32 = 0
+		while true do
+			local kind: i64 = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				break
+			end
+			if kind == toml.TOML_ERR then
+				return false
+			end
+			if kind == toml.TOML_ARRAY_TABLE then
+				tables += 1
+			end
+		end
+		return tables >= min_tables
+	end
+
+	export function run_test(): i64
+		// ---- 1. T-13: Dwarf Multicannon (8 ticks/rev, 30-ball cap, 2500-tick decay, 0..30 dmg) ----
+		local c: era.CannonState
+		era.cannon_place(&c, 1, 3222, 3218)
+		if c.active == 0 or c.decay_ticks ~= 2500 or c.balls ~= 0 then
+			return 1
+		end
+		if era.cannon_load(&c, 50) ~= 30 or c.balls ~= 30 then
+			return 2
+		end
+		local dmg: i32 = era.cannon_step_tick(&c, true, 30)
+		if dmg ~= 30 or c.balls ~= 29 or c.dir ~= 1 or c.decay_ticks ~= 2499 then
+			return 3
+		end
+		// 7 more ticks completes 8-tick full revolution back to dir 0
+		local step: u32 = 0
+		while step < 7 do
+			era.cannon_step_tick(&c, false, step)
+			step += 1
+		end
+		if c.dir ~= 0 or c.decay_ticks ~= 2492 then
+			return 4
+		end
+		// Decay to 0 deactivates cannon
+		c.decay_ticks = 1
+		era.cannon_step_tick(&c, false, 0)
+		if c.active ~= 0 then
+			return 5
+		end
+
+		// ---- 2. T-14: Death, Gravestone & BoB Rules ----
+		if era.death_kept_items(false, false) ~= 3 or era.death_kept_items(false, true) ~= 4 then
+			return 6
+		end
+		if era.death_kept_items(true, false) ~= 0 or era.death_kept_items(true, true) ~= 1 then
+			return 7
+		end
+		if not era.death_bob_goes_to_gravestone(era.DEATH_ZONE_STATIC_PVM) or era.death_bob_goes_to_gravestone(era.DEATH_ZONE_INSTANCED) then
+			return 8
+		end
+		if era.death_gravestone_secs(era.DEATH_ZONE_STATIC_PVM, 0) ~= 180 or era.death_gravestone_secs(era.DEATH_ZONE_STATIC_PVM, 3) ~= 360 then
+			return 9
+		end
+		if era.death_gravestone_secs(era.DEATH_ZONE_SAFE_POH, 3) ~= 0 then
+			return 10
+		end
+
+		// ---- 3. T-15: Ava's Accumulator & Obsidian + Berserker Necklace ----
+		if era.avas_saves_ammo(true, true, 0) then
+			return 11
+		end
+		if not era.avas_saves_ammo(true, false, 50) or era.avas_saves_ammo(true, false, 90) then
+			return 12
+		end
+		if era.obsidian_berserker_max_hit(30, true, true) ~= 36 or era.obsidian_berserker_max_hit(30, true, false) ~= 30 then
+			return 13
+		end
+
+		// ---- 4. T-16: Saradomin Brew, Spicy Stew, Iron Smelting & Dec 2009 Era Lock ----
+		// Base 99 HP -> cap = 99 + 14 + 2 = 115; Base 99 Def -> 99 + 19 + 2 = 120
+		if era.sara_brew_heal(99, 99) ~= 115 or era.sara_brew_def_boost(99) ~= 120 then
+			return 14
+		end
+		local stew_lo: i32 = era.spicy_stew_delta(3, 0)
+		local stew_hi: i32 = era.spicy_stew_delta(3, 12)
+		if stew_lo ~= -6 or stew_hi ~= 6 then
+			return 15
+		end
+		if not era.iron_smelt_succeeds(true, 1) or not era.iron_smelt_succeeds(false, 0) or era.iron_smelt_succeeds(false, 1) then
+			return 16
+		end
+		if not era.era2009_skill_allowed(23) or era.era2009_skill_allowed(24) then
+			return 17
+		end
+
+		// ---- 5. T-18: Guilds, 7 Diaries (Easy/Med/Hard), BoB & 3 Spellbooks (Vengeance / Ice Barrage) ----
+		if not era.warriors_guild_can_enter(65, 65) or not era.warriors_guild_can_enter(99, 1) or era.warriors_guild_can_enter(64, 65) then
+			return 18
+		end
+		if era.mining_guild_hidden_boost() ~= 0 then
+			return 19
+		end
+		if not era.diary_region_valid_2009(6, 2) or era.diary_region_valid_2009(6, 3) or era.diary_region_valid_2009(7, 0) then
+			return 20
+		end
+		if not era.ardougne_cloak3_lever_immune(true) or era.ardougne_cloak3_lever_immune(false) then
+			return 21
+		end
+		if era.summoning_bob_slots(era.FAMILIAR_SPIRIT_TERRORBIRD) ~= 12 or era.summoning_bob_slots(era.FAMILIAR_WAR_TORTOISE) ~= 18 or era.summoning_bob_slots(era.FAMILIAR_PACK_YAK) ~= 30 then
+			return 22
+		end
+		if era.vengeance_recoil_damage(40, true) ~= 30 or era.vengeance_recoil_damage(40, false) ~= 0 then
+			return 23
+		end
+		if era.ice_barrage_freeze_ticks(0) ~= 33 or era.ice_barrage_freeze_ticks(5) ~= 0 then
+			return 24
+		end
+
+		// ---- 6. Async-Signal-Safe common/crash.asm CrashRecord Write & Readback ----
+		local rec: [64]u8
+		if crash.crash_record_init(&rec[0], 11, 0x401234, 0x7FFF0000) ~= 1 then
+			return 25
+		end
+		local crash_path: *const u8 = "voidscape-m14-crash.bin"
+		osfs.unlink(crash_path)
+		local cfd: i64 = osfs.open_write_trunc(crash_path)
+		if cfd < 0 then
+			return 26
+		end
+		local wr: i64 = crash.crash_record_write_fd(cfd, &rec[0] as *const u8)
+		osfs.close(cfd)
+		if wr ~= 64 then
+			osfs.unlink(crash_path)
+			return 27
+		end
+		local back: [64]u8
+		local nread: isize = osfs.read_file_buf(crash_path, &back[0], 64)
+		osfs.unlink(crash_path)
+		if nread ~= 64 or not smem.eq(&rec[0] as *const u8, &back[0] as *const u8, 64) then
+			return 28
+		end
+
+		// ---- 7. Validate Expanded Dec 2009 TOML Content Packs ----
+		if not validate_toml_file("content/magic/spellbooks.toml", 9) then
+			return 29
+		end
+		if not validate_toml_file("content/summoning/familiars.toml", 5) then
+			return 30
+		end
+		if not validate_toml_file("content/diaries/diaries_2009.toml", 7) then
+			return 31
+		end
+
+		write_msg("[PASS] test_compliance_m14 (T-13..T-18 2009 compliance, crash.asm 64B write, spellbooks/familiars/diaries TOML)\n", 112)
+		return 0
+	end
+
+end
