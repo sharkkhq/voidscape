@@ -14,11 +14,23 @@ import "std/crypto/sha256.asm" as sha
 import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
+import "script/host.asm" as script_host
+import "build/gen/engine/sim/xp.hydro.asm" as xp
+import "build/gen/engine/sim/container.hydro.asm" as cont
+import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
+import "build/gen/engine/sim/combat.hydro.asm" as combat
+import "build/gen/engine/sim/prayer.hydro.asm" as prayer
+import "build/gen/engine/sim/farming.hydro.asm" as farming
+import "build/gen/engine/econ/ge.hydro.asm" as ge
+import "build/gen/engine/npc/drops.hydro.asm" as drops
+import "build/gen/engine/npc/bosses.hydro.asm" as bosses
 import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "build/gen/server/reactor.hydro.asm" as reactor
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/tests/test_multiplayer_m10.hydro.asm" as tmain
@@ -28,6 +40,8 @@ org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
 emit host.start_main(entry_fn=tmain.run_test)
 
+emit script_host.rodata
+emit qvm_mod.rodata
 emit reactor.rodata
 emit netc.rodata
 emit tmain.rodata
@@ -35,6 +49,7 @@ emit tmain.rodata
 emit osfs.text
 emit ostime.text
 emit vm.text
+emit vm.text_jit
 emit osnet.text
 emit poll.text
 emit smem.text
@@ -45,11 +60,23 @@ emit sha.text
 emit noise.text
 emit rng.text
 emit bs.text
+emit script_host.text
+emit xp.text
+emit cont.text
+emit varp_mod.text
+emit combat.text
+emit prayer.text
+emit farming.text
+emit ge.text
+emit drops.text
+emit bosses.text
 emit col.text
 emit pathfind.text
 emit proto.text
 emit sync.text
 emit world.text
+emit gameplay.text
+emit qvm_mod.text
 emit reactor.text
 emit netc.text
 emit tmain.text
