@@ -1323,7 +1323,14 @@ region text
 
             if audio_host ~= (0 as *audio_mod.AudioHost) then
                 mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
-                audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES)
+                // Pump up to 4 x 256-frame blocks (21.3 ms @ 48 kHz) per 16 ms frame to prevent XRUN starvation
+                local ablk: u32 = 0
+                while ablk < 4 do
+                    if audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES) <= 0 then
+                        break
+                    end
+                    ablk += 1
+                end
             end
 
             tick = tick + 1

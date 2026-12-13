@@ -19,7 +19,7 @@ export const TAB_MAGIC:     u32 = 6
 export const TAB_CLAN:      u32 = 7
 export const TAB_FRIENDS:   u32 = 8
 export const TAB_IGNORE:    u32 = 9
-export const TAB_LOGOUT:    u32 = 10
+export const TAB_NOTES:     u32 = 10
 export const TAB_SETTINGS:  u32 = 11
 export const TAB_EMOTES:    u32 = 12
 export const TAB_MUSIC:     u32 = 13
@@ -171,7 +171,8 @@ region text
 	end
 
 	// Deterministic integer screen-offset (dx_px, dy_px from map center) -> RS2 world tile projection.
-	// Screen +X maps East (+tile_x), screen +Y maps South (-tile_y).
+	// Spec §3.3.6 LOD scale: 2 px/tile @ 100% (z=256), 4 px/tile @ 200% (z=512), 0.75 px/tile @ 37.5% (z=96).
+	// Uses centered floor division for symmetric pixel-to-tile mapping around center.
 	export function world_map_screen_to_tile(m: *const WorldMap755, dx_px: i32, dy_px: i32, out_x: *i32, out_y: *i32)
 		if m == (0 as *const WorldMap755) or out_x == (0 as *i32) or out_y == (0 as *i32) then
 			return
@@ -183,8 +184,21 @@ region text
 			z = WORLD_MAP_ZOOM_MAX_Q8
 		end
 		local z64: i64 = z as i64
-		local dt_x: i64 = ((dx_px as i64) * 256) / z64
-		local dt_y: i64 = ((dy_px as i64) * 256) / z64
+		local half_z: i64 = z64 >> 1
+		local nx: i64 = (dx_px as i64) * 128 + half_z
+		local dt_x: i64 = 0
+		if nx >= 0 then
+			dt_x = nx / z64
+		else
+			dt_x = -(((-nx) + z64 - 1) / z64)
+		end
+		local ny: i64 = (dy_px as i64) * 128 + half_z
+		local dt_y: i64 = 0
+		if ny >= 0 then
+			dt_y = ny / z64
+		else
+			dt_y = -(((-ny) + z64 - 1) / z64)
+		end
 		out_x[0] = clamp_world_coord((m.center_x as i64) + dt_x)
 		out_y[0] = clamp_world_coord((m.center_y as i64) - dt_y)
 	end
@@ -265,15 +279,7 @@ region text
 			return -1
 		end
 
-		local slot: u32 = NOTES_MAX_COUNT
-		local i: u32 = 0
-		while i < NOTES_MAX_COUNT do
-			if h.notes[i].active == 0 then
-				slot = i
-				break
-			end
-			i += 1
-		end
+		local slot: u32 = h.note_count
 		if slot >= NOTES_MAX_COUNT then
 			return -1
 		end
@@ -295,26 +301,35 @@ region text
 		return slot as i32
 	end
 
-	// Deletes note at slot `idx` (0..29). Returns true if an active note was deleted.
+	// Deletes note at slot `idx` (0..note_count-1) and compacts trailing notes to stay contiguous.
 	export function hud_note_delete(h: *HudState, idx: u32): bool
-		if h == (0 as *HudState) or idx >= NOTES_MAX_COUNT then
+		if h == (0 as *HudState) or idx >= h.note_count or h.note_count > NOTES_MAX_COUNT then
 			return false
 		end
-		if h.notes[idx].active == 0 then
-			return false
+		local i: u32 = idx
+		while i + 1 < h.note_count do
+			h.notes[i].active = h.notes[i + 1].active
+			h.notes[i].len = h.notes[i + 1].len
+			h.notes[i].color = h.notes[i + 1].color
+			h.notes[i]._pad = 0
+			local c: u32 = 0
+			while c < 52 do
+				h.notes[i].text[c] = h.notes[i + 1].text[c]
+				c += 1
+			end
+			i += 1
 		end
-		h.notes[idx].active = 0
-		h.notes[idx].len = 0
-		h.notes[idx].color = 0
-		h.notes[idx]._pad = 0
+		local last: u32 = h.note_count - 1
+		h.notes[last].active = 0
+		h.notes[last].len = 0
+		h.notes[last].color = 0
+		h.notes[last]._pad = 0
 		local c: u32 = 0
 		while c < 52 do
-			h.notes[idx].text[c] = 0
+			h.notes[last].text[c] = 0
 			c += 1
 		end
-		if h.note_count > 0 then
-			h.note_count -= 1
-		end
+		h.note_count = last
 		return true
 	end
 
@@ -349,21 +364,26 @@ region text
 		return count as i32
 	end
 
-	// Canonical 2009 Clan Chat kick permission check:
-	// actor must have rank >= kick_req_rank, strictly outrank target, and owner cannot be kicked.
+	// Canonical 2009 Clan Chat kick permission check (Spec §8.2.2):
+	// minimum kick rank is Corporal+, actor must have rank >= max(kick_req_rank, Corporal),
+	// strictly outrank target, and owner cannot be kicked.
 	export function hud_clan_can_kick(actor_rank: u8, target_rank: u8, kick_req_rank: u8): bool
 		if target_rank >= CLAN_RANK_OWNER then
 			return false
 		end
-		if actor_rank < kick_req_rank then
+		local eff_req: u8 = kick_req_rank
+		if eff_req < CLAN_RANK_CORPORAL then
+			eff_req = CLAN_RANK_CORPORAL
+		end
+		if actor_rank < eff_req then
 			return false
 		end
 		return actor_rank > target_rank
 	end
 
-	// Dec 2009 Spellbook autocast (Spec T-12): autocast works without requiring a staff.
+	// Dec 2009 Spellbook autocast (Spec T-12): autocast works without requiring a staff; spell_id == 0 clears autocast.
 	export function hud_set_autocast(h: *HudState, spell_id: u16, has_staff: bool): bool
-		if h == (0 as *HudState) or spell_id == 0 then
+		if h == (0 as *HudState) then
 			return false
 		end
 		if has_staff then
@@ -372,6 +392,16 @@ region text
 			h.autocast_spell_id = spell_id
 		end
 		return true
+	end
+
+	// Toggles a 2009 Spellbook filter bit (FILTER_COMBAT..FILTER_SHOW_NO_LEVEL) and returns updated mask.
+	export function hud_toggle_spell_filter(h: *HudState, filter_bit: u32): u32
+		if h == (0 as *HudState) then
+			return 0
+		end
+		local clean: u32 = filter_bit & FILTER_ALL_DEFAULT
+		h.spell_filter_mask = h.spell_filter_mask ^ clean
+		return h.spell_filter_mask
 	end
 
 end

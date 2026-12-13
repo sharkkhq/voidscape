@@ -158,7 +158,13 @@ region text
 				end
 				ah.headless = 1
 			else
-				ah.headless = 0
+				// Inspect AudioStream.state at offset +52 (_STATE_RING_ONLY = 4) for Darwin platform_ctx == 0
+				local dev_bytes: *const u8 = (&ah.dev_mem[0] as u64) as *const u8
+				if (dev_bytes[52] & 4) ~= 0 then
+					ah.headless = 1
+				else
+					ah.headless = 0
+				end
 			end
 		end
 
@@ -201,23 +207,31 @@ region text
 			n = AUDIO_BLOCK_FRAMES
 		end
 
-		local pcm: [512]i16
-		mixer_mod.mixer_render_stereo_i16(&ah.mixer, &pcm[0], n)
-
 		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		local writable: u32 = os_audio.writable_frames(stream)
 		if ah.headless ~= 0 then
-			local writable: u32 = os_audio.writable_frames(stream)
 			if writable < n then
 				local need: u32 = n - writable
 				local drain: [512]i16
 				os_audio.read_frames(stream, (&drain[0] as u64) as *u8, need)
 			end
+		else
+			if writable < n then
+				// Ring is already full enough; do not advance mixer voice cursors past unwritten frames
+				return 0
+			end
 		end
+
+		local pcm: [512]i16
+		mixer_mod.mixer_render_stereo_i16(&ah.mixer, &pcm[0], n)
 
 		local wr: i64 = os_audio.write_frames(stream, (&pcm[0] as u64) as *const u8, n)
 		if wr < 0 then
 			ah.underruns += 1
 			return wr as i32
+		end
+		if wr < (n as i64) then
+			ah.underruns += 1
 		end
 		ah.frames_mixed += wr as u64
 		return wr as i32

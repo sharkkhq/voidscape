@@ -41,8 +41,13 @@ region text
 			pcm_sample[si as usize] = ((si as i32) * 200 - 6400) as i16
 			si += 1
 		end
+		// Play 32 concurrent spatial voices across the soak
 		mixer_mod.mixer_set_listener(&ah.mixer, 32, 32)
-		mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 33, 32)
+		local vi: u32 = 0
+		while vi < 32 do
+			mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 32 + ((vi & 3) as i32), 32)
+			vi += 1
+		end
 
 		local blk: u32 = 0
 		while blk < 256 do
@@ -102,6 +107,17 @@ region text
 			return 11
 		end
 
+		// Extreme i16 symmetry check: lerp(-32768, 32767, t) == lerp(32767, -32768, 32768 - t)
+		pose_a.bones[1].tx_q8 = -32768
+		pose_b.bones[1].tx_q8 = 32767
+		local p_fwd: kit_mesh.BonePose16
+		local p_rev: kit_mesh.BonePose16
+		kit_mesh.bone_pose_lerp(&pose_a, &pose_b, 8192, &p_fwd)
+		kit_mesh.bone_pose_lerp(&pose_b, &pose_a, 24576, &p_rev)
+		if p_fwd.bones[1].tx_q8 ~= p_rev.bones[1].tx_q8 then
+			return 39
+		end
+
 		local mc_mem: *u8 = vm.alloc_rw(16384)
 		if (mc_mem as u64) == 0 then
 			return 12
@@ -109,7 +125,7 @@ region text
 		local mc: *kit_mesh.PlayerMeshCache = (mc_mem as u64) as *kit_mesh.PlayerMeshCache
 		kit_mesh.mesh_cache_init(mc)
 
-		// Duplicate outfits must share 1 slot
+		// Duplicate outfits must share 1 slot, and released entries remain warm for A->B->A cache hits!
 		local key1: kit_mesh.PlayerKitKey
 		smem.zero(&key1 as *u8, sizeof(kit_mesh.PlayerKitKey))
 		key1.equip_ids[3] = 4151
@@ -125,8 +141,18 @@ region text
 		if not kit_mesh.mesh_cache_release(mc, s2) or mc.active_slots ~= 0 then
 			return 15
 		end
+		// Double-release must fail safely
+		if kit_mesh.mesh_cache_release(mc, s2) then
+			return 40
+		end
+		// Warm cache hit on re-acquire of released outfit
+		local s_warm: u32 = kit_mesh.mesh_cache_acquire(mc, &key1)
+		if s_warm ~= s1 or mc.hits ~= 2 or mc.active_slots ~= 1 then
+			return 41
+		end
+		kit_mesh.mesh_cache_release(mc, s_warm)
 
-		// 10,000 appearance swaps with zero free-list leaks
+		// 10,000 distinct appearance swaps: must exercise real evictions (> 0) with 0 pinned leaks
 		local swap: u32 = 0
 		while swap < 10000 do
 			local k: kit_mesh.PlayerKitKey
@@ -142,7 +168,7 @@ region text
 			end
 			swap += 1
 		end
-		if mc.active_slots ~= 0 then
+		if mc.active_slots ~= 0 or mc.evictions == 0 then
 			return 18
 		end
 
@@ -197,6 +223,10 @@ region text
 		if hud_panel.hud_friend_add(h, 999) >= 0 then
 			return 25
 		end
+		// Dedup hit even at 100 F2P cap must return existing index without incrementing count
+		if hud_panel.hud_friend_add(h, 42) ~= 41 or h.friends_count ~= 100 then
+			return 42
+		end
 
 		// P2P cap = 200 friends
 		hud_panel.hud_state_init(h, true)
@@ -211,14 +241,14 @@ region text
 			return 27
 		end
 
-		// 30 notes cap + 50 char cap
+		// 30 notes cap + 50 char cap + compaction on delete
 		local long_note: *const u8 = "01234567890123456789012345678901234567890123456789X"
 		if hud_panel.hud_note_add(h, long_note, 51, 0) ~= -2 then
 			return 28
 		end
 		local ni: u32 = 0
 		while ni < 30 do
-			if hud_panel.hud_note_add(h, "Slayer task: Abyssal demons", 27, 1) < 0 then
+			if hud_panel.hud_note_add(h, "Slayer task: Abyssal demons", 27, (ni & 3) as u8) < 0 then
 				return 29
 			end
 			ni += 1
@@ -226,11 +256,12 @@ region text
 		if hud_panel.hud_note_add(h, "Overflow note", 13, 0) ~= -1 then
 			return 30
 		end
-		if not hud_panel.hud_note_delete(h, 0) or hud_panel.hud_note_add(h, "Reused slot", 11, 0) ~= 0 then
+		// Deleting slot 0 compacts slots 1..29 -> 0..28, so next append lands at slot 29!
+		if not hud_panel.hud_note_delete(h, 0) or h.notes[0].color ~= 1 or hud_panel.hud_note_add(h, "Appended tail", 13, 2) ~= 29 then
 			return 31
 		end
 
-		// Clan chat rank kick checks
+		// Clan chat rank kick checks (Corporal+ minimum floor enforced even if kick_req_rank < Corporal)
 		if not hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_CAPTAIN, hud_panel.CLAN_RANK_SERGEANT, hud_panel.CLAN_RANK_LIEUTENANT) then
 			return 32
 		end
@@ -240,13 +271,23 @@ region text
 		if hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_OWNER, hud_panel.CLAN_RANK_OWNER, hud_panel.CLAN_RANK_LIEUTENANT) then
 			return 34
 		end
+		if hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_RECRUIT, hud_panel.CLAN_RANK_FRIEND, hud_panel.CLAN_RANK_NONE) then
+			return 43
+		end
 
-		// Dec 2009 staffless autocast (T-12)
+		// Dec 2009 staffless autocast + clear + Spellbook filter toggle (T-12)
 		if not hud_panel.hud_set_autocast(h, 1189, false) or h.autocast_spell_id ~= 1189 then
 			return 35
 		end
+		if not hud_panel.hud_set_autocast(h, 0, false) or h.autocast_spell_id ~= 0 then
+			return 44
+		end
+		local fmask: u32 = hud_panel.hud_toggle_spell_filter(h, hud_panel.FILTER_COMBAT)
+		if (fmask & hud_panel.FILTER_COMBAT) ~= 0 then
+			return 45
+		end
 
-		// World Map 755 zoom clamping (37.5%..200%) & <= 16 MiB RAM budget (E-22)
+		// World Map 755 zoom clamping (37.5%..200%), <= 16 MiB RAM budget & symmetric 2px/tile projection (E-22)
 		hud_panel.world_map_set_zoom(&h.world_map, 10)
 		if h.world_map.zoom_q8 ~= hud_panel.WORLD_MAP_ZOOM_MIN_Q8 or (h.world_map.tile_cache_bytes as usize) > hud_panel.WORLD_MAP_RAM_BUDGET then
 			return 36
@@ -254,6 +295,18 @@ region text
 		hud_panel.world_map_set_zoom(&h.world_map, 999)
 		if h.world_map.zoom_q8 ~= hud_panel.WORLD_MAP_ZOOM_MAX_Q8 or (h.world_map.tile_cache_bytes as usize) > hud_panel.WORLD_MAP_RAM_BUDGET then
 			return 37
+		end
+		// At 100% zoom (256 -> 2 px/tile): dx=+20px -> +10 tiles East, dy=+20px -> -10 tiles South
+		hud_panel.world_map_set_zoom(&h.world_map, 256)
+		local wx: i32 = 0
+		local wy: i32 = 0
+		hud_panel.world_map_screen_to_tile(&h.world_map, 20, 20, &wx, &wy)
+		if wx ~= (hud_panel.WORLD_MAP_DEFAULT_X + 10) or wy ~= (hud_panel.WORLD_MAP_DEFAULT_Y - 10) then
+			return 46
+		end
+		hud_panel.world_map_screen_to_tile(&h.world_map, -20, -20, &wx, &wy)
+		if wx ~= (hud_panel.WORLD_MAP_DEFAULT_X - 10) or wy ~= (hud_panel.WORLD_MAP_DEFAULT_Y + 10) then
+			return 47
 		end
 		hud_panel.world_map_pan(&h.world_map, -10000, 10000)
 		if h.world_map.center_x ~= 1024 or h.world_map.center_y ~= 4096 then

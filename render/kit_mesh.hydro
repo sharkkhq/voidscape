@@ -89,7 +89,8 @@ region text
 	function lerp_i16_q15(v0: i16, v1: i16, t_q15: i64): i16
 		local a: i64 = v0 as i64
 		local b: i64 = v1 as i64
-		local res: i64 = a + (((b - a) * t_q15) >> 15)
+		// Half-ULP rounding preserves exact endpoints (t=0, t=32768) and symmetry lerp(a,b,t)==lerp(b,a,32768-t)
+		local res: i64 = a + ((((b - a) * t_q15) + 16384) >> 15)
 		if res > 32767 then
 			res = 32767
 		elseif res < -32768 then
@@ -244,11 +245,17 @@ region text
 
 		local h: u64 = kit_key_hash(key)
 
-		// Pass 1: deduplicate against active entries
+		// Pass 1: deduplicate against cached entries (including warm unpinned ref_count == 0 entries)
 		local i: u32 = 0
 		while i < MESH_CACHE_SLOTS do
 			if c.entries[i].active ~= 0 and c.entries[i].key_hash == h then
 				if kit_key_eq(&c.entries[i].key, key) then
+					if c.entries[i].ref_count == 0xFFFFFFFF then
+						return CACHE_INVALID
+					end
+					if c.entries[i].ref_count == 0 then
+						c.active_slots += 1
+					end
 					c.entries[i].ref_count += 1
 					c.hits += 1
 					return i
@@ -257,7 +264,7 @@ region text
 			i += 1
 		end
 
-		// Pass 2: pop free-list slot, or evict a ref_count == 0 slot
+		// Pass 2: pop free-list slot, or evict a warm unpinned (ref_count == 0) slot
 		local slot: u32 = CACHE_INVALID
 		if c.free_head < MESH_CACHE_SLOTS then
 			slot = c.free_head
@@ -274,6 +281,7 @@ region text
 				if c.entries[e].active ~= 0 and c.entries[e].ref_count == 0 then
 					slot = e
 					c.evictions += 1
+					c.active_slots += 1
 					break
 				end
 				e += 1
@@ -299,8 +307,8 @@ region text
 		return slot
 	end
 
-	// Decrements ref_count for `slot`; when ref_count reaches 0, recycles the slot back onto
-	// the intrusive free-list (zero leaks across unbounded appearance swaps).
+	// Decrements ref_count for `slot`; when ref_count reaches 0, keeps the entry warm in cache
+	// for fast re-acquire (and decrements active_slots pinned count; evictable on cache pressure).
 	export function mesh_cache_release(c: *PlayerMeshCache, slot: u32): bool
 		if c == (0 as *PlayerMeshCache) or slot >= MESH_CACHE_SLOTS then
 			return false
@@ -310,15 +318,6 @@ region text
 		end
 		c.entries[slot].ref_count -= 1
 		if c.entries[slot].ref_count == 0 then
-			c.entries[slot].active = 0
-			c.entries[slot].key_hash = 0
-			c.entries[slot].vert_count = 0
-			if c.free_head < MESH_CACHE_SLOTS then
-				c.entries[slot].next_free = c.free_head as u8
-			else
-				c.entries[slot].next_free = FREE_LIST_END
-			end
-			c.free_head = slot
 			if c.active_slots > 0 then
 				c.active_slots -= 1
 			end
