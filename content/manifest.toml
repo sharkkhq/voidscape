@@ -17,7 +17,7 @@ spawn_y = 3218
 spawn_plane = 0
 region_size = 64
 active_radius = 2
-default_regions = [12850, 12851, 12594, 12595]
+default_regions = [12850, 12338, 13106, 12853]
 
 [content]
 format_version = 1
@@ -30,3 +30,6 @@ cook_assistant_script = "content/quests/cook_assistant/script.lua"
 
 [paths]
 regions = "content/world/regions.toml"
+spellbooks = "content/magic/spellbooks.toml"
+familiars = "content/summoning/familiars.toml"
+diaries = "content/diaries/diaries_2009.toml"

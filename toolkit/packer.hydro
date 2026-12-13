@@ -12,13 +12,16 @@ import "std/compress/lz4.asm" as lz4
 import "build/gen/common/rpak.hydro.asm" as rpak
 
 export const PACKER_MIN_WORK_BYTES: usize = 131072
-export const PACKER_CHUNK_COUNT: u32 = 6
+export const PACKER_CHUNK_COUNT: u32 = 9
 
 const RAW_BUF_CAP: usize = 32768
 const LZ4_SCRATCH_OFF: u64 = 32768
 const ARCHIVE_BUF_OFF: u64 = 36864
 const TOC_OFFSET: u64 = 64
-const DATA_START_OFF: u64 = 352
+const DATA_START_OFF: u64 = 496
+
+const assert(DATA_START_OFF == TOC_OFFSET + (PACKER_CHUNK_COUNT as u64) * 48)
+const assert(ARCHIVE_BUF_OFF == (RAW_BUF_CAP as u64) + 4096)
 
 region text
 
@@ -211,6 +214,33 @@ export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: 
 	end
 	cur_off = next_off as u64
 
+	// Chunk 6: content/magic/spellbooks.toml (RPAK_TYPE_SPELLBOOKS, id=1, TOML)
+	local slot6: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 288) as *rpak.RpakTocEntry
+	local meta6: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_SPELLBOOKS as u64)
+	next_off = pack_one_chunk("content/magic/spellbooks.toml", meta6, slot6, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 7: content/summoning/familiars.toml (RPAK_TYPE_FAMILIARS, id=1, TOML)
+	local slot7: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 336) as *rpak.RpakTocEntry
+	local meta7: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_FAMILIARS as u64)
+	next_off = pack_one_chunk("content/summoning/familiars.toml", meta7, slot7, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 8: content/diaries/diaries_2009.toml (RPAK_TYPE_DIARIES, id=1, TOML)
+	local slot8: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 384) as *rpak.RpakTocEntry
+	local meta8: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_DIARIES as u64)
+	next_off = pack_one_chunk("content/diaries/diaries_2009.toml", meta8, slot8, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
 	// Populate 64-byte RpakHeader
 	local hdr: *rpak.RpakHeader = archive_base as *rpak.RpakHeader
 	hdr.magic = rpak.RPAK_MAGIC
@@ -226,6 +256,11 @@ export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: 
 	local body_len: usize = (cur_off - 64) as usize
 	local root_dst: *u8 = (archive_base + 32) as *u8
 	blake3.hash(body_ptr, body_len, root_dst, 32)
+
+	// Validate archive before committing to disk
+	if rpak.rpak_validate_archive(archive_base as *const u8, cur_off as usize) ~= 0 then
+		return -15
+	end
 
 	// Commit atomically via temp file + rename
 	local wrc: i64 = write_atomic_file(out_path, archive_base as *const u8, cur_off as usize)
