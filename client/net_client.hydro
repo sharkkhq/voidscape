@@ -85,11 +85,27 @@ export struct NetClient
 	tx:             noise.NoiseCipher
 	rx:             noise.NoiseCipher
 	rx_buf:         [2048]u8
-	local_player:   NetEntity
-	remote_players: [16]NetEntity
-	npcs:           [16]NetEntity
+	local_player:    NetEntity
+	remote_players:  [16]NetEntity
+	npcs:            [16]NetEntity
+	varp_count:      u32
+	skill_count:     u32
+	container_count: u32
+	hit_count:       u32
+	last_varp_id:    u16
+	last_skill_id:   u8
+	last_skill_lvl:  u8
+	last_varp_val:   u32
+	last_skill_xp:   u32
+	last_cont_id:    u8
+	last_cont_slot:  u8
+	last_hit_dmg:    u16
+	last_cont_item:  u32
+	last_cont_amt:   u32
+	last_hit_hp:     u16
+	_pad4:           u16
 end
-const assert(sizeof(NetClient) == 2984)
+const assert(sizeof(NetClient) == 3032)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
 const assert(offsetof(NetClient, connected) == 8)
@@ -591,6 +607,122 @@ region text
 		return true
 	end
 
+	export function net_client_send_interact_npc(nc: *NetClient, npc_idx: u16, op: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = (npc_idx & 0xFF) as u8
+		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
+		payload[2] = op
+		payload[3] = 0
+		if not send_noise_pkt(nc, proto.C2S_INTERACT_NPC, &payload[0], 4) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_attack_npc(nc: *NetClient, npc_idx: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = (npc_idx & 0xFF) as u8
+		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
+		payload[2] = 0
+		payload[3] = 0
+		if not send_noise_pkt(nc, proto.C2S_ATTACK_NPC, &payload[0], 4) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_toggle_prayer(nc: *NetClient, book: u8, prayer_idx: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = book
+		payload[1] = prayer_idx
+		payload[2] = 0
+		payload[3] = 0
+		if not send_noise_pkt(nc, proto.C2S_TOGGLE_PRAYER, &payload[0], 4) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_equip_item(nc: *NetClient, inv_slot: u16, equip_slot: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = (inv_slot & 0xFF) as u8
+		payload[1] = ((inv_slot >> 8) & 0xFF) as u8
+		payload[2] = (equip_slot & 0xFF) as u8
+		payload[3] = ((equip_slot >> 8) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_EQUIP_ITEM, &payload[0], 4) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_bank_op(nc: *NetClient, is_withdraw: u8, item_id: u32, amount: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [12]u8
+		payload[0] = is_withdraw
+		payload[1] = 0
+		payload[2] = 0
+		payload[3] = 0
+		payload[4] = (item_id & 0xFF) as u8
+		payload[5] = ((item_id >> 8) & 0xFF) as u8
+		payload[6] = ((item_id >> 16) & 0xFF) as u8
+		payload[7] = ((item_id >> 24) & 0xFF) as u8
+		payload[8] = (amount & 0xFF) as u8
+		payload[9] = ((amount >> 8) & 0xFF) as u8
+		payload[10] = ((amount >> 16) & 0xFF) as u8
+		payload[11] = ((amount >> 24) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_BANK_OP, &payload[0], 12) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_ge_offer(nc: *NetClient, is_sell: u8, item_id: u32, unit_price: u32, qty: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [16]u8
+		payload[0] = is_sell
+		payload[1] = 0
+		payload[2] = 0
+		payload[3] = 0
+		payload[4] = (item_id & 0xFF) as u8
+		payload[5] = ((item_id >> 8) & 0xFF) as u8
+		payload[6] = ((item_id >> 16) & 0xFF) as u8
+		payload[7] = ((item_id >> 24) & 0xFF) as u8
+		payload[8] = (unit_price & 0xFF) as u8
+		payload[9] = ((unit_price >> 8) & 0xFF) as u8
+		payload[10] = ((unit_price >> 16) & 0xFF) as u8
+		payload[11] = ((unit_price >> 24) & 0xFF) as u8
+		payload[12] = (qty & 0xFF) as u8
+		payload[13] = ((qty >> 8) & 0xFF) as u8
+		payload[14] = ((qty >> 16) & 0xFF) as u8
+		payload[15] = ((qty >> 24) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_GE_OFFER, &payload[0], 16) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
 	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
 	// Returns number of packets processed (>= 0), or -1 on disconnect / protocol error.
 	export function net_client_poll(nc: *NetClient, now_ns: u64): i32
@@ -831,6 +963,41 @@ region text
 					si += 1
 				end
 				nc.gni_count += 1
+			elseif hdr.opcode == proto.S2C_VARP_UPDATE then
+				if hdr.length ~= 8 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.last_varp_id = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+				nc.last_varp_val = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				nc.varp_count += 1
+			elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
+				if hdr.length ~= 8 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.last_skill_id = pt[poff + 0]
+				nc.last_skill_lvl = pt[poff + 1]
+				nc.last_skill_xp = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				nc.skill_count += 1
+			elseif hdr.opcode == proto.S2C_CONTAINER_SLOT then
+				if hdr.length ~= 12 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.last_cont_id = pt[poff + 0]
+				nc.last_cont_slot = pt[poff + 1]
+				nc.last_cont_item = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				nc.last_cont_amt = (pt[poff + 8] as u32) | ((pt[poff + 9] as u32) << 8) | ((pt[poff + 10] as u32) << 16) | ((pt[poff + 11] as u32) << 24)
+				nc.container_count += 1
+			elseif hdr.opcode == proto.S2C_COMBAT_HIT then
+				if hdr.length ~= 8 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				nc.last_hit_dmg = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
+				nc.last_hit_hp = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
+				nc.hit_count += 1
 			end
 
 			processed += 1

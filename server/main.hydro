@@ -12,6 +12,8 @@ import "std/fmt.asm" as sfmt
 import "std/storage/wal.asm" as wal
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "build/gen/server/reactor.hydro.asm" as reactor
 
 const STDOUT_FD: i64 = 1
@@ -21,6 +23,9 @@ const TICK_NS_SMOKE: u64 = 1_000_000
 const MAX_CMD_TICKS: u64 = 1_000_000_000
 const WORLD_ARENA_BYTES: usize = 65536
 const REACTOR_ARENA_BYTES: usize = 32768
+const SIM_ARENA_BYTES: usize = 262144
+const QVM_ARENA_BYTES: usize = 8192
+const QVM_HEAP_BYTES: u64 = 1048576
 const LOOPBACK_IPV4_NET: u32 = 0x0100007F
 
 region text
@@ -334,6 +339,29 @@ function cmd_listen(port_str: *const u8): i64
 		return 4
 	end
 
+	local sim_mem: *u8 = vm.alloc_rw(SIM_ARENA_BYTES)
+	local qvm_mem: *u8 = vm.alloc_rw(QVM_ARENA_BYTES)
+	if sim_mem == (0 as *u8) or qvm_mem == (0 as *u8) then
+		if qvm_mem ~= (0 as *u8) then vm.free(qvm_mem, QVM_ARENA_BYTES) end
+		if sim_mem ~= (0 as *u8) then vm.free(sim_mem, SIM_ARENA_BYTES) end
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		vm.free(rmem, REACTOR_ARENA_BYTES)
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for SimWorld/QuestVm failed\n")
+		return 5
+	end
+	local sim: *gameplay.SimWorld = (sim_mem as u64) as *gameplay.SimWorld
+	local qvm: *qvm_mod.QuestVm = (qvm_mem as u64) as *qvm_mod.QuestVm
+	gameplay.sim_init(sim)
+	local qvm_ok: bool = qvm_mod.quest_vm_init(qvm, QVM_HEAP_BYTES)
+	if qvm_ok then
+		qvm_mod.quest_vm_load_file(qvm, "content/quests/cook_assistant/script.lua")
+		reactor.reactor_attach_sim(r, sim, qvm)
+	else
+		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
+	end
+
 	local bound_port: i64 = osnet.local_port(lfd)
 	print_cstr(STDOUT_FD, "[OK] voidscape-server listening on 127.0.0.1:")
 	if bound_port >= 0 then
@@ -346,7 +374,12 @@ function cmd_listen(port_str: *const u8): i64
 	reactor.reactor_run_forever(r)
 
 	reactor.reactor_close(r)
+	if qvm_ok then
+		qvm_mod.quest_vm_destroy(qvm)
+	end
 	osnet.close(lfd as i32)
+	vm.free(qvm_mem, QVM_ARENA_BYTES)
+	vm.free(sim_mem, SIM_ARENA_BYTES)
 	vm.free(rmem, REACTOR_ARENA_BYTES)
 	vm.free(mem, WORLD_ARENA_BYTES)
 	return 0

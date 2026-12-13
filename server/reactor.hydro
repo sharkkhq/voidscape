@@ -9,6 +9,10 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/server/world.hydro.asm" as world
+import "build/gen/engine/sim/container.hydro.asm" as cont
+import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 
 export const MAX_CONNS: u32 = 15
 
@@ -60,6 +64,8 @@ const assert(offsetof(ConnSlot, rx_buf) == 456)
 
 export struct Reactor
 	world:        *world.WorldState
+	sim:          *gameplay.SimWorld
+	qvm:          *qvm_mod.QuestVm
 	listen_fd:    i64
 	tick_ns:      u64
 	next_tick_ns: u64
@@ -68,16 +74,18 @@ export struct Reactor
 	poller_mem:   [256]u64
 	conns:        [15]ConnSlot
 end
-const assert(sizeof(Reactor) == 17928)
+const assert(sizeof(Reactor) == 17944)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
-const assert(offsetof(Reactor, listen_fd) == 8)
-const assert(offsetof(Reactor, tick_ns) == 16)
-const assert(offsetof(Reactor, next_tick_ns) == 24)
-const assert(offsetof(Reactor, poller_open) == 32)
-const assert(offsetof(Reactor, active_conns) == 36)
-const assert(offsetof(Reactor, poller_mem) == 40)
-const assert(offsetof(Reactor, conns) == 2088)
+const assert(offsetof(Reactor, sim) == 8)
+const assert(offsetof(Reactor, qvm) == 16)
+const assert(offsetof(Reactor, listen_fd) == 24)
+const assert(offsetof(Reactor, tick_ns) == 32)
+const assert(offsetof(Reactor, next_tick_ns) == 40)
+const assert(offsetof(Reactor, poller_open) == 48)
+const assert(offsetof(Reactor, active_conns) == 52)
+const assert(offsetof(Reactor, poller_mem) == 56)
+const assert(offsetof(Reactor, conns) == 2104)
 
 region text
 
@@ -144,6 +152,62 @@ region text
 		return send_noise_pkt(fd, tx, proto.S2C_ORBS_UPDATE, &orbs[0], 8)
 	end
 
+	function send_varp_update(fd: i64, tx: *noise.NoiseCipher, varp_id: u16, value: u32): bool
+		local buf: [8]u8
+		buf[0] = (varp_id & 0xFF) as u8
+		buf[1] = ((varp_id >> 8) & 0xFF) as u8
+		buf[2] = 0
+		buf[3] = 0
+		buf[4] = (value & 0xFF) as u8
+		buf[5] = ((value >> 8) & 0xFF) as u8
+		buf[6] = ((value >> 16) & 0xFF) as u8
+		buf[7] = ((value >> 24) & 0xFF) as u8
+		return send_noise_pkt(fd, tx, proto.S2C_VARP_UPDATE, &buf[0], 8)
+	end
+
+	function send_skill_update(fd: i64, tx: *noise.NoiseCipher, skill_id: u8, level: u8, xp_val: u32): bool
+		local buf: [8]u8
+		buf[0] = skill_id
+		buf[1] = level
+		buf[2] = 0
+		buf[3] = 0
+		buf[4] = (xp_val & 0xFF) as u8
+		buf[5] = ((xp_val >> 8) & 0xFF) as u8
+		buf[6] = ((xp_val >> 16) & 0xFF) as u8
+		buf[7] = ((xp_val >> 24) & 0xFF) as u8
+		return send_noise_pkt(fd, tx, proto.S2C_SKILL_UPDATE, &buf[0], 8)
+	end
+
+	function send_container_slot(fd: i64, tx: *noise.NoiseCipher, cid: u8, slot_idx: u8, item_id: u32, amount: u32): bool
+		local buf: [12]u8
+		buf[0] = cid
+		buf[1] = slot_idx
+		buf[2] = 0
+		buf[3] = 0
+		buf[4] = (item_id & 0xFF) as u8
+		buf[5] = ((item_id >> 8) & 0xFF) as u8
+		buf[6] = ((item_id >> 16) & 0xFF) as u8
+		buf[7] = ((item_id >> 24) & 0xFF) as u8
+		buf[8] = (amount & 0xFF) as u8
+		buf[9] = ((amount >> 8) & 0xFF) as u8
+		buf[10] = ((amount >> 16) & 0xFF) as u8
+		buf[11] = ((amount >> 24) & 0xFF) as u8
+		return send_noise_pkt(fd, tx, proto.S2C_CONTAINER_SLOT, &buf[0], 12)
+	end
+
+	function send_combat_hit(fd: i64, tx: *noise.NoiseCipher, tkind: u8, tidx: u8, dmg: u16, thp: u16): bool
+		local buf: [8]u8
+		buf[0] = tkind
+		buf[1] = tidx
+		buf[2] = (dmg & 0xFF) as u8
+		buf[3] = ((dmg >> 8) & 0xFF) as u8
+		buf[4] = (thp & 0xFF) as u8
+		buf[5] = ((thp >> 8) & 0xFF) as u8
+		buf[6] = 0
+		buf[7] = 0
+		return send_noise_pkt(fd, tx, proto.S2C_COMBAT_HIT, &buf[0], 8)
+	end
+
 	function rx_consume(slot: *ConnSlot, n: usize)
 		local n32: u32 = n as u32
 		if n32 >= slot.rx_len then
@@ -185,6 +249,9 @@ region text
 			slot.fd = -1
 		end
 		if slot.pid ~= 0 and r.world ~= (0 as *world.WorldState) then
+			if r.sim ~= (0 as *gameplay.SimWorld) then
+				gameplay.sim_player_clear(r.sim, slot.pid)
+			end
 			local gone_bit: u16 = ((1 as u32) << slot.pid) as u16
 			local clear_mask: u16 = gone_bit ^ 0xFFFF
 			local j: u32 = 0
@@ -381,6 +448,9 @@ region text
 				local pid: u32 = added as u32
 				slot.pid = pid
 				slot.state = CONN_IN_WORLD
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_player_init(r.sim, r.world, pid)
+				end
 
 				local w: *world.WorldState = r.world
 				local lok: [8]u8
@@ -443,6 +513,116 @@ region text
 				local rc: u8  = rx_pt[poff + 4]
 				world.world_queue_walk(r.world, slot.pid, dx, dy, rc)
 				return 1
+			elseif hdr.opcode == proto.C2S_INTERACT_NPC then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local cur_stage: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
+					local has_egg: bool = cont.container_count(&ps.inv, gameplay.ITEM_EGG) >= 1
+					local has_milk: bool = cont.container_count(&ps.inv, gameplay.ITEM_BUCKET_OF_MILK) >= 1
+					local has_flour: bool = cont.container_count(&ps.inv, gameplay.ITEM_POT_OF_FLOUR) >= 1
+					local qres: qvm_mod.QuestResult
+					if qvm_mod.quest_vm_run_cook(r.qvm, cur_stage, has_egg, has_milk, has_flour, &qres) and qres.ok ~= 0 then
+						local stage_ok: bool = true
+						if cur_stage < 2 and qres.new_stage == 2 then
+							local txq: cont.ContainerTx
+							cont.tx_begin(&txq)
+							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_EGG, 1)
+							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_BUCKET_OF_MILK, 1)
+							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_POT_OF_FLOUR, 1)
+							stage_ok = cont.tx_commit(&txq)
+						end
+						if stage_ok then
+							varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
+							if qres.reward_qp > 0 then
+								ps.quest_points += qres.reward_qp as u16
+							end
+							if not send_varp_update(slot.fd, &slot.tx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
+								return -1
+							end
+							if qres.reward_xp > 0 then
+								local new_lvl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, 7, qres.reward_xp)
+								if not send_skill_update(slot.fd, &slot.tx, 7, new_lvl, ps.xp[7]) then
+									return -1
+								end
+							end
+						end
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_ATTACK_NPC then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_handle_attack_npc(r.sim, r.world, slot.pid, npc_idx)
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_TOGGLE_PRAYER then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local book: u8 = rx_pt[poff + 0]
+				local pidx: u32 = rx_pt[poff + 1] as u32
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_handle_toggle_prayer(r.sim, slot.pid, book, pidx)
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_EQUIP_ITEM then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local inv_slot: u32 = ((rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)) as u32
+				local eq_slot: u32  = ((rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)) as u32
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					if gameplay.sim_handle_equip_item(r.sim, slot.pid, inv_slot, eq_slot) and eq_slot < 11 then
+						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_EQUIP, eq_slot as u8, ps.equip_slots[eq_slot as usize].item_id, ps.equip_slots[eq_slot as usize].amount) then
+							return -1
+						end
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_BANK_OP then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 12 then
+					return -1
+				end
+				local is_wd: u8 = rx_pt[poff + 0]
+				local iid: u32 = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
+				local amt: u32 = (rx_pt[poff + 8] as u32) | ((rx_pt[poff + 9] as u32) << 8) | ((rx_pt[poff + 10] as u32) << 16) | ((rx_pt[poff + 11] as u32) << 24)
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					if gameplay.sim_handle_bank_op(r.sim, slot.pid, is_wd, iid, amt) then
+						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+						local bcnt: u64 = cont.container_count(&ps.bank, iid)
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_BANK, 0, iid, bcnt as u32) then
+							return -1
+						end
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_GE_OFFER then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 16 then
+					return -1
+				end
+				local is_sell: u8 = rx_pt[poff + 0]
+				local iid: u32   = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
+				local price: u32 = (rx_pt[poff + 8] as u32) | ((rx_pt[poff + 9] as u32) << 8) | ((rx_pt[poff + 10] as u32) << 16) | ((rx_pt[poff + 11] as u32) << 24)
+				local qty: u32   = (rx_pt[poff + 12] as u32) | ((rx_pt[poff + 13] as u32) << 8) | ((rx_pt[poff + 14] as u32) << 16) | ((rx_pt[poff + 15] as u32) << 24)
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					local oid: i32 = gameplay.sim_handle_ge_offer(r.sim, slot.pid, is_sell, iid, price, qty)
+					if oid >= 0 then
+						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+						local ccnt: u64 = cont.container_count(&ps.inv, gameplay.ITEM_COINS)
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_INV, 0, gameplay.ITEM_COINS, ccnt as u32) then
+							return -1
+						end
+					end
+				end
+				return 1
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -503,6 +683,8 @@ region text
 		end
 
 		r.world = w
+		r.sim = 0 as *gameplay.SimWorld
+		r.qvm = 0 as *qvm_mod.QuestVm
 		r.listen_fd = listen_fd
 		r.tick_ns = tick_ns
 		r.next_tick_ns = now_ns + tick_ns
@@ -536,6 +718,14 @@ region text
 		end
 
 		return true
+	end
+
+	export function reactor_attach_sim(r: *Reactor, sim: *gameplay.SimWorld, qvm: *qvm_mod.QuestVm)
+		if r == (0 as *Reactor) then
+			return
+		end
+		r.sim = sim
+		r.qvm = qvm
 	end
 
 	export function reactor_close(r: *Reactor)
@@ -597,9 +787,14 @@ region text
 			i += 1
 		end
 
-		// 4. Authoritative world tick + broadcast S2C_GPI_SYNC, S2C_GNI_SYNC, S2C_ORBS_UPDATE
+		// 4. Authoritative world tick + gameplay sim step + broadcast S2C_GPI_SYNC, S2C_GNI_SYNC, S2C_ORBS_UPDATE, S2C_COMBAT_HIT
 		if now_ns >= r.next_tick_ns then
 			world.world_step_tick(r.world)
+			local hits: [16]gameplay.CombatHitEvent
+			local hit_count: u32 = 0
+			if r.sim ~= (0 as *gameplay.SimWorld) then
+				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 16)
+			end
 			r.next_tick_ns += r.tick_ns
 			if now_ns >= r.next_tick_ns + r.tick_ns * 4 then
 				r.next_tick_ns = now_ns + r.tick_ns
@@ -631,6 +826,23 @@ region text
 						end
 						if ok then
 							slot.known_npcs = new_nmask
+						end
+					end
+
+					if ok and hit_count > 0 then
+						local hi: u32 = 0
+						while hi < hit_count and ok do
+							if (hits[hi as usize].attacker_pid as u32) == slot.pid then
+								if not send_combat_hit(slot.fd, &slot.tx, hits[hi as usize].target_kind, hits[hi as usize].target_idx, hits[hi as usize].dmg, hits[hi as usize].target_hp) then
+									ok = false
+								elseif r.sim ~= (0 as *gameplay.SimWorld) and hits[hi as usize].dmg > 0 then
+									local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+									if not send_skill_update(slot.fd, &slot.tx, 0, ps.base_lvl[0], ps.xp[0]) then
+										ok = false
+									end
+								end
+							end
+							hi += 1
 						end
 					end
 
