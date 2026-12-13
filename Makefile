@@ -1,6 +1,12 @@
 .PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9
 
-SAPPHIRE_ROOT ?= $(HOME)/projects/sapphire
+ifeq ($(origin SAPPHIRE_ROOT), undefined)
+  ifneq ($(wildcard $(HOME)/Projects/sapphire/sapphire),)
+    SAPPHIRE_ROOT := $(HOME)/Projects/sapphire
+  else
+    SAPPHIRE_ROOT := $(HOME)/projects/sapphire
+  endif
+endif
 SAPPHIRE      ?= $(SAPPHIRE_ROOT)/sapphire
 HYDRO         ?= $(SAPPHIRE_ROOT)/hydro
 STD_DIR       ?= $(SAPPHIRE_ROOT)/std
