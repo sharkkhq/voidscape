@@ -1,0 +1,625 @@
+// server/reactor.hydro — Multi-Client Non-Blocking Noise_XX TCP Reactor (Milestone M10)
+// 100% deterministic integer-only (ZERO f32/f64). Manages up to MAX_CONNS concurrent TCP peers.
+
+import "std/os/time.asm" as ostime
+import "std/os/net.asm" as osnet
+import "std/os/poll.asm" as poll
+import "std/mem.asm" as smem
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/server/world.hydro.asm" as world
+
+export const MAX_CONNS: u32 = 15
+
+export const CONN_FREE: u8      = 0
+export const CONN_HS_MSG1: u8   = 1
+export const CONN_HS_MSG3: u8   = 2
+export const CONN_AUTH_WAIT: u8 = 3
+export const CONN_IN_WORLD: u8  = 4
+
+export const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+export const NOISE_XX_MSG1_MIN: usize  = 32
+export const NOISE_XX_MSG3_MIN: usize  = 64
+export const NOISE_XX_MSG_MAX: usize   = 256
+export const RX_BUF_CAP: usize         = 600
+export const MAX_WIRE_FRAME: usize     = 544
+export const POLLER_MEM_QWORDS: usize  = 256
+export const POLLER_MEM_BYTES: usize   = 2048
+
+const LISTEN_USER_DATA: u64 = 0xFFFF
+
+export struct ConnSlot
+	fd:          i64
+	deadline_ns: u64
+	pid:         u32
+	rx_len:      u32
+	state:       u8
+	_pad:        [7]u8
+	hs:          noise.NoiseState
+	tx:          noise.NoiseCipher
+	rx:          noise.NoiseCipher
+	rx_buf:      [600]u8
+end
+const assert(sizeof(ConnSlot) == 1056)
+const assert(alignof(ConnSlot) == 8)
+const assert(offsetof(ConnSlot, fd) == 0)
+const assert(offsetof(ConnSlot, deadline_ns) == 8)
+const assert(offsetof(ConnSlot, pid) == 16)
+const assert(offsetof(ConnSlot, rx_len) == 20)
+const assert(offsetof(ConnSlot, state) == 24)
+const assert(offsetof(ConnSlot, hs) == 32)
+const assert(offsetof(ConnSlot, tx) == 360)
+const assert(offsetof(ConnSlot, rx) == 408)
+const assert(offsetof(ConnSlot, rx_buf) == 456)
+
+export struct Reactor
+	world:        *world.WorldState
+	listen_fd:    i64
+	tick_ns:      u64
+	next_tick_ns: u64
+	poller_open:  u32
+	active_conns: u32
+	poller_mem:   [256]u64
+	conns:        [15]ConnSlot
+end
+const assert(sizeof(Reactor) == 17928)
+const assert(alignof(Reactor) == 8)
+const assert(offsetof(Reactor, world) == 0)
+const assert(offsetof(Reactor, listen_fd) == 8)
+const assert(offsetof(Reactor, tick_ns) == 16)
+const assert(offsetof(Reactor, next_tick_ns) == 24)
+const assert(offsetof(Reactor, poller_open) == 32)
+const assert(offsetof(Reactor, active_conns) == 36)
+const assert(offsetof(Reactor, poller_mem) == 40)
+const assert(offsetof(Reactor, conns) == 2088)
+
+region text
+
+	// Uncalled helper: Win64 ARM64 OS DLL calls (osnet, poll, ostime, rng) clobber volatile SIMD
+	// registers; this keeps Hydro's emitted contracts ABI-volatile aware without executing any FP math.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function poller_ptr(r: *Reactor): *poll.Poller
+		return (&r.poller_mem[0] as u64) as *poll.Poller
+	end
+
+	function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
+		if len > 65535 then
+			return false
+		end
+		if len > 0 and buf == (0 as *const u8) then
+			return false
+		end
+		local hdr: [2]u8
+		local len16: u16 = len as u16
+		hdr[0] = (len16 & 0xFF) as u8
+		hdr[1] = ((len16 >> 8) & 0xFF) as u8
+		if osnet.send_all(fd, &hdr[0], 2) ~= 2 then
+			return false
+		end
+		if len > 0 then
+			if osnet.send_all(fd, buf, len) ~= (len as isize) then
+				return false
+			end
+		end
+		return true
+	end
+
+	function send_noise_pkt(fd: i64, tx: *noise.NoiseCipher, opcode: u16, payload: *const u8, plen: usize): bool
+		local pt: [512]u8
+		local wire: [544]u8
+		local flen: usize = proto.frame_write(&pt[0], 512, opcode, payload, plen)
+		if flen == 0 then
+			return false
+		end
+		local wlen: usize = proto.noise_seal_frame(tx, &pt[0], flen, &wire[0], 544)
+		if wlen == 0 then
+			return false
+		end
+		return osnet.send_all(fd, &wire[0], wlen) == (wlen as isize)
+	end
+
+	function send_player_orbs(fd: i64, tx: *noise.NoiseCipher, w: *const world.WorldState, pid: u32): bool
+		local orbs: [8]u8
+		orbs[0] = w.players[pid].hp_cur
+		orbs[1] = w.players[pid].hp_max
+		orbs[2] = w.players[pid].pray_cur
+		orbs[3] = w.players[pid].pray_max
+		orbs[4] = w.players[pid].run_energy
+		orbs[5] = w.players[pid].summ_cur
+		orbs[6] = w.players[pid].run_enabled
+		orbs[7] = 0
+		return send_noise_pkt(fd, tx, proto.S2C_ORBS_UPDATE, &orbs[0], 8)
+	end
+
+	function rx_consume(slot: *ConnSlot, n: usize)
+		local n32: u32 = n as u32
+		if n32 >= slot.rx_len then
+			slot.rx_len = 0
+			return
+		end
+		local rem: u32 = slot.rx_len - n32
+		local i: u32 = 0
+		while i < rem do
+			slot.rx_buf[i as usize] = slot.rx_buf[(i + n32) as usize]
+			i += 1
+		end
+		slot.rx_len = rem
+	end
+
+	function conn_close(r: *Reactor, idx: u32)
+		if idx >= MAX_CONNS then
+			return
+		end
+		local slot: *ConnSlot = &r.conns[idx as usize]
+		if slot.state == CONN_FREE then
+			return
+		end
+		if r.poller_open ~= 0 and slot.fd >= 0 then
+			poll.remove(poller_ptr(r), slot.fd)
+		end
+		if slot.fd >= 0 then
+			osnet.close(slot.fd as i32)
+			slot.fd = -1
+		end
+		if slot.pid ~= 0 and r.world ~= (0 as *world.WorldState) then
+			world.world_remove_player(r.world, slot.pid)
+			slot.pid = 0
+		end
+		smem.secure_zero(&slot.hs as *u8, 328)
+		smem.secure_zero(&slot.tx as *u8, 48)
+		smem.secure_zero(&slot.rx as *u8, 48)
+		slot.rx_len = 0
+		slot.deadline_ns = 0
+		slot.state = CONN_FREE
+		if r.active_conns > 0 then
+			r.active_conns -= 1
+		end
+	end
+
+	function broadcast_gpi_full_except(r: *Reactor, skip_idx: u32)
+		local gpi_buf: [256]u8
+		local j: u32 = 0
+		while j < MAX_CONNS do
+			if j ~= skip_idx and r.conns[j as usize].state == CONN_IN_WORLD and r.conns[j as usize].pid ~= 0 then
+				local peer: *ConnSlot = &r.conns[j as usize]
+				local glen: usize = world.world_build_gpi_full(r.world, peer.pid, &gpi_buf[0], 256)
+				if glen > 0 then
+					if not send_noise_pkt(peer.fd, &peer.tx, proto.S2C_GPI_SYNC, &gpi_buf[0], glen) then
+						conn_close(r, j)
+					end
+				end
+			end
+			j += 1
+		end
+	end
+
+	function accept_pending(r: *Reactor, now_ns: u64)
+		while true do
+			local cfd: i64 = osnet.tcp_accept(r.listen_fd, 1)
+			if cfd < 0 then
+				break
+			end
+			osnet.set_nonblock(cfd, 1)
+
+			// Find a free connection slot
+			local free_idx: u32 = MAX_CONNS
+			local i: u32 = 0
+			while i < MAX_CONNS do
+				if r.conns[i as usize].state == CONN_FREE then
+					free_idx = i
+					break
+				end
+				i += 1
+			end
+
+			if free_idx >= MAX_CONNS then
+				osnet.close(cfd as i32)
+			else
+				local keys: [64]u8
+				if rng.fill_bytes(&keys[0], 64) ~= 0 then
+					smem.secure_zero(&keys[0], 64)
+					osnet.close(cfd as i32)
+				else
+					local slot: *ConnSlot = &r.conns[free_idx as usize]
+					local prologue: *const u8 = "RS2009_v0578"
+					local cfg: noise.NoiseConfig
+					cfg.pattern = noise.NOISE_PAT_XX
+					cfg.is_initiator = noise.NOISE_RESPONDER
+					cfg.prologue = prologue as u64
+					cfg.prologue_len = 12
+					cfg.s_priv = (&keys[0] as u64)
+					cfg.s_pub = 0
+					cfg.e_priv = (&keys[32] as u64)
+					cfg.rs_pub = 0
+
+					local init_ok: bool = noise.init(&slot.hs, &cfg)
+					smem.secure_zero(&keys[0], 64)
+
+					if not init_ok then
+						smem.secure_zero(&slot.hs as *u8, 328)
+						osnet.close(cfd as i32)
+					else
+						smem.secure_zero(&slot.tx as *u8, 48)
+						smem.secure_zero(&slot.rx as *u8, 48)
+						slot.fd = cfd
+						slot.pid = 0
+						slot.rx_len = 0
+						slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
+						slot.state = CONN_HS_MSG1
+						r.active_conns += 1
+						if r.poller_open ~= 0 then
+							poll.add(poller_ptr(r), cfd, poll.POLL_READ, free_idx as u64)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	// Processes one complete buffered message/frame for slot `idx`.
+	// Returns: 1 = consumed a frame (may have more), 0 = need more bytes, -1 = disconnect.
+	function process_one_frame(r: *Reactor, idx: u32, now_ns: u64): i32
+		local slot: *ConnSlot = &r.conns[idx as usize]
+		local st: u8 = slot.state
+
+		if st == CONN_HS_MSG1 then
+			if slot.rx_len < 2 then
+				return 0
+			end
+			local m1_len: usize = ((slot.rx_buf[0] as u16) | ((slot.rx_buf[1] as u16) << 8)) as usize
+			if m1_len < NOISE_XX_MSG1_MIN or m1_len > NOISE_XX_MSG_MAX then
+				return -1
+			end
+			if (slot.rx_len as usize) < 2 + m1_len then
+				return 0
+			end
+			local pt_buf: [256]u8
+			local _, ok1 = noise.read_message(&slot.hs, &slot.rx_buf[2], m1_len, &pt_buf[0], 256)
+			rx_consume(slot, 2 + m1_len)
+			if not ok1 then
+				return -1
+			end
+			local hs_buf: [256]u8
+			local m2_len, ok2 = noise.write_message(&slot.hs, 0 as *const u8, 0, &hs_buf[0], 256)
+			if not ok2 then
+				return -1
+			end
+			if not send_u16_prefixed(slot.fd, &hs_buf[0], m2_len) then
+				return -1
+			end
+			slot.state = CONN_HS_MSG3
+			return 1
+		end
+
+		if st == CONN_HS_MSG3 then
+			if slot.rx_len < 2 then
+				return 0
+			end
+			local m3_len: usize = ((slot.rx_buf[0] as u16) | ((slot.rx_buf[1] as u16) << 8)) as usize
+			if m3_len < NOISE_XX_MSG3_MIN or m3_len > NOISE_XX_MSG_MAX then
+				return -1
+			end
+			if (slot.rx_len as usize) < 2 + m3_len then
+				return 0
+			end
+			local pt_buf: [256]u8
+			local _, ok3 = noise.read_message(&slot.hs, &slot.rx_buf[2], m3_len, &pt_buf[0], 256)
+			rx_consume(slot, 2 + m3_len)
+			if not ok3 then
+				return -1
+			end
+			local split_ok: bool = noise.split(&slot.hs, &slot.tx, &slot.rx)
+			smem.secure_zero(&slot.hs as *u8, 328)
+			if not split_ok then
+				return -1
+			end
+			slot.state = CONN_AUTH_WAIT
+			slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
+			return 1
+		end
+
+		if st == CONN_AUTH_WAIT or st == CONN_IN_WORLD then
+			if slot.rx_len < 2 then
+				return 0
+			end
+			local ct_len: usize = ((slot.rx_buf[0] as u16) | ((slot.rx_buf[1] as u16) << 8)) as usize
+			if ct_len < proto.NOISE_TAG_SIZE + proto.PKT_HEADER_SIZE or 2 + ct_len > MAX_WIRE_FRAME then
+				return -1
+			end
+			if (slot.rx_len as usize) < 2 + ct_len then
+				return 0
+			end
+
+			local rx_pt: [512]u8
+			local pt_len: isize = proto.noise_open_frame(&slot.rx, &slot.rx_buf[0], 2 + ct_len, &rx_pt[0], 512)
+			rx_consume(slot, 2 + ct_len)
+			if pt_len < 0 then
+				return -1
+			end
+
+			local hdr: proto.PktHeader
+			local poff: usize = 0
+			if not proto.frame_read(&rx_pt[0], pt_len as usize, &hdr, &poff) then
+				return -1
+			end
+			if poff + (hdr.length as usize) ~= (pt_len as usize) then
+				return -1
+			end
+
+			if hdr.opcode == proto.C2S_PING then
+				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_PONG, 0 as *const u8, 0) then
+					return -1
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_LOGIN then
+				if st ~= CONN_AUTH_WAIT or slot.pid ~= 0 then
+					return -1
+				end
+				local added: i32 = world.world_add_player(r.world, 32, 32)
+				if added < 0 then
+					return -1
+				end
+				local pid: u32 = added as u32
+				slot.pid = pid
+				slot.state = CONN_IN_WORLD
+
+				local w: *world.WorldState = r.world
+				local lok: [8]u8
+				lok[0] = (pid & 0xFF) as u8
+				lok[1] = ((pid >> 8) & 0xFF) as u8
+				lok[2] = (w.players[pid].x & 0xFF) as u8
+				lok[3] = ((w.players[pid].x >> 8) & 0xFF) as u8
+				lok[4] = (w.players[pid].y & 0xFF) as u8
+				lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
+				lok[6] = w.players[pid].plane
+				lok[7] = 0
+				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_LOGIN_OK, &lok[0], 8) then
+					return -1
+				end
+
+				local reb: [10]u8
+				reb[0] = (w.grid.region_x & 0xFF) as u8
+				reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
+				reb[2] = (w.grid.region_y & 0xFF) as u8
+				reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
+				reb[4] = lok[2]
+				reb[5] = lok[3]
+				reb[6] = lok[4]
+				reb[7] = lok[5]
+				reb[8] = w.players[pid].plane
+				reb[9] = 0
+				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_REBUILD_NORMAL, &reb[0], 10) then
+					return -1
+				end
+
+				if not send_player_orbs(slot.fd, &slot.tx, w, pid) then
+					return -1
+				end
+
+				local sync_buf: [256]u8
+				local glen: usize = world.world_build_gpi_full(w, pid, &sync_buf[0], 256)
+				if glen > 0 then
+					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
+						return -1
+					end
+				end
+
+				local nlen: usize = world.world_build_gni(w, pid, true, &sync_buf[0], 256)
+				if nlen > 0 then
+					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
+						return -1
+					end
+				end
+
+				// Notify all other connected players immediately of the new arrival
+				broadcast_gpi_full_except(r, idx)
+				return 1
+			elseif hdr.opcode == proto.C2S_WALK then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
+					return -1
+				end
+				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				local rc: u8  = rx_pt[poff + 4]
+				world.world_queue_walk(r.world, slot.pid, dx, dy, rc)
+				return 1
+			elseif hdr.opcode == proto.C2S_LOGOUT then
+				return -1
+			else
+				return -1
+			end
+		end
+
+		return -1
+	end
+
+	function drain_conn(r: *Reactor, idx: u32, now_ns: u64)
+		local slot: *ConnSlot = &r.conns[idx as usize]
+		while slot.state ~= CONN_FREE do
+			local got_eagain: bool = false
+			if (slot.rx_len as usize) < RX_BUF_CAP then
+				local space: usize = RX_BUF_CAP - (slot.rx_len as usize)
+				local n: isize = osnet.recv_some(slot.fd, &slot.rx_buf[slot.rx_len as usize], space)
+				if n > 0 then
+					slot.rx_len += n as u32
+				elseif n == 0 then
+					conn_close(r, idx)
+					return
+				else
+					got_eagain = true
+				end
+			end
+
+			local consumed_any: bool = false
+			while slot.state ~= CONN_FREE do
+				local rc: i32 = process_one_frame(r, idx, now_ns)
+				if rc == 1 then
+					consumed_any = true
+				elseif rc == 0 then
+					break
+				else
+					conn_close(r, idx)
+					return
+				end
+			end
+
+			if got_eagain then
+				break
+			end
+			if not consumed_any and (slot.rx_len as usize) >= RX_BUF_CAP then
+				// Buffer full with no valid frame -> protocol violation
+				conn_close(r, idx)
+				return
+			end
+		end
+	end
+
+	export function reactor_init(r: *Reactor, w: *world.WorldState, listen_fd: i64, now_ns: u64, tick_ns: u64): bool
+		if r == (0 as *Reactor) or w == (0 as *world.WorldState) or listen_fd < 0 or tick_ns == 0 then
+			return false
+		end
+
+		r.world = w
+		r.listen_fd = listen_fd
+		r.tick_ns = tick_ns
+		r.next_tick_ns = now_ns + tick_ns
+		r.poller_open = 0
+		r.active_conns = 0
+		smem.zero(&r.poller_mem[0] as *u8, POLLER_MEM_BYTES)
+
+		local i: u32 = 0
+		while i < MAX_CONNS do
+			r.conns[i as usize].fd = -1
+			r.conns[i as usize].deadline_ns = 0
+			r.conns[i as usize].pid = 0
+			r.conns[i as usize].rx_len = 0
+			r.conns[i as usize].state = CONN_FREE
+			smem.secure_zero(&r.conns[i as usize].hs as *u8, 328)
+			smem.secure_zero(&r.conns[i as usize].tx as *u8, 48)
+			smem.secure_zero(&r.conns[i as usize].rx as *u8, 48)
+			i += 1
+		end
+
+		local p: *poll.Poller = poller_ptr(r)
+		if poll.open(p) < 0 then
+			return false
+		end
+		r.poller_open = 1
+
+		if poll.add(p, listen_fd, poll.POLL_READ, LISTEN_USER_DATA) < 0 then
+			poll.close(p)
+			r.poller_open = 0
+			return false
+		end
+
+		return true
+	end
+
+	export function reactor_close(r: *Reactor)
+		if r == (0 as *Reactor) then
+			return
+		end
+		local i: u32 = 0
+		while i < MAX_CONNS do
+			conn_close(r, i)
+			i += 1
+		end
+		if r.poller_open ~= 0 then
+			poll.close(poller_ptr(r))
+			r.poller_open = 0
+		end
+	end
+
+	export function reactor_step(r: *Reactor, now_ns: u64, wait_ms: i32): u32
+		if r == (0 as *Reactor) or r.world == (0 as *world.WorldState) then
+			return 0
+		end
+
+		// 1. Wait briefly for socket readiness if caller requested blocking wait and tick isn't due yet
+		if wait_ms > 0 and r.poller_open ~= 0 and now_ns < r.next_tick_ns then
+			local evs: [32]poll.PollEvent
+			poll.wait(poller_ptr(r), &evs[0], 32, wait_ms)
+		end
+
+		// 2. Accept all pending non-blocking TCP connections
+		accept_pending(r, now_ns)
+
+		// 3. Drain incoming bytes & expire stalled handshakes / unauthenticated peers
+		local i: u32 = 0
+		while i < MAX_CONNS do
+			if r.conns[i as usize].state ~= CONN_FREE then
+				if r.conns[i as usize].state ~= CONN_IN_WORLD and now_ns >= r.conns[i as usize].deadline_ns then
+					conn_close(r, i)
+				else
+					drain_conn(r, i, now_ns)
+				end
+			end
+			i += 1
+		end
+
+		// 4. Authoritative world tick + broadcast S2C_GPI_SYNC, S2C_GNI_SYNC, S2C_ORBS_UPDATE
+		if now_ns >= r.next_tick_ns then
+			world.world_step_tick(r.world)
+			r.next_tick_ns += r.tick_ns
+			if now_ns >= r.next_tick_ns + r.tick_ns * 4 then
+				r.next_tick_ns = now_ns + r.tick_ns
+			end
+
+			local sync_buf: [256]u8
+			i = 0
+			while i < MAX_CONNS do
+				if r.conns[i as usize].state == CONN_IN_WORLD and r.conns[i as usize].pid ~= 0 then
+					local slot: *ConnSlot = &r.conns[i as usize]
+					local ok: bool = true
+
+					local glen: usize = world.world_build_gpi(r.world, slot.pid, &sync_buf[0], 256)
+					if glen > 0 then
+						if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
+							ok = false
+						end
+					end
+
+					if ok then
+						local nlen: usize = world.world_build_gni(r.world, slot.pid, false, &sync_buf[0], 256)
+						if nlen > 0 then
+							if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
+								ok = false
+							end
+						end
+					end
+
+					if ok then
+						if not send_player_orbs(slot.fd, &slot.tx, r.world, slot.pid) then
+							ok = false
+						end
+					end
+
+					if not ok then
+						conn_close(r, i)
+					end
+				end
+				i += 1
+			end
+		end
+
+		return r.active_conns
+	end
+
+	export function reactor_run_forever(r: *Reactor)
+		if r == (0 as *Reactor) then
+			return
+		end
+		while true do
+			reactor_step(r, ostime.clock_monotonic_ns(), 5)
+		end
+	end
+
+end

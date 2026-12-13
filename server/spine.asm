@@ -6,6 +6,7 @@ import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/os/vm.asm" as vm
 import "std/os/net.asm" as osnet
+import "std/os/poll.asm" as poll
 import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
@@ -23,6 +24,7 @@ import "../build/gen/engine/world/pathfind.hydro.asm" as pathfind
 import "../build/gen/net/proto.hydro.asm" as proto
 import "../build/gen/net/sync.hydro.asm" as sync
 import "../build/gen/server/world.hydro.asm" as world
+import "../build/gen/server/reactor.hydro.asm" as reactor
 import "../build/gen/server/main.hydro.asm" as srv
 
 if_abi win64
@@ -59,6 +61,7 @@ _start:
 	emit ostime.text
 	emit vm.text
 	emit osnet.text
+	emit poll.text
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
@@ -76,6 +79,7 @@ _start:
 	emit proto.text
 	emit sync.text
 	emit world.text
+	emit reactor.text
 	emit srv.text
 
 	align 0x1000
@@ -83,11 +87,13 @@ text_end:
 
 rdata_start:
 	emit crc32c.rodata
+	emit reactor.rodata
 	emit srv.rodata
 	emit osfs.rdata
 	emit ostime.rdata
 	emit vm.rdata
 	emit osnet.rdata
+	emit poll.rdata
 	emit rng.rdata
 	align 8
 iat_start:
@@ -95,6 +101,7 @@ iat_start:
 	emit ostime.iat
 	emit vm.iat
 	emit osnet.iat
+	emit poll.iat
 	emit rng.iat
 iat_end:
 	align 4
@@ -103,6 +110,7 @@ idt_start:
 	emit ostime.idt
 	emit vm.idt
 	emit osnet.idt
+	emit poll.idt
 	emit rng.idt
 	fill 20, 0
 idt_end:
@@ -122,6 +130,7 @@ else
 
 	// Read-only data
 	emit crc32c.rodata
+	emit reactor.rodata
 	emit srv.rodata
 
 	// Code regions
@@ -130,6 +139,7 @@ else
 	emit ostime.text
 	emit vm.text
 	emit osnet.text
+	emit poll.text
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
@@ -147,6 +157,7 @@ else
 	emit proto.text
 	emit sync.text
 	emit world.text
+	emit reactor.text
 	emit srv.text
 
 	align host.PAGE_SIZE

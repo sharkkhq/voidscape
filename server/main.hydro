@@ -10,11 +10,9 @@ import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
 import "std/storage/wal.asm" as wal
-import "std/crypto/noise.asm" as noise
-import "std/crypto/random.asm" as rng
-import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/reactor.hydro.asm" as reactor
 
 const STDOUT_FD: i64 = 1
 const STDERR_FD: i64 = 2
@@ -22,10 +20,8 @@ const TICK_NS_REAL: u64 = 600_000_000
 const TICK_NS_SMOKE: u64 = 1_000_000
 const MAX_CMD_TICKS: u64 = 1_000_000_000
 const WORLD_ARENA_BYTES: usize = 65536
+const REACTOR_ARENA_BYTES: usize = 32768
 const LOOPBACK_IPV4_NET: u32 = 0x0100007F
-const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
-const NOISE_XX_MSG1_MIN: usize = 32
-const NOISE_XX_MSG3_MIN: usize = 64
 
 region text
 
@@ -293,300 +289,7 @@ function cmd_ticks(n_str: *const u8): i64
 	return 0
 end
 
-// ---- TCP + Noise_XX Live Server Helpers (--listen <port>) ----
-
-function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
-	if need == 0 then
-		return true
-	end
-	if dst == (0 as *u8) then
-		return false
-	end
-	local got: usize = 0
-	while got < need do
-		if ostime.clock_monotonic_ns() >= deadline_ns then
-			return false
-		end
-		local ptr: *u8 = ((dst as u64) + (got as u64)) as *u8
-		local n: isize = osnet.recv_some(fd, ptr, need - got)
-		if n > 0 then
-			got += n as usize
-		elseif n == 0 then
-			return false
-		else
-			if ostime.clock_monotonic_ns() >= deadline_ns then
-				return false
-			end
-			ostime.sleep_ns(1_000_000)
-		end
-	end
-	return true
-end
-
-function send_u16_prefixed(fd: i64, buf: *const u8, len: usize): bool
-	if len > 65535 then
-		return false
-	end
-	if len > 0 and buf == (0 as *const u8) then
-		return false
-	end
-	local hdr: [2]u8
-	local len16: u16 = len as u16
-	hdr[0] = (len16 & 0xFF) as u8
-	hdr[1] = ((len16 >> 8) & 0xFF) as u8
-	if osnet.send_all(fd, &hdr[0], 2) ~= 2 then
-		return false
-	end
-	if len > 0 then
-		if osnet.send_all(fd, buf, len) ~= (len as isize) then
-			return false
-		end
-	end
-	return true
-end
-
-function send_noise_pkt(fd: i64, tx: *noise.NoiseCipher, opcode: u16, payload: *const u8, plen: usize): bool
-	local pt: [512]u8
-	local wire: [544]u8
-	local flen: usize = proto.frame_write(&pt[0], 512, opcode, payload, plen)
-	if flen == 0 then
-		return false
-	end
-	local wlen: usize = proto.noise_seal_frame(tx, &pt[0], flen, &wire[0], 544)
-	if wlen == 0 then
-		return false
-	end
-	return osnet.send_all(fd, &wire[0], wlen) == (wlen as isize)
-end
-
-function send_player_orbs(fd: i64, tx: *noise.NoiseCipher, w: *const world.WorldState, pid: u32): bool
-	local orbs: [8]u8
-	orbs[0] = w.players[pid].hp_cur
-	orbs[1] = w.players[pid].hp_max
-	orbs[2] = w.players[pid].pray_cur
-	orbs[3] = w.players[pid].pray_max
-	orbs[4] = w.players[pid].run_energy
-	orbs[5] = w.players[pid].summ_cur
-	orbs[6] = w.players[pid].run_enabled
-	orbs[7] = 0
-	return send_noise_pkt(fd, tx, proto.S2C_ORBS_UPDATE, &orbs[0], 8)
-end
-
-function handle_client_session(w: *world.WorldState, client_fd: i64)
-	local keys: [64]u8
-	if rng.fill_bytes(&keys[0], 64) ~= 0 then
-		return
-	end
-
-	local prologue: *const u8 = "RS2009_v0578"
-	local cfg: noise.NoiseConfig
-	cfg.pattern = noise.NOISE_PAT_XX
-	cfg.is_initiator = noise.NOISE_RESPONDER
-	cfg.prologue = prologue as u64
-	cfg.prologue_len = 12
-	cfg.s_priv = (&keys[0] as u64)
-	cfg.s_pub = 0
-	cfg.e_priv = (&keys[32] as u64)
-	cfg.rs_pub = 0
-
-	local st: noise.NoiseState
-	local init_ok: bool = noise.init(&st, &cfg)
-	smem.secure_zero(&keys[0], 64)
-	if not init_ok then
-		return
-	end
-
-	local hs_buf: [256]u8
-	local pt_buf: [256]u8
-	local deadline: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
-
-	// Noise_XX Msg 1 (Client -> Server): minimum 32B ephemeral pubkey
-	local len_hdr: [2]u8
-	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
-		return
-	end
-	local m1_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
-	if m1_len < NOISE_XX_MSG1_MIN or m1_len > 256 then
-		return
-	end
-	if not recv_exact_nb(client_fd, &hs_buf[0], m1_len, deadline) then
-		return
-	end
-	local _, ok1 = noise.read_message(&st, &hs_buf[0], m1_len, &pt_buf[0], 256)
-	if not ok1 then
-		return
-	end
-
-	// Noise_XX Msg 2 (Server -> Client)
-	local m2_len, ok2 = noise.write_message(&st, 0 as *const u8, 0, &hs_buf[0], 256)
-	if not ok2 then
-		return
-	end
-	if not send_u16_prefixed(client_fd, &hs_buf[0], m2_len) then
-		return
-	end
-
-	// Noise_XX Msg 3 (Client -> Server): minimum 64B (48B encrypted static pubkey + 16B payload tag)
-	if not recv_exact_nb(client_fd, &len_hdr[0], 2, deadline) then
-		return
-	end
-	local m3_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
-	if m3_len < NOISE_XX_MSG3_MIN or m3_len > 256 then
-		return
-	end
-	if not recv_exact_nb(client_fd, &hs_buf[0], m3_len, deadline) then
-		return
-	end
-	local _, ok3 = noise.read_message(&st, &hs_buf[0], m3_len, &pt_buf[0], 256)
-	if not ok3 then
-		return
-	end
-
-	local srv_tx: noise.NoiseCipher
-	local srv_rx: noise.NoiseCipher
-	local split_ok: bool = noise.split(&st, &srv_tx, &srv_rx)
-	smem.secure_zero(&st as *u8, 328)
-	if not split_ok then
-		return
-	end
-
-	local pid: u32 = 0
-	local now_init: u64 = ostime.clock_monotonic_ns()
-	local login_deadline_ns: u64 = now_init + HANDSHAKE_TIMEOUT_NS
-	local next_tick_ns: u64 = now_init + TICK_NS_REAL
-	local rx_wire: [544]u8
-	local rx_pt: [512]u8
-	local gpi_buf: [256]u8
-
-	while true do
-		// Non-blocking poll for incoming encrypted record header
-		local n0: isize = osnet.recv_some(client_fd, &rx_wire[0], 2)
-		if n0 == 0 then
-			break
-		end
-		if n0 > 0 then
-			local pkt_dl: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
-			if n0 == 1 then
-				if not recv_exact_nb(client_fd, &rx_wire[1], 1, pkt_dl) then
-					break
-				end
-			end
-			local ct_len: usize = ((rx_wire[0] as u16) | ((rx_wire[1] as u16) << 8)) as usize
-			if ct_len < proto.NOISE_TAG_SIZE + proto.PKT_HEADER_SIZE or ct_len + 2 > 544 then
-				break
-			end
-			if not recv_exact_nb(client_fd, &rx_wire[2], ct_len, pkt_dl) then
-				break
-			end
-			local pt_len: isize = proto.noise_open_frame(&srv_rx, &rx_wire[0], ct_len + 2, &rx_pt[0], 512)
-			if pt_len < 0 then
-				break
-			end
-			local hdr: proto.PktHeader
-			local poff: usize = 0
-			if not proto.frame_read(&rx_pt[0], pt_len as usize, &hdr, &poff) then
-				break
-			end
-			if poff + (hdr.length as usize) ~= (pt_len as usize) then
-				break
-			end
-
-			if hdr.opcode == proto.C2S_PING then
-				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_PONG, 0 as *const u8, 0) then
-					break
-				end
-			elseif hdr.opcode == proto.C2S_LOGIN then
-				if pid ~= 0 then
-					break
-				end
-				local added: i32 = world.world_add_player(w, 32, 32)
-				if added < 0 then
-					break
-				end
-				pid = added as u32
-				local lok: [8]u8
-				lok[0] = (pid & 0xFF) as u8
-				lok[1] = ((pid >> 8) & 0xFF) as u8
-				lok[2] = (w.players[pid].x & 0xFF) as u8
-				lok[3] = ((w.players[pid].x >> 8) & 0xFF) as u8
-				lok[4] = (w.players[pid].y & 0xFF) as u8
-				lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
-				lok[6] = w.players[pid].plane
-				lok[7] = 0
-				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_LOGIN_OK, &lok[0], 8) then
-					break
-				end
-				local reb: [10]u8
-				reb[0] = (w.grid.region_x & 0xFF) as u8
-				reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
-				reb[2] = (w.grid.region_y & 0xFF) as u8
-				reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
-				reb[4] = lok[2]
-				reb[5] = lok[3]
-				reb[6] = lok[4]
-				reb[7] = lok[5]
-				reb[8] = w.players[pid].plane
-				reb[9] = 0
-				if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_REBUILD_NORMAL, &reb[0], 10) then
-					break
-				end
-				if not send_player_orbs(client_fd, &srv_tx, w, pid) then
-					break
-				end
-			elseif hdr.opcode == proto.C2S_WALK then
-				if pid == 0 or hdr.length ~= 6 then
-					break
-				end
-				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
-				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
-				local rc: u8  = rx_pt[poff + 4]
-				world.world_queue_walk(w, pid, dx, dy, rc)
-			elseif hdr.opcode == proto.C2S_LOGOUT then
-				break
-			else
-				break
-			end
-		end
-
-		// Enforce post-handshake login deadline so an unauthenticated peer cannot stall --listen
-		local now_ns: u64 = ostime.clock_monotonic_ns()
-		if pid == 0 and now_ns >= login_deadline_ns then
-			break
-		end
-
-		// Authoritative 600ms world tick
-		if now_ns >= next_tick_ns then
-			world.world_step_tick(w)
-			next_tick_ns += TICK_NS_REAL
-			if now_ns >= next_tick_ns + TICK_NS_REAL * 4 then
-				next_tick_ns = now_ns + TICK_NS_REAL
-			end
-			if pid ~= 0 then
-				local glen: usize = world.world_build_gpi(w, pid, &gpi_buf[0], 256)
-				if glen > 0 then
-					if not send_noise_pkt(client_fd, &srv_tx, proto.S2C_GPI_SYNC, &gpi_buf[0], glen) then
-						break
-					end
-				end
-				if not send_player_orbs(client_fd, &srv_tx, w, pid) then
-					break
-				end
-			end
-		else
-			ostime.sleep_ns(1_000_000)
-		end
-	end
-
-	smem.secure_zero(&srv_tx as *u8, 48)
-	smem.secure_zero(&srv_rx as *u8, 48)
-
-	if pid ~= 0 then
-		w.players[pid].active = 0
-		if w.player_count > 0 then
-			w.player_count -= 1
-		end
-	end
-end
+// ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
 function cmd_listen(port_str: *const u8): i64
 	local slen: usize = sstr.len(port_str)
@@ -606,13 +309,30 @@ function cmd_listen(port_str: *const u8): i64
 	local w: *world.WorldState = (mem as u64) as *world.WorldState
 	world.world_init(w)
 
+	local rmem: *u8 = vm.alloc_rw(REACTOR_ARENA_BYTES)
+	if rmem == (0 as *u8) then
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for Reactor failed\n")
+		return 2
+	end
+	local r: *reactor.Reactor = (rmem as u64) as *reactor.Reactor
+
 	local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, port_u64 as u16, 16)
 	if lfd < 0 then
+		vm.free(rmem, REACTOR_ARENA_BYTES)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] tcp_listen failed\n")
 		return 3
 	end
 	osnet.set_nonblock(lfd, 1)
+
+	if not reactor.reactor_init(r, w, lfd, ostime.clock_monotonic_ns(), TICK_NS_REAL) then
+		osnet.close(lfd as i32)
+		vm.free(rmem, REACTOR_ARENA_BYTES)
+		vm.free(mem, WORLD_ARENA_BYTES)
+		print_cstr(STDERR_FD, "[ERR] reactor_init failed\n")
+		return 4
+	end
 
 	local bound_port: i64 = osnet.local_port(lfd)
 	print_cstr(STDOUT_FD, "[OK] voidscape-server listening on 127.0.0.1:")
@@ -623,18 +343,11 @@ function cmd_listen(port_str: *const u8): i64
 	end
 	print_cstr(STDOUT_FD, "\n")
 
-	while true do
-		local cfd: i64 = osnet.tcp_accept(lfd, 1)
-		if cfd >= 0 then
-			osnet.set_nonblock(cfd, 1)
-			handle_client_session(w, cfd)
-			osnet.close(cfd as i32)
-		else
-			ostime.sleep_ns(5_000_000)
-		end
-	end
+	reactor.reactor_run_forever(r)
 
+	reactor.reactor_close(r)
 	osnet.close(lfd as i32)
+	vm.free(rmem, REACTOR_ARENA_BYTES)
 	vm.free(mem, WORLD_ARENA_BYTES)
 	return 0
 end

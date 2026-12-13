@@ -270,6 +270,24 @@ region text
 		return -1
 	end
 
+	// Removes a player slot, clears its step queue, and decrements player_count safely.
+	export function world_remove_player(w: *WorldState, pid: u32)
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS then
+			return
+		end
+		if w.players[pid].active ~= 0 then
+			w.players[pid].active = 0
+			w.players[pid].move_kind = sync.MOVE_NONE
+			w.players[pid].dir1 = 0
+			w.players[pid].dir2 = 0
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head = 0
+			if w.player_count > 0 then
+				w.player_count -= 1
+			end
+		end
+	end
+
 	// Runs Smart BFS pathfinder into player.steps and updates run toggle.
 	export function world_queue_walk(w: *WorldState, pid: u32, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS then
@@ -439,6 +457,91 @@ region text
 		end
 
 		return sync.gpi_encode_local(dst, cap, &self_d, &others[0], other_count)
+	end
+
+	// Encodes an initial full-snapshot S2C_GPI_SYNC payload using MOVE_TELE for self and all other active players.
+	export function world_build_gpi_full(w: *const WorldState, viewer_pid: u32, dst: *u8, cap: usize): usize
+		if w == (0 as *const WorldState) or viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
+			return 0
+		end
+		if w.players[viewer_pid].active == 0 then
+			return 0
+		end
+
+		local self_d: sync.PlayerSyncDelta
+		self_d.player_idx = viewer_pid as u16
+		self_d.move_kind = sync.MOVE_TELE
+		self_d.dir1 = 0
+		self_d.dir2 = 0
+		self_d.plane = w.players[viewer_pid].plane
+		self_d.x = w.players[viewer_pid].x
+		self_d.y = w.players[viewer_pid].y
+		self_d.mask_flags = 0
+		self_d.anim_id = 0
+		self_d.hit1_dmg = 0
+		self_d.hit1_type = 0
+
+		local others: [16]sync.PlayerSyncDelta
+		local other_count: u32 = 0
+		local pi: u32 = 1
+		while pi < MAX_PLAYERS do
+			if pi ~= viewer_pid and w.players[pi].active ~= 0 then
+				others[other_count].player_idx = pi as u16
+				others[other_count].move_kind = sync.MOVE_TELE
+				others[other_count].dir1 = 0
+				others[other_count].dir2 = 0
+				others[other_count].plane = w.players[pi].plane
+				others[other_count].x = w.players[pi].x
+				others[other_count].y = w.players[pi].y
+				others[other_count].mask_flags = 0
+				others[other_count].anim_id = 0
+				others[other_count].hit1_dmg = 0
+				others[other_count].hit1_type = 0
+				other_count += 1
+			end
+			pi += 1
+		end
+
+		return sync.gpi_encode_local(dst, cap, &self_d, &others[0], other_count)
+	end
+
+	// Encodes bit-packed S2C_GNI_SYNC payload for viewer_pid via sync.gni_encode_local.
+	// When force_tele is true, uses MOVE_TELE so newly logged-in clients learn exact NPC coordinates.
+	export function world_build_gni(w: *const WorldState, viewer_pid: u32, force_tele: bool, dst: *u8, cap: usize): usize
+		if w == (0 as *const WorldState) or viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
+			return 0
+		end
+		if w.players[viewer_pid].active == 0 then
+			return 0
+		end
+
+		local deltas: [16]sync.NpcSyncDelta
+		local count: u32 = 0
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			if w.npcs[ni].active ~= 0 then
+				deltas[count].npc_idx = ni as u16
+				deltas[count].npc_type = (100 + ni) as u16
+				if force_tele then
+					deltas[count].move_kind = sync.MOVE_TELE
+					deltas[count].dir1 = 0
+				else
+					deltas[count].move_kind = w.npcs[ni].move_kind
+					deltas[count].dir1 = w.npcs[ni].dir1
+				end
+				deltas[count].dir2 = 0
+				deltas[count].plane = w.npcs[ni].plane
+				deltas[count].x = w.npcs[ni].x
+				deltas[count].y = w.npcs[ni].y
+				deltas[count].mask_flags = 0
+				deltas[count].hit1_dmg = 0
+				deltas[count].hit1_type = 0
+				count += 1
+			end
+			ni += 1
+		end
+
+		return sync.gni_encode_local(dst, cap, &deltas[0], count)
 	end
 
 end
