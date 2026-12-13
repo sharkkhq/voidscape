@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 audit-release
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15 audit-release
 
 ifeq ($(origin SAPPHIRE_ROOT), undefined)
   ifneq ($(wildcard $(HOME)/Projects/sapphire/sapphire),)
@@ -56,10 +56,10 @@ $(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm
 $(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/kit_mesh.hydro.asm $(GEN_DIR)/client/input.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/audio_host.hydro.asm $(GEN_DIR)/client/hud_panel.hydro.asm
 $(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
-$(GEN_DIR)/server/gameplay.hydro.asm: $(GEN_DIR)/common/types.hydro.asm $(GEN_DIR)/engine/sim/xp.hydro.asm $(GEN_DIR)/engine/sim/container.hydro.asm $(GEN_DIR)/engine/sim/varp.hydro.asm $(GEN_DIR)/engine/sim/combat.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm $(GEN_DIR)/engine/sim/farming.hydro.asm $(GEN_DIR)/engine/sim/pvp.hydro.asm $(GEN_DIR)/engine/econ/ge.hydro.asm $(GEN_DIR)/engine/npc/drops.hydro.asm $(GEN_DIR)/engine/npc/bosses.hydro.asm $(GEN_DIR)/server/world.hydro.asm
-$(GEN_DIR)/server/reactor.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm
+$(GEN_DIR)/server/gameplay.hydro.asm: $(GEN_DIR)/common/types.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/server/persist.hydro.asm $(GEN_DIR)/engine/sim/xp.hydro.asm $(GEN_DIR)/engine/sim/container.hydro.asm $(GEN_DIR)/engine/sim/varp.hydro.asm $(GEN_DIR)/engine/sim/combat.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm $(GEN_DIR)/engine/sim/farming.hydro.asm $(GEN_DIR)/engine/sim/pvp.hydro.asm $(GEN_DIR)/engine/econ/ge.hydro.asm $(GEN_DIR)/engine/npc/drops.hydro.asm $(GEN_DIR)/engine/npc/bosses.hydro.asm $(GEN_DIR)/server/world.hydro.asm
+$(GEN_DIR)/server/reactor.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm $(GEN_DIR)/server/persist.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm
 $(GEN_DIR)/common/content_loader.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm
-$(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+$(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm $(GEN_DIR)/server/persist.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/toolkit/packer.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm
 $(GEN_DIR)/toolkit/main.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm
 $(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
@@ -67,6 +67,7 @@ $(GEN_DIR)/tests/test_gameplay_m11.hydro.asm: $(GEN_DIR)/server/world.hydro.asm 
 $(GEN_DIR)/tests/test_content_m12.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm
 $(GEN_DIR)/tests/test_client_m13.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/client/audio_host.hydro.asm $(GEN_DIR)/render/kit_mesh.hydro.asm $(GEN_DIR)/client/hud_panel.hydro.asm
 $(GEN_DIR)/tests/test_compliance_m14.hydro.asm: $(GEN_DIR)/engine/sim/era2009.hydro.asm
+$(GEN_DIR)/tests/test_playable_m15.hydro.asm: $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm $(GEN_DIR)/server/persist.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 
 # ---- Executables & Modules ----
 SERVER_HYDRO  := common/types.hydro common/rpak.hydro common/content_loader.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/sim/farming.hydro engine/sim/pvp.hydro engine/sim/replay.hydro engine/econ/ge.hydro engine/npc/drops.hydro engine/npc/bosses.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/gameplay.hydro server/quest_vm.hydro server/persist.hydro server/reactor.hydro server/main.hydro
@@ -93,7 +94,7 @@ $(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/wo
 	@chmod +x $@
 
 # ---- Static Contract, Lint & Format Checks ----
-check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/engine/sim/era2009.hydro.asm $(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm $(GEN_DIR)/tests/test_gameplay_m11.hydro.asm $(GEN_DIR)/tests/test_content_m12.hydro.asm $(GEN_DIR)/tests/test_client_m13.hydro.asm $(GEN_DIR)/tests/test_compliance_m14.hydro.asm
+check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/engine/sim/era2009.hydro.asm $(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm $(GEN_DIR)/tests/test_gameplay_m11.hydro.asm $(GEN_DIR)/tests/test_content_m12.hydro.asm $(GEN_DIR)/tests/test_client_m13.hydro.asm $(GEN_DIR)/tests/test_compliance_m14.hydro.asm $(GEN_DIR)/tests/test_playable_m15.hydro.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) common/crash.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
@@ -118,6 +119,7 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/engine/sim/era2009.
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_content_m12.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_client_m13.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_compliance_m14.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_playable_m15.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
@@ -203,6 +205,10 @@ $(BUILD_DIR)/test_compliance_m14: tests/test_compliance_m14.asm $(GEN_DIR)/tests
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_compliance_m14.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_playable_m15: tests/test_playable_m15.asm $(GEN_DIR)/tests/test_playable_m15.hydro.asm $(SERVER_GEN) $(GEN_DIR)/toolkit/packer.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_playable_m15.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
@@ -260,6 +266,9 @@ test-m13: client $(BUILD_DIR)/test_client_m13
 test-m14: $(BUILD_DIR)/test_compliance_m14
 	$(BUILD_DIR)/test_compliance_m14
 
+test-m15: server client $(BUILD_DIR)/test_playable_m15
+	$(BUILD_DIR)/test_playable_m15
+
 audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm client/spine.asm toolkit/spine.asm script/host.asm render/rhi.asm render/shaders/world.asm
 	@for tgt in sysv_x64 aapcs64 darwin_a64 darwin_x64 win64_a64; do \
 		mkdir -p build/$$tgt; \
@@ -272,7 +281,7 @@ audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm clien
 		ls -lh build/$$tgt/voidscape-server build/$$tgt/voidscape-client build/$$tgt/voidscape-toolkit; \
 	done
 
-test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14
+test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15
 
 clean:
 	rm -rf build

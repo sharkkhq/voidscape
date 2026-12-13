@@ -6,8 +6,11 @@ import "std/os/time.asm" as ostime
 import "std/os/vm.asm" as vm
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
+import "std/str.asm" as sstr
 import "std/mem.asm" as smem
+import "std/toml.asm" as toml
 import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
 import "std/ds/hashmap.asm" as hm
 import "std/compress/lz4.asm" as lz4
 import "std/storage/wal.asm" as wal
@@ -20,6 +23,8 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
 import "script/host.asm" as script_host
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/engine/sim/xp.hydro.asm" as xp
 import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
@@ -48,6 +53,7 @@ emit host.start_main(entry_fn=tmain.run_test)
 
 emit crc32c.rodata
 emit script_host.rodata
+emit content.rodata
 emit qvm_mod.rodata
 emit reactor.rodata
 emit netc.rodata
@@ -59,8 +65,11 @@ emit vm.text
 emit vm.text_jit
 emit osnet.text
 emit poll.text
+emit sstr.text
 emit smem.text
+emit toml.text
 emit crc32c.text
+emit blake3.text
 emit hm.text
 emit lz4.text
 emit wal.text
@@ -73,6 +82,8 @@ emit noise.text
 emit rng.text
 emit bs.text
 emit script_host.text
+emit rpak.text
+emit content.text
 emit xp.text
 emit cont.text
 emit varp_mod.text

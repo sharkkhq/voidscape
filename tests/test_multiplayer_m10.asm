@@ -6,7 +6,15 @@ import "std/os/time.asm" as ostime
 import "std/os/vm.asm" as vm
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
+import "std/str.asm" as sstr
 import "std/mem.asm" as smem
+import "std/toml.asm" as toml
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
+import "std/ds/hashmap.asm" as hm
+import "std/compress/lz4.asm" as lz4
+import "std/storage/wal.asm" as wal
+import "std/storage/kkv.asm" as kkv
 import "std/crypto/fe25519.asm" as fe
 import "std/crypto/x25519.asm" as x25519
 import "std/crypto/chacha20_poly1305.asm" as cc
@@ -15,6 +23,8 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
 import "script/host.asm" as script_host
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/engine/sim/xp.hydro.asm" as xp
 import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
@@ -31,6 +41,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/persist.hydro.asm" as persist
 import "build/gen/server/reactor.hydro.asm" as reactor
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/tests/test_multiplayer_m10.hydro.asm" as tmain
@@ -40,7 +51,9 @@ org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
 emit host.start_main(entry_fn=tmain.run_test)
 
+emit crc32c.rodata
 emit script_host.rodata
+emit content.rodata
 emit qvm_mod.rodata
 emit reactor.rodata
 emit netc.rodata
@@ -52,7 +65,15 @@ emit vm.text
 emit vm.text_jit
 emit osnet.text
 emit poll.text
+emit sstr.text
 emit smem.text
+emit toml.text
+emit crc32c.text
+emit blake3.text
+emit hm.text
+emit lz4.text
+emit wal.text
+emit kkv.text
 emit fe.text
 emit x25519.text
 emit cc.text
@@ -61,6 +82,8 @@ emit noise.text
 emit rng.text
 emit bs.text
 emit script_host.text
+emit rpak.text
+emit content.text
 emit xp.text
 emit cont.text
 emit varp_mod.text
@@ -77,6 +100,7 @@ emit sync.text
 emit world.text
 emit gameplay.text
 emit qvm_mod.text
+emit persist.text
 emit reactor.text
 emit netc.text
 emit tmain.text
