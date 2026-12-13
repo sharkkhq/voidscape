@@ -15,6 +15,16 @@ export const PICK_GROUND_ITEM: u32 = 5
 export const CHUNK_SIZE: u32 = 64
 export const CHUNK_TILE_COUNT: u32 = 4096
 
+// Canonical Dec 2009 F2P region coordinates
+export const REGION_LUMBRIDGE_X: u16 = 50
+export const REGION_LUMBRIDGE_Y: u16 = 50
+export const REGION_DRAYNOR_X: u16 = 48
+export const REGION_DRAYNOR_Y: u16 = 50
+export const REGION_AL_KHARID_X: u16 = 51
+export const REGION_AL_KHARID_Y: u16 = 50
+export const REGION_VARROCK_X: u16 = 50
+export const REGION_VARROCK_Y: u16 = 53
+
 // Underlay / Overlay material IDs
 export const MAT_NONE: u8 = 0
 export const MAT_GRASS: u8 = 1
@@ -45,6 +55,27 @@ export struct TerrainChunk
 end
 const assert(sizeof(TerrainChunk) == 32776)
 
+export struct RegionStreamState
+	cur_rx: u16
+	cur_ry: u16
+	plane: u8
+	region_kind: u8
+	_pad: u16
+	rebuild_count: u32
+	last_world_x: u32
+	last_world_y: u32
+end
+const assert(sizeof(RegionStreamState) == 20)
+const assert(alignof(RegionStreamState) == 4)
+const assert(offsetof(RegionStreamState, cur_rx) == 0)
+const assert(offsetof(RegionStreamState, cur_ry) == 2)
+const assert(offsetof(RegionStreamState, plane) == 4)
+const assert(offsetof(RegionStreamState, region_kind) == 5)
+const assert(offsetof(RegionStreamState, _pad) == 6)
+const assert(offsetof(RegionStreamState, rebuild_count) == 8)
+const assert(offsetof(RegionStreamState, last_world_x) == 12)
+const assert(offsetof(RegionStreamState, last_world_y) == 16)
+
 region text
 
 	function abs_i32(v: i32): i32
@@ -55,6 +86,9 @@ region text
 	end
 
 	export function terrain_generate_lumbridge(chunk: *TerrainChunk)
+		if chunk == nil then
+			return
+		end
 		chunk.region_x = 50
 		chunk.region_y = 50
 		chunk.plane = 0
@@ -146,6 +180,290 @@ region text
 			end
 			ty += 1
 		end
+	end
+
+	export function terrain_generate_draynor(chunk: *TerrainChunk)
+		if chunk == nil then
+			return
+		end
+		chunk.region_x = REGION_DRAYNOR_X
+		chunk.region_y = REGION_DRAYNOR_Y
+		chunk.plane = 0
+		chunk._pad[0] = 0
+		chunk._pad[1] = 0
+		chunk._pad[2] = 0
+
+		local ty: u32 = 0
+		while ty < CHUNK_SIZE do
+			local tx: u32 = 0
+			while tx < CHUNK_SIZE do
+				local idx: usize = ((ty as usize) << 6) | (tx as usize)
+				local ix: i32 = tx as i32
+				local iy: i32 = ty as i32
+
+				// Gentle northern slope toward Draynor Manor, low marshy coast south
+				local h_q8: i32 = 0
+				if iy < 22 then
+					h_q8 = (22 - iy) * 10
+				end
+				local hill_dx: i32 = ix - 14
+				local hill_dy: i32 = iy - 18
+				local d2_w: i32 = hill_dx * hill_dx + hill_dy * hill_dy
+				if d2_w < 196 then
+					h_q8 += (196 - d2_w) >> 1
+				end
+
+				// Dark willow grass with subtle marsh patches
+				local underlay: u8 = MAT_GRASS_DARK
+				if ((tx + ty) & 3) == 0 then
+					underlay = MAT_GRASS
+				end
+				local overlay: u8 = MAT_NONE
+				local flags: u8 = 0
+				local rot: u8 = ((tx * 7 + ty * 13) & 3) as u8
+
+				// Dirt market square & Manor road north
+				local in_market: bool = (tx >= 20 and tx <= 36 and ty >= 26 and ty <= 40)
+				local in_manor_road: bool = (tx >= 26 and tx <= 30 and ty <= 26)
+				local in_ew_road: bool = (ty >= 30 and ty <= 33 and tx >= 4 and tx <= 60)
+
+				if in_market then
+					h_q8 = 0
+					overlay = MAT_DIRT_PATH
+				elseif in_manor_road or in_ew_road then
+					h_q8 = h_q8 >> 2
+					overlay = MAT_DIRT_PATH
+				end
+
+				// Coastal shoreline & southern sea (iy >= 50)
+				if iy >= 50 then
+					flags = flags | TILE_FLAG_WATER
+					overlay = MAT_WATER
+					h_q8 = -192
+					if iy == 50 then
+						h_q8 = -128
+					end
+				elseif iy >= 47 then
+					overlay = MAT_SAND
+					h_q8 = -48
+				end
+
+				chunk.tiles[idx].height_q8 = h_q8 as i16
+				chunk.tiles[idx].underlay_id = underlay
+				chunk.tiles[idx].overlay_id = overlay
+				chunk.tiles[idx].shape = 0
+				chunk.tiles[idx].rot = rot
+				chunk.tiles[idx].flags = flags
+				chunk.tiles[idx]._pad = 0
+
+				tx += 1
+			end
+			ty += 1
+		end
+	end
+
+	export function terrain_generate_al_kharid(chunk: *TerrainChunk)
+		if chunk == nil then
+			return
+		end
+		chunk.region_x = REGION_AL_KHARID_X
+		chunk.region_y = REGION_AL_KHARID_Y
+		chunk.plane = 0
+		chunk._pad[0] = 0
+		chunk._pad[1] = 0
+		chunk._pad[2] = 0
+
+		local ty: u32 = 0
+		while ty < CHUNK_SIZE do
+			local tx: u32 = 0
+			while tx < CHUNK_SIZE do
+				local idx: usize = ((ty as usize) << 6) | (tx as usize)
+				local ix: i32 = tx as i32
+				local iy: i32 = ty as i32
+
+				// Golden desert dunes (pure integer)
+				local h_q8: i32 = 0
+				local d1x: i32 = ix - 20
+				local d1y: i32 = iy - 14
+				local d2_ne: i32 = d1x * d1x + d1y * d1y
+				if d2_ne < 256 then
+					h_q8 += (256 - d2_ne) >> 1
+				end
+				local d2x: i32 = ix - 52
+				local d2y: i32 = iy - 52
+				local d2_se: i32 = d2x * d2x + d2y * d2y
+				if d2_se < 225 then
+					h_q8 += (225 - d2_se) >> 1
+				end
+				local ridge: i32 = abs_i32(((ix + iy) & 15) - 8)
+				h_q8 += (8 - ridge) * 6
+
+				local underlay: u8 = MAT_SAND
+				local overlay: u8 = MAT_SAND
+				local flags: u8 = 0
+				local rot: u8 = ((tx * 7 + ty * 13) & 3) as u8
+
+				// Sandstone palace courtyard in center-east & toll road east
+				local in_palace: bool = (tx >= 32 and tx <= 52 and ty >= 22 and ty <= 42)
+				local in_toll_road: bool = (ty >= 30 and ty <= 33 and tx >= 7 and tx <= 60)
+				local in_bazaar_road: bool = (tx >= 24 and tx <= 27 and ty >= 12 and ty <= 54)
+
+				if in_palace then
+					h_q8 = 0
+					overlay = MAT_COBBLE
+				elseif in_toll_road or in_bazaar_road then
+					h_q8 = 0
+					overlay = MAT_DIRT_PATH
+				end
+
+				// River Lum western border (ix <= 6)
+				if ix <= 6 then
+					flags = flags | TILE_FLAG_WATER
+					overlay = MAT_WATER
+					h_q8 = -192
+					if ix == 6 then
+						h_q8 = -128
+					end
+					if ty >= 30 and ty <= 33 then
+						flags = flags | TILE_FLAG_BRIDGE
+						overlay = MAT_WOOD_BRIDGE
+						h_q8 = 32
+					end
+				end
+
+				chunk.tiles[idx].height_q8 = h_q8 as i16
+				chunk.tiles[idx].underlay_id = underlay
+				chunk.tiles[idx].overlay_id = overlay
+				chunk.tiles[idx].shape = 0
+				chunk.tiles[idx].rot = rot
+				chunk.tiles[idx].flags = flags
+				chunk.tiles[idx]._pad = 0
+
+				tx += 1
+			end
+			ty += 1
+		end
+	end
+
+	export function terrain_generate_varrock(chunk: *TerrainChunk)
+		if chunk == nil then
+			return
+		end
+		chunk.region_x = REGION_VARROCK_X
+		chunk.region_y = REGION_VARROCK_Y
+		chunk.plane = 0
+		chunk._pad[0] = 0
+		chunk._pad[1] = 0
+		chunk._pad[2] = 0
+
+		local ty: u32 = 0
+		while ty < CHUNK_SIZE do
+			local tx: u32 = 0
+			while tx < CHUNK_SIZE do
+				local idx: usize = ((ty as usize) << 6) | (tx as usize)
+				local iy: i32 = ty as i32
+
+				// Level capital grounds with slight northern palace terrace
+				local h_q8: i32 = 0
+				if iy < 16 then
+					h_q8 = (16 - iy) * 6
+				end
+
+				// Dark green palace lawns
+				local underlay: u8 = MAT_GRASS_DARK
+				if ((tx + ty) & 3) == 0 then
+					underlay = MAT_GRASS
+				end
+				local overlay: u8 = MAT_NONE
+				local flags: u8 = 0
+				local rot: u8 = ((tx * 7 + ty * 13) & 3) as u8
+
+				// Grand cobble square (20..44), stone avenues N/S/E/W, central fountain (30..34)
+				local in_square: bool = (tx >= 20 and tx <= 44 and ty >= 20 and ty <= 44)
+				local in_ns_ave: bool = (tx >= 29 and tx <= 35)
+				local in_ew_ave: bool = (ty >= 29 and ty <= 35)
+				local in_fountain: bool = (tx >= 30 and tx <= 34 and ty >= 30 and ty <= 34)
+
+				if in_square or in_ns_ave or in_ew_ave then
+					h_q8 = 0
+					overlay = MAT_COBBLE
+				end
+
+				if in_fountain then
+					flags = flags | TILE_FLAG_WATER
+					overlay = MAT_WATER
+					h_q8 = -64
+				end
+
+				chunk.tiles[idx].height_q8 = h_q8 as i16
+				chunk.tiles[idx].underlay_id = underlay
+				chunk.tiles[idx].overlay_id = overlay
+				chunk.tiles[idx].shape = 0
+				chunk.tiles[idx].rot = rot
+				chunk.tiles[idx].flags = flags
+				chunk.tiles[idx]._pad = 0
+
+				tx += 1
+			end
+			ty += 1
+		end
+	end
+
+	export function terrain_generate_region(chunk: *TerrainChunk, rx: u16, ry: u16): u32
+		if chunk == nil then
+			return 0
+		end
+		if rx == REGION_DRAYNOR_X and ry == REGION_DRAYNOR_Y then
+			terrain_generate_draynor(chunk)
+			return 1
+		elseif rx == REGION_AL_KHARID_X and ry == REGION_AL_KHARID_Y then
+			terrain_generate_al_kharid(chunk)
+			return 2
+		elseif rx == REGION_VARROCK_X and ry == REGION_VARROCK_Y then
+			terrain_generate_varrock(chunk)
+			return 3
+		end
+		terrain_generate_lumbridge(chunk)
+		chunk.region_x = rx
+		chunk.region_y = ry
+		return 0
+	end
+
+	export function region_stream_init(st: *RegionStreamState, chunk: *TerrainChunk, rx: u16, ry: u16)
+		if st == nil or chunk == nil then
+			return
+		end
+		local kind: u32 = terrain_generate_region(chunk, rx, ry)
+		chunk.plane = 0
+		st.cur_rx = rx
+		st.cur_ry = ry
+		st.plane = 0
+		st.region_kind = kind as u8
+		st._pad = 0
+		st.rebuild_count = 0
+		st.last_world_x = (rx as u32) << 6
+		st.last_world_y = (ry as u32) << 6
+	end
+
+	export function region_stream_sync(st: *RegionStreamState, chunk: *TerrainChunk, world_x: u32, world_y: u32, plane: u8): bool
+		if st == nil or chunk == nil or plane >= 4 or (world_x >> 6) > 65535 or (world_y >> 6) > 65535 then
+			return false
+		end
+		local rx: u16 = (world_x >> 6) as u16
+		local ry: u16 = (world_y >> 6) as u16
+		st.last_world_x = world_x
+		st.last_world_y = world_y
+		if rx ~= st.cur_rx or ry ~= st.cur_ry or plane ~= st.plane then
+			local kind: u32 = terrain_generate_region(chunk, rx, ry)
+			chunk.plane = plane
+			st.cur_rx = rx
+			st.cur_ry = ry
+			st.plane = plane
+			st.region_kind = kind as u8
+			st.rebuild_count += 1
+			return true
+		end
+		return false
 	end
 
 	export function terrain_height_at(chunk: *const TerrainChunk, tx: u32, ty: u32): f32

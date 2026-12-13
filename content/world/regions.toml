@@ -1,0 +1,43 @@
+# Voidscape — Canonical December 2009 F2P World Regions (TOML v1.0)
+
+[regions]
+region_size = 64
+default_region = 12850
+count = 4
+tick_ms = 600
+
+[[region]]
+id = 12850
+name = "Lumbridge"
+region_x = 50
+region_y = 50
+biome = "meadow"
+music_id = 76
+safe_zone = true
+
+[[region]]
+id = 12338
+name = "Draynor Village"
+region_x = 48
+region_y = 50
+biome = "willow_marsh"
+music_id = 33
+safe_zone = true
+
+[[region]]
+id = 13106
+name = "Al Kharid"
+region_x = 51
+region_y = 50
+biome = "desert"
+music_id = 5
+safe_zone = true
+
+[[region]]
+id = 12853
+name = "Varrock"
+region_x = 50
+region_y = 53
+biome = "city"
+music_id = 125
+safe_zone = true

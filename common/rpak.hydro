@@ -17,6 +17,7 @@ export const RPAK_TYPE_MANIFEST: u16 = 1
 export const RPAK_TYPE_ITEMS: u16 = 2
 export const RPAK_TYPE_NPCS: u16 = 3
 export const RPAK_TYPE_QUEST_META: u16 = 4
+export const RPAK_TYPE_REGIONS: u16 = 5
 export const RPAK_TYPE_KAHLUA_SRC: u16 = 11
 
 export struct RpakHeader

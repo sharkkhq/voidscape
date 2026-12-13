@@ -12,13 +12,13 @@ import "std/compress/lz4.asm" as lz4
 import "build/gen/common/rpak.hydro.asm" as rpak
 
 export const PACKER_MIN_WORK_BYTES: usize = 131072
-export const PACKER_CHUNK_COUNT: u32 = 5
+export const PACKER_CHUNK_COUNT: u32 = 6
 
 const RAW_BUF_CAP: usize = 32768
 const LZ4_SCRATCH_OFF: u64 = 32768
 const ARCHIVE_BUF_OFF: u64 = 36864
 const TOC_OFFSET: u64 = 64
-const DATA_START_OFF: u64 = 304
+const DATA_START_OFF: u64 = 352
 
 region text
 
@@ -66,6 +66,9 @@ function pack_one_chunk(path: *const u8, meta_packed: u64, toc_slot: *rpak.RpakT
 		return -10
 	end
 	local raw_len: usize = nread as usize
+	if raw_len >= RAW_BUF_CAP then
+		return -14
+	end
 
 	local is_toml: u64 = (meta_packed >> 48) & 1
 	if is_toml ~= 0 then
@@ -194,6 +197,15 @@ export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: 
 	local slot4: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 192) as *rpak.RpakTocEntry
 	local meta4: u64 = ((1 as u64) << 16) | (rpak.RPAK_TYPE_KAHLUA_SRC as u64)
 	next_off = pack_one_chunk("content/quests/cook_assistant/script.lua", meta4, slot4, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 5: content/world/regions.toml (RPAK_TYPE_REGIONS, id=1, TOML)
+	local slot5: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 240) as *rpak.RpakTocEntry
+	local meta5: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_REGIONS as u64)
+	next_off = pack_one_chunk("content/world/regions.toml", meta5, slot5, work_buf, cur_off, archive_cap)
 	if next_off < 0 then
 		return next_off
 	end
