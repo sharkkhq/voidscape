@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10
 
 ifeq ($(origin SAPPHIRE_ROOT), undefined)
   ifneq ($(wildcard $(HOME)/Projects/sapphire/sapphire),)
@@ -52,16 +52,19 @@ $(GEN_DIR)/%.hydro.asm: %.hydro | $(GEN_DIR)
 $(GEN_DIR)/engine/world/pathfind.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm
 $(GEN_DIR)/engine/sim/replay.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm
 $(GEN_DIR)/render/raster3d.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
-$(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/input.hydro.asm
+$(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+$(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/input.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
-$(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
+$(GEN_DIR)/server/reactor.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm
+$(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/toolkit/packer.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm
 $(GEN_DIR)/toolkit/main.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm
+$(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 
 # ---- Executables & Modules ----
-SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/sim/farming.hydro engine/sim/pvp.hydro engine/sim/replay.hydro engine/econ/ge.hydro engine/npc/drops.hydro engine/npc/bosses.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
+SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/sim/farming.hydro engine/sim/pvp.hydro engine/sim/replay.hydro engine/econ/ge.hydro engine/npc/drops.hydro engine/npc/bosses.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/reactor.hydro server/main.hydro
 TOOLKIT_HYDRO := common/types.hydro common/rpak.hydro toolkit/packer.hydro toolkit/main.hydro
-CLIENT_HYDRO  := common/types.hydro audio/mixer.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/input.hydro client/main.hydro
+CLIENT_HYDRO  := common/types.hydro audio/mixer.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro net/proto.hydro net/sync.hydro client/input.hydro client/net_client.hydro client/main.hydro
 
 SERVER_GEN  := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(SERVER_HYDRO))
 TOOLKIT_GEN := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(TOOLKIT_HYDRO))
@@ -83,7 +86,7 @@ $(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/wo
 	@chmod +x $@
 
 # ---- Static Contract, Lint & Format Checks ----
-check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
+check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
@@ -102,6 +105,7 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_bosses_m7.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_audio_pvp_m8.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_soak_m9.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_multiplayer_m10.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
@@ -167,6 +171,10 @@ $(BUILD_DIR)/test_soak_m9: tests/test_soak_m9.asm $(GEN_DIR)/engine/sim/replay.h
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_soak_m9.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_multiplayer_m10: tests/test_multiplayer_m10.asm $(GEN_DIR)/tests/test_multiplayer_m10.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_multiplayer_m10.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
@@ -208,7 +216,10 @@ test-m8: $(BUILD_DIR)/test_audio_pvp_m8
 test-m9: client $(BUILD_DIR)/test_soak_m9
 	$(BUILD_DIR)/test_soak_m9
 
-test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9
+test-m10: server client $(BUILD_DIR)/test_multiplayer_m10
+	$(BUILD_DIR)/test_multiplayer_m10
+
+test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10
 
 clean:
 	rm -rf build

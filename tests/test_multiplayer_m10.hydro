@@ -1,0 +1,285 @@
+// tests/test_multiplayer_m10.hydro — Milestone M10 Live Multi-Client Multiplayer Integration Test
+// Verifies:
+//   1. net_parse_host_port (IPv4, localhost, invalid rejection)
+//   2. net_client_interp_f32 (0ms, 300ms, 600ms, >600ms clamping)
+//   3. Real loopback TCP + Noise_XX + Reactor + 2 simultaneous live NetClient sessions:
+//      - Concurrent handshakes & C2S_LOGIN -> distinct PIDs, S2C_GPI_SYNC peer visibility, S2C_GNI_SYNC Goblin
+//      - C2S_PING -> S2C_PONG
+//      - Concurrent C2S_WALK (Client 1 running E -> (36,32), Client 2 walking N -> (32,34)) over 2 authoritative 600ms ticks
+//      - Clean C2S_LOGOUT / disconnect -> peer eviction in next tick GPI
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/crypto/noise.asm" as noise
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64 = 600_000_000
+
+region text
+
+	function write_msg(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	function find_remote_player(nc: *const netc.NetClient, pid: u16, out_x: *u16, out_y: *u16): bool
+		local i: u32 = 0
+		while i < netc.MAX_NET_PLAYERS do
+			if nc.remote_players[i].active ~= 0 and nc.remote_players[i].entity_id == pid then
+				out_x[0] = nc.remote_players[i].curr_x
+				out_y[0] = nc.remote_players[i].curr_y
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function count_active_remote(nc: *const netc.NetClient): u32
+		local cnt: u32 = 0
+		local i: u32 = 0
+		while i < netc.MAX_NET_PLAYERS do
+			if nc.remote_players[i].active ~= 0 then
+				cnt += 1
+			end
+			i += 1
+		end
+		return cnt
+	end
+
+	function find_npc_at(nc: *const netc.NetClient, ntype: u16, out_x: *u16, out_y: *u16): bool
+		local i: u32 = 0
+		while i < netc.MAX_NET_NPCS do
+			if nc.npcs[i].active ~= 0 and nc.npcs[i].npc_type == ntype then
+				out_x[0] = nc.npcs[i].curr_x
+				out_y[0] = nc.npcs[i].curr_y
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function poll_until_idle(c1: *netc.NetClient, c2: *netc.NetClient, r: *reactor.Reactor, now_ns: u64)
+		local round: u32 = 0
+		while round < 6 do
+			reactor.reactor_step(r, now_ns, 2)
+			if c1.connected ~= 0 then
+				netc.net_client_poll(c1, now_ns)
+			end
+			if c2.connected ~= 0 then
+				netc.net_client_poll(c2, now_ns)
+			end
+			round += 1
+		end
+	end
+
+	export function run_test(): i64
+		// ---- 1. Test net_parse_host_port ----
+		local ip: u32 = 0
+		local port: u16 = 0
+		if not netc.net_parse_host_port("127.0.0.1:43594", &ip, &port) then
+			return 1
+		end
+		if ip ~= LOOPBACK_IPV4_NET or port ~= 43594 then
+			return 2
+		end
+		if not netc.net_parse_host_port("localhost:12345", &ip, &port) then
+			return 3
+		end
+		if ip ~= LOOPBACK_IPV4_NET or port ~= 12345 then
+			return 4
+		end
+		if netc.net_parse_host_port("badaddr", &ip, &port) then
+			return 5
+		end
+		if netc.net_parse_host_port("127.0.0.1:0", &ip, &port) then
+			return 6
+		end
+		if netc.net_parse_host_port("256.0.0.1:80", &ip, &port) then
+			return 7
+		end
+		if netc.net_parse_host_port("127.0.0.1:70000", &ip, &port) then
+			return 8
+		end
+
+		// ---- 2. Test net_client_interp_f32 ----
+		local i0: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_000_000_000)
+		local i1: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_300_000_000)
+		local i2: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_600_000_000)
+		local i3: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 2_000_000_000)
+		if i0 < 32.49 or i0 > 32.51 then
+			return 9
+		end
+		if i1 < 33.49 or i1 > 33.51 then
+			return 10
+		end
+		if i2 < 34.49 or i2 > 34.51 then
+			return 11
+		end
+		if i3 < 34.49 or i3 > 34.51 then
+			return 12
+		end
+
+		// ---- 3. Allocate WorldState, Reactor, and 2 NetClients ----
+		local w_mem: *u8 = vm.alloc_rw(65536)
+		local r_mem: *u8 = vm.alloc_rw(32768)
+		local c1_mem: *u8 = vm.alloc_rw(4096)
+		local c2_mem: *u8 = vm.alloc_rw(4096)
+		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
+			return 13
+		end
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor = (r_mem as u64) as *reactor.Reactor
+		local c1: *netc.NetClient = (c1_mem as u64) as *netc.NetClient
+		local c2: *netc.NetClient = (c2_mem as u64) as *netc.NetClient
+
+		world.world_init(w)
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 16)
+		if lfd < 0 then
+			return 14
+		end
+		osnet.set_nonblock(lfd, 1)
+		local bound_port_i64: i64 = osnet.local_port(lfd)
+		if bound_port_i64 <= 0 or bound_port_i64 > 65535 then
+			osnet.close(lfd as i32)
+			return 15
+		end
+		local srv_port: u16 = bound_port_i64 as u16
+
+		local base_ns: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, base_ns, TICK_NS) then
+			osnet.close(lfd as i32)
+			return 16
+		end
+
+		// ---- 4. Connect 2 clients concurrently over TCP + Noise_XX ----
+		local st1: noise.NoiseState
+		local st2: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st1, LOOPBACK_IPV4_NET, srv_port) then
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			return 17
+		end
+		if not netc.net_client_connect_begin(c2, &st2, LOOPBACK_IPV4_NET, srv_port) then
+			osnet.close(c1.fd as i32)
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			return 18
+		end
+
+		// Server accepts both and replies Noise_XX Msg 2 to both
+		reactor.reactor_step(r, base_ns + 1_000_000, 10)
+		reactor.reactor_step(r, base_ns + 2_000_000, 5)
+
+		if not netc.net_client_connect_finish(c1, &st1, base_ns + 3_000_000) then
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			return 19
+		end
+		if not netc.net_client_connect_finish(c2, &st2, base_ns + 3_000_000) then
+			netc.net_client_disconnect(c1)
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			return 20
+		end
+
+		// Drive server Msg3 + C2S_LOGIN processing and poll both clients
+		poll_until_idle(c1, c2, r, base_ns + 5_000_000)
+
+		if c1.logged_in == 0 or c2.logged_in == 0 then
+			return 21
+		end
+		if c1.local_pid == 0 or c2.local_pid == 0 or c1.local_pid == c2.local_pid then
+			return 22
+		end
+		if w.player_count ~= 2 then
+			return 23
+		end
+
+		// Both clients must see each other at (32, 32) and Goblin NPC (type 100) at (38, 32)
+		local rx: u16 = 0
+		local ry: u16 = 0
+		if not find_remote_player(c1, c2.local_pid, &rx, &ry) or rx ~= 32 or ry ~= 32 then
+			return 24
+		end
+		if not find_remote_player(c2, c1.local_pid, &rx, &ry) or rx ~= 32 or ry ~= 32 then
+			return 25
+		end
+		if not find_npc_at(c1, 100, &rx, &ry) or rx ~= 38 or ry ~= 32 then
+			return 26
+		end
+		if not find_npc_at(c2, 100, &rx, &ry) or rx ~= 38 or ry ~= 32 then
+			return 27
+		end
+
+		// ---- 5. Verify C2S_PING -> S2C_PONG on both clients ----
+		if not netc.net_client_send_ping(c1) or not netc.net_client_send_ping(c2) then
+			return 28
+		end
+		poll_until_idle(c1, c2, r, base_ns + 10_000_000)
+		if c1.pong_count ~= 1 or c2.pong_count ~= 1 then
+			return 29
+		end
+
+		// ---- 6. Concurrent C2S_WALK + 2 authoritative 600ms ticks ----
+		// Client 1 runs East: (32,32) -> (36,32) in 2 ticks (2 steps/tick)
+		// Client 2 walks North: (32,32) -> (32,36) => reaches (32,34) after 2 ticks (1 step/tick)
+		if not netc.net_client_send_walk(c1, 36, 32, 1) then
+			return 30
+		end
+		if not netc.net_client_send_walk(c2, 32, 36, 0) then
+			return 31
+		end
+		poll_until_idle(c1, c2, r, base_ns + 20_000_000)
+
+		// Tick 1 (600 ms)
+		poll_until_idle(c1, c2, r, base_ns + TICK_NS + 1_000_000)
+		// Tick 2 (1200 ms)
+		poll_until_idle(c1, c2, r, base_ns + TICK_NS * 2 + 1_000_000)
+
+		if w.tick_count ~= 2 then
+			return 32
+		end
+		if c1.local_player.curr_x ~= 36 or c1.local_player.curr_y ~= 32 or c1.run_energy ~= 98 then
+			return 33
+		end
+		if c2.local_player.curr_x ~= 32 or c2.local_player.curr_y ~= 34 or c2.run_energy ~= 100 then
+			return 34
+		end
+		if not find_remote_player(c1, c2.local_pid, &rx, &ry) or rx ~= 32 or ry ~= 34 then
+			return 35
+		end
+		if not find_remote_player(c2, c1.local_pid, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+			return 36
+		end
+
+		// ---- 7. Clean disconnect & peer eviction on next tick ----
+		netc.net_client_disconnect(c2)
+		poll_until_idle(c1, c2, r, base_ns + TICK_NS * 3 + 1_000_000)
+
+		if w.player_count ~= 1 then
+			return 37
+		end
+		if count_active_remote(c1) ~= 0 then
+			return 38
+		end
+
+		netc.net_client_disconnect(c1)
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		vm.free(c2_mem, 4096)
+		vm.free(c1_mem, 4096)
+		vm.free(r_mem, 32768)
+		vm.free(w_mem, 65536)
+
+		write_msg("[PASS] test_multiplayer_m10 (2 concurrent Noise_XX clients, GPI/GNI, 600ms interp, eviction)\n", 93)
+		return 0
+	end
+
+end
