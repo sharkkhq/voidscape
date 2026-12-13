@@ -1,0 +1,314 @@
+// engine/sim/era2009.hydro — Full December 2009 Gameplay Compliance Rules
+// 100% deterministic integer-only Hydro (ZERO f32/f64) for bit-exact x86_64 == aarch64 replay parity.
+// Covers RuneScape 2009 Game Design Spec T-13, T-14, T-15, T-16, and T-18:
+//   - T-13: Dwarf Multicannon (8-dir rotation, 30-ball cap, 2500-tick decay, 0..30 max hit)
+//   - T-14: Death zones, kept items, BoB gravestone routing & pre-Feb 2011 gravestone timers
+//   - T-15: Passive gear modifiers (Ava's Accumulator & Obsidian + Berserker Necklace)
+//   - T-16: Saradomin Brew, Spicy Stews, flat 50% Iron smelting & 24-skill Dec 2009 Era Lock
+//   - T-18: Skill Guilds, 7 Achievement Diaries (Easy/Med/Hard only), Summoning BoB & 3 Spellbooks
+
+// ---- T-13: Dwarf Multicannon Constants ----
+export const CANNON_MAX_BALLS: u8    = 30
+export const CANNON_DECAY_TICKS: u16 = 2500
+export const CANNON_DIRS: u8         = 8
+export const CANNON_MAX_HIT: u32     = 30
+
+// ---- T-14: Death Zone Constants ----
+export const DEATH_ZONE_SAFE_POH: u8   = 0
+export const DEATH_ZONE_STATIC_PVM: u8 = 1
+export const DEATH_ZONE_INSTANCED: u8  = 2
+export const DEATH_ZONE_WILDY_PVP: u8  = 3
+
+// ---- T-16 & T-18: Dec 2009 Era Lock, Diaries, Summoning & Spellbooks ----
+export const ERA2009_SKILL_COUNT: u32      = 24
+export const DIARY_2009_COUNT: u32         = 7
+export const DIARY_2009_TIERS: u32         = 3
+export const VENGEANCE_COOLDOWN_TICKS: u32 = 50
+export const ICE_BARRAGE_FREEZE_TICKS: u32 = 33
+
+// Canonical RS2 Summoning familiar NPC IDs
+export const FAMILIAR_SPIRIT_TERRORBIRD: u32 = 6794
+export const FAMILIAR_BUNYIP: u32            = 6813
+export const FAMILIAR_WAR_TORTOISE: u32      = 6815
+export const FAMILIAR_PACK_YAK: u32          = 6873
+export const FAMILIAR_STEEL_TITAN: u32       = 7343
+
+// ---- T-13: Dwarf Multicannon State (16 bytes) ----
+export struct CannonState
+	active:      u8
+	dir:         u8
+	balls:       u8
+	fire_cd:     u8
+	decay_ticks: u16
+	x:           u16
+	y:           u16
+	owner_pid:   u16
+	_pad:        [4]u8
+end
+const assert(sizeof(CannonState) == 16)
+const assert(alignof(CannonState) == 2)
+const assert(offsetof(CannonState, active) == 0)
+const assert(offsetof(CannonState, dir) == 1)
+const assert(offsetof(CannonState, balls) == 2)
+const assert(offsetof(CannonState, fire_cd) == 3)
+const assert(offsetof(CannonState, decay_ticks) == 4)
+const assert(offsetof(CannonState, x) == 6)
+const assert(offsetof(CannonState, y) == 8)
+const assert(offsetof(CannonState, owner_pid) == 10)
+const assert(offsetof(CannonState, _pad) == 12)
+
+region text
+
+	// =========================================================================
+	// T-13: Dwarf Multicannon
+	// =========================================================================
+
+	// Places a Dwarf Multicannon at (x, y) for owner_pid with 2,500-tick (25 min) decay, 0 balls, dir 0.
+	export function cannon_place(c: *CannonState, owner_pid: u16, x: u16, y: u16)
+		if c == (0 as *CannonState) then
+			return
+		end
+		c.active = 1
+		c.dir = 0
+		c.balls = 0
+		c.fire_cd = 0
+		c.decay_ticks = CANNON_DECAY_TICKS
+		c.x = x
+		c.y = y
+		c.owner_pid = owner_pid
+		c._pad[0] = 0
+		c._pad[1] = 0
+		c._pad[2] = 0
+		c._pad[3] = 0
+	end
+
+	// Loads up to 30 cannonballs into an active cannon; returns actual count loaded.
+	export function cannon_load(c: *CannonState, add_balls: u32): u32
+		if c == (0 as *CannonState) then
+			return 0
+		end
+		if c.active == 0 then
+			return 0
+		end
+		local cur: u32 = c.balls as u32
+		if cur >= (CANNON_MAX_BALLS as u32) then
+			return 0
+		end
+		local room: u32 = (CANNON_MAX_BALLS as u32) - cur
+		local loaded: u32 = add_balls
+		if loaded > room then
+			loaded = room
+		end
+		c.balls = (cur + loaded) as u8
+		return loaded
+	end
+
+	// Steps cannon by 1 server tick (600 ms):
+	//   - Rotates clockwise 1 compass dir per tick (8 ticks / full revolution)
+	//   - Decrements decay_ticks -> despawns at 0
+	//   - If has_target and balls > 0, consumes 1 ball and returns damage 0..30 (rng_u32 % 31)
+	//   - Otherwise returns -1
+	export function cannon_step_tick(c: *CannonState, has_target: bool, rng_u32: u32): i32
+		if c == (0 as *CannonState) then
+			return -1
+		end
+		if c.active == 0 then
+			return -1
+		end
+
+		c.dir = (((c.dir as u32) + 1) & 7) as u8
+
+		if c.decay_ticks > 0 then
+			c.decay_ticks -= 1
+		end
+		if c.decay_ticks == 0 then
+			c.active = 0
+			return -1
+		end
+
+		if has_target and (c.balls > 0) then
+			c.balls -= 1
+			return (rng_u32 % 31) as i32
+		end
+		return -1
+	end
+
+	// =========================================================================
+	// T-14: Death, Gravestone & Beast of Burden (BoB) Rules
+	// =========================================================================
+
+	// Items kept on death: 3 unskulled / 0 skulled, +1 if Protect Item is active.
+	export function death_kept_items(is_skulled: bool, protect_item: bool): u32
+		local kept: u32 = 3
+		if is_skulled then
+			kept = 0
+		end
+		if protect_item then
+			kept += 1
+		end
+		return kept
+	end
+
+	// True only in static PvM zones where BoB contents drop under the player's gravestone.
+	export function death_bob_goes_to_gravestone(zone: u8): bool
+		return zone == DEATH_ZONE_STATIC_PVM
+	end
+
+	// Pre-Feb 2011 gravestone duration in seconds (0 for non-static-PvM zones;
+	// 180 / 240 / 300 / 360 s for gravestone tiers 0..3).
+	export function death_gravestone_secs(zone: u8, tier: u8): u32
+		if zone ~= DEATH_ZONE_STATIC_PVM then
+			return 0
+		end
+		match tier
+		when 0 then return 180
+		when 1 then return 240
+		when 2 then return 300
+		when 3 then return 360
+		else return 180
+		end
+	end
+
+	// =========================================================================
+	// T-15: Passive Gear & Set Modifiers
+	// =========================================================================
+
+	// Ava's Accumulator ammo recovery: metallic torso blocks recovery (0%);
+	// otherwise 80% recover/save (rng_pct % 100 < 80).
+	export function avas_saves_ammo(
+		wearing_accumulator: bool,
+		metallic_torso: bool,
+		rng_pct: u32
+	): bool
+		if (not wearing_accumulator) or metallic_torso then
+			return false
+		end
+		return (rng_pct % 100) < 80
+	end
+
+	// Berserker Necklace + Obsidian melee weapon: +20% max hit (floor(base * 120 / 100)).
+	export function obsidian_berserker_max_hit(
+		base_max_hit: u32,
+		wearing_obbi_weapon: bool,
+		wearing_berserker_neck: bool
+	): u32
+		if wearing_obbi_weapon and wearing_berserker_neck then
+			local scaled: u64 = ((base_max_hit as u64) * 120) / 100
+			if scaled > 0xFFFFFFFF then
+				return 0xFFFFFFFF
+			end
+			return scaled as u32
+		end
+		return base_max_hit
+	end
+
+	// =========================================================================
+	// T-16: Potions, Spicy Stews, Iron Smelting & Dec 2009 Era Lock
+	// =========================================================================
+
+	// Saradomin Brew HP heal: delta = floor(base_hp * 15 / 100) + 2;
+	// cap = base_hp + delta; returns min(cap, cur_hp + delta).
+	export function sara_brew_heal(base_hp: u32, cur_hp: u32): u32
+		local delta: u64 = (((base_hp as u64) * 15) / 100) + 2
+		local cap: u64 = (base_hp as u64) + delta
+		local healed: u64 = (cur_hp as u64) + delta
+		if healed > cap then
+			healed = cap
+		end
+		if healed > 0xFFFFFFFF then
+			return 0xFFFFFFFF
+		end
+		return healed as u32
+	end
+
+	// Saradomin Brew Defence boost: base_def + floor(base_def * 20 / 100) + 2.
+	export function sara_brew_def_boost(base_def: u32): u32
+		local boosted: u64 = (base_def as u64) + (((base_def as u64) * 20) / 100) + 2
+		if boosted > 0xFFFFFFFF then
+			return 0xFFFFFFFF
+		end
+		return boosted as u32
+	end
+
+	// Spicy Stew stat delta: 1 dose -> [-2..+2], 2 doses -> [-4..+4], 3 doses -> [-6..+6].
+	export function spicy_stew_delta(doses: u32, rng_u32: u32): i32
+		if doses == 0 then
+			return 0
+		end
+		if doses == 1 then
+			return ((rng_u32 % 5) as i32) - 2
+		end
+		if doses == 2 then
+			return ((rng_u32 % 9) as i32) - 4
+		end
+		return ((rng_u32 % 13) as i32) - 6
+	end
+
+	// Dec 2009 Iron Ore smelting: 100% with Ring of Forging, else flat 50% regardless of Smithing level.
+	export function iron_smelt_succeeds(wearing_ring_of_forging: bool, rng_u32: u32): bool
+		if wearing_ring_of_forging then
+			return true
+		end
+		return (rng_u32 & 1) == 0
+	end
+
+	// Dec 2009 Era Lock: strictly 24 skills (IDs 0..23); excludes Dungeoneering & post-2009 skills.
+	export function era2009_skill_allowed(skill_id: u32): bool
+		return skill_id < ERA2009_SKILL_COUNT
+	end
+
+	// =========================================================================
+	// T-18: Skill Guilds, 7 Achievement Diaries, Summoning BoB & 3 Spellbooks
+	// =========================================================================
+
+	// Warriors' Guild entry requires base Attack == 99, base Strength == 99, or base Atk + Str >= 130.
+	export function warriors_guild_can_enter(atk_lvl: u32, str_lvl: u32): bool
+		if (atk_lvl == 99) or (str_lvl == 99) then
+			return true
+		end
+		return ((atk_lvl as u64) + (str_lvl as u64)) >= 130
+	end
+
+	// Mining Guild invisible boost in Dec 2009 is strictly 0 (+7 was 2017 OSRS).
+	export function mining_guild_hidden_boost(): u32
+		return 0
+	end
+
+	// Dec 2009 Achievement Diaries: exactly 7 regions (0..6) and 3 tiers (0..2 = Easy/Med/Hard; NO Elite).
+	export function diary_region_valid_2009(region_id: u32, tier: u32): bool
+		return (region_id < DIARY_2009_COUNT) and (tier < DIARY_2009_TIERS)
+	end
+
+	// Ardougne Cloak 3 grants 10s (17 ticks) PvP immunity after pulling the East Ardougne Wilderness lever.
+	export function ardougne_cloak3_lever_immune(wearing_cloak3: bool): bool
+		return wearing_cloak3
+	end
+
+	// Beast of Burden (BoB) inventory slot capacity for canonical Dec 2009 familiars.
+	export function summoning_bob_slots(familiar_id: u32): u32
+		match familiar_id
+		when FAMILIAR_SPIRIT_TERRORBIRD then return 12
+		when FAMILIAR_WAR_TORTOISE      then return 18
+		when FAMILIAR_PACK_YAK          then return 30
+		else return 0
+		end
+	end
+
+	// Lunar Vengeance recoil: floor(hit_taken * 3 / 4) when active and hit_taken > 0, else 0.
+	// Cooldown is VENGEANCE_COOLDOWN_TICKS (50 ticks = 30s).
+	export function vengeance_recoil_damage(hit_taken: u32, venge_active: bool): u32
+		if (not venge_active) or (hit_taken == 0) then
+			return 0
+		end
+		return (((hit_taken as u64) * 3) / 4) as u32
+	end
+
+	// Ancient Ice Barrage freeze duration: 33 ticks (19.8s) if target has no freeze immunity, else 0.
+	export function ice_barrage_freeze_ticks(target_freeze_immune_ticks: u32): u32
+		if target_freeze_immune_ticks == 0 then
+			return ICE_BARRAGE_FREEZE_TICKS
+		end
+		return 0
+	end
+
+end
