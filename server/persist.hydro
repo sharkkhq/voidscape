@@ -169,31 +169,41 @@ region text
 		return true
 	end
 
-	// Loads a player save blob into a staging buffer, verifies size, magic, version, CRC32C,
-	// and coordinate bounds BEFORE copying into out_blob (never taints out_blob on failure).
-	export function persist_load_blob(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): bool
-		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) then
-			return false
+	// Loads a player save blob into a staging buffer, verifies existence, size, magic, version,
+	// CRC32C, and coordinate bounds BEFORE copying into out_blob (never taints out_blob on failure).
+	// Returns: 1 = found and valid, 0 = key not found (new account), -1 = invalid args or corrupt save.
+	export function persist_load_blob_status(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): i32
+		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) or account_id == 0 then
+			return -1
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		local _, idx_found = hm.get(&db.index, account_id)
+		if not idx_found then
+			return 0
+		end
 		local tmp: PlayerSaveBlob
 		local tmp_ptr: *u8 = (&tmp as u64) as *u8
 		local got_len, found = kkv.get(db, account_id, tmp_ptr, sizeof(PlayerSaveBlob))
 		if not found or got_len ~= sizeof(PlayerSaveBlob) then
-			return false
+			return -1
 		end
 		if tmp.magic ~= PLAYER_SAVE_MAGIC or tmp.version ~= PLAYER_SAVE_VERSION then
-			return false
+			return -1
 		end
 		local expected: u32 = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_CRC_LEN)
 		if expected ~= tmp.crc32c then
-			return false
+			return -1
 		end
 		if tmp.x >= 64 or tmp.y >= 64 or tmp.plane >= 4 then
-			return false
+			return -1
 		end
 		smem.copy((out_blob as u64) as *u8, tmp_ptr as *const u8, sizeof(PlayerSaveBlob))
-		return true
+		return 1
+	end
+
+	// Boolean convenience wrapper over persist_load_blob_status.
+	export function persist_load_blob(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): bool
+		return persist_load_blob_status(ps, account_id, out_blob) == 1
 	end
 
 	// Appends a tombstone record for account_id and fsyncs to disk.

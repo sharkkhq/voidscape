@@ -4,6 +4,7 @@
 import "std/os/time.asm" as ostime
 import "std/os/net.asm" as osnet
 import "std/os/poll.asm" as poll
+import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
@@ -13,6 +14,8 @@ import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/common/content_loader.hydro.asm" as content
 
 export const MAX_CONNS: u32 = 15
 
@@ -36,6 +39,7 @@ const LISTEN_USER_DATA: u64 = 0xFFFF
 export struct ConnSlot
 	fd:            i64
 	deadline_ns:   u64
+	account_id:    u64
 	pid:           u32
 	rx_len:        u32
 	state:         u8
@@ -48,24 +52,28 @@ export struct ConnSlot
 	rx:            noise.NoiseCipher
 	rx_buf:        [600]u8
 end
-const assert(sizeof(ConnSlot) == 1056)
+const assert(sizeof(ConnSlot) == 1064)
 const assert(alignof(ConnSlot) == 8)
 const assert(offsetof(ConnSlot, fd) == 0)
 const assert(offsetof(ConnSlot, deadline_ns) == 8)
-const assert(offsetof(ConnSlot, pid) == 16)
-const assert(offsetof(ConnSlot, rx_len) == 20)
-const assert(offsetof(ConnSlot, state) == 24)
-const assert(offsetof(ConnSlot, known_players) == 26)
-const assert(offsetof(ConnSlot, known_npcs) == 28)
-const assert(offsetof(ConnSlot, hs) == 32)
-const assert(offsetof(ConnSlot, tx) == 360)
-const assert(offsetof(ConnSlot, rx) == 408)
-const assert(offsetof(ConnSlot, rx_buf) == 456)
+const assert(offsetof(ConnSlot, account_id) == 16)
+const assert(offsetof(ConnSlot, pid) == 24)
+const assert(offsetof(ConnSlot, rx_len) == 28)
+const assert(offsetof(ConnSlot, state) == 32)
+const assert(offsetof(ConnSlot, known_players) == 34)
+const assert(offsetof(ConnSlot, known_npcs) == 36)
+const assert(offsetof(ConnSlot, hs) == 40)
+const assert(offsetof(ConnSlot, tx) == 368)
+const assert(offsetof(ConnSlot, rx) == 416)
+const assert(offsetof(ConnSlot, rx_buf) == 464)
 
 export struct Reactor
 	world:        *world.WorldState
 	sim:          *gameplay.SimWorld
 	qvm:          *qvm_mod.QuestVm
+	persist:      *persist.PersistStore
+	cs:           *content.ContentStore
+	rpak_path:    *const u8
 	listen_fd:    i64
 	tick_ns:      u64
 	next_tick_ns: u64
@@ -74,18 +82,21 @@ export struct Reactor
 	poller_mem:   [256]u64
 	conns:        [15]ConnSlot
 end
-const assert(sizeof(Reactor) == 17944)
+const assert(sizeof(Reactor) == 18088)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
 const assert(offsetof(Reactor, sim) == 8)
 const assert(offsetof(Reactor, qvm) == 16)
-const assert(offsetof(Reactor, listen_fd) == 24)
-const assert(offsetof(Reactor, tick_ns) == 32)
-const assert(offsetof(Reactor, next_tick_ns) == 40)
-const assert(offsetof(Reactor, poller_open) == 48)
-const assert(offsetof(Reactor, active_conns) == 52)
-const assert(offsetof(Reactor, poller_mem) == 56)
-const assert(offsetof(Reactor, conns) == 2104)
+const assert(offsetof(Reactor, persist) == 24)
+const assert(offsetof(Reactor, cs) == 32)
+const assert(offsetof(Reactor, rpak_path) == 40)
+const assert(offsetof(Reactor, listen_fd) == 48)
+const assert(offsetof(Reactor, tick_ns) == 56)
+const assert(offsetof(Reactor, next_tick_ns) == 64)
+const assert(offsetof(Reactor, poller_open) == 72)
+const assert(offsetof(Reactor, active_conns) == 76)
+const assert(offsetof(Reactor, poller_mem) == 80)
+const assert(offsetof(Reactor, conns) == 2128)
 
 region text
 
@@ -195,6 +206,75 @@ region text
 		return send_noise_pkt(fd, tx, proto.S2C_CONTAINER_SLOT, &buf[0], 12)
 	end
 
+	function send_full_inv(fd: i64, tx: *noise.NoiseCipher, ps: *const gameplay.PlayerSim): bool
+		local i: u32 = 0
+		while i < cont.INV_SLOTS do
+			if not send_container_slot(fd, tx, gameplay.CONT_INV, i as u8, ps.inv_slots[i as usize].item_id, ps.inv_slots[i as usize].amount) then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
+	function send_full_bank(fd: i64, tx: *noise.NoiseCipher, ps: *const gameplay.PlayerSim): bool
+		local i: u32 = 0
+		while i < gameplay.SIM_BANK_SLOTS do
+			if not send_container_slot(fd, tx, gameplay.CONT_BANK, i as u8, ps.bank_slots[i as usize].item_id, ps.bank_slots[i as usize].amount) then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
+	function send_login_gameplay_snapshot(fd: i64, tx: *noise.NoiseCipher, ps: *const gameplay.PlayerSim): bool
+		local si: u32 = 0
+		while si < 24 do
+			if not send_skill_update(fd, tx, si as u8, ps.base_lvl[si as usize], ps.xp[si as usize]) then
+				return false
+			end
+			si += 1
+		end
+
+		local cook_val: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
+		if not send_varp_update(fd, tx, gameplay.VARP_COOKS_ASSISTANT as u16, cook_val) then
+			return false
+		end
+
+		local ii: u32 = 0
+		while ii < cont.INV_SLOTS do
+			if ps.inv_slots[ii as usize].item_id ~= 0 and ps.inv_slots[ii as usize].amount > 0 then
+				if not send_container_slot(fd, tx, gameplay.CONT_INV, ii as u8, ps.inv_slots[ii as usize].item_id, ps.inv_slots[ii as usize].amount) then
+					return false
+				end
+			end
+			ii += 1
+		end
+
+		local ei: u32 = 0
+		while ei < cont.EQUIP_SLOTS do
+			if ps.equip_slots[ei as usize].item_id ~= 0 and ps.equip_slots[ei as usize].amount > 0 then
+				if not send_container_slot(fd, tx, gameplay.CONT_EQUIP, ei as u8, ps.equip_slots[ei as usize].item_id, ps.equip_slots[ei as usize].amount) then
+					return false
+				end
+			end
+			ei += 1
+		end
+
+		local bi: u32 = 0
+		while bi < gameplay.SIM_BANK_SLOTS do
+			if ps.bank_slots[bi as usize].item_id ~= 0 and ps.bank_slots[bi as usize].amount > 0 then
+				if not send_container_slot(fd, tx, gameplay.CONT_BANK, bi as u8, ps.bank_slots[bi as usize].item_id, ps.bank_slots[bi as usize].amount) then
+					return false
+				end
+			end
+			bi += 1
+		end
+
+		return true
+	end
+
 	function send_combat_hit(fd: i64, tx: *noise.NoiseCipher, tkind: u8, tidx: u8, dmg: u16, thp: u16): bool
 		local buf: [8]u8
 		buf[0] = tkind
@@ -250,6 +330,13 @@ region text
 		end
 		if slot.pid ~= 0 and r.world ~= (0 as *world.WorldState) then
 			if r.sim ~= (0 as *gameplay.SimWorld) then
+				if slot.account_id ~= 0 and r.persist ~= (0 as *persist.PersistStore) then
+					gameplay.sim_player_cancel_ge(r.sim, slot.pid)
+					local blob: persist.PlayerSaveBlob
+					if gameplay.sim_player_export_blob(r.sim, r.world, slot.pid, &blob) then
+						persist.persist_save_blob(r.persist, slot.account_id, &blob)
+					end
+				end
 				gameplay.sim_player_clear(r.sim, slot.pid)
 			end
 			local gone_bit: u16 = ((1 as u32) << slot.pid) as u16
@@ -265,6 +352,7 @@ region text
 		smem.secure_zero(&slot.hs as *u8, 328)
 		smem.secure_zero(&slot.tx as *u8, 48)
 		smem.secure_zero(&slot.rx as *u8, 48)
+		slot.account_id = 0
 		slot.rx_len = 0
 		slot.deadline_ns = 0
 		slot.known_players = 0
@@ -324,6 +412,7 @@ region text
 						smem.secure_zero(&slot.tx as *u8, 48)
 						smem.secure_zero(&slot.rx as *u8, 48)
 						slot.fd = cfd
+						slot.account_id = 0
 						slot.pid = 0
 						slot.rx_len = 0
 						slot.known_players = 0
@@ -340,6 +429,295 @@ region text
 				end
 			end
 		end
+	end
+
+	function handle_login(r: *Reactor, slot: *ConnSlot, rx_pt: *const u8, poff: usize, plen: u16): i32
+		if slot.state ~= CONN_AUTH_WAIT or slot.pid ~= 0 then
+			return -1
+		end
+		local acct_id: u64 = 0
+		if plen == 0 then
+			acct_id = 0
+		elseif plen == 8 then
+			local lo: u32 = (rx_pt[poff + 0] as u32) | ((rx_pt[poff + 1] as u32) << 8) | ((rx_pt[poff + 2] as u32) << 16) | ((rx_pt[poff + 3] as u32) << 24)
+			local hi: u32 = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
+			acct_id = (lo as u64) | ((hi as u64) << 32)
+		else
+			return -1
+		end
+		if acct_id ~= 0 then
+			local j: u32 = 0
+			while j < MAX_CONNS do
+				if r.conns[j as usize].state == CONN_IN_WORLD and r.conns[j as usize].account_id == acct_id then
+					return -1
+				end
+				j += 1
+			end
+		end
+
+		local added: i32 = world.world_add_player(r.world, 32, 32)
+		if added < 0 then
+			return -1
+		end
+		local pid: u32 = added as u32
+		if r.sim ~= (0 as *gameplay.SimWorld) then
+			gameplay.sim_player_init(r.sim, r.world, pid)
+			if acct_id ~= 0 and r.persist ~= (0 as *persist.PersistStore) then
+				local blob: persist.PlayerSaveBlob
+				local st_load: i32 = persist.persist_load_blob_status(r.persist, acct_id, &blob)
+				if st_load < 0 then
+					gameplay.sim_player_clear(r.sim, pid)
+					world.world_remove_player(r.world, pid)
+					return -1
+				elseif st_load == 1 then
+					if not gameplay.sim_player_import_blob(r.sim, r.world, pid, &blob) then
+						gameplay.sim_player_clear(r.sim, pid)
+						world.world_remove_player(r.world, pid)
+						return -1
+					end
+				end
+			end
+		end
+
+		local w: *world.WorldState = r.world
+		local burst_ok: bool = true
+		local lok: [8]u8
+		lok[0] = (pid & 0xFF) as u8
+		lok[1] = ((pid >> 8) & 0xFF) as u8
+		lok[2] = (w.players[pid].x & 0xFF) as u8
+		lok[3] = ((w.players[pid].x >> 8) & 0xFF) as u8
+		lok[4] = (w.players[pid].y & 0xFF) as u8
+		lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
+		lok[6] = w.players[pid].plane
+		lok[7] = 0
+		if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_LOGIN_OK, &lok[0], 8) then
+			burst_ok = false
+		end
+
+		if burst_ok then
+			local reb: [10]u8
+			reb[0] = (w.grid.region_x & 0xFF) as u8
+			reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
+			reb[2] = (w.grid.region_y & 0xFF) as u8
+			reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
+			reb[4] = lok[2]
+			reb[5] = lok[3]
+			reb[6] = lok[4]
+			reb[7] = lok[5]
+			reb[8] = w.players[pid].plane
+			reb[9] = 0
+			if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_REBUILD_NORMAL, &reb[0], 10) then
+				burst_ok = false
+			end
+		end
+
+		if burst_ok then
+			if not send_player_orbs(slot.fd, &slot.tx, w, pid) then
+				burst_ok = false
+			end
+		end
+
+		local sync_buf: [256]u8
+		local new_pmask: u16 = 0
+		if burst_ok then
+			local glen: usize = world.world_build_gpi_masked(w, pid, 0, &new_pmask, &sync_buf[0], 256)
+			if glen > 0 then
+				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
+					burst_ok = false
+				end
+			end
+		end
+
+		local new_nmask: u16 = 0
+		if burst_ok then
+			local nlen: usize = world.world_build_gni_masked(w, pid, 0, &new_nmask, &sync_buf[0], 256)
+			if nlen > 0 then
+				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
+					burst_ok = false
+				end
+			end
+		end
+
+		if burst_ok and r.sim ~= (0 as *gameplay.SimWorld) then
+			if not send_login_gameplay_snapshot(slot.fd, &slot.tx, &r.sim.players[pid as usize]) then
+				burst_ok = false
+			end
+		end
+
+		if not burst_ok then
+			if r.sim ~= (0 as *gameplay.SimWorld) then
+				gameplay.sim_player_clear(r.sim, pid)
+			end
+			world.world_remove_player(r.world, pid)
+			return -1
+		end
+
+		slot.pid = pid
+		slot.account_id = acct_id
+		slot.known_players = new_pmask
+		slot.known_npcs = new_nmask
+		slot.state = CONN_IN_WORLD
+		return 1
+	end
+
+	function handle_interact_npc(r: *Reactor, slot: *ConnSlot, npc_idx: u16): i32
+		if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 then
+			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+			local cur_stage: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
+			local has_egg: bool = cont.container_count(&ps.inv, gameplay.ITEM_EGG) >= 1
+			local has_milk: bool = cont.container_count(&ps.inv, gameplay.ITEM_BUCKET_OF_MILK) >= 1
+			local has_flour: bool = cont.container_count(&ps.inv, gameplay.ITEM_POT_OF_FLOUR) >= 1
+			local qres: qvm_mod.QuestResult
+			if qvm_mod.quest_vm_run_cook(r.qvm, cur_stage, has_egg, has_milk, has_flour, &qres) and qres.ok ~= 0 then
+				if qres.new_stage >= cur_stage and qres.new_stage <= qvm_mod.COOK_STAGE_COMPLETE then
+					local stage_ok: bool = true
+					local removed_items: bool = false
+					local prev_inv_id: [28]u32
+					local prev_inv_amt: [28]u32
+					if cur_stage < 2 and qres.new_stage == 2 then
+						local qi: u32 = 0
+						while qi < cont.INV_SLOTS do
+							prev_inv_id[qi as usize] = ps.inv_slots[qi as usize].item_id
+							prev_inv_amt[qi as usize] = ps.inv_slots[qi as usize].amount
+							qi += 1
+						end
+						local txq: cont.ContainerTx
+						cont.tx_begin(&txq)
+						cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_EGG, 1)
+						cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_BUCKET_OF_MILK, 1)
+						cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_POT_OF_FLOUR, 1)
+						stage_ok = cont.tx_commit(&txq)
+						removed_items = stage_ok
+					end
+					if stage_ok then
+						varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
+						if qres.reward_qp > 0 then
+							ps.quest_points += qres.reward_qp as u16
+						end
+						if removed_items then
+							local qi: u32 = 0
+							while qi < cont.INV_SLOTS do
+								local nid: u32 = ps.inv_slots[qi as usize].item_id
+								local namt: u32 = ps.inv_slots[qi as usize].amount
+								if nid ~= prev_inv_id[qi as usize] or namt ~= prev_inv_amt[qi as usize] then
+									if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_INV, qi as u8, nid, namt) then
+										return -1
+									end
+								end
+								qi += 1
+							end
+						end
+						if not send_varp_update(slot.fd, &slot.tx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
+							return -1
+						end
+						if qres.reward_xp > 0 then
+							local new_lvl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, 7, qres.reward_xp)
+							if not send_skill_update(slot.fd, &slot.tx, 7, new_lvl, ps.xp[7]) then
+								return -1
+							end
+						end
+					end
+				end
+			end
+		end
+		return 1
+	end
+
+	function handle_bank_op(r: *Reactor, slot: *ConnSlot, is_wd: u8, iid: u32, amt: u32): i32
+		if r.sim ~= (0 as *gameplay.SimWorld) then
+			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+			local prev_inv_id: [28]u32
+			local prev_inv_amt: [28]u32
+			local prev_bank_id: [32]u32
+			local prev_bank_amt: [32]u32
+			local bi: u32 = 0
+			while bi < cont.INV_SLOTS do
+				prev_inv_id[bi as usize] = ps.inv_slots[bi as usize].item_id
+				prev_inv_amt[bi as usize] = ps.inv_slots[bi as usize].amount
+				bi += 1
+			end
+			bi = 0
+			while bi < gameplay.SIM_BANK_SLOTS do
+				prev_bank_id[bi as usize] = ps.bank_slots[bi as usize].item_id
+				prev_bank_amt[bi as usize] = ps.bank_slots[bi as usize].amount
+				bi += 1
+			end
+			if gameplay.sim_handle_bank_op(r.sim, slot.pid, is_wd, iid, amt) then
+				bi = 0
+				while bi < cont.INV_SLOTS do
+					local nid: u32 = ps.inv_slots[bi as usize].item_id
+					local namt: u32 = ps.inv_slots[bi as usize].amount
+					if nid ~= prev_inv_id[bi as usize] or namt ~= prev_inv_amt[bi as usize] then
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_INV, bi as u8, nid, namt) then
+							return -1
+						end
+					end
+					bi += 1
+				end
+				bi = 0
+				while bi < gameplay.SIM_BANK_SLOTS do
+					local nid: u32 = ps.bank_slots[bi as usize].item_id
+					local namt: u32 = ps.bank_slots[bi as usize].amount
+					if nid ~= prev_bank_id[bi as usize] or namt ~= prev_bank_amt[bi as usize] then
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_BANK, bi as u8, nid, namt) then
+							return -1
+						end
+					end
+					bi += 1
+				end
+			end
+		end
+		return 1
+	end
+
+	function handle_ge_offer(r: *Reactor, idx: u32, rx_pt: *const u8, poff: usize): i32
+		local slot: *ConnSlot = &r.conns[idx as usize]
+		local is_sell: u8 = rx_pt[poff + 0]
+		local iid: u32   = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
+		local price: u32 = (rx_pt[poff + 8] as u32) | ((rx_pt[poff + 9] as u32) << 8) | ((rx_pt[poff + 10] as u32) << 16) | ((rx_pt[poff + 11] as u32) << 24)
+		local qty: u32   = (rx_pt[poff + 12] as u32) | ((rx_pt[poff + 13] as u32) << 8) | ((rx_pt[poff + 14] as u32) << 16) | ((rx_pt[poff + 15] as u32) << 24)
+		if r.sim ~= (0 as *gameplay.SimWorld) then
+			local prev_inv_rev: [16]u32
+			local prev_bank_rev: [16]u32
+			local pi: u32 = 0
+			while pi < gameplay.SIM_MAX_PLAYERS do
+				prev_inv_rev[pi as usize] = r.sim.players[pi as usize].inv.revision
+				prev_bank_rev[pi as usize] = r.sim.players[pi as usize].bank.revision
+				pi += 1
+			end
+			local oid: i32 = gameplay.sim_handle_ge_offer(r.sim, slot.pid, is_sell, iid, price, qty)
+			if oid >= 0 then
+				local ci: u32 = 0
+				while ci < MAX_CONNS do
+					if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+						local cpid: u32 = r.conns[ci as usize].pid
+						if cpid < gameplay.SIM_MAX_PLAYERS then
+							local cslot: *ConnSlot = &r.conns[ci as usize]
+							local send_ok: bool = true
+							if r.sim.players[cpid as usize].inv.revision ~= prev_inv_rev[cpid as usize] then
+								if not send_full_inv(cslot.fd, &cslot.tx, &r.sim.players[cpid as usize]) then
+									send_ok = false
+								end
+							end
+							if send_ok and r.sim.players[cpid as usize].bank.revision ~= prev_bank_rev[cpid as usize] then
+								if not send_full_bank(cslot.fd, &cslot.tx, &r.sim.players[cpid as usize]) then
+									send_ok = false
+								end
+							end
+							if not send_ok then
+								if ci == idx then
+									return -1
+								else
+									conn_close(r, ci)
+								end
+							end
+						end
+					end
+					ci += 1
+				end
+			end
+		end
+		return 1
 	end
 
 	// Processes one complete buffered message/frame for slot `idx`.
@@ -438,72 +816,7 @@ region text
 				end
 				return 1
 			elseif hdr.opcode == proto.C2S_LOGIN then
-				if st ~= CONN_AUTH_WAIT or slot.pid ~= 0 then
-					return -1
-				end
-				local added: i32 = world.world_add_player(r.world, 32, 32)
-				if added < 0 then
-					return -1
-				end
-				local pid: u32 = added as u32
-				slot.pid = pid
-				slot.state = CONN_IN_WORLD
-				if r.sim ~= (0 as *gameplay.SimWorld) then
-					gameplay.sim_player_init(r.sim, r.world, pid)
-				end
-
-				local w: *world.WorldState = r.world
-				local lok: [8]u8
-				lok[0] = (pid & 0xFF) as u8
-				lok[1] = ((pid >> 8) & 0xFF) as u8
-				lok[2] = (w.players[pid].x & 0xFF) as u8
-				lok[3] = ((w.players[pid].x >> 8) & 0xFF) as u8
-				lok[4] = (w.players[pid].y & 0xFF) as u8
-				lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
-				lok[6] = w.players[pid].plane
-				lok[7] = 0
-				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_LOGIN_OK, &lok[0], 8) then
-					return -1
-				end
-
-				local reb: [10]u8
-				reb[0] = (w.grid.region_x & 0xFF) as u8
-				reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
-				reb[2] = (w.grid.region_y & 0xFF) as u8
-				reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
-				reb[4] = lok[2]
-				reb[5] = lok[3]
-				reb[6] = lok[4]
-				reb[7] = lok[5]
-				reb[8] = w.players[pid].plane
-				reb[9] = 0
-				if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_REBUILD_NORMAL, &reb[0], 10) then
-					return -1
-				end
-
-				if not send_player_orbs(slot.fd, &slot.tx, w, pid) then
-					return -1
-				end
-
-				local sync_buf: [256]u8
-				local new_pmask: u16 = 0
-				local glen: usize = world.world_build_gpi_masked(w, pid, 0, &new_pmask, &sync_buf[0], 256)
-				if glen > 0 then
-					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
-						return -1
-					end
-				end
-				slot.known_players = new_pmask
-
-				local new_nmask: u16 = 0
-				local nlen: usize = world.world_build_gni_masked(w, pid, 0, &new_nmask, &sync_buf[0], 256)
-				if nlen > 0 then
-					if not send_noise_pkt(slot.fd, &slot.tx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
-						return -1
-					end
-				end
-				slot.known_npcs = new_nmask
-				return 1
+				return handle_login(r, slot, &rx_pt[0], poff, hdr.length)
 			elseif hdr.opcode == proto.C2S_WALK then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
 					return -1
@@ -518,43 +831,7 @@ region text
 					return -1
 				end
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
-				if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 then
-					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-					local cur_stage: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
-					local has_egg: bool = cont.container_count(&ps.inv, gameplay.ITEM_EGG) >= 1
-					local has_milk: bool = cont.container_count(&ps.inv, gameplay.ITEM_BUCKET_OF_MILK) >= 1
-					local has_flour: bool = cont.container_count(&ps.inv, gameplay.ITEM_POT_OF_FLOUR) >= 1
-					local qres: qvm_mod.QuestResult
-					if qvm_mod.quest_vm_run_cook(r.qvm, cur_stage, has_egg, has_milk, has_flour, &qres) and qres.ok ~= 0 then
-						if qres.new_stage >= cur_stage and qres.new_stage <= qvm_mod.COOK_STAGE_COMPLETE then
-							local stage_ok: bool = true
-							if cur_stage < 2 and qres.new_stage == 2 then
-								local txq: cont.ContainerTx
-								cont.tx_begin(&txq)
-								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_EGG, 1)
-								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_BUCKET_OF_MILK, 1)
-								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_POT_OF_FLOUR, 1)
-								stage_ok = cont.tx_commit(&txq)
-							end
-							if stage_ok then
-								varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
-								if qres.reward_qp > 0 then
-									ps.quest_points += qres.reward_qp as u16
-								end
-								if not send_varp_update(slot.fd, &slot.tx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
-									return -1
-								end
-								if qres.reward_xp > 0 then
-									local new_lvl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, 7, qres.reward_xp)
-									if not send_skill_update(slot.fd, &slot.tx, 7, new_lvl, ps.xp[7]) then
-										return -1
-									end
-								end
-							end
-						end
-					end
-				end
-				return 1
+				return handle_interact_npc(r, slot, npc_idx)
 			elseif hdr.opcode == proto.C2S_ATTACK_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
@@ -581,8 +858,11 @@ region text
 				local inv_slot: u32 = ((rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)) as u32
 				local eq_slot: u32  = ((rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)) as u32
 				if r.sim ~= (0 as *gameplay.SimWorld) then
-					if gameplay.sim_handle_equip_item(r.sim, slot.pid, inv_slot, eq_slot) and eq_slot < 11 then
+					if gameplay.sim_handle_equip_item(r.sim, slot.pid, inv_slot, eq_slot) and inv_slot < cont.INV_SLOTS and eq_slot < cont.EQUIP_SLOTS then
 						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_INV, inv_slot as u8, ps.inv_slots[inv_slot as usize].item_id, ps.inv_slots[inv_slot as usize].amount) then
+							return -1
+						end
 						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_EQUIP, eq_slot as u8, ps.equip_slots[eq_slot as usize].item_id, ps.equip_slots[eq_slot as usize].amount) then
 							return -1
 						end
@@ -596,35 +876,12 @@ region text
 				local is_wd: u8 = rx_pt[poff + 0]
 				local iid: u32 = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
 				local amt: u32 = (rx_pt[poff + 8] as u32) | ((rx_pt[poff + 9] as u32) << 8) | ((rx_pt[poff + 10] as u32) << 16) | ((rx_pt[poff + 11] as u32) << 24)
-				if r.sim ~= (0 as *gameplay.SimWorld) then
-					if gameplay.sim_handle_bank_op(r.sim, slot.pid, is_wd, iid, amt) then
-						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-						local bcnt: u64 = cont.container_count(&ps.bank, iid)
-						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_BANK, 0, iid, bcnt as u32) then
-							return -1
-						end
-					end
-				end
-				return 1
+				return handle_bank_op(r, slot, is_wd, iid, amt)
 			elseif hdr.opcode == proto.C2S_GE_OFFER then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 16 then
 					return -1
 				end
-				local is_sell: u8 = rx_pt[poff + 0]
-				local iid: u32   = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
-				local price: u32 = (rx_pt[poff + 8] as u32) | ((rx_pt[poff + 9] as u32) << 8) | ((rx_pt[poff + 10] as u32) << 16) | ((rx_pt[poff + 11] as u32) << 24)
-				local qty: u32   = (rx_pt[poff + 12] as u32) | ((rx_pt[poff + 13] as u32) << 8) | ((rx_pt[poff + 14] as u32) << 16) | ((rx_pt[poff + 15] as u32) << 24)
-				if r.sim ~= (0 as *gameplay.SimWorld) then
-					local oid: i32 = gameplay.sim_handle_ge_offer(r.sim, slot.pid, is_sell, iid, price, qty)
-					if oid >= 0 then
-						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-						local ccnt: u64 = cont.container_count(&ps.inv, gameplay.ITEM_COINS)
-						if not send_container_slot(slot.fd, &slot.tx, gameplay.CONT_INV, 0, gameplay.ITEM_COINS, ccnt as u32) then
-							return -1
-						end
-					end
-				end
-				return 1
+				return handle_ge_offer(r, idx, &rx_pt[0], poff)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -687,6 +944,9 @@ region text
 		r.world = w
 		r.sim = 0 as *gameplay.SimWorld
 		r.qvm = 0 as *qvm_mod.QuestVm
+		r.persist = 0 as *persist.PersistStore
+		r.cs = 0 as *content.ContentStore
+		r.rpak_path = 0 as *const u8
 		r.listen_fd = listen_fd
 		r.tick_ns = tick_ns
 		r.next_tick_ns = now_ns + tick_ns
@@ -698,6 +958,7 @@ region text
 		while i < MAX_CONNS do
 			r.conns[i as usize].fd = -1
 			r.conns[i as usize].deadline_ns = 0
+			r.conns[i as usize].account_id = 0
 			r.conns[i as usize].pid = 0
 			r.conns[i as usize].rx_len = 0
 			r.conns[i as usize].state = CONN_FREE
@@ -730,6 +991,15 @@ region text
 		r.qvm = qvm
 	end
 
+	export function reactor_attach_services(r: *Reactor, ps: *persist.PersistStore, cs: *content.ContentStore, rpak_path: *const u8)
+		if r == (0 as *Reactor) then
+			return
+		end
+		r.persist = ps
+		r.cs = cs
+		r.rpak_path = rpak_path
+	end
+
 	export function reactor_close(r: *Reactor)
 		if r == (0 as *Reactor) then
 			return
@@ -742,6 +1012,38 @@ region text
 		if r.poller_open ~= 0 then
 			poll.close(poller_ptr(r))
 			r.poller_open = 0
+		end
+	end
+
+	function handle_hot_reload(r: *Reactor)
+		if r.cs == (0 as *content.ContentStore) or r.rpak_path == (0 as *const u8) then
+			return
+		end
+		local prev_len: usize = r.cs.cook_lua_len
+		if prev_len > content.CONTENT_LUA_CAP then
+			prev_len = 0
+		end
+		local prev_lua: *u8 = 0 as *u8
+		if prev_len > 0 then
+			prev_lua = vm.alloc_rw(16384)
+			if prev_lua == (0 as *u8) then
+				return
+			end
+			smem.copy(prev_lua, &r.cs.cook_lua[0], prev_len)
+		end
+		if content.content_check_hot_reload(r.cs, r.rpak_path) == 1 then
+			if r.qvm ~= (0 as *qvm_mod.QuestVm) then
+				if r.cs.cook_lua_len == 0 or not qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], r.cs.cook_lua_len) then
+					if prev_len > 0 and prev_lua ~= (0 as *u8) then
+						smem.copy(&r.cs.cook_lua[0], prev_lua, prev_len)
+						r.cs.cook_lua_len = prev_len
+						qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], prev_len)
+					end
+				end
+			end
+		end
+		if prev_lua ~= (0 as *u8) then
+			local _ = vm.free(prev_lua, 16384)
 		end
 	end
 
@@ -789,13 +1091,22 @@ region text
 			i += 1
 		end
 
-		// 4. Authoritative world tick + gameplay sim step + broadcast S2C_GPI_SYNC, S2C_GNI_SYNC, S2C_ORBS_UPDATE, S2C_COMBAT_HIT
+		// 4. Authoritative world tick + gameplay sim step + periodic .rpak hot-reload + broadcast
 		if now_ns >= r.next_tick_ns then
 			world.world_step_tick(r.world)
 			local hits: [16]gameplay.CombatHitEvent
 			local hit_count: u32 = 0
+			local prev_inv_rev: [16]u32
 			if r.sim ~= (0 as *gameplay.SimWorld) then
+				local pi: u32 = 0
+				while pi < gameplay.SIM_MAX_PLAYERS do
+					prev_inv_rev[pi as usize] = r.sim.players[pi as usize].inv.revision
+					pi += 1
+				end
 				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 16)
+			end
+			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
+				handle_hot_reload(r)
 			end
 			r.next_tick_ns += r.tick_ns
 			if now_ns >= r.next_tick_ns + r.tick_ns * 4 then
@@ -846,6 +1157,14 @@ region text
 								end
 							end
 							hi += 1
+						end
+					end
+
+					if ok and r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+						if r.sim.players[slot.pid as usize].inv.revision ~= prev_inv_rev[slot.pid as usize] then
+							if not send_full_inv(slot.fd, &slot.tx, &r.sim.players[slot.pid as usize]) then
+								ok = false
+							end
 						end
 					end
 

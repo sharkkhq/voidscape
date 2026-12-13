@@ -13,6 +13,8 @@ import "build/gen/engine/econ/ge.hydro.asm" as ge
 import "build/gen/engine/npc/drops.hydro.asm" as drops
 import "build/gen/engine/npc/bosses.hydro.asm" as bosses
 import "build/gen/server/world.hydro.asm" as world
+import "build/gen/common/content_loader.hydro.asm" as content
+import "build/gen/server/persist.hydro.asm" as persist
 
 // ---- Simulation Capacity Constants ----
 
@@ -156,8 +158,9 @@ export struct SimWorld
 	jad:         bosses.JadState
 	npcs:        [16]NpcSim
 	players:     [16]PlayerSim
+	content:     *const content.ContentStore
 end
-const assert(sizeof(SimWorld) == 152608)
+const assert(sizeof(SimWorld) == 152616)
 const assert(alignof(SimWorld) == 8)
 const assert(offsetof(SimWorld, tick_count) == 0)
 const assert(offsetof(SimWorld, farm_minute) == 8)
@@ -165,6 +168,7 @@ const assert(offsetof(SimWorld, ge_book) == 16)
 const assert(offsetof(SimWorld, jad) == 3096)
 const assert(offsetof(SimWorld, npcs) == 3104)
 const assert(offsetof(SimWorld, players) == 3360)
+const assert(offsetof(SimWorld, content) == 152608)
 
 region text
 
@@ -178,8 +182,34 @@ region text
 		return z ^ (z >> 31)
 	end
 
+	// Pure-integer lookup on an attached ContentStore (identical semantics to content.content_find_item,
+	// keeping gameplay.hydro 100% integer-only and abi.volatile_gp-clean across all 5 targets).
+	function find_content_item(cs: *const content.ContentStore, item_id: u32): *const content.ItemDef
+		if cs == (0 as *const content.ContentStore) or cs.loaded == 0 then
+			return 0 as *const content.ItemDef
+		end
+		local n: u32 = cs.item_count
+		if (n as usize) > content.CONTENT_MAX_ITEMS then
+			n = content.CONTENT_MAX_ITEMS as u32
+		end
+		local i: u32 = 0
+		while i < n do
+			if cs.items[i as usize].id == item_id then
+				return &cs.items[i as usize] as *const content.ItemDef
+			end
+			i += 1
+		end
+		return 0 as *const content.ItemDef
+	end
+
 	// Returns true if item_id stacks in inventory.
-	function item_is_stackable(item_id: u32): bool
+	function item_is_stackable(cs: *const content.ContentStore, item_id: u32): bool
+		if cs ~= (0 as *const content.ContentStore) then
+			local def: *const content.ItemDef = find_content_item(cs, item_id)
+			if def ~= (0 as *const content.ItemDef) then
+				return def.stackable ~= 0
+			end
+		end
 		if item_id == ITEM_COINS then
 			return true
 		end
@@ -187,7 +217,19 @@ region text
 	end
 
 	// Canonical 2009 Grand Exchange guide price lookup for tradeable gameplay items (0 = untradeable/rejected).
-	function ge_guide_price(item_id: u32): u32
+	function ge_guide_price(cs: *const content.ContentStore, item_id: u32): u32
+		if item_id == ITEM_COINS then
+			return 0
+		end
+		if cs ~= (0 as *const content.ContentStore) then
+			local def: *const content.ItemDef = find_content_item(cs, item_id)
+			if def ~= (0 as *const content.ItemDef) then
+				if def.tradeable == 0 then
+					return 0
+				end
+				return def.value
+			end
+		end
 		match item_id
 		when ITEM_BRONZE_SCIMITAR then return 32
 		when ITEM_RUNE_SCIMITAR   then return 25000
@@ -200,7 +242,16 @@ region text
 	end
 
 	// Maps an equippable item_id to its canonical 2009 equipment slot, or -1 if non-equippable.
-	function item_equip_slot(item_id: u32): i32
+	function item_equip_slot(cs: *const content.ContentStore, item_id: u32): i32
+		if cs ~= (0 as *const content.ContentStore) then
+			local def: *const content.ItemDef = find_content_item(cs, item_id)
+			if def ~= (0 as *const content.ItemDef) then
+				if def.equip_slot < (container.EQUIP_SLOTS as u8) then
+					return def.equip_slot as i32
+				end
+				return -1
+			end
+		end
 		match item_id
 		when ITEM_BRONZE_SCIMITAR then return EQUIP_WEAPON as i32
 		when ITEM_RUNE_SCIMITAR   then return EQUIP_WEAPON as i32
@@ -209,11 +260,11 @@ region text
 	end
 
 	// Credits items/coins to player inventory via atomic ContainerTx, falling back to bank if inventory is full.
-	function credit_player_item(p: *PlayerSim, item_id: u32, amount: u32): bool
+	function credit_player_item(cs: *const content.ContentStore, p: *PlayerSim, item_id: u32, amount: u32): bool
 		if amount == 0 or item_id == 0 then
 			return true
 		end
-		local stk: bool = item_is_stackable(item_id)
+		local stk: bool = item_is_stackable(cs, item_id)
 		local tx: container.ContainerTx
 		container.tx_begin(&tx)
 		container.tx_stage_add(&tx, &p.inv, item_id, amount, stk)
@@ -262,7 +313,13 @@ region text
 	end
 
 	// Weapon Attack & Strength bonuses for equipped weapon slot.
-	function weapon_bonuses(weapon_id: u32): (i32, i32)
+	function weapon_bonuses(cs: *const content.ContentStore, weapon_id: u32): (i32, i32)
+		if cs ~= (0 as *const content.ContentStore) then
+			local def: *const content.ItemDef = find_content_item(cs, weapon_id)
+			if def ~= (0 as *const content.ItemDef) then
+				return def.slash_atk as i32, def.melee_str as i32
+			end
+		end
 		match weapon_id
 		when ITEM_BRONZE_SCIMITAR then return 7, 6
 		when ITEM_RUNE_SCIMITAR   then return 45, 44
@@ -295,6 +352,7 @@ region text
 		end
 		s.tick_count = 0
 		s.farm_minute = 0
+		s.content = 0 as *const content.ContentStore
 		ge.ge_book_init(&s.ge_book)
 		bosses.jad_init(&s.jad)
 
@@ -439,38 +497,288 @@ region text
 		end
 	end
 
+	// Attaches an optional runtime ContentStore (.rpak item/NPC definitions) to SimWorld.
+	export function sim_attach_content(s: *SimWorld, cs: *const content.ContentStore)
+		if s == (0 as *SimWorld) then
+			return
+		end
+		s.content = cs
+	end
+
+	// Cancels and refunds any resting GE offers owned by `pid` back into the player's inventory/bank.
+	export function sim_player_cancel_ge(s: *SimWorld, pid: u32)
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return
+		end
+		if s.players[pid].active == 0 then
+			return
+		end
+		local p: *PlayerSim = &s.players[pid]
+		local i: u32 = 0
+		while i < ge.GE_MAX_OFFERS do
+			local st: u8 = s.ge_book.offers[i].state
+			if s.ge_book.offers[i].player_id == pid and (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) then
+				local rem_qty: u32 = 0
+				if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
+					rem_qty = s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled
+				end
+				if rem_qty > 0 then
+					if s.ge_book.offers[i].is_sell ~= 0 then
+						credit_player_item(s.content, p, s.ge_book.offers[i].item_id, rem_qty)
+					else
+						local refund_gp: u64 = (rem_qty as u64) * (s.ge_book.offers[i].unit_price as u64)
+						if refund_gp > 0 and refund_gp <= (container.INT32_MAX as u64) then
+							credit_player_item(s.content, p, ITEM_COINS, refund_gp as u32)
+						end
+					end
+				end
+				s.ge_book.offers[i].state = ge.GE_ABORTED
+				s.ge_book.offers[i].player_id = 0
+			end
+			i += 1
+		end
+	end
+
+	// Exports active player `pid` state into a packed PlayerSaveBlob for crash-safe persistence.
+	export function sim_player_export_blob(s: *const SimWorld, w: *const world.WorldState, pid: u32, out_blob: *persist.PlayerSaveBlob): bool
+		if s == (0 as *const SimWorld) or w == (0 as *const world.WorldState) or out_blob == (0 as *persist.PlayerSaveBlob) then
+			return false
+		end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 or w.players[pid].active == 0 then
+			return false
+		end
+		local p: *const PlayerSim = &s.players[pid]
+		out_blob.magic = 0
+		out_blob.version = 0
+		out_blob.flags = 0
+		out_blob.x = w.players[pid].x
+		out_blob.y = w.players[pid].y
+		out_blob.plane = w.players[pid].plane
+		out_blob.hp_cur = w.players[pid].hp_cur
+		out_blob.pray_cur = w.players[pid].pray_cur
+		out_blob.run_energy = w.players[pid].run_energy
+		out_blob.quest_points = p.quest_points
+		out_blob.cook_stage = varp.varp_get(&p.varps, VARP_COOKS_ASSISTANT) as u16
+
+		local si: u32 = 0
+		while si < types.SKILL_COUNT do
+			out_blob.xp[si as usize] = p.xp[si as usize]
+			si += 1
+		end
+
+		local ii: u32 = 0
+		while ii < container.INV_SLOTS do
+			out_blob.inv_item_id[ii as usize] = p.inv_slots[ii as usize].item_id
+			out_blob.inv_amount[ii as usize] = p.inv_slots[ii as usize].amount
+			ii += 1
+		end
+
+		local ei: u32 = 0
+		while ei < container.EQUIP_SLOTS do
+			out_blob.equip_item_id[ei as usize] = p.equip_slots[ei as usize].item_id
+			out_blob.equip_amount[ei as usize] = p.equip_slots[ei as usize].amount
+			ei += 1
+		end
+
+		local bi: u32 = 0
+		while bi < SIM_BANK_SLOTS do
+			out_blob.bank_item_id[bi as usize] = p.bank_slots[bi as usize].item_id
+			out_blob.bank_amount[bi as usize] = p.bank_slots[bi as usize].amount
+			bi += 1
+		end
+
+		out_blob.crc32c = 0
+		return true
+	end
+
+	// Restores active player `pid` state from a validated PlayerSaveBlob.
+	// Validates all fields and container invariants BEFORE mutating WorldState or PlayerSim.
+	export function sim_player_import_blob(s: *SimWorld, w: *world.WorldState, pid: u32, blob: *const persist.PlayerSaveBlob): bool
+		if s == (0 as *SimWorld) or w == (0 as *world.WorldState) or blob == (0 as *const persist.PlayerSaveBlob) then
+			return false
+		end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 or w.players[pid].active == 0 then
+			return false
+		end
+		if blob.x >= 64 or blob.y >= 64 or blob.plane >= 4 then
+			return false
+		end
+		if blob.cook_stage > 2 then
+			return false
+		end
+
+		// Validate inventory slots before mutating state
+		local vi: u32 = 0
+		while vi < container.INV_SLOTS do
+			local iid: u32 = blob.inv_item_id[vi as usize]
+			local amt: u32 = blob.inv_amount[vi as usize]
+			if iid ~= 0 then
+				if amt == 0 or amt > container.INT32_MAX then
+					return false
+				end
+				if not item_is_stackable(s.content, iid) and amt > 1 then
+					return false
+				end
+			end
+			vi += 1
+		end
+
+		// Validate equipment slots before mutating state
+		local ve: u32 = 0
+		while ve < container.EQUIP_SLOTS do
+			local iid: u32 = blob.equip_item_id[ve as usize]
+			local amt: u32 = blob.equip_amount[ve as usize]
+			if iid ~= 0 then
+				if amt == 0 or amt > container.INT32_MAX then
+					return false
+				end
+				if item_equip_slot(s.content, iid) ~= (ve as i32) then
+					return false
+				end
+				if not item_is_stackable(s.content, iid) and amt > 1 then
+					return false
+				end
+			end
+			ve += 1
+		end
+
+		// Validate bank slots (non-zero bounded amounts, no duplicate item IDs) before mutating state
+		local vb: u32 = 0
+		while vb < SIM_BANK_SLOTS do
+			local iid: u32 = blob.bank_item_id[vb as usize]
+			local amt: u32 = blob.bank_amount[vb as usize]
+			if iid ~= 0 then
+				if amt == 0 or amt > container.INT32_MAX then
+					return false
+				end
+				local prev: u32 = 0
+				while prev < vb do
+					if blob.bank_item_id[prev as usize] == iid then
+						return false
+					end
+					prev += 1
+				end
+			end
+			vb += 1
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+
+		w.players[pid].x = blob.x
+		w.players[pid].y = blob.y
+		w.players[pid].prev_x = blob.x
+		w.players[pid].prev_y = blob.y
+		w.players[pid].plane = blob.plane
+		local re: u8 = blob.run_energy
+		if re > 100 then
+			re = 100
+		end
+		w.players[pid].run_energy = re
+		w.players[pid].steps.count = 0
+		w.players[pid].steps.head = 0
+
+		local si: u32 = 0
+		while si < types.SKILL_COUNT do
+			local xval: u32 = blob.xp[si as usize]
+			if xval > xp.MAX_SKILL_XP then
+				xval = xp.MAX_SKILL_XP
+			end
+			p.xp[si as usize] = xval
+			local lvl: u8 = xp.level_for_xp(xval) as u8
+			p.base_lvl[si as usize] = lvl
+			p.cur_lvl[si as usize] = lvl
+			si += 1
+		end
+
+		local hp_max: u8 = p.base_lvl[SKILL_HITPOINTS]
+		if hp_max < 10 then
+			hp_max = 10
+		end
+		local hp_cur: u8 = blob.hp_cur
+		if hp_cur == 0 then
+			hp_cur = 1
+		end
+		if hp_cur > hp_max then
+			hp_cur = hp_max
+		end
+		w.players[pid].hp_max = hp_max
+		w.players[pid].hp_cur = hp_cur
+		p.cur_lvl[SKILL_HITPOINTS] = hp_cur
+
+		local pray_max: u8 = p.base_lvl[SKILL_PRAYER]
+		if pray_max < 1 then
+			pray_max = 1
+		end
+		local pray_cur: u8 = blob.pray_cur
+		if pray_cur > pray_max then
+			pray_cur = pray_max
+		end
+		prayer.prayer_init(&p.pray, prayer.BOOK_STANDARD, pray_max, 0)
+		p.pray.points = pray_cur
+		p.pray.max_points = pray_max
+		p.cur_lvl[SKILL_PRAYER] = pray_cur
+		w.players[pid].pray_max = pray_max
+		w.players[pid].pray_cur = pray_cur
+
+		p.quest_points = blob.quest_points
+		varp.varp_init(&p.varps)
+		varp.varp_set(&p.varps, VARP_COOKS_ASSISTANT, blob.cook_stage as u32)
+
+		container.container_init(&p.inv, &p.inv_slots[0], container.INV_SLOTS, 0)
+		local ii: u32 = 0
+		while ii < container.INV_SLOTS do
+			local iid: u32 = blob.inv_item_id[ii as usize]
+			local amt: u32 = blob.inv_amount[ii as usize]
+			if iid ~= 0 then
+				p.inv_slots[ii as usize].item_id = iid
+				p.inv_slots[ii as usize].amount = amt
+				p.inv.used_slots += 1
+			end
+			ii += 1
+		end
+
+		container.container_init(&p.equip, &p.equip_slots[0], container.EQUIP_SLOTS, 0)
+		local ei: u32 = 0
+		while ei < container.EQUIP_SLOTS do
+			local iid: u32 = blob.equip_item_id[ei as usize]
+			local amt: u32 = blob.equip_amount[ei as usize]
+			if iid ~= 0 then
+				p.equip_slots[ei as usize].item_id = iid
+				p.equip_slots[ei as usize].amount = amt
+				p.equip.used_slots += 1
+			end
+			ei += 1
+		end
+
+		container.container_init(&p.bank, &p.bank_slots[0], SIM_BANK_SLOTS, 1)
+		local bi: u32 = 0
+		while bi < SIM_BANK_SLOTS do
+			local iid: u32 = blob.bank_item_id[bi as usize]
+			local amt: u32 = blob.bank_amount[bi as usize]
+			if iid ~= 0 then
+				p.bank_slots[bi as usize].item_id = iid
+				p.bank_slots[bi as usize].amount = amt
+				p.bank.used_slots += 1
+			end
+			bi += 1
+		end
+
+		return true
+	end
+
 	// Deactivates player simulation slot `pid`, cancelling & refunding any resting GE offers first
 	// so disconnected players never lose escrow or leak settlements to a future reused PID.
 	export function sim_player_clear(s: *SimWorld, pid: u32)
 		if s == (0 as *SimWorld) or pid >= SIM_MAX_PLAYERS then
 			return
 		end
-		if pid >= 1 and s.players[pid].active ~= 0 then
-			local p: *PlayerSim = &s.players[pid]
-			local i: u32 = 0
-			while i < ge.GE_MAX_OFFERS do
-				local st: u8 = s.ge_book.offers[i].state
-				if s.ge_book.offers[i].player_id == pid and (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) then
-					local rem_qty: u32 = 0
-					if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
-						rem_qty = s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled
-					end
-					if rem_qty > 0 then
-						if s.ge_book.offers[i].is_sell ~= 0 then
-							credit_player_item(p, s.ge_book.offers[i].item_id, rem_qty)
-						else
-							local refund_gp: u64 = (rem_qty as u64) * (s.ge_book.offers[i].unit_price as u64)
-							if refund_gp > 0 and refund_gp <= (container.INT32_MAX as u64) then
-								credit_player_item(p, ITEM_COINS, refund_gp as u32)
-							end
-						end
-					end
-					s.ge_book.offers[i].state = ge.GE_ABORTED
-					s.ge_book.offers[i].player_id = 0
-				end
-				i += 1
-			end
-		end
+		sim_player_cancel_ge(s, pid)
 		s.players[pid].active = 0
 		s.players[pid].attack_cd = 0
 		s.players[pid].target_npc = 0
@@ -607,7 +915,7 @@ region text
 		if item_id == 0 or inv_amt == 0 then
 			return false
 		end
-		if item_equip_slot(item_id) ~= (equip_slot as i32) then
+		if item_equip_slot(s.content, item_id) ~= (equip_slot as i32) then
 			return false
 		end
 
@@ -648,7 +956,7 @@ region text
 			container.tx_stage_add(&tx, &p.bank, item_id, amount, true)
 		else
 			container.tx_stage_remove(&tx, &p.bank, item_id, amount)
-			container.tx_stage_add(&tx, &p.inv, item_id, amount, item_is_stackable(item_id))
+			container.tx_stage_add(&tx, &p.inv, item_id, amount, item_is_stackable(s.content, item_id))
 		end
 		return container.tx_commit(&tx)
 	end
@@ -671,7 +979,7 @@ region text
 			return -1
 		end
 
-		local guide: u32 = ge_guide_price(item_id)
+		local guide: u32 = ge_guide_price(s.content, item_id)
 		if not ge.ge_price_in_band(unit_price, guide) then
 			return -1
 		end
@@ -731,9 +1039,9 @@ region text
 		if slot < 0 then
 			// Refund escrowed coins/items on placement failure
 			if is_sell == 0 then
-				credit_player_item(p, ITEM_COINS, total_cost as u32)
+				credit_player_item(s.content, p, ITEM_COINS, total_cost as u32)
 			else
-				credit_player_item(p, item_id, qty)
+				credit_player_item(s.content, p, item_id, qty)
 			end
 			return slot
 		end
@@ -745,14 +1053,14 @@ region text
 		local in_coins: u64 = s.ge_book.offers[slot_u].coins_settled
 		if is_sell == 0 then
 			if in_filled > 0 then
-				credit_player_item(p, item_id, in_filled)
+				credit_player_item(s.content, p, item_id, in_filled)
 			end
 			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
-				credit_player_item(p, ITEM_COINS, in_coins as u32)
+				credit_player_item(s.content, p, ITEM_COINS, in_coins as u32)
 			end
 		else
 			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
-				credit_player_item(p, ITEM_COINS, in_coins as u32)
+				credit_player_item(s.content, p, ITEM_COINS, in_coins as u32)
 			end
 		end
 
@@ -776,14 +1084,14 @@ region text
 						local cp: *PlayerSim = &s.players[cpid]
 						if s.ge_book.offers[i].is_sell ~= 0 then
 							if dc > 0 and dc <= (container.INT32_MAX as u64) then
-								credit_player_item(cp, ITEM_COINS, dc as u32)
+								credit_player_item(s.content, cp, ITEM_COINS, dc as u32)
 							end
 						else
 							if df > 0 then
-								credit_player_item(cp, s.ge_book.offers[i].item_id, df)
+								credit_player_item(s.content, cp, s.ge_book.offers[i].item_id, df)
 							end
 							if dc > 0 and dc <= (container.INT32_MAX as u64) then
-								credit_player_item(cp, ITEM_COINS, dc as u32)
+								credit_player_item(s.content, cp, ITEM_COINS, dc as u32)
 							end
 						end
 					end
@@ -849,7 +1157,7 @@ region text
 
 						if in_range then
 							local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
-							local eq_atk, eq_str = weapon_bonuses(p.equip_slots[EQUIP_WEAPON].item_id)
+							local eq_atk, eq_str = weapon_bonuses(s.content, p.equip_slots[EQUIP_WEAPON].item_id)
 
 							local minp: combat.MeleeInput
 							minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
@@ -939,7 +1247,7 @@ region text
 									local d_qty: u32 = table[didx as u32].qty_min as u32
 									local dtx: container.ContainerTx
 									container.tx_begin(&dtx)
-									container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(d_item))
+									container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(s.content, d_item))
 									container.tx_commit(&dtx)
 								end
 							end

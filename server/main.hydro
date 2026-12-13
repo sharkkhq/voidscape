@@ -14,6 +14,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/persist.hydro.asm" as persist
 import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/server/reactor.hydro.asm" as reactor
 
@@ -60,13 +61,13 @@ function print_u64(fd: i64, val: u64)
 end
 
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-server 0.2.0 (m2)\n")
+	print_cstr(STDOUT_FD, "voidscape-server 0.15.0 (m15)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --smoke\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --ticks <N>\n")
-	print_cstr(STDOUT_FD, "  voidscape-server --listen <port>\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --listen <port> [--rpak <path.rpak>] [--save-db <path.kkv>]\n")
 end
 
 // Runs N drift-corrected ticks at `tick_ns` nanoseconds per tick using monotonic clock + sleep_ns.
@@ -298,7 +299,7 @@ end
 
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
-function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
+function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *const u8): i64
 	local slen: usize = sstr.len(port_str)
 	local port_u64, ok = sfmt.parse_u64(port_str, slen)
 	if not ok or port_u64 > 65535 then
@@ -375,6 +376,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
 		cs = (cs_mem as u64) as *content.ContentStore
 		if content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) and content.content_load_rpak(cs, rpak_path) then
 			cs_loaded = true
+			gameplay.sim_attach_content(sim, cs as *const content.ContentStore)
 			print_cstr(STDOUT_FD, "[OK] loaded .rpak archive: ")
 			print_cstr(STDOUT_FD, rpak_path)
 			print_cstr(STDOUT_FD, "\n")
@@ -420,6 +422,37 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
 		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
 	end
 
+	local ps: persist.PersistStore
+	smem.zero(&ps as *u8, sizeof(persist.PersistStore))
+	local ps_ptr: *persist.PersistStore = 0 as *persist.PersistStore
+	local ps_opened: bool = false
+	if save_db_path ~= (0 as *const u8) then
+		if persist.persist_open(&ps, save_db_path) then
+			ps_ptr = &ps
+			ps_opened = true
+			print_cstr(STDOUT_FD, "[OK] opened save-db: ")
+			print_cstr(STDOUT_FD, save_db_path)
+			print_cstr(STDOUT_FD, "\n")
+		else
+			print_cstr(STDERR_FD, "[ERR] failed to open --save-db database\n")
+			if qvm_ok then
+				qvm_mod.quest_vm_destroy(qvm)
+			end
+			if cs_loaded then
+				content.content_destroy(cs)
+				vm.free(cs_mem, CONTENT_ARENA_BYTES)
+			end
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			vm.free(qvm_mem, QVM_ARENA_BYTES)
+			vm.free(sim_mem, SIM_ARENA_BYTES)
+			vm.free(rmem, REACTOR_ARENA_BYTES)
+			vm.free(mem, WORLD_ARENA_BYTES)
+			return 8
+		end
+	end
+	reactor.reactor_attach_services(r, ps_ptr, cs, rpak_path)
+
 	local bound_port: i64 = osnet.local_port(lfd)
 	print_cstr(STDOUT_FD, "[OK] voidscape-server listening on 127.0.0.1:")
 	if bound_port >= 0 then
@@ -432,6 +465,9 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
 	reactor.reactor_run_forever(r)
 
 	reactor.reactor_close(r)
+	if ps_opened then
+		persist.persist_close(&ps)
+	end
 	if qvm_ok then
 		qvm_mod.quest_vm_destroy(qvm)
 	end
@@ -460,7 +496,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-server 0.12.0 (m12)\n")
+		print_cstr(STDOUT_FD, "voidscape-server 0.15.0 (m15)\n")
 		return 0
 	end
 
@@ -485,7 +521,12 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 			print_cstr(STDERR_FD, "[ERR] --rpak requires an archive path\n")
 			return 1
 		end
-		return cmd_listen(listen_arg, rpak_arg)
+		local save_db_arg: *const u8 = cli.find_flag(argc, argv, "--save-db")
+		if cli.has_flag(argc, argv, "--save-db") ~= 0 and (save_db_arg == (0 as *const u8) or save_db_arg[0] == 0) then
+			print_cstr(STDERR_FD, "[ERR] --save-db requires a database path\n")
+			return 1
+		end
+		return cmd_listen(listen_arg, rpak_arg, save_db_arg)
 	end
 
 	print_help()
