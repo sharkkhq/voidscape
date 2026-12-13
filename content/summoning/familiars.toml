@@ -1,0 +1,101 @@
+# Voidscape — Canonical December 2009 Summoning Familiar Definitions (TOML v1.0)
+# XP values stored in tenths (create_xp_x10); durations in minutes and 600 ms server ticks.
+
+[[familiar]]
+key = "spirit_terrorbird"
+npc_id = 6794
+pouch_id = 12007
+scroll_id = 12441
+name = "Spirit terrorbird"
+req_summoning = 52
+charm = "gold"
+spirit_shards = 12
+tertiary = "raw_bird_meat"
+create_xp_x10 = 684
+duration_mins = 36
+duration_ticks = 3600
+summon_point_cost = 6
+bob_slots = 12
+special_name = "Tireless Run"
+special_cost = 8
+combat_level = 62
+
+[[familiar]]
+key = "war_tortoise"
+npc_id = 6815
+pouch_id = 12031
+scroll_id = 12439
+name = "War tortoise"
+req_summoning = 67
+charm = "gold"
+spirit_shards = 1
+tertiary = "tortoise_shell"
+create_xp_x10 = 586
+duration_mins = 43
+duration_ticks = 4300
+summon_point_cost = 7
+bob_slots = 18
+special_name = "Testudo"
+special_cost = 20
+combat_level = 86
+
+[[familiar]]
+key = "bunyip"
+npc_id = 6813
+pouch_id = 12029
+scroll_id = 12438
+name = "Bunyip"
+req_summoning = 68
+charm = "green"
+spirit_shards = 110
+tertiary = "raw_shark"
+create_xp_x10 = 1192
+duration_mins = 44
+duration_ticks = 4400
+summon_point_cost = 7
+bob_slots = 0
+passive_heal_hp = 2
+passive_heal_ticks = 25
+special_name = "Swallow Whole"
+special_cost = 3
+combat_level = 83
+
+[[familiar]]
+key = "pack_yak"
+npc_id = 6873
+pouch_id = 12093
+scroll_id = 12435
+name = "Pack yak"
+req_summoning = 96
+charm = "crimson"
+spirit_shards = 211
+tertiary = "yak_hide"
+create_xp_x10 = 4224
+duration_mins = 58
+duration_ticks = 5800
+summon_point_cost = 10
+bob_slots = 30
+special_name = "Winter Storage"
+special_cost = 12
+combat_level = 138
+
+[[familiar]]
+key = "steel_titan"
+npc_id = 7343
+pouch_id = 12790
+scroll_id = 12825
+name = "Steel titan"
+req_summoning = 99
+charm = "crimson"
+spirit_shards = 178
+tertiary = "steel_platebody"
+create_xp_x10 = 4352
+duration_mins = 64
+duration_ticks = 6400
+summon_point_cost = 10
+bob_slots = 0
+special_name = "Steel of Legends"
+special_cost = 18
+special_hits = 4
+special_max_hit = 24
+combat_level = 230

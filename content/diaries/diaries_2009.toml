@@ -1,0 +1,82 @@
+# Voidscape — Canonical December 2009 Achievement Diaries (TOML v1.0)
+# Strictly 7 regions, 3 tiers each (Easy / Medium / Hard; Lumbridge uses Beginner / Easy / Medium).
+# NO Elite diaries exist in December 2009 (Elite tasks were introduced in 2010).
+
+[[diary]]
+region_id = 0
+key = "karamja"
+name = "Karamja"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Karamja gloves"
+reward_slot = "hands"
+taskmasters = ["Pirate Jackie the Fruit", "Kaleb Paramaya", "Jungle Forester"]
+lamp_xp = [1000, 5000, 10000]
+
+[[diary]]
+region_id = 1
+key = "varrock"
+name = "Varrock"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Varrock armour"
+reward_slot = "body"
+taskmasters = ["Rat Burgiss", "Reldo", "Vannaka"]
+lamp_xp = [1000, 5000, 10000]
+
+[[diary]]
+region_id = 2
+key = "lumbridge"
+name = "Lumbridge and Draynor"
+members = false
+tiers = ["easy", "medium", "hard"]
+display_tiers = ["beginner", "easy", "medium"]
+reward_item = "Explorer's ring"
+reward_slot = "ring"
+taskmasters = ["Explorer Jack", "Bob", "Ned"]
+lamp_xp = [500, 1000, 1500]
+
+[[diary]]
+region_id = 3
+key = "falador"
+name = "Falador"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Falador shield"
+reward_slot = "shield"
+taskmasters = ["Redbeard Frank", "Chemist", "Squire Asrol"]
+lamp_xp = [1000, 5000, 10000]
+
+[[diary]]
+region_id = 4
+key = "fremennik"
+name = "Fremennik Province"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Fremennik sea boots"
+reward_slot = "feet"
+taskmasters = ["Council Workman", "Yrsa", "Advisor Ghrim"]
+lamp_xp = [1000, 5000, 10000]
+
+[[diary]]
+region_id = 5
+key = "seers"
+name = "Seers' Village"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Seers' headband"
+reward_slot = "head"
+taskmasters = ["Any Seer", "Stankers", "Sir Kay"]
+lamp_xp = [1000, 5000, 10000]
+
+[[diary]]
+region_id = 6
+key = "ardougne"
+name = "Ardougne"
+members = true
+tiers = ["easy", "medium", "hard"]
+reward_item = "Ardougne cloak"
+reward_slot = "cape"
+taskmasters = ["Doctor Orbon", "Town Crier", "Aleck"]
+lamp_xp = [1000, 5000, 10000]
+lever_immunity_ticks = 17
