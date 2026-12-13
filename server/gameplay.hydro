@@ -186,7 +186,7 @@ region text
 		return false
 	end
 
-	// Canonical 2009 Grand Exchange guide price lookup for gameplay items.
+	// Canonical 2009 Grand Exchange guide price lookup for tradeable gameplay items (0 = untradeable/rejected).
 	function ge_guide_price(item_id: u32): u32
 		match item_id
 		when ITEM_BRONZE_SCIMITAR then return 32
@@ -195,7 +195,16 @@ region text
 		when ITEM_BUCKET_OF_MILK  then return 60
 		when ITEM_POT_OF_FLOUR    then return 50
 		when ITEM_BONES           then return 70
-		else return 100
+		else return 0
+		end
+	end
+
+	// Maps an equippable item_id to its canonical 2009 equipment slot, or -1 if non-equippable.
+	function item_equip_slot(item_id: u32): i32
+		match item_id
+		when ITEM_BRONZE_SCIMITAR then return EQUIP_WEAPON as i32
+		when ITEM_RUNE_SCIMITAR   then return EQUIP_WEAPON as i32
+		else return -1
 		end
 	end
 
@@ -430,10 +439,37 @@ region text
 		end
 	end
 
-	// Deactivates player simulation slot `pid`.
+	// Deactivates player simulation slot `pid`, cancelling & refunding any resting GE offers first
+	// so disconnected players never lose escrow or leak settlements to a future reused PID.
 	export function sim_player_clear(s: *SimWorld, pid: u32)
 		if s == (0 as *SimWorld) or pid >= SIM_MAX_PLAYERS then
 			return
+		end
+		if pid >= 1 and s.players[pid].active ~= 0 then
+			local p: *PlayerSim = &s.players[pid]
+			local i: u32 = 0
+			while i < ge.GE_MAX_OFFERS do
+				local st: u8 = s.ge_book.offers[i].state
+				if s.ge_book.offers[i].player_id == pid and (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) then
+					local rem_qty: u32 = 0
+					if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
+						rem_qty = s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled
+					end
+					if rem_qty > 0 then
+						if s.ge_book.offers[i].is_sell ~= 0 then
+							credit_player_item(p, s.ge_book.offers[i].item_id, rem_qty)
+						else
+							local refund_gp: u64 = (rem_qty as u64) * (s.ge_book.offers[i].unit_price as u64)
+							if refund_gp > 0 and refund_gp <= (container.INT32_MAX as u64) then
+								credit_player_item(p, ITEM_COINS, refund_gp as u32)
+							end
+						end
+					end
+					s.ge_book.offers[i].state = ge.GE_ABORTED
+					s.ge_book.offers[i].player_id = 0
+				end
+				i += 1
+			end
 		end
 		s.players[pid].active = 0
 		s.players[pid].attack_cd = 0
@@ -520,6 +556,7 @@ region text
 	end
 
 	// Toggles a Standard Prayer or Ancient Curse, enforcing canonical 2009 mutual exclusions.
+	// Validates book, prayer_idx range, and positive prayer points BEFORE mutating book/active_mask.
 	export function sim_handle_toggle_prayer(s: *SimWorld, pid: u32, book: u8, prayer_idx: u32): bool
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
@@ -527,10 +564,21 @@ region text
 		if s.players[pid].active == 0 then
 			return false
 		end
-		if book ~= prayer.BOOK_STANDARD and book ~= prayer.BOOK_CURSES then
+		if book == prayer.BOOK_STANDARD then
+			if prayer_idx >= prayer.STANDARD_PRAYER_COUNT then
+				return false
+			end
+		elseif book == prayer.BOOK_CURSES then
+			if prayer_idx >= prayer.ANCIENT_CURSE_COUNT then
+				return false
+			end
+		else
 			return false
 		end
 		local p: *PlayerSim = &s.players[pid]
+		if p.pray.points == 0 then
+			return false
+		end
 		if p.pray.book ~= book then
 			p.pray.book = book
 			p.prayer_book = book
@@ -540,7 +588,8 @@ region text
 		return prayer.prayer_toggle(&p.pray, prayer_idx)
 	end
 
-	// Atomically equips an item from inv_slot into equip_slot via ContainerTx, swapping any existing item back to inv.
+	// Atomically equips a validated equippable item from exact `inv_slot` into `equip_slot`,
+	// swapping any existing equipped item directly back into `inv_slot`.
 	export function sim_handle_equip_item(s: *SimWorld, pid: u32, inv_slot: u32, equip_slot: u32): bool
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
@@ -558,37 +607,27 @@ region text
 		if item_id == 0 or inv_amt == 0 then
 			return false
 		end
-
-		local old_id: u32 = p.equip_slots[equip_slot].item_id
-		local old_amt: u32 = p.equip_slots[equip_slot].amount
-		if old_id == item_id and old_amt > 0 then
-			return true
-		end
-
-		local tx: container.ContainerTx
-		container.tx_begin(&tx)
-		container.tx_stage_remove(&tx, &p.inv, item_id, 1)
-		if old_id ~= 0 and old_amt > 0 then
-			container.tx_stage_remove(&tx, &p.equip, old_id, old_amt)
-			container.tx_stage_add(&tx, &p.inv, old_id, old_amt, item_is_stackable(old_id))
-		end
-		container.tx_stage_add(&tx, &p.equip, item_id, 1, false)
-		if not container.tx_commit(&tx) then
+		if item_equip_slot(item_id) ~= (equip_slot as i32) then
 			return false
 		end
 
-		// Ensure the newly equipped item resides in the exact target equip_slot.
-		if p.equip_slots[equip_slot].item_id ~= item_id then
-			local ei: u32 = 0
-			while ei < container.EQUIP_SLOTS do
-				if ei ~= equip_slot and p.equip_slots[ei].item_id == item_id and p.equip_slots[ei].amount > 0 then
-					container.container_swap(&p.equip, ei, equip_slot)
-					break
-				end
-				ei += 1
-			end
-		end
+		local old_id: u32 = p.equip_slots[equip_slot].item_id
+		local old_amt: u32 = p.equip_slots[equip_slot].amount
 
+		// Direct exact-slot swap preserves conservation and avoids item-ID collision across slots
+		p.equip_slots[equip_slot].item_id = item_id
+		p.equip_slots[equip_slot].amount = inv_amt
+		p.inv_slots[inv_slot].item_id = old_id
+		p.inv_slots[inv_slot].amount = old_amt
+
+		if old_id == 0 or old_amt == 0 then
+			if p.inv.used_slots > 0 then
+				p.inv.used_slots -= 1
+			end
+			p.equip.used_slots += 1
+		end
+		p.inv.revision += 1
+		p.equip.revision += 1
 		return true
 	end
 
@@ -638,7 +677,7 @@ region text
 		end
 
 		local total_cost: u64 = (unit_price as u64) * (qty as u64)
-		if is_sell == 0 and total_cost > (container.INT32_MAX as u64) then
+		if total_cost == 0 or total_cost > (container.INT32_MAX as u64) then
 			return -1
 		end
 
@@ -857,9 +896,13 @@ region text
 
 							if dmg > 0 then
 								sim_add_xp(s, pid, SKILL_ATTACK, dmg * 4)
+								local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
 								local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, dmg)
 								if w ~= (0 as *world.WorldState) then
 									w.players[pid].hp_max = new_hp_lvl
+									if new_hp_lvl > old_hp_lvl then
+										w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+									end
 								end
 							end
 
@@ -867,6 +910,10 @@ region text
 								s.npcs[nidx].alive = 0
 								s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
 								p.target_npc = 0
+								if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
+									w.npcs[nidx].active = 0
+									w.npcs[nidx].target_player = 0
+								end
 
 								// Roll 2009 weighted Goblin drop table
 								local table: [3]drops.DropEntry
@@ -913,6 +960,11 @@ region text
 				if s.npcs[ni].respawn_cd == 0 then
 					s.npcs[ni].alive = 1
 					s.npcs[ni].hp_cur = s.npcs[ni].hp_max
+					if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
+						w.npcs[ni].active = 1
+						w.npcs[ni].x = w.npcs[ni].spawn_x
+						w.npcs[ni].y = w.npcs[ni].spawn_y
+					end
 				end
 			end
 			ni += 1

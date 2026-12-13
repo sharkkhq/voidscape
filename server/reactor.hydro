@@ -526,27 +526,29 @@ region text
 					local has_flour: bool = cont.container_count(&ps.inv, gameplay.ITEM_POT_OF_FLOUR) >= 1
 					local qres: qvm_mod.QuestResult
 					if qvm_mod.quest_vm_run_cook(r.qvm, cur_stage, has_egg, has_milk, has_flour, &qres) and qres.ok ~= 0 then
-						local stage_ok: bool = true
-						if cur_stage < 2 and qres.new_stage == 2 then
-							local txq: cont.ContainerTx
-							cont.tx_begin(&txq)
-							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_EGG, 1)
-							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_BUCKET_OF_MILK, 1)
-							cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_POT_OF_FLOUR, 1)
-							stage_ok = cont.tx_commit(&txq)
-						end
-						if stage_ok then
-							varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
-							if qres.reward_qp > 0 then
-								ps.quest_points += qres.reward_qp as u16
+						if qres.new_stage >= cur_stage and qres.new_stage <= qvm_mod.COOK_STAGE_COMPLETE then
+							local stage_ok: bool = true
+							if cur_stage < 2 and qres.new_stage == 2 then
+								local txq: cont.ContainerTx
+								cont.tx_begin(&txq)
+								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_EGG, 1)
+								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_BUCKET_OF_MILK, 1)
+								cont.tx_stage_remove(&txq, &ps.inv, gameplay.ITEM_POT_OF_FLOUR, 1)
+								stage_ok = cont.tx_commit(&txq)
 							end
-							if not send_varp_update(slot.fd, &slot.tx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
-								return -1
-							end
-							if qres.reward_xp > 0 then
-								local new_lvl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, 7, qres.reward_xp)
-								if not send_skill_update(slot.fd, &slot.tx, 7, new_lvl, ps.xp[7]) then
+							if stage_ok then
+								varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
+								if qres.reward_qp > 0 then
+									ps.quest_points += qres.reward_qp as u16
+								end
+								if not send_varp_update(slot.fd, &slot.tx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
 									return -1
+								end
+								if qres.reward_xp > 0 then
+									local new_lvl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, 7, qres.reward_xp)
+									if not send_skill_update(slot.fd, &slot.tx, 7, new_lvl, ps.xp[7]) then
+										return -1
+									end
 								end
 							end
 						end
@@ -832,14 +834,15 @@ region text
 					if ok and hit_count > 0 then
 						local hi: u32 = 0
 						while hi < hit_count and ok do
-							if (hits[hi as usize].attacker_pid as u32) == slot.pid then
-								if not send_combat_hit(slot.fd, &slot.tx, hits[hi as usize].target_kind, hits[hi as usize].target_idx, hits[hi as usize].dmg, hits[hi as usize].target_hp) then
+							// Broadcast combat hits to all in-world viewers; send skill XP updates to attacker
+							if not send_combat_hit(slot.fd, &slot.tx, hits[hi as usize].target_kind, hits[hi as usize].target_idx, hits[hi as usize].dmg, hits[hi as usize].target_hp) then
+								ok = false
+							elseif (hits[hi as usize].attacker_pid as u32) == slot.pid and r.sim ~= (0 as *gameplay.SimWorld) and hits[hi as usize].dmg > 0 then
+								local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+								if not send_skill_update(slot.fd, &slot.tx, 0, ps.base_lvl[0], ps.xp[0]) then
 									ok = false
-								elseif r.sim ~= (0 as *gameplay.SimWorld) and hits[hi as usize].dmg > 0 then
-									local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-									if not send_skill_update(slot.fd, &slot.tx, 0, ps.base_lvl[0], ps.xp[0]) then
-										ok = false
-									end
+								elseif not send_skill_update(slot.fd, &slot.tx, 3, ps.base_lvl[3], ps.xp[3]) then
+									ok = false
 								end
 							end
 							hi += 1
