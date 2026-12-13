@@ -1,0 +1,418 @@
+// tests/test_gameplay_m18.hydro — Milestone M18 Live Skilling, Spellcasting & 9-Chunk .rpak Test Suite
+// Proves:
+//   1. 9-chunk .rpak packing, BLAKE3/CRC32C validation, and TOML extraction of Chunks 6, 7, 8
+//   2. Pure-integer skilling & era-2009 rules (Woodcutting, Mining, Fishing, Cooking, Iron Smelting,
+//      Slayer Helmet +16.6%, Ice Barrage 33-tick freeze + 3-tick immunity, Vengeance 50-tick cooldown)
+//   3. Live TCP/Noise_XX end-to-end Woodcutting -> Firemaking, Fishing -> Cooking, Wind Strike,
+//      Ice Barrage freeze, and Vengeance arm + cooldown rejection
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/str.asm" as sstr
+import "std/toml.asm" as toml
+import "std/crypto/noise.asm" as noise
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/toolkit/packer.hydro.asm" as packer
+import "build/gen/engine/sim/container.hydro.asm" as cont
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64 = 600_000_000
+
+region text
+
+	function write_msg(s: *const u8)
+		osfs.write(1, s, sstr.len(s))
+	end
+
+	function validate_toml_buf(data: *const u8, len: usize): i32
+		if len == 0 then
+			return -1
+		end
+		// std/toml.asm clobbers farg0/farg1 during float parsing; keep Hydro contract FP-aware
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return -1
+		end
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, data, len)
+		while true do
+			local kind: i64 = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				return 0
+			end
+			if kind == toml.TOML_ERR then
+				return -1
+			end
+		end
+		return 0
+	end
+
+	function verify_rpak_toml_chunk(pak_buf: *const u8, pak_len: usize, chunk_type: u16, chunk_id: u32, raw_buf: *u8, raw_cap: usize): bool
+		local entry: rpak.RpakTocEntry
+		if not rpak.rpak_find_chunk(pak_buf, pak_len, chunk_type, chunk_id, &entry) then
+			return false
+		end
+		local raw_len: i64 = rpak.rpak_extract_chunk(pak_buf, pak_len, &entry, raw_buf, raw_cap)
+		if raw_len <= 500 then
+			return false
+		end
+		return validate_toml_buf(raw_buf as *const u8, raw_len as usize) == 0
+	end
+
+	function inv_has_item(c: *const netc.NetClient, item_id: u32): bool
+		local i: u32 = 0
+		while i < 28 do
+			if c.inv_id[i as usize] == item_id and c.inv_amt[i as usize] > 0 then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function pump_one(c: *netc.NetClient, r: *reactor.Reactor, now_ns: u64)
+		local i: u32 = 0
+		while i < 8 do
+			reactor.reactor_step(r, now_ns, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, now_ns)
+			end
+			i += 1
+		end
+	end
+
+	function test_gate1_rpak(): i64
+		local pak_path: *const u8 = "build/voidscape-m18-test.rpak"
+		osfs.unlink(pak_path)
+
+		local pwork: *u8 = vm.alloc_rw(packer.PACKER_MIN_WORK_BYTES)
+		if (pwork as u64) == 0 then return 1 end
+		local pak_sz: i64 = packer.rpak_pack_content(pak_path, pwork, packer.PACKER_MIN_WORK_BYTES)
+		vm.free(pwork, packer.PACKER_MIN_WORK_BYTES)
+		if pak_sz <= 64 then
+			osfs.unlink(pak_path)
+			return 2
+		end
+
+		local pak_buf: *u8 = vm.alloc_rw(131072)
+		local raw_buf: *u8 = vm.alloc_rw(32768)
+		if (pak_buf as u64) == 0 or (raw_buf as u64) == 0 then
+			if (pak_buf as u64) ~= 0 then vm.free(pak_buf, 131072) end
+			if (raw_buf as u64) ~= 0 then vm.free(raw_buf, 32768) end
+			osfs.unlink(pak_path)
+			return 3
+		end
+
+		local rc: i64 = 0
+		local nread: isize = osfs.read_file_buf(pak_path, pak_buf, 131072)
+		if nread ~= (pak_sz as isize) then
+			rc = 4
+		end
+		if rc == 0 then
+			local hdr: *const rpak.RpakHeader = pak_buf as *const rpak.RpakHeader
+			if hdr.chunk_count ~= 9 then
+				rc = 5
+			end
+		end
+		if rc == 0 and rpak.rpak_validate_archive(pak_buf as *const u8, nread as usize) ~= 0 then
+			rc = 6
+		end
+		if rc == 0 and not verify_rpak_toml_chunk(pak_buf as *const u8, nread as usize, rpak.RPAK_TYPE_SPELLBOOKS, 1, raw_buf, 32768) then
+			rc = 7
+		end
+		if rc == 0 and not verify_rpak_toml_chunk(pak_buf as *const u8, nread as usize, rpak.RPAK_TYPE_FAMILIARS, 1, raw_buf, 32768) then
+			rc = 8
+		end
+		if rc == 0 and not verify_rpak_toml_chunk(pak_buf as *const u8, nread as usize, rpak.RPAK_TYPE_DIARIES, 1, raw_buf, 32768) then
+			rc = 9
+		end
+
+		vm.free(raw_buf, 32768)
+		vm.free(pak_buf, 131072)
+		osfs.unlink(pak_path)
+		return rc
+	end
+
+	function test_gate2_unit(): i64
+		local res: skilling.SkillActionResult
+
+		// Woodcutting: lvl 1 Regular OK -> ITEM_LOGS, lvl 1 Oak rejected, lvl 75 Magic -> ITEM_MAGIC_LOGS (250 XP)
+		if not skilling.skill_resolve_woodcut(1, 0, 0, &res) then return 10 end
+		if res.ok == 0 or res.success == 0 or res.produce_item_id ~= skilling.ITEM_LOGS or res.xp_award ~= 25 then return 11 end
+		if skilling.skill_resolve_woodcut(1, 1, 0, &res) then return 12 end
+		if not skilling.skill_resolve_woodcut(75, 4, 0, &res) then return 13 end
+		if res.ok == 0 or res.success == 0 or res.produce_item_id ~= skilling.ITEM_MAGIC_LOGS or res.xp_award ~= 250 then return 14 end
+
+		// Mining: lvl 1 Copper OK, lvl 85 Runite -> ITEM_RUNITE_ORE (125 XP)
+		if not skilling.skill_resolve_mine(1, 0, 0, &res) then return 15 end
+		if res.ok == 0 or res.success == 0 or res.produce_item_id ~= skilling.ITEM_COPPER_ORE or res.xp_award ~= 18 then return 16 end
+		if not skilling.skill_resolve_mine(85, 4, 0, &res) then return 17 end
+		if res.ok == 0 or res.success == 0 or res.produce_item_id ~= skilling.ITEM_RUNITE_ORE or res.xp_award ~= 125 then return 18 end
+
+		// Fishing & Cooking: lvl 90 Rocktail -> ITEM_RAW_ROCKTAIL (380 XP); lvl 99 Cooking Rocktail never burns -> ITEM_ROCKTAIL (225 XP)
+		if not skilling.skill_resolve_fish(90, 4, 0, &res) then return 19 end
+		if res.ok == 0 or res.success == 0 or res.produce_item_id ~= skilling.ITEM_RAW_ROCKTAIL or res.xp_award ~= 380 then return 20 end
+		if not skilling.skill_resolve_cook(99, 4, 255, &res) then return 21 end
+		if res.ok == 0 or res.success == 0 or res.consume_item_id ~= skilling.ITEM_RAW_ROCKTAIL or res.produce_item_id ~= skilling.ITEM_ROCKTAIL or res.xp_award ~= 225 then
+			return 22
+		end
+
+		// Iron Smelting: Ring of Forging = 100% across rolls 0..3; without ring = even succeeds, odd fails
+		local roll: u32 = 0
+		while roll < 4 do
+			if not era.iron_smelt_succeeds(true, roll) then return 23 end
+			if not skilling.skill_resolve_smelt_iron(15, 1, roll, &res) then return 24 end
+			if res.success ~= 1 or res.produce_item_id ~= skilling.ITEM_IRON_BAR then return 25 end
+
+			local expect_even: bool = (roll & 1) == 0
+			if era.iron_smelt_succeeds(false, roll) ~= expect_even then return 26 end
+			if not skilling.skill_resolve_smelt_iron(15, 0, roll, &res) then return 27 end
+			if expect_even then
+				if res.success ~= 1 or res.produce_item_id ~= skilling.ITEM_IRON_BAR then return 28 end
+			else
+				if res.success ~= 0 or res.produce_item_id ~= 0 then return 29 end
+			end
+			roll += 1
+		end
+
+		// Slayer Helmet bonus (+16.6% = 7/6 on task)
+		if skilling.skill_slayer_helm_bonus(600, 1) ~= 700 then return 30 end
+		if skilling.skill_slayer_helm_bonus(600, 0) ~= 600 then return 31 end
+
+		// Spell rules: Ice Barrage (lvl 94, 33-tick freeze, 3-tick immunity) & Vengeance (lvl 94, 50-tick cooldown)
+		local sres: skilling.SpellCastResult
+		if skilling.skill_resolve_spell(93, skilling.SPELL_ICE_BARRAGE, 100, 0, 0, &sres) then return 32 end
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_ICE_BARRAGE, 100, 0, 0, &sres) then return 33 end
+		if sres.ok == 0 or sres.freeze_applied ~= 1 or sres.freeze_until_tick ~= 133 or sres.max_hit ~= 30 or sres.magic_xp ~= 52 then
+			return 34
+		end
+		// Re-cast during active freeze (tick 120 < 133) -> freeze_applied == 0
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_ICE_BARRAGE, 120, 133, 0, &sres) then return 35 end
+		if sres.freeze_applied ~= 0 then return 36 end
+		// Re-cast during 3-tick immunity window (tick 135 < 133 + 3) -> freeze_applied == 0
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_ICE_BARRAGE, 135, 133, 0, &sres) then return 37 end
+		if sres.freeze_applied ~= 0 then return 38 end
+		// Re-cast at target_freeze_end + 4 (tick 137) -> freeze_applied == 1, freeze_until_tick == 170
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_ICE_BARRAGE, 137, 133, 0, &sres) then return 39 end
+		if sres.freeze_applied ~= 1 or sres.freeze_until_tick ~= 170 then return 40 end
+
+		// Vengeance: requires lvl 94, 50-tick cooldown
+		if skilling.skill_resolve_spell(93, skilling.SPELL_VENGEANCE, 200, 0, 0, &sres) then return 41 end
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_VENGEANCE, 200, 0, 0, &sres) then return 42 end
+		if sres.ok == 0 or sres.veng_armed ~= 1 or sres.magic_xp ~= 112 or sres.veng_ready_tick ~= 250 then return 43 end
+		if skilling.skill_resolve_spell(94, skilling.SPELL_VENGEANCE, 249, 0, 200, &sres) then return 44 end
+		if not skilling.skill_resolve_spell(94, skilling.SPELL_VENGEANCE, 250, 0, 200, &sres) then return 45 end
+		if sres.veng_armed ~= 1 or sres.veng_ready_tick ~= 300 then return 46 end
+
+		return 0
+	end
+
+	export function run_test(): i64
+		// ---- Gate 1: 9-Chunk .rpak Packing, Validation & Extraction ----
+		local rc1: i64 = test_gate1_rpak()
+		if rc1 ~= 0 then return rc1 end
+
+		// ---- Gate 2: Direct Pure-Integer Skilling & Era-2009 Unit Gates ----
+		local rc2: i64 = test_gate2_unit()
+		if rc2 ~= 0 then return rc2 end
+
+		// ---- Gate 3: Live TCP/Noise_XX End-to-End Skilling & Spellcasting ----
+		local w_mem: *u8  = vm.alloc_rw(65536)
+		local r_mem: *u8  = vm.alloc_rw(262144)
+		local s_mem: *u8  = vm.alloc_rw(262144)
+		local c1_mem: *u8 = vm.alloc_rw(8192)
+		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (s_mem as u64) == 0 or (c1_mem as u64) == 0 then
+			return 50
+		end
+
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor = (r_mem as u64) as *reactor.Reactor
+		local sim: *gameplay.SimWorld = (s_mem as u64) as *gameplay.SimWorld
+		local c1: *netc.NetClient = (c1_mem as u64) as *netc.NetClient
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 16)
+		if lfd < 0 then return 51 end
+		osnet.set_nonblock(lfd, 1)
+		local srv_port: u16 = osnet.local_port(lfd) as u16
+
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, now_ns, TICK_NS) then
+			return 52
+		end
+		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
+
+		// Connect c1 via Noise_XX guest login
+		local st1: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st1, LOOPBACK_IPV4_NET, srv_port) then return 53 end
+		reactor.reactor_step(r, now_ns + 1_000_000, 5)
+		if not netc.net_client_connect_finish(c1, &st1, now_ns + 2_000_000) then return 54 end
+		pump_one(c1, r, now_ns + 4_000_000)
+
+		if c1.logged_in == 0 or c1.local_pid == 0 or (c1.local_pid as u32) >= gameplay.SIM_MAX_PLAYERS then
+			return 55
+		end
+
+		local t_ns: u64 = now_ns + 6_000_000
+
+		// Live Woodcutting -> Firemaking chain
+		local wc_try: u32 = 0
+		while wc_try < 16 do
+			if not netc.net_client_send_skill_action(c1, skilling.SKILL_ACT_WOODCUT, 0, 0) then return 56 end
+			t_ns += 1_000_000
+			pump_one(c1, r, t_ns)
+			if inv_has_item(c1, skilling.ITEM_LOGS) and c1.skill_xp[8] >= 25 then
+				break
+			end
+			wc_try += 1
+		end
+		if not inv_has_item(c1, skilling.ITEM_LOGS) or c1.skill_xp[8] < 25 then
+			return 57
+		end
+
+		if not netc.net_client_send_skill_action(c1, skilling.SKILL_ACT_FIREMAKE, 0, 0) then return 58 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if inv_has_item(c1, skilling.ITEM_LOGS) or not inv_has_item(c1, skilling.ITEM_ASHES) or c1.skill_xp[11] < 40 then
+			return 59
+		end
+
+		// Live Fishing -> Cooking chain
+		local fish_try: u32 = 0
+		while fish_try < 16 do
+			if not netc.net_client_send_skill_action(c1, skilling.SKILL_ACT_FISH, 0, 0) then return 60 end
+			t_ns += 1_000_000
+			pump_one(c1, r, t_ns)
+			if inv_has_item(c1, skilling.ITEM_RAW_SHRIMPS) and c1.skill_xp[10] >= 10 then
+				break
+			end
+			fish_try += 1
+		end
+		if not inv_has_item(c1, skilling.ITEM_RAW_SHRIMPS) or c1.skill_xp[10] < 10 then
+			return 61
+		end
+
+		if not netc.net_client_send_skill_action(c1, skilling.SKILL_ACT_COOK, 0, 0) then return 62 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if inv_has_item(c1, skilling.ITEM_RAW_SHRIMPS) then
+			return 63
+		end
+		if not inv_has_item(c1, skilling.ITEM_SHRIMPS) and not inv_has_item(c1, skilling.ITEM_BURNT_FISH) then
+			return 64
+		end
+
+		// Live Wind Strike at Goblin (npc_idx = 0, spawn (32, 32) vs Goblin (38, 32): dx=6 <= 10)
+		local pid_u: usize = c1.local_pid as usize
+		if not netc.net_client_send_cast_spell(c1, skilling.SPELL_WIND_STRIKE, 0) then return 65 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if c1.skill_xp[6] < 6 or c1.hit_count < 1 or sim.players[pid_u].attack_cd ~= 5 then
+			return 66
+		end
+
+		// Immediate back-to-back Wind Strike on the same tick MUST be rejected by 5-tick attack_cd
+		local xp_after_ws1: u32 = c1.skill_xp[6]
+		local hits_after_ws1: u32 = c1.hit_count
+		if not netc.net_client_send_cast_spell(c1, skilling.SPELL_WIND_STRIKE, 0) then return 73 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if c1.connected == 0 or c1.skill_xp[6] ~= xp_after_ws1 or c1.hit_count ~= hits_after_ws1 then
+			return 74
+		end
+
+		// Advance 5 simulation ticks so the 5-tick magic cast cooldown expires live
+		local cd_tick: u32 = 0
+		while cd_tick < 5 do
+			world.world_step_tick(w)
+			gameplay.sim_step_tick(sim, w, 0 as *gameplay.CombatHitEvent, 0)
+			cd_tick += 1
+		end
+		if sim.players[pid_u].attack_cd ~= 0 then
+			return 75
+		end
+
+		// Boost Magic to 94, ensure Goblin is alive with enough HP to survive Ice Barrage so freeze_until persists
+		sim.players[pid_u].cur_lvl[6] = 94
+		sim.players[pid_u].base_lvl[6] = 94
+		sim.npcs[0].active = 1
+		sim.npcs[0].alive = 1
+		sim.npcs[0].hp_max = 100
+		sim.npcs[0].hp_cur = 100
+		sim.npc_freeze_until[0] = 0
+		w.npcs[0].active = 1
+
+		local xp_before_barrage: u32 = c1.skill_xp[6]
+		if not netc.net_client_send_cast_spell(c1, skilling.SPELL_ICE_BARRAGE, 0) then return 67 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if sim.npc_freeze_until[0] == 0 or c1.skill_xp[6] < xp_before_barrage + 52 then
+			return 68
+		end
+
+		// Live Vengeance: arm + +112 Magic XP, then immediate second cast rejected by cooldown / armed check
+		local xp_before_veng: u32 = c1.skill_xp[6]
+		if not netc.net_client_send_cast_spell(c1, skilling.SPELL_VENGEANCE, 0) then return 69 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if sim.players[pid_u].veng_armed ~= 1 or c1.skill_xp[6] ~= xp_before_veng + 112 then
+			return 70
+		end
+
+		local xp_after_veng1: u32 = c1.skill_xp[6]
+		if not netc.net_client_send_cast_spell(c1, skilling.SPELL_VENGEANCE, 0) then return 71 end
+		t_ns += 1_000_000
+		pump_one(c1, r, t_ns)
+		if c1.connected == 0 or c1.skill_xp[6] ~= xp_after_veng1 then
+			return 72
+		end
+
+		// Anti-spoof Ring of Forging test: C2S_SKILL_ACTION(SKILL_ACT_SMELT_IRON, 0, aux_flag=1)
+		// WITHOUT equipped Ring of Forging MUST NOT spoof 100% iron smelting
+		sim.players[pid_u].cur_lvl[13] = 15
+		sim.players[pid_u].base_lvl[13] = 15
+		local ore_tx: cont.ContainerTx
+		cont.tx_begin(&ore_tx)
+		cont.tx_stage_add(&ore_tx, &sim.players[pid_u].inv, skilling.ITEM_IRON_ORE, 12, false)
+		if not cont.tx_commit(&ore_tx) then return 76 end
+
+		local smelt_i: u32 = 0
+		while smelt_i < 12 do
+			if not netc.net_client_send_skill_action(c1, skilling.SKILL_ACT_SMELT_IRON, 0, 1) then return 77 end
+			t_ns += 1_000_000
+			pump_one(c1, r, t_ns)
+			smelt_i += 1
+		end
+		if cont.container_count(&sim.players[pid_u].inv, skilling.ITEM_IRON_ORE) ~= 0 then
+			return 78
+		end
+		if cont.container_count(&sim.players[pid_u].inv, skilling.ITEM_IRON_BAR) >= 12 then
+			return 79
+		end
+
+		// ---- Gate 4: Cleanup ----
+		netc.net_client_disconnect(c1)
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		vm.free(c1_mem, 8192)
+		vm.free(s_mem, 262144)
+		vm.free(r_mem, 262144)
+		vm.free(w_mem, 65536)
+
+		write_msg("[PASS] test_gameplay_m18 (9-chunk .rpak, live WC/FM/Fish/Cook/Smelt/Slayer, Wind Strike, Ice Barrage freeze & Vengeance cooldown)\n")
+		return 0
+	end
+
+end

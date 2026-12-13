@@ -38,6 +38,8 @@ import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
 import "build/gen/engine/sim/combat.hydro.asm" as combat
 import "build/gen/engine/sim/prayer.hydro.asm" as prayer
 import "build/gen/engine/sim/farming.hydro.asm" as farming
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 import "build/gen/engine/econ/ge.hydro.asm" as ge
 import "build/gen/engine/npc/drops.hydro.asm" as drops
 import "build/gen/engine/npc/bosses.hydro.asm" as bosses
@@ -108,6 +110,8 @@ emit varp_mod.text
 emit combat.text
 emit prayer.text
 emit farming.text
+emit era.text
+emit skilling.text
 emit ge.text
 emit drops.text
 emit bosses.text

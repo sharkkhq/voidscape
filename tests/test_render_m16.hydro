@@ -508,7 +508,7 @@ region text
 
 		if rc == 0 then
 			local hdr: *const rpak.RpakHeader = (arch_mem as u64) as *const rpak.RpakHeader
-			if hdr.chunk_count ~= 6 then
+			if hdr.chunk_count ~= packer.PACKER_CHUNK_COUNT then
 				rc = 86
 			end
 		end
