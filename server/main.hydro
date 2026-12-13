@@ -16,7 +16,9 @@ import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "build/gen/server/persist.hydro.asm" as persist
 import "build/gen/common/content_loader.hydro.asm" as content
+import "build/gen/server/auth.hydro.asm" as auth
 import "build/gen/server/reactor.hydro.asm" as reactor
+import "common/crash.asm" as crash
 
 const STDOUT_FD: i64 = 1
 const STDERR_FD: i64 = 2
@@ -24,7 +26,7 @@ const TICK_NS_REAL: u64 = 600_000_000
 const TICK_NS_SMOKE: u64 = 1_000_000
 const MAX_CMD_TICKS: u64 = 1_000_000_000
 const WORLD_ARENA_BYTES: usize = 65536
-const REACTOR_ARENA_BYTES: usize = 32768
+const REACTOR_ARENA_BYTES: usize = reactor.REACTOR_ARENA_BYTES
 const SIM_ARENA_BYTES: usize = 262144
 const QVM_ARENA_BYTES: usize = 8192
 const CONTENT_ARENA_BYTES: usize = 8192
@@ -60,14 +62,67 @@ function print_u64(fd: i64, val: u64)
 	end
 end
 
+function write_crash_report(sig: u32, err_kind: u32, tick: u64)
+	local rec: [64]u8
+	crash.crash_record_init(&rec[0], sig, 0, 0)
+	rec[12] = (err_kind & 0xFF) as u8
+	rec[13] = ((err_kind >> 8) & 0xFF) as u8
+	rec[14] = ((err_kind >> 16) & 0xFF) as u8
+	rec[15] = ((err_kind >> 24) & 0xFF) as u8
+	rec[32] = (tick & 0xFF) as u8
+	rec[33] = ((tick >> 8) & 0xFF) as u8
+	rec[34] = ((tick >> 16) & 0xFF) as u8
+	rec[35] = ((tick >> 24) & 0xFF) as u8
+	rec[36] = ((tick >> 32) & 0xFF) as u8
+	rec[37] = ((tick >> 40) & 0xFF) as u8
+	rec[38] = ((tick >> 48) & 0xFF) as u8
+	rec[39] = ((tick >> 56) & 0xFF) as u8
+	local fd: i64 = osfs.open_write_trunc("voidscape-server.crash")
+	if fd >= 0 then
+		crash.crash_record_write_fd(fd, &rec[0])
+		osfs.close(fd)
+	end
+end
+
+function parse_hex_nibble(c: u8): i32
+	if c >= 48 and c <= 57 then
+		return (c - 48) as i32
+	elseif c >= 97 and c <= 102 then
+		return (c - 97 + 10) as i32
+	elseif c >= 65 and c <= 70 then
+		return (c - 65 + 10) as i32
+	end
+	return -1
+end
+
+function parse_hex_pubkey32(hex: *const u8, out32: *u8): bool
+	if hex == (0 as *const u8) or out32 == (0 as *u8) then
+		return false
+	end
+	if sstr.len(hex) ~= 64 then
+		return false
+	end
+	local i: usize = 0
+	while i < 32 do
+		local hi: i32 = parse_hex_nibble(hex[i * 2])
+		local lo: i32 = parse_hex_nibble(hex[i * 2 + 1])
+		if hi < 0 or lo < 0 then
+			return false
+		end
+		out32[i] = (((hi << 4) | lo) & 0xFF) as u8
+		i += 1
+	end
+	return true
+end
+
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-server 0.15.0 (m15)\n")
+	print_cstr(STDOUT_FD, "voidscape-server 0.17.0 (m17)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --smoke\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --ticks <N>\n")
-	print_cstr(STDOUT_FD, "  voidscape-server --listen <port> [--rpak <path.rpak>] [--save-db <path.kkv>]\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --listen <port> [--rpak <path.rpak>] [--save-db <path.kkv>] [--auth-pubkey <hex64>]\n")
 end
 
 // Runs N drift-corrected ticks at `tick_ns` nanoseconds per tick using monotonic clock + sleep_ns.
@@ -299,7 +354,7 @@ end
 
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
-function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *const u8): i64
+function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *const u8, auth_pubkey_hex: *const u8): i64
 	local slen: usize = sstr.len(port_str)
 	local port_u64, ok = sfmt.parse_u64(port_str, slen)
 	if not ok or port_u64 > 65535 then
@@ -307,6 +362,16 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 		print_cstr(STDERR_FD, port_str)
 		print_cstr(STDERR_FD, "\n")
 		return 1
+	end
+
+	local auth_pub32: [32]u8
+	local has_auth_pubkey: bool = false
+	if auth_pubkey_hex ~= (0 as *const u8) then
+		if not parse_hex_pubkey32(auth_pubkey_hex, &auth_pub32[0]) or not auth.auth_is_valid_pubkey(&auth_pub32[0]) then
+			print_cstr(STDERR_FD, "[ERR] invalid --auth-pubkey (expected 64-char hex valid Ed25519 public key)\n")
+			return 1
+		end
+		has_auth_pubkey = true
 	end
 
 	local mem: *u8 = vm.alloc_rw(WORLD_ARENA_BYTES)
@@ -335,11 +400,23 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 	osnet.set_nonblock(lfd, 1)
 
 	if not reactor.reactor_init(r, w, lfd, ostime.clock_monotonic_ns(), TICK_NS_REAL) then
+		write_crash_report(0, 4, w.tick_count)
 		osnet.close(lfd as i32)
 		vm.free(rmem, REACTOR_ARENA_BYTES)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] reactor_init failed\n")
 		return 4
+	end
+
+	if has_auth_pubkey then
+		if not reactor.reactor_configure_auth(r, &auth_pub32[0], 1) then
+			reactor.reactor_close(r)
+			osnet.close(lfd as i32)
+			vm.free(rmem, REACTOR_ARENA_BYTES)
+			vm.free(mem, WORLD_ARENA_BYTES)
+			print_cstr(STDERR_FD, "[ERR] reactor_configure_auth rejected --auth-pubkey\n")
+			return 1
+		end
 	end
 
 	local sim_mem: *u8 = vm.alloc_rw(SIM_ARENA_BYTES)
@@ -496,7 +573,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-server 0.15.0 (m15)\n")
+		print_cstr(STDOUT_FD, "voidscape-server 0.17.0 (m17)\n")
 		return 0
 	end
 
@@ -526,7 +603,12 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 			print_cstr(STDERR_FD, "[ERR] --save-db requires a database path\n")
 			return 1
 		end
-		return cmd_listen(listen_arg, rpak_arg, save_db_arg)
+		local auth_pubkey_arg: *const u8 = cli.find_flag(argc, argv, "--auth-pubkey")
+		if cli.has_flag(argc, argv, "--auth-pubkey") ~= 0 and (auth_pubkey_arg == (0 as *const u8) or auth_pubkey_arg[0] == 0) then
+			print_cstr(STDERR_FD, "[ERR] --auth-pubkey requires a 64-char hex Ed25519 public key\n")
+			return 1
+		end
+		return cmd_listen(listen_arg, rpak_arg, save_db_arg, auth_pubkey_arg)
 	end
 
 	print_help()

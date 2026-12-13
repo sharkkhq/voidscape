@@ -322,13 +322,13 @@ region text
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.fd < 0 then
 			return false
 		end
-		local pt: [64]u8
-		local wire: [96]u8
-		local flen: usize = proto.frame_write(&pt[0], 64, opcode, payload, plen)
+		local pt: [256]u8
+		local wire: [288]u8
+		local flen: usize = proto.frame_write(&pt[0], 256, opcode, payload, plen)
 		if flen == 0 then
 			return false
 		end
-		local wlen: usize = proto.noise_seal_frame(&nc.tx, &pt[0], flen, &wire[0], 96)
+		local wlen: usize = proto.noise_seal_frame(&nc.tx, &pt[0], flen, &wire[0], 288)
 		if wlen == 0 then
 			return false
 		end
@@ -559,10 +559,7 @@ region text
 		return true
 	end
 
-	// Phase 2 of Noise_XX connection (account-authenticated variant): reads Msg 2, writes Msg 3,
-	// splits transport ciphers, enables non-blocking mode, and sends C2S_LOGIN (0B if account_id == 0,
-	// else 8B little-endian account_id). Always scrubs `st` before returning.
-	export function net_client_connect_finish_account(nc: *NetClient, st: *noise.NoiseState, account_id: u64, now_ns: u64): bool
+	function finish_noise_handshake(nc: *NetClient, st: *noise.NoiseState, account_id: u64, now_ns: u64): bool
 		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) or nc.fd < 0 then
 			return false
 		end
@@ -627,6 +624,16 @@ region text
 		nc.logged_in = 0
 		nc.account_id = account_id
 		nc.local_player.step_tick_ns = now_ns
+		return true
+	end
+
+	// Phase 2 of Noise_XX connection (account-authenticated variant): reads Msg 2, writes Msg 3,
+	// splits transport ciphers, enables non-blocking mode, and sends C2S_LOGIN (0B if account_id == 0,
+	// else 8B little-endian account_id). Always scrubs `st` before returning.
+	export function net_client_connect_finish_account(nc: *NetClient, st: *noise.NoiseState, account_id: u64, now_ns: u64): bool
+		if not finish_noise_handshake(nc, st, account_id, now_ns) then
+			return false
+		end
 
 		if account_id == 0 then
 			if not send_noise_pkt(nc, proto.C2S_LOGIN, 0 as *const u8, 0) then
@@ -651,9 +658,38 @@ region text
 		return true
 	end
 
+	// Phase 2 of Noise_XX connection (Ed25519-signed 88-byte SessionToken variant): completes Noise_XX,
+	// extracts LE u64 account_id from token88[0..8), and sends C2S_LOGIN carrying the 88-byte token.
+	export function net_client_connect_finish_token(nc: *NetClient, st: *noise.NoiseState, token88: *const u8, now_ns: u64): bool
+		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) or token88 == (0 as *const u8) then
+			return false
+		end
+		local account_id: u64 = (token88[0] as u64) | ((token88[1] as u64) << 8) | ((token88[2] as u64) << 16) | ((token88[3] as u64) << 24) | ((token88[4] as u64) << 32) | ((token88[5] as u64) << 40) | ((token88[6] as u64) << 48) | ((token88[7] as u64) << 56)
+		if not finish_noise_handshake(nc, st, account_id, now_ns) then
+			return false
+		end
+		if not send_noise_pkt(nc, proto.C2S_LOGIN, token88, 88) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
 	// Phase 2 of Noise_XX connection (guest login, 0-byte C2S_LOGIN). Always scrubs `st` before returning.
 	export function net_client_connect_finish(nc: *NetClient, st: *noise.NoiseState, now_ns: u64): bool
 		return net_client_connect_finish_account(nc, st, 0, now_ns)
+	end
+
+	// Connects TCP, runs 3-message Noise_XX initiator handshake, and sends 88-byte signed SessionToken C2S_LOGIN.
+	export function net_client_connect_token(nc: *NetClient, ipv4_net: u32, port: u16, token88: *const u8, now_ns: u64): bool
+		if nc == (0 as *NetClient) or token88 == (0 as *const u8) then
+			return false
+		end
+		local st: noise.NoiseState
+		if not net_client_connect_begin(nc, &st, ipv4_net, port) then
+			return false
+		end
+		return net_client_connect_finish_token(nc, &st, token88, now_ns)
 	end
 
 	// Connects TCP, runs 3-message Noise_XX initiator handshake, and sends account-authenticated C2S_LOGIN.
