@@ -1,10 +1,12 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M13)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M15)
 // Supports:
-//   --version              prints "voidscape-client 0.13.0 (m13)" and exits 0
+//   --version              prints "voidscape-client 0.15.0 (m15)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
 //                          with active mixer voices, asserts 0 underruns
+//   --connect <ip:port>    connects to a live voidscape-server over Noise_XX
+//   --account <u64>        authenticates with a persistent 64-bit account ID on --connect
 //   (default)              opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
@@ -29,18 +31,23 @@ import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
 const BACKEND_BYTES:          usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
 const CHUNK_ALLOC_BYTES:      usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
-const NET_CLIENT_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(NetClient) == 2984)
+const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 3760)
 const AUDIO_HOST_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
 
 // Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
-const EVDEV_KEY_ESC:   i32 = 1
-const EVDEV_KEY_Q:     i32 = 16
-const EVDEV_KEY_UP:    i32 = 103
-const EVDEV_KEY_LEFT:  i32 = 105
-const EVDEV_KEY_RIGHT: i32 = 106
-const EVDEV_KEY_DOWN:  i32 = 108
+const EVDEV_KEY_ESC:      i32 = 1
+const EVDEV_KEY_MINUS:    i32 = 12
+const EVDEV_KEY_EQUAL:    i32 = 13
+const EVDEV_KEY_Q:        i32 = 16
+const EVDEV_KEY_M:        i32 = 50
+const EVDEV_KEY_KP_MINUS: i32 = 74
+const EVDEV_KEY_KP_PLUS:  i32 = 78
+const EVDEV_KEY_UP:       i32 = 103
+const EVDEV_KEY_LEFT:     i32 = 105
+const EVDEV_KEY_RIGHT:    i32 = 106
+const EVDEV_KEY_DOWN:     i32 = 108
 
 // 3D Scene Palette (0xAARRGGBB)
 const SKY_RGBA:                u32 = 0xFF6FA8DC
@@ -49,6 +56,10 @@ const PLAYER_HEAD_RGBA:        u32 = 0xFFE0B896
 const REMOTE_PLAYER_BODY_RGBA: u32 = 0xFF2E8B57
 const REMOTE_PLAYER_TRIM_RGBA: u32 = 0xFFD4AF37
 const GOBLIN_RGBA:             u32 = 0xFF44AA44
+const COOK_BODY_RGBA:          u32 = 0xFFF2ECE0
+const COOK_HAT_RGBA:           u32 = 0xFFFFFFFF
+const NPC_TYPE_GOBLIN:         u16 = 100
+const NPC_TYPE_COOK:           u16 = 278
 const CASTLE_STONE_COL:        u32 = 0xFF969084
 const TREE_TRUNK_COL:          u32 = 0xFF6B4423
 const TREE_CANOPY_COL:         u32 = 0xFF2D6E2E
@@ -70,6 +81,7 @@ struct WorldState
     _pad:      u32
     cursor_xy: u64
     now_ns:    u64
+    hud_state: *const hud_mod.HudState
 end
 
 region text
@@ -91,6 +103,84 @@ region text
                 break
             end
             off = off + (wr as usize)
+        end
+    end
+
+    function write_stderr(s: *const u8)
+        local n: usize = cstr_len(s)
+        local off: usize = 0
+        while off < n do
+            local wr: isize = osfs.write(2, &s[off], n - off)
+            if wr <= 0 then
+                break
+            end
+            off = off + (wr as usize)
+        end
+    end
+
+    function parse_u64_dec(s: *const u8, out: *u64): bool
+        if s == (0 as *const u8) or out == (0 as *u64) or s[0] == 0 then
+            return false
+        end
+        local acc: u64 = 0
+        local i: usize = 0
+        while s[i] ~= 0 do
+            local ch: u8 = s[i]
+            if ch < 48 or ch > 57 then
+                return false
+            end
+            local d: u64 = (ch - 48) as u64
+            if acc > 1844674407370955161 or (acc == 1844674407370955161 and d > 5) then
+                return false
+            end
+            acc = acc * 10 + d
+            i = i + 1
+            if i > 20 then
+                return false
+            end
+        end
+        out[0] = acc
+        return true
+    end
+
+    function rt_to_swfb(rt: *rast.RenderTarget3D, out: *fb.SwFb)
+        out.pixels    = rt.color
+        out.w         = rt.width
+        out.h         = rt.height
+        out.stride_px = rt.stride_px
+        out._pad      = 0
+    end
+
+    function item_color(item_id: u32): u32
+        match item_id
+        when 995  then return 0xFFFFD700 // Gold coins
+        when 1321 then return 0xFFC88A4B // Bronze scimitar
+        when 1333 then return 0xFF38D0E0 // Rune scimitar (cyan)
+        when 1944 then return 0xFFF5F0DC // Egg
+        when 1927 then return 0xFFFFFFFF // Bucket of milk
+        when 1933 then return 0xFFE8DCC0 // Pot of flour
+        when 526  then return 0xFFDCD8C8 // Bones
+        else return 0xFFC8A050
+        end
+    end
+
+    function tab_glyph_char(tab_idx: u32): u8
+        match tab_idx
+        when 0  then return 67 // C - Combat
+        when 1  then return 83 // S - Skills
+        when 2  then return 81 // Q - Quest
+        when 3  then return 73 // I - Inventory
+        when 4  then return 69 // E - Equipment
+        when 5  then return 80 // P - Prayer
+        when 6  then return 77 // M - Magic
+        when 7  then return 76 // L - Clan
+        when 8  then return 70 // F - Friends
+        when 9  then return 88 // X - Ignore
+        when 10 then return 78 // N - Notes
+        when 11 then return 79 // O - Settings
+        when 12 then return 65 // A - Emotes
+        when 13 then return 85 // U - Music
+        else return 32
         end
     end
 
@@ -262,6 +352,29 @@ region text
         return (dx * dx + dy * dy) <= (r64 * r64)
     end
 
+    function point_in_world_map_orb(px: i32, py: i32, hud: *const fb.HudLayout): bool
+        if px < 0 or py < 0 or hud.minimap_size < 24 then
+            return false
+        end
+        local mm_r: i32 = (hud.minimap_size as i32) / 2
+        local orb_r: i32 = mm_r / 6
+        if orb_r < 6 then
+            orb_r = 6
+        end
+        local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
+        if orb_x < orb_r + 2 then
+            orb_x = orb_r + 2
+        end
+        local step_y: i32 = (hud.minimap_size as i32) / 4
+        local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
+        local cx: i64 = (orb_x + 2) as i64
+        local cy: i64 = (base_oy + step_y * 3) as i64
+        local dx: i64 = (px as i64) - cx
+        local dy: i64 = (py as i64) - cy
+        local hit_r: i64 = (orb_r + 2) as i64
+        return (dx * dx + dy * dy) <= (hit_r * hit_r)
+    end
+
     function fill_rect_rt(rt: *rast.RenderTarget3D, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
         if rw <= 0 or rh <= 0 then
             return
@@ -353,6 +466,8 @@ region text
         local inner_bottom: i32 = my + mh - 1
 
         // Header strip ("Choose Option"), clipped strictly inside menu border
+        local sfb: fb.SwFb
+        rt_to_swfb(rt, &sfb)
         local hdr_h: i32 = inp.CTX_MENU_HDR_H - 2
         if (my + 1 + hdr_h) > inner_bottom then
             hdr_h = inner_bottom - (my + 1)
@@ -360,7 +475,9 @@ region text
         if hdr_h > 0 then
             fill_rect_rt(rt, mx + 1, my + 1, mw - 2, hdr_h, 0xFF1E1913)
         end
-        if mw > 8 and (my + 10) <= inner_bottom then
+        if mw > 80 and (my + 14) <= inner_bottom then
+            fb.draw_text_5x7(&sfb, mx + 5, my + 5, "CHOOSE OPTION", 0xFFD9A638)
+        elseif mw > 8 and (my + 10) <= inner_bottom then
             fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
         end
 
@@ -387,6 +504,8 @@ region text
             local act: u16 = router.menu[i].action_code
             if act == inp.ACT_ATTACK then
                 pip_col = 0xFFD63838
+            elseif act == inp.ACT_INTERACT then
+                pip_col = 0xFF40E060
             elseif act == inp.ACT_WALK_HERE then
                 pip_col = 0xFFE8C84A
             elseif act == inp.ACT_EXAMINE then
@@ -395,11 +514,408 @@ region text
             if mw >= 14 and row_avail_h >= 10 then
                 fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
             end
-            if mw > 24 and row_avail_h >= 8 then
+            if mw > 64 and row_avail_h >= 11 then
+                if act == inp.ACT_ATTACK then
+                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "ATTACK", 0xFFFFE040)
+                elseif act == inp.ACT_INTERACT then
+                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
+                elseif act == inp.ACT_WALK_HERE then
+                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "WALK HERE", 0xFFFFFFFF)
+                elseif act == inp.ACT_EXAMINE then
+                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                else
+                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "CANCEL", 0xFFD0C8B8)
+                end
+            elseif mw > 24 and row_avail_h >= 8 then
                 fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
             end
             i = i + 1
         end
+    end
+
+    function draw_live_hud_details(rt: *rast.RenderTarget3D, nc: *const netc.NetClient, hud_state: *const hud_mod.HudState)
+        local sfb: fb.SwFb
+        rt_to_swfb(rt, &sfb)
+        local hud: fb.HudLayout
+        fb.compute_hud_layout(rt.width, rt.height, 256, &hud)
+
+        local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
+        local online_ready: bool = online and nc.logged_in ~= 0
+        local cook_stage: u32 = 0
+        if online_ready then
+            cook_stage = nc.cook_stage
+        end
+
+        // 1. Chatbox live status & quest progress
+        if hud.chat_w > 120 and hud.chat_h > 48 then
+            local cx: i32 = (hud.chat_x as i32) + 8
+            local cy: i32 = (hud.chat_y as i32) + 8
+            fb.draw_text_5x7(&sfb, cx, cy, "VOIDSCAPE 2009 HD", 0xFFFFD700)
+            if online_ready then
+                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
+            elseif online then
+                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
+            else
+                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
+            end
+            if hud.chat_h > 64 then
+                if cook_stage == 0 then
+                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
+                elseif cook_stage == 1 then
+                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
+                else
+                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
+                end
+            end
+        end
+
+        // 2. Minimap Data Orb Numbers (HP, PRY, RUN)
+        if hud.minimap_size >= 48 then
+            local mm_r: i32 = (hud.minimap_size as i32) / 2
+            local orb_r: i32 = mm_r / 6
+            if orb_r < 6 then
+                orb_r = 6
+            end
+            local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
+            if orb_x < orb_r + 2 then
+                orb_x = orb_r + 2
+            end
+            local step_y: i32 = (hud.minimap_size as i32) / 4
+            local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
+
+            local hp_val: u32 = 10
+            local pry_val: u32 = 1
+            local run_val: u32 = 100
+            if online_ready then
+                hp_val = nc.hp_cur as u32
+                pry_val = nc.pray_cur as u32
+                run_val = nc.run_energy as u32
+            end
+            local tx_orb: i32 = orb_x - orb_r - 22
+            if tx_orb < 2 then
+                tx_orb = 2
+            end
+            fb.draw_u32_5x7(&sfb, tx_orb, base_oy - 3, hp_val, 0xFFFF8080)
+            fb.draw_u32_5x7(&sfb, tx_orb - 4, base_oy + step_y - 3, pry_val, 0xFF70F0FF)
+            fb.draw_u32_5x7(&sfb, tx_orb - 4, base_oy + step_y * 2 - 3, run_val, 0xFFFFE060)
+        end
+
+        // 3. 14-Tab Stone Control Panel highlights, labels & live tab content
+        if hud.panel_w > 48 and hud.panel_h > 64 then
+            local px: i32 = hud.panel_x as i32
+            local py: i32 = hud.panel_y as i32
+            local pw: i32 = hud.panel_w as i32
+            local ph: i32 = hud.panel_h as i32
+
+            local active_tab: u32 = hud_mod.TAB_INVENTORY
+            if hud_state ~= (0 as *const hud_mod.HudState) then
+                active_tab = hud_state.active_tab as u32
+            end
+
+            local tab_h: i32 = ph / 10
+            if tab_h < 14 then
+                tab_h = 14
+            end
+            if tab_h * 2 + 10 > ph then
+                tab_h = (ph - 10) / 2
+            end
+            local tab_w: i32 = (pw - 8) / 7
+            if tab_w > 4 and tab_h >= 4 then
+                local ti: i32 = 0
+                while ti < 7 do
+                    local tx: i32 = px + 4 + ti * tab_w
+                    // Top 7 tabs (0..6)
+                    local top_col: u32 = 0xFF4A3F31
+                    if (ti as u32) == active_tab then
+                        top_col = 0xFF8E3B2E
+                    end
+                    fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, top_col)
+                    fb.draw_rect_outline(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF6B5D4A)
+                    local lx: i32 = tx + ((tab_w - 7) / 2)
+                    local ly_top: i32 = py + 4 + ((tab_h - 7) / 2)
+                    fb.draw_char_5x7(&sfb, lx + 1, ly_top + 1, tab_glyph_char(ti as u32), 0xFF000000)
+                    fb.draw_char_5x7(&sfb, lx, ly_top, tab_glyph_char(ti as u32), 0xFFF0E0C0)
+
+                    // Bottom 7 tabs (7..13)
+                    local bot_idx: u32 = (ti + 7) as u32
+                    local bot_col: u32 = 0xFF4A3F31
+                    if bot_idx == active_tab then
+                        bot_col = 0xFF8E3B2E
+                    end
+                    local by: i32 = py + ph - tab_h - 4
+                    fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, bot_col)
+                    fb.draw_rect_outline(&sfb, tx, by, tab_w - 2, tab_h, 0xFF6B5D4A)
+                    local ly_bot: i32 = by + ((tab_h - 7) / 2)
+                    fb.draw_char_5x7(&sfb, lx + 1, ly_bot + 1, tab_glyph_char(bot_idx), 0xFF000000)
+                    fb.draw_char_5x7(&sfb, lx, ly_bot, tab_glyph_char(bot_idx), 0xFFF0E0C0)
+                    ti = ti + 1
+                end
+            end
+
+            local gx0: i32 = px + 8
+            local gy0: i32 = py + tab_h + 10
+            local gw: i32 = pw - 16
+            local gh: i32 = ph - (tab_h * 2) - 20
+            if gw > 32 and gh > 48 then
+                if active_tab == hud_mod.TAB_INVENTORY then
+                    if online_ready then
+                        local cell_w: i32 = gw / 4
+                        local cell_h: i32 = gh / 7
+                        local slot: u32 = 0
+                        while slot < 28 do
+                            local item_id: u32 = nc.inv_id[slot as usize]
+                            local amt: u32 = nc.inv_amt[slot as usize]
+                            if item_id ~= 0 and amt > 0 then
+                                local row: i32 = (slot / 4) as i32
+                                local col_i: i32 = (slot % 4) as i32
+                                local sx: i32 = gx0 + col_i * cell_w + 4
+                                local sy: i32 = gy0 + row * cell_h + 4
+                                local iw: i32 = cell_w - 8
+                                local ih: i32 = cell_h - 8
+                                if iw > 4 and ih > 4 then
+                                    fb.draw_rect_filled(&sfb, sx, sy, iw, ih, item_color(item_id))
+                                    fb.draw_rect_outline(&sfb, sx, sy, iw, ih, 0xFF181410)
+                                    if amt > 1 then
+                                        fb.draw_u32_5x7(&sfb, sx + 1, sy + 1, amt, 0xFFFFFF00)
+                                    end
+                                end
+                            end
+                            slot = slot + 1
+                        end
+                    end
+                else
+                    // Clear inventory slot grid for non-inventory tabs
+                    fb.draw_rect_filled(&sfb, gx0, gy0, gw, gh, 0xFF2B241C)
+                    if active_tab == hud_mod.TAB_EQUIP then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "EQUIPMENT", 0xFFFFD700)
+                        local wep_id: u32 = 0
+                        if online_ready then
+                            wep_id = nc.equip_id[3]
+                        end
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 22, "WEAPON:", 0xFFE0D4C0)
+                        fb.draw_u32_5x7(&sfb, gx0 + 50, gy0 + 22, wep_id, 0xFF80F0FF)
+                        if wep_id ~= 0 then
+                            fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 36, 28, 28, item_color(wep_id))
+                            fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 36, 28, 28, 0xFFD9A638)
+                        end
+                    elseif active_tab == hud_mod.TAB_SKILLS then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "SKILLS", 0xFFFFD700)
+                        local l_atk: u32 = 1
+                        local l_def: u32 = 1
+                        local l_str: u32 = 1
+                        local l_hp:  u32 = 10
+                        local l_pry: u32 = 1
+                        local l_cok: u32 = 1
+                        if online_ready then
+                            if nc.skill_lvl[0] > 0 then l_atk = nc.skill_lvl[0] as u32 end
+                            if nc.skill_lvl[1] > 0 then l_def = nc.skill_lvl[1] as u32 end
+                            if nc.skill_lvl[2] > 0 then l_str = nc.skill_lvl[2] as u32 end
+                            if nc.skill_lvl[3] > 0 then l_hp  = nc.skill_lvl[3] as u32 end
+                            if nc.skill_lvl[5] > 0 then l_pry = nc.skill_lvl[5] as u32 end
+                            if nc.skill_lvl[7] > 0 then l_cok = nc.skill_lvl[7] as u32 end
+                        end
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 22, "ATK:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 22, l_atk, 0xFFFFFF60)
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 36, "STR:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 36, l_str, 0xFFFFFF60)
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 50, "DEF:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 50, l_def, 0xFFFFFF60)
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 64, "HP:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 64, l_hp, 0xFFFF8080)
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 78, "PRY:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 78, l_pry, 0xFF70F0FF)
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 92, "COK:", 0xFFE8D8B8)
+                        fb.draw_u32_5x7(&sfb, gx0 + 34, gy0 + 92, l_cok, 0xFF80F080)
+                    elseif active_tab == hud_mod.TAB_PRAYER then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "PRAYER", 0xFF2EC4D6)
+                        local pmask: u32 = 0
+                        if online_ready then
+                            pmask = nc.pray_active_mask
+                        end
+                        local row_w: i32 = gw - 8
+                        local c_melee: u32 = 0xFF3E3529
+                        if (pmask & (1 << 19)) ~= 0 then c_melee = 0xFF2A6B5C end
+                        fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 20, row_w, 20, c_melee)
+                        fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 20, row_w, 20, 0xFF6B5D4A)
+                        fb.draw_text_5x7(&sfb, gx0 + 8, gy0 + 26, "PROTECT MELEE", 0xFFFFFFFF)
+
+                        local c_magic: u32 = 0xFF3E3529
+                        if (pmask & (1 << 17)) ~= 0 then c_magic = 0xFF2A6B5C end
+                        fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 46, row_w, 20, c_magic)
+                        fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 46, row_w, 20, 0xFF6B5D4A)
+                        fb.draw_text_5x7(&sfb, gx0 + 8, gy0 + 52, "PROTECT MAGIC", 0xFFFFFFFF)
+
+                        local c_range: u32 = 0xFF3E3529
+                        if (pmask & (1 << 18)) ~= 0 then c_range = 0xFF2A6B5C end
+                        fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 72, row_w, 20, c_range)
+                        fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 72, row_w, 20, 0xFF6B5D4A)
+                        fb.draw_text_5x7(&sfb, gx0 + 8, gy0 + 78, "PROTECT RANGE", 0xFFFFFFFF)
+                    elseif active_tab == hud_mod.TAB_QUEST then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "QUESTS", 0xFFFFD700)
+                        local qcol: u32 = 0xFFE04040
+                        if cook_stage == 1 then
+                            qcol = 0xFFFFE040
+                        elseif cook_stage >= 2 then
+                            qcol = 0xFF40E060
+                        end
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 24, "COOKS ASSISTANT", qcol)
+                        if cook_stage == 0 then
+                            fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 38, "NOT STARTED", 0xFFB8ADA0)
+                        elseif cook_stage == 1 then
+                            fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 38, "IN PROGRESS", 0xFFFFE040)
+                        else
+                            fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 38, "COMPLETE!", 0xFF40E060)
+                        end
+                    elseif active_tab == hud_mod.TAB_COMBAT then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "COMBAT", 0xFFFFD700)
+                    elseif active_tab == hud_mod.TAB_MAGIC then
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "MAGIC", 0xFF80C0FF)
+                    else
+                        fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "PANEL", 0xFFE0D4C0)
+                    end
+                end
+            end
+        end
+    end
+
+    function draw_hitsplat_overlay(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
+        if nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return
+        end
+        if nc.hitsplat_active == 0 or ws.now_ns >= nc.hitsplat_until_ns then
+            return
+        end
+        local nx: f32 = nc.hitsplat_x
+        local nz: f32 = nc.hitsplat_z
+        if nc.hitsplat_kind == 1 then
+            local ni: u32 = 0
+            while ni < netc.MAX_NET_NPCS do
+                if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == nc.hitsplat_npc then
+                    nx = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                    nz = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                    break
+                end
+                ni = ni + 1
+            end
+        elseif nc.hitsplat_kind == 0 then
+            if nc.local_player.active ~= 0 then
+                nx = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, ws.now_ns)
+                nz = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, ws.now_ns)
+            end
+        end
+        if nx < 0.0 or nz < 0.0 then
+            return
+        end
+
+        local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
+        local ndc: [4]f32
+        if not cam_mod.camera_project(cam, nx, nh + 1.55, nz, &ndc[0]) then
+            return
+        end
+        if ndc[0] < -1.0 or ndc[0] > 1.0 or ndc[1] < -1.0 or ndc[1] > 1.0 then
+            return
+        end
+        local sx_u: u32, sy_u: u32 = cam_mod.camera_ndc_to_px(&ndc[0], rt.width, rt.height)
+        local sx: i32 = sx_u as i32
+        local sy: i32 = sy_u as i32
+
+        local sfb: fb.SwFb
+        rt_to_swfb(rt, &sfb)
+
+        // Green/Red HP bar above target (32x5 px)
+        local bar_w: i32 = 32
+        local bar_x: i32 = sx - (bar_w / 2)
+        local bar_y: i32 = sy - 18
+        fb.draw_rect_filled(&sfb, bar_x, bar_y, bar_w, 5, 0xFFC82020)
+        local hp_max: i32 = nc.hitsplat_hp_max as i32
+        if hp_max < 1 then
+            hp_max = 10
+        end
+        local hp_fill: i32 = ((nc.hitsplat_hp as i32) * bar_w) / hp_max
+        if hp_fill > bar_w then
+            hp_fill = bar_w
+        elseif hp_fill < 0 then
+            hp_fill = 0
+        end
+        if hp_fill > 0 then
+            fb.draw_rect_filled(&sfb, bar_x, bar_y, hp_fill, 5, 0xFF28C838)
+        end
+        fb.draw_rect_outline(&sfb, bar_x - 1, bar_y - 1, bar_w + 2, 7, 0xFF101010)
+
+        // Floating Hitsplat badge (red if dmg > 0, blue if dmg == 0)
+        local splat_col: u32 = 0xFF2060C8
+        if nc.hitsplat_dmg > 0 then
+            splat_col = 0xFFC82020
+        end
+        fb.draw_rect_filled(&sfb, sx - 10, sy - 8, 20, 14, splat_col)
+        fb.draw_rect_outline(&sfb, sx - 10, sy - 8, 20, 14, 0xFF101010)
+        fb.draw_u32_5x7(&sfb, sx - 4, sy - 4, nc.hitsplat_dmg as u32, 0xFFFFFFFF)
+    end
+
+    function draw_world_map_overlay(rt: *rast.RenderTarget3D, ws: *const WorldState, wm: *const hud_mod.WorldMap755)
+        if wm == (0 as *const hud_mod.WorldMap755) or wm.open == 0 then
+            return
+        end
+        local sfb: fb.SwFb
+        rt_to_swfb(rt, &sfb)
+        local mw: i32 = ((rt.width * 3) / 4) as i32
+        local mh: i32 = ((rt.height * 3) / 4) as i32
+        if mw < 160 or mh < 120 then
+            return
+        end
+        local mx: i32 = ((rt.width as i32) - mw) / 2
+        local my: i32 = ((rt.height as i32) - mh) / 2
+
+        fb.draw_rect_filled(&sfb, mx, my, mw, mh, 0xFF2B241C)
+        fb.draw_rect_outline(&sfb, mx, my, mw, mh, 0xFFD9A638)
+        fb.draw_rect_outline(&sfb, mx + 2, my + 2, mw - 4, mh - 4, 0xFF6B5D4A)
+
+        // Title bar
+        fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 20, 0xFF1E1913)
+        fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - LUMBRIDGE", 0xFFFFD700)
+        if mw > 320 then
+            fb.draw_text_5x7(&sfb, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
+        end
+
+        // Map canvas
+        local cx0: i32 = mx + 8
+        local cy0: i32 = my + 28
+        local cw: i32 = mw - 16
+        local ch: i32 = mh - 52
+        if cw > 32 and ch > 32 then
+            fb.draw_rect_filled(&sfb, cx0, cy0, cw, ch, 0xFF3A6B35)
+            fb.draw_rect_outline(&sfb, cx0, cy0, cw, ch, 0xFF6B5D4A)
+
+            // Stylized Lumbridge River & Castle scaled by zoom_q8
+            local z_pct: i32 = ((wm.zoom_q8 * 100) / 256) as i32
+            local river_w: i32 = (cw * z_pct) / 1000
+            if river_w < 8 then river_w = 8 end
+            if river_w > cw / 3 then river_w = cw / 3 end
+            local mid_x: i32 = cx0 + (cw / 2)
+            local mid_y: i32 = cy0 + (ch / 2)
+            fb.draw_rect_filled(&sfb, mid_x + (cw / 6), cy0 + 2, river_w, ch - 4, 0xFF2A5C8A)
+
+            // Lumbridge Castle footprint
+            local castle_sz: i32 = (40 * z_pct) / 100
+            if castle_sz < 16 then castle_sz = 16 end
+            if castle_sz > ch / 2 then castle_sz = ch / 2 end
+            fb.draw_rect_filled(&sfb, mid_x - castle_sz - 12, mid_y - (castle_sz / 2), castle_sz, castle_sz, 0xFF7B6F5B)
+            fb.draw_rect_outline(&sfb, mid_x - castle_sz - 12, mid_y - (castle_sz / 2), castle_sz, castle_sz, 0xFFD9A638)
+
+            // Player dot
+            fb.draw_rect_filled(&sfb, mid_x - 3, mid_y - 3, 7, 7, 0xFFFFFFFF)
+            fb.draw_rect_outline(&sfb, mid_x - 4, mid_y - 4, 9, 9, 0xFFFF3030)
+            fb.draw_text_5x7(&sfb, mid_x + 8, mid_y - 3, "YOU", 0xFFFFFFFF)
+        end
+
+        // Footer coordinates & zoom percentage
+        local fy: i32 = my + mh - 18
+        fb.draw_text_5x7(&sfb, mx + 10, fy, "ZOOM:", 0xFFB8ADA0)
+        fb.draw_u32_5x7(&sfb, mx + 44, fy, (wm.zoom_q8 * 100) / 256, 0xFFFFE040)
+        fb.draw_text_5x7(&sfb, mx + 72, fy, "%  TILE:", 0xFFB8ADA0)
+        fb.draw_u32_5x7(&sfb, mx + 124, fy, (ws.player_x as u32), 0xFF80F080)
+        fb.draw_text_5x7(&sfb, mx + 144, fy, "/", 0xFFB8ADA0)
+        fb.draw_u32_5x7(&sfb, mx + 152, fy, (ws.player_z as u32), 0xFF80F080)
     end
 
     function point_in_hud(px: i32, py: i32, hud: *const fb.HudLayout): bool
@@ -414,7 +930,11 @@ region text
         if ux >= hud.panel_x and ux < hud.panel_x + hud.panel_w and uy >= hud.panel_y and uy < hud.panel_y + hud.panel_h then
             return true
         end
-        if ux >= hud.minimap_x and ux < hud.minimap_x + hud.minimap_size and uy >= hud.minimap_y and uy < hud.minimap_y + hud.minimap_size then
+        local mm_left: u32 = 0
+        if hud.minimap_x > 68 then
+            mm_left = hud.minimap_x - 68
+        end
+        if ux >= mm_left and ux < hud.minimap_x + hud.minimap_size and uy >= hud.minimap_y and uy < hud.minimap_y + hud.minimap_size then
             return true
         end
         return false
@@ -455,6 +975,20 @@ region text
         box[4] = 4.2
         box[5] = 1.2
         rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
+    end
+
+    function find_online_npc_type(nc: *const netc.NetClient, eid: u32): u16
+        if nc == (0 as *const netc.NetClient) or nc.logged_in == 0 then
+            return 0
+        end
+        local i: u32 = 0
+        while i < netc.MAX_NET_NPCS do
+            if nc.npcs[i as usize].active ~= 0 and (nc.npcs[i as usize].entity_id as u32) == eid then
+                return nc.npcs[i as usize].npc_type
+            end
+            i += 1
+        end
+        return 0
     end
 
     function resolve_online_entity_tile(nc: *const netc.NetClient, rkind: u32, eid: u32, out_x: *u32, out_z: *u32): bool
@@ -571,13 +1105,39 @@ region text
                     local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
                     local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
 
-                    box[0] = nx
-                    box[1] = nh
-                    box[2] = nz
-                    box[3] = 0.6
-                    box[4] = 1.3
-                    box[5] = 0.6
-                    rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, npid)
+                    if nc.npcs[ni as usize].npc_type == NPC_TYPE_COOK then
+                        box[0] = nx
+                        box[1] = nh
+                        box[2] = nz
+                        box[3] = 0.65
+                        box[4] = 1.40
+                        box[5] = 0.65
+                        rast.render_box_entity(rt, cam, &box[0], COOK_BODY_RGBA, npid)
+
+                        box[0] = nx
+                        box[1] = nh + 1.40
+                        box[2] = nz
+                        box[3] = 0.42
+                        box[4] = 0.36
+                        box[5] = 0.42
+                        rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, npid)
+
+                        box[0] = nx
+                        box[1] = nh + 1.76
+                        box[2] = nz
+                        box[3] = 0.48
+                        box[4] = 0.34
+                        box[5] = 0.48
+                        rast.render_box_entity(rt, cam, &box[0], COOK_HAT_RGBA, npid)
+                    else
+                        box[0] = nx
+                        box[1] = nh
+                        box[2] = nz
+                        box[3] = 0.6
+                        box[4] = 1.3
+                        box[5] = 0.6
+                        rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, npid)
+                    end
                 end
                 ni = ni + 1
             end
@@ -604,8 +1164,19 @@ region text
         draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
         draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
 
+        // 5b. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
+        draw_hitsplat_overlay(rt, cam, chunk, ws, nc)
+
         // 6. Composite RS2 HD HUD directly over the 3D scene
         fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
+
+        // 6b. Live M15 HUD details (14-tab highlight/labels, active tab content, orbs, chatbox)
+        draw_live_hud_details(rt, nc, ws.hud_state)
+
+        // 6c. World Map 755 overlay when toggled open
+        if ws.hud_state ~= (0 as *const hud_mod.HudState) and ws.hud_state.world_map.open ~= 0 then
+            draw_world_map_overlay(rt, ws, &ws.hud_state.world_map)
+        end
 
         // 7. Composite live 2009 priority context menu overlay on top of HUD if open
         if router ~= (0 as *const inp.InputRouter) and router.menu_open ~= 0 then
@@ -648,6 +1219,7 @@ region text
         ws._pad      = 0
         ws.cursor_xy = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
         ws.now_ns    = 0
+        ws.hud_state = 0 as *const hud_mod.HudState
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -825,7 +1397,7 @@ region text
         return 0
     end
 
-    function run_interactive(platform_ctx: u64, connect_arg: *const u8): i64
+    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64): i64
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
         if connect_arg ~= (0 as *const u8) then
@@ -841,7 +1413,13 @@ region text
                 return 1
             end
             nc = nc_mem as *netc.NetClient
-            if not netc.net_client_connect(nc, srv_ip, srv_port, ostime.clock_monotonic_ns()) then
+            local conn_ok: bool = false
+            if account_id ~= 0 then
+                conn_ok = netc.net_client_connect_account(nc, srv_ip, srv_port, account_id, ostime.clock_monotonic_ns())
+            else
+                conn_ok = netc.net_client_connect(nc, srv_ip, srv_port, ostime.clock_monotonic_ns())
+            end
+            if not conn_ok then
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
                 write_stdout("[FAIL] voidscape-client: failed to connect/handshake with server\n")
                 return 1
@@ -1003,6 +1581,24 @@ region text
                     if pressed then
                         if ev.a == EVDEV_KEY_Q then
                             running = false
+                        elseif ev.a == EVDEV_KEY_M and hud_state ~= (0 as *hud_mod.HudState) then
+                            if hud_state.world_map.open == 0 then
+                                hud_state.world_map.open = 1
+                                hud_state.world_map.center_x = 3200 + (player_x as i32)
+                                hud_state.world_map.center_y = 3200 + (player_z as i32)
+                            else
+                                hud_state.world_map.open = 0
+                            end
+                        elseif (ev.a == EVDEV_KEY_EQUAL or ev.a == EVDEV_KEY_KP_PLUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                            hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
+                        elseif (ev.a == EVDEV_KEY_MINUS or ev.a == EVDEV_KEY_KP_MINUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                            local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
+                            if hud_state.world_map.zoom_q8 > 32 then
+                                nz = hud_state.world_map.zoom_q8 - 32
+                            end
+                            hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
+                        elseif ev.a == EVDEV_KEY_ESC and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                            hud_state.world_map.open = 0
                         elseif inp.input_handle_hotkey(&router, ev.a as u32) then
                             // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
                             if hud_state ~= (0 as *hud_mod.HudState) then
@@ -1058,7 +1654,9 @@ region text
                         end
                     elseif ev.c == wabi.BTN_RIGHT and is_press then
                         inp.ctx_menu_clear(&router)
-                        if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
+                        if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                            // World Map modal intercepts right-clicks
+                        elseif ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
                             local picked_npc: bool = false
@@ -1092,7 +1690,20 @@ region text
                                 end
                             end
                             if picked_npc then
-                                inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
+                                local ntype: u16 = find_online_npc_type(nc, npc_id)
+                                if ntype == NPC_TYPE_COOK then
+                                    local e_talk: inp.ContextMenuEntry
+                                    e_talk.action_code = inp.ACT_INTERACT
+                                    e_talk.priority = inp.PRIO_INTERACT
+                                    e_talk.target_kind = inp.TARGET_NPC
+                                    e_talk.target_sub = 0
+                                    e_talk._pad = 0
+                                    e_talk.target_id = npc_id
+                                    e_talk.label_id = 0
+                                    inp.ctx_menu_push(&router, &e_talk)
+                                else
+                                    inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
+                                end
                             end
                             if have_walk then
                                 local e_walk: inp.ContextMenuEntry
@@ -1150,22 +1761,39 @@ region text
                                 elseif act == inp.ACT_ATTACK then
                                     local atk_id: u32 = router.menu[ridx].target_id
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                        local ex: u32 = 38
-                                        local ez: u32 = 32
-                                        if nc.logged_in ~= 0 and resolve_online_entity_tile(nc, terr_mod.PICK_NPC, atk_id, &ex, &ez) then
-                                            netc.net_client_send_walk(nc, ex as u16, ez as u16, 1)
+                                        if nc.logged_in ~= 0 then
+                                            netc.net_client_send_attack_npc(nc, atk_id as u16)
                                         end
                                     else
                                         target_x = 35.5
                                         target_z = 30.5
                                     end
+                                elseif act == inp.ACT_INTERACT then
+                                    local talk_id: u32 = router.menu[ridx].target_id
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                        if nc.logged_in ~= 0 then
+                                            netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
+                                        end
+                                    end
                                 end
                             end
                             inp.ctx_menu_clear(&router)
+                        elseif hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                            local mw: i32 = ((cur_w * 3) / 4) as i32
+                            local mh: i32 = ((cur_h * 3) / 4) as i32
+                            local mx: i32 = ((cur_w as i32) - mw) / 2
+                            local my: i32 = ((cur_h as i32) - mh) / 2
+                            if mw < 160 or mh < 120 or ev.a < mx or ev.a >= mx + mw or ev.b < my or ev.b >= my + mh then
+                                hud_state.world_map.open = 0
+                            end
                         else
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             if point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
+                            elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
+                                hud_state.world_map.open = 1
+                                hud_state.world_map.center_x = 3200 + (player_x as i32)
+                                hud_state.world_map.center_y = 3200 + (player_z as i32)
                             elseif point_in_minimap_disc(ev.a, ev.b, &hud) then
                                 local mm_r: i32 = (hud.minimap_size as i32) / 2
                                 local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
@@ -1190,35 +1818,100 @@ region text
                                     target_x = (mtx as f32) + 0.5
                                     target_z = (mtz as f32) + 0.5
                                 end
+                            elseif ev.a >= (hud.panel_x as i32) and ev.a < ((hud.panel_x + hud.panel_w) as i32) and ev.b >= (hud.panel_y as i32) and ev.b < ((hud.panel_y + hud.panel_h) as i32) then
+                                local ppx: i32 = hud.panel_x as i32
+                                local ppy: i32 = hud.panel_y as i32
+                                local ppw: i32 = hud.panel_w as i32
+                                local pph: i32 = hud.panel_h as i32
+                                local tab_h: i32 = pph / 10
+                                if tab_h < 14 then
+                                    tab_h = 14
+                                end
+                                if tab_h * 2 + 10 > pph then
+                                    tab_h = (pph - 10) / 2
+                                end
+                                local tab_w: i32 = (ppw - 8) / 7
+                                if tab_w > 4 and ev.a >= ppx + 4 and ev.b >= ppy + 4 and ev.b < ppy + 4 + tab_h then
+                                    local tcol: i32 = (ev.a - (ppx + 4)) / tab_w
+                                    if tcol >= 0 and tcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
+                                        hud_mod.hud_set_tab(hud_state, tcol as u32)
+                                        router.active_tab = tcol as u8
+                                    end
+                                elseif tab_w > 4 and ev.a >= ppx + 4 and ev.b >= ppy + pph - tab_h - 4 and ev.b < ppy + pph - 4 then
+                                    local bcol: i32 = (ev.a - (ppx + 4)) / tab_w
+                                    if bcol >= 0 and bcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
+                                        hud_mod.hud_set_tab(hud_state, (7 + bcol) as u32)
+                                        router.active_tab = (7 + bcol) as u8
+                                    end
+                                elseif hud_state ~= (0 as *hud_mod.HudState) and nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                    local gx0: i32 = ppx + 8
+                                    local gy0: i32 = ppy + tab_h + 10
+                                    local gw: i32 = ppw - 16
+                                    local gh: i32 = pph - (tab_h * 2) - 20
+                                    if gw > 32 and gh > 48 and ev.a >= gx0 and ev.a < gx0 + gw and ev.b >= gy0 and ev.b < gy0 + gh then
+                                        if (hud_state.active_tab as u32) == hud_mod.TAB_INVENTORY then
+                                            local cell_w: i32 = gw / 4
+                                            local cell_h: i32 = gh / 7
+                                            if cell_w > 0 and cell_h > 0 then
+                                                local ci: i32 = (ev.a - gx0) / cell_w
+                                                local ri: i32 = (ev.b - gy0) / cell_h
+                                                if ci >= 0 and ci < 4 and ri >= 0 and ri < 7 then
+                                                    local slot: u32 = ((ri * 4) + ci) as u32
+                                                    if nc.inv_id[slot as usize] ~= 0 and nc.inv_amt[slot as usize] > 0 then
+                                                        netc.net_client_send_equip_item(nc, slot as u16, 3)
+                                                    end
+                                                end
+                                            end
+                                        elseif (hud_state.active_tab as u32) == hud_mod.TAB_PRAYER and ev.a >= gx0 + 4 and ev.a < gx0 + gw - 4 then
+                                            local rel_y: i32 = ev.b - gy0
+                                            if rel_y >= 20 and rel_y < 40 then
+                                                netc.net_client_send_toggle_prayer(nc, 0, 19)
+                                            elseif rel_y >= 46 and rel_y < 66 then
+                                                netc.net_client_send_toggle_prayer(nc, 0, 17)
+                                            elseif rel_y >= 72 and rel_y < 92 then
+                                                netc.net_client_send_toggle_prayer(nc, 0, 18)
+                                            end
+                                        end
+                                    end
+                                end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                     local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                     local pkind: u32 = pid >> 29
                                     local peid: u32 = (pid >> 12) & 0x1FFFF
-                                    local ttx: u32 = 0
-                                    local ttz: u32 = 0
-                                    local has_dst: bool = false
-                                    if pkind == terr_mod.PICK_TILE then
-                                        ttx = (peid >> 6) & 63
-                                        ttz = peid & 63
-                                        has_dst = true
-                                    elseif pkind == terr_mod.PICK_NPC or pkind == terr_mod.PICK_PLAYER then
-                                        if resolve_online_entity_tile(nc, pkind, peid, &ttx, &ttz) then
-                                            has_dst = true
-                                        elseif nc == (0 as *netc.NetClient) and pkind == terr_mod.PICK_NPC then
-                                            ttx = 35
-                                            ttz = 30
-                                            has_dst = true
-                                        end
-                                    end
-                                    if has_dst then
-                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                            if nc.logged_in ~= 0 then
-                                                netc.net_client_send_walk(nc, ttx as u16, ttz as u16, 1)
-                                            end
+                                    if pkind == terr_mod.PICK_NPC and nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                        local ntype: u16 = find_online_npc_type(nc, peid)
+                                        if ntype == NPC_TYPE_COOK then
+                                            netc.net_client_send_interact_npc(nc, peid as u16, 0)
                                         else
-                                            target_x = (ttx as f32) + 0.5
-                                            target_z = (ttz as f32) + 0.5
+                                            netc.net_client_send_attack_npc(nc, peid as u16)
+                                        end
+                                    else
+                                        local ttx: u32 = 0
+                                        local ttz: u32 = 0
+                                        local has_dst: bool = false
+                                        if pkind == terr_mod.PICK_TILE then
+                                            ttx = (peid >> 6) & 63
+                                            ttz = peid & 63
+                                            has_dst = true
+                                        elseif pkind == terr_mod.PICK_NPC or pkind == terr_mod.PICK_PLAYER then
+                                            if resolve_online_entity_tile(nc, pkind, peid, &ttx, &ttz) then
+                                                has_dst = true
+                                            elseif nc == (0 as *netc.NetClient) and pkind == terr_mod.PICK_NPC then
+                                                ttx = 35
+                                                ttz = 30
+                                                has_dst = true
+                                            end
+                                        end
+                                        if has_dst then
+                                            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                                if nc.logged_in ~= 0 then
+                                                    netc.net_client_send_walk(nc, ttx as u16, ttz as u16, 1)
+                                                end
+                                            else
+                                                target_x = (ttx as f32) + 0.5
+                                                target_z = (ttz as f32) + 0.5
+                                            end
                                         end
                                     end
                                 end
@@ -1226,7 +1919,19 @@ region text
                         end
                     end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
-                    cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)
+                    if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                        if ev.a > 0 then
+                            hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
+                        elseif ev.a < 0 then
+                            local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
+                            if hud_state.world_map.zoom_q8 > 32 then
+                                nz = hud_state.world_map.zoom_q8 - 32
+                            end
+                            hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
+                        end
+                    else
+                        cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)
+                    end
                 elseif ev.kind == wabi.EV_FOCUS then
                     if ev.flags == 0 then
                         inp.drag_abort(&router)
@@ -1309,6 +2014,7 @@ region text
                 ws._pad      = 0
                 ws.cursor_xy = fb.pack_cursor(cursor_x, cursor_y)
                 ws.now_ns    = now_ns
+                ws.hud_state = hud_state as *const hud_mod.HudState
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
@@ -1360,7 +2066,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.13.0 (m13)\n")
+            write_stdout("voidscape-client 0.15.0 (m15)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
@@ -1370,7 +2076,17 @@ region text
             return run_selftest_audio_soak()
         end
         local connect_arg: *const u8 = cli.find_flag(argc, argv, "--connect")
-        return run_interactive(platform_ctx, connect_arg)
+        local account_arg: *const u8 = cli.find_flag(argc, argv, "--account")
+        local account_id: u64 = 0
+        if cli.has_flag(argc, argv, "--account") ~= 0 or account_arg ~= (0 as *const u8) then
+            local parsed_id: u64 = 0
+            if not parse_u64_dec(account_arg, &parsed_id) or parsed_id == 0 then
+                write_stderr("[ERR] invalid --account value\n")
+                return 1
+            end
+            account_id = parsed_id
+        end
+        return run_interactive(platform_ctx, connect_arg, account_id)
     end
 
     export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64

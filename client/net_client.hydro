@@ -58,54 +58,76 @@ const assert(offsetof(NetEntity, curr_x) == 12)
 const assert(offsetof(NetEntity, curr_y) == 14)
 const assert(offsetof(NetEntity, step_tick_ns) == 16)
 
-// ---- NetClient (2984 bytes, C-aligned; caller allocates via vm.alloc_rw) ----
+// ---- NetClient (3760 bytes, C-aligned; caller allocates via vm.alloc_rw(8192)) ----
 
 export struct NetClient
-	fd:             i64
-	connected:      u8
-	logged_in:      u8
-	_pad0:          u16
-	local_pid:      u16
-	region_x:       u16
-	region_y:       u16
-	hp_cur:         u8
-	hp_max:         u8
-	pray_cur:       u8
-	pray_max:       u8
-	run_energy:     u8
-	summ_cur:       u8
-	orbs_flags:     u8
-	_pad1:          u8
-	_pad2:          u16
-	rx_len:         u32
-	gpi_count:      u32
-	gni_count:      u32
-	pong_count:     u32
-	_pad3:          u32
-	tx:             noise.NoiseCipher
-	rx:             noise.NoiseCipher
-	rx_buf:         [2048]u8
-	local_player:    NetEntity
-	remote_players:  [16]NetEntity
-	npcs:            [16]NetEntity
-	varp_count:      u32
-	skill_count:     u32
-	container_count: u32
-	hit_count:       u32
-	last_varp_id:    u16
-	last_skill_id:   u8
-	last_skill_lvl:  u8
-	last_varp_val:   u32
-	last_skill_xp:   u32
-	last_cont_id:    u8
-	last_cont_slot:  u8
-	last_hit_dmg:    u16
-	last_cont_item:  u32
-	last_cont_amt:   u32
-	last_hit_hp:     u16
-	_pad4:           u16
+	fd:               i64
+	connected:        u8
+	logged_in:        u8
+	_pad0:            u16
+	local_pid:        u16
+	region_x:         u16
+	region_y:         u16
+	hp_cur:           u8
+	hp_max:           u8
+	pray_cur:         u8
+	pray_max:         u8
+	run_energy:       u8
+	summ_cur:         u8
+	orbs_flags:       u8
+	_pad1:            u8
+	_pad2:            u16
+	rx_len:           u32
+	gpi_count:        u32
+	gni_count:        u32
+	pong_count:       u32
+	_pad3:            u32
+	tx:               noise.NoiseCipher
+	rx:               noise.NoiseCipher
+	rx_buf:           [2048]u8
+	local_player:     NetEntity
+	remote_players:   [16]NetEntity
+	npcs:             [16]NetEntity
+	varp_count:       u32
+	skill_count:      u32
+	container_count:  u32
+	hit_count:        u32
+	last_varp_id:     u16
+	last_skill_id:    u8
+	last_skill_lvl:   u8
+	last_varp_val:    u32
+	last_skill_xp:    u32
+	last_cont_id:     u8
+	last_cont_slot:   u8
+	last_hit_dmg:     u16
+	last_cont_item:   u32
+	last_cont_amt:    u32
+	last_hit_hp:      u16
+	_pad4:            u16
+	pray_active_mask: u32
+	account_id:       u64
+	skill_lvl:        [24]u8
+	skill_xp:         [24]u32
+	inv_id:           [28]u32
+	inv_amt:          [28]u32
+	equip_id:         [11]u32
+	equip_amt:        [11]u32
+	bank_id:          [32]u32
+	bank_amt:         [32]u32
+	cook_stage:        u32
+	hitsplat_dmg:      u16
+	hitsplat_hp:       u16
+	hitsplat_npc:      u8
+	hitsplat_active:   u8
+	hitsplat_kind:     u8
+	_pad5:             u8
+	hitsplat_hp_max:   u16
+	_pad6:             u16
+	hitsplat_until_ns: u64
+	hitsplat_x:        f32
+	hitsplat_z:        f32
 end
-const assert(sizeof(NetClient) == 3032)
+const assert(sizeof(NetClient) == 3760)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
 const assert(offsetof(NetClient, connected) == 8)
@@ -125,6 +147,19 @@ const assert(offsetof(NetClient, rx_buf) == 144)
 const assert(offsetof(NetClient, local_player) == 2192)
 const assert(offsetof(NetClient, remote_players) == 2216)
 const assert(offsetof(NetClient, npcs) == 2600)
+const assert(offsetof(NetClient, pray_active_mask) == 3028)
+const assert(offsetof(NetClient, account_id) == 3032)
+const assert(offsetof(NetClient, skill_lvl) == 3040)
+const assert(offsetof(NetClient, skill_xp) == 3064)
+const assert(offsetof(NetClient, inv_id) == 3160)
+const assert(offsetof(NetClient, inv_amt) == 3272)
+const assert(offsetof(NetClient, equip_id) == 3384)
+const assert(offsetof(NetClient, equip_amt) == 3428)
+const assert(offsetof(NetClient, bank_id) == 3472)
+const assert(offsetof(NetClient, bank_amt) == 3600)
+const assert(offsetof(NetClient, cook_stage) == 3728)
+const assert(offsetof(NetClient, hitsplat_dmg) == 3732)
+const assert(offsetof(NetClient, hitsplat_until_ns) == 3744)
 
 region text
 
@@ -442,7 +477,31 @@ region text
 		nc.fd = -1
 		nc.connected = 0
 		nc.logged_in = 0
+		nc.local_pid = 0
 		nc.rx_len = 0
+		nc.account_id = 0
+		nc.pray_active_mask = 0
+		nc.cook_stage = 0
+		nc.hitsplat_dmg = 0
+		nc.hitsplat_hp = 0
+		nc.hitsplat_npc = 0
+		nc.hitsplat_active = 0
+		nc.hitsplat_kind = 0
+		nc.hitsplat_hp_max = 0
+		nc.hitsplat_until_ns = 0
+		nc.hitsplat_x = 0.0
+		nc.hitsplat_z = 0.0
+		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
+		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
+		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
+		smem.zero(&nc.skill_lvl[0] as *u8, 24)
+		smem.zero(&nc.skill_xp[0] as *u8, 24 * 4)
+		smem.zero(&nc.inv_id[0] as *u8, 28 * 4)
+		smem.zero(&nc.inv_amt[0] as *u8, 28 * 4)
+		smem.zero(&nc.equip_id[0] as *u8, 11 * 4)
+		smem.zero(&nc.equip_amt[0] as *u8, 11 * 4)
+		smem.zero(&nc.bank_id[0] as *u8, 32 * 4)
+		smem.zero(&nc.bank_amt[0] as *u8, 32 * 4)
 	end
 
 	// Phase 1 of Noise_XX connection: opens TCP, initializes Noise_XX initiator state in `st`,
@@ -450,6 +509,9 @@ region text
 	export function net_client_connect_begin(nc: *NetClient, st: *noise.NoiseState, ipv4_net: u32, port: u16): bool
 		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) then
 			return false
+		end
+		if nc.connected ~= 0 or nc.fd > 0 then
+			net_client_disconnect(nc)
 		end
 		smem.zero(nc as *u8, sizeof(NetClient))
 		nc.fd = -1
@@ -497,9 +559,10 @@ region text
 		return true
 	end
 
-	// Phase 2 of Noise_XX connection: reads Msg 2, writes Msg 3, splits transport ciphers,
-	// enables non-blocking mode, and sends C2S_LOGIN. Always scrubs `st` before returning.
-	export function net_client_connect_finish(nc: *NetClient, st: *noise.NoiseState, now_ns: u64): bool
+	// Phase 2 of Noise_XX connection (account-authenticated variant): reads Msg 2, writes Msg 3,
+	// splits transport ciphers, enables non-blocking mode, and sends C2S_LOGIN (0B if account_id == 0,
+	// else 8B little-endian account_id). Always scrubs `st` before returning.
+	export function net_client_connect_finish_account(nc: *NetClient, st: *noise.NoiseState, account_id: u64, now_ns: u64): bool
 		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) or nc.fd < 0 then
 			return false
 		end
@@ -562,23 +625,50 @@ region text
 		osnet.set_nonblock(fd, 1)
 		nc.connected = 1
 		nc.logged_in = 0
+		nc.account_id = account_id
 		nc.local_player.step_tick_ns = now_ns
 
-		if not send_noise_pkt(nc, proto.C2S_LOGIN, 0 as *const u8, 0) then
-			net_client_disconnect(nc)
-			return false
+		if account_id == 0 then
+			if not send_noise_pkt(nc, proto.C2S_LOGIN, 0 as *const u8, 0) then
+				net_client_disconnect(nc)
+				return false
+			end
+		else
+			local login_pl: [8]u8
+			login_pl[0] = (account_id & 0xFF) as u8
+			login_pl[1] = ((account_id >> 8) & 0xFF) as u8
+			login_pl[2] = ((account_id >> 16) & 0xFF) as u8
+			login_pl[3] = ((account_id >> 24) & 0xFF) as u8
+			login_pl[4] = ((account_id >> 32) & 0xFF) as u8
+			login_pl[5] = ((account_id >> 40) & 0xFF) as u8
+			login_pl[6] = ((account_id >> 48) & 0xFF) as u8
+			login_pl[7] = ((account_id >> 56) & 0xFF) as u8
+			if not send_noise_pkt(nc, proto.C2S_LOGIN, &login_pl[0], 8) then
+				net_client_disconnect(nc)
+				return false
+			end
 		end
 		return true
 	end
 
-	// Connects TCP, runs 3-message Noise_XX initiator handshake (prologue "RS2009_v0578"),
-	// splits transport ciphers, sets socket non-blocking, and sends C2S_LOGIN.
-	export function net_client_connect(nc: *NetClient, ipv4_net: u32, port: u16, now_ns: u64): bool
+	// Phase 2 of Noise_XX connection (guest login, 0-byte C2S_LOGIN). Always scrubs `st` before returning.
+	export function net_client_connect_finish(nc: *NetClient, st: *noise.NoiseState, now_ns: u64): bool
+		return net_client_connect_finish_account(nc, st, 0, now_ns)
+	end
+
+	// Connects TCP, runs 3-message Noise_XX initiator handshake, and sends account-authenticated C2S_LOGIN.
+	export function net_client_connect_account(nc: *NetClient, ipv4_net: u32, port: u16, account_id: u64, now_ns: u64): bool
 		local st: noise.NoiseState
 		if not net_client_connect_begin(nc, &st, ipv4_net, port) then
 			return false
 		end
-		return net_client_connect_finish(nc, &st, now_ns)
+		return net_client_connect_finish_account(nc, &st, account_id, now_ns)
+	end
+
+	// Connects TCP, runs 3-message Noise_XX initiator handshake (prologue "RS2009_v0578"),
+	// splits transport ciphers, sets socket non-blocking, and sends guest C2S_LOGIN.
+	export function net_client_connect(nc: *NetClient, ipv4_net: u32, port: u16, now_ns: u64): bool
+		return net_client_connect_account(nc, ipv4_net, port, 0, now_ns)
 	end
 
 	export function net_client_send_ping(nc: *NetClient): bool
@@ -643,6 +733,14 @@ region text
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
+		if prayer_idx >= 27 then
+			return false
+		end
+		local bit: u32 = 1 << (prayer_idx as u32)
+		local turning_on: bool = (nc.pray_active_mask & bit) == 0
+		if turning_on and nc.pray_cur == 0 then
+			return false
+		end
 		local payload: [4]u8
 		payload[0] = book
 		payload[1] = prayer_idx
@@ -651,6 +749,18 @@ region text
 		if not send_noise_pkt(nc, proto.C2S_TOGGLE_PRAYER, &payload[0], 4) then
 			net_client_disconnect(nc)
 			return false
+		end
+		if book ~= 0 then
+			nc.pray_active_mask = 0
+		end
+		if turning_on then
+			if prayer_idx == 17 or prayer_idx == 18 or prayer_idx == 19 then
+				local std_ovr_cmb_mask: u32 = (1 << 17) | (1 << 18) | (1 << 19)
+				nc.pray_active_mask = nc.pray_active_mask & (~std_ovr_cmb_mask)
+			end
+			nc.pray_active_mask = nc.pray_active_mask | bit
+		else
+			nc.pray_active_mask = nc.pray_active_mask & (~bit)
 		end
 		return true
 	end
@@ -795,6 +905,13 @@ region text
 				local pl: u8   = pt[poff + 6]
 				nc.logged_in = 1
 				nc.local_pid = pid
+				nc.pray_active_mask = 0
+				smem.zero(&nc.inv_id[0] as *u8, 28 * 4)
+				smem.zero(&nc.inv_amt[0] as *u8, 28 * 4)
+				smem.zero(&nc.equip_id[0] as *u8, 11 * 4)
+				smem.zero(&nc.equip_amt[0] as *u8, 11 * 4)
+				smem.zero(&nc.bank_id[0] as *u8, 32 * 4)
+				smem.zero(&nc.bank_amt[0] as *u8, 32 * 4)
 				nc.local_player.active = 1
 				nc.local_player.entity_id = pid
 				nc.local_player.npc_type = 0
@@ -837,6 +954,9 @@ region text
 				nc.run_energy = pt[poff + 4]
 				nc.summ_cur   = pt[poff + 5]
 				nc.orbs_flags = pt[poff + 6]
+				if nc.pray_cur == 0 then
+					nc.pray_active_mask = 0
+				end
 			elseif hdr.opcode == proto.S2C_GPI_SYNC then
 				local self_d: sync.PlayerSyncDelta
 				local others: [16]sync.PlayerSyncDelta
@@ -968,35 +1088,112 @@ region text
 					net_client_disconnect(nc)
 					return -1
 				end
-				nc.last_varp_id = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-				nc.last_varp_val = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				local vid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+				local vval: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				nc.last_varp_id = vid
+				nc.last_varp_val = vval
+				if vid == 29 then
+					nc.cook_stage = vval
+				end
 				nc.varp_count += 1
 			elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
 				if hdr.length ~= 8 then
 					net_client_disconnect(nc)
 					return -1
 				end
-				nc.last_skill_id = pt[poff + 0]
-				nc.last_skill_lvl = pt[poff + 1]
-				nc.last_skill_xp = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				local sid: u8 = pt[poff + 0]
+				local slvl: u8 = pt[poff + 1]
+				local sxp: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				nc.last_skill_id = sid
+				nc.last_skill_lvl = slvl
+				nc.last_skill_xp = sxp
+				if sid < 24 then
+					nc.skill_lvl[sid as usize] = slvl
+					nc.skill_xp[sid as usize] = sxp
+				end
 				nc.skill_count += 1
 			elseif hdr.opcode == proto.S2C_CONTAINER_SLOT then
 				if hdr.length ~= 12 then
 					net_client_disconnect(nc)
 					return -1
 				end
-				nc.last_cont_id = pt[poff + 0]
-				nc.last_cont_slot = pt[poff + 1]
-				nc.last_cont_item = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
-				nc.last_cont_amt = (pt[poff + 8] as u32) | ((pt[poff + 9] as u32) << 8) | ((pt[poff + 10] as u32) << 16) | ((pt[poff + 11] as u32) << 24)
+				local cid: u8 = pt[poff + 0]
+				local cslot: u8 = pt[poff + 1]
+				local citem: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
+				local camt: u32 = (pt[poff + 8] as u32) | ((pt[poff + 9] as u32) << 8) | ((pt[poff + 10] as u32) << 16) | ((pt[poff + 11] as u32) << 24)
+				nc.last_cont_id = cid
+				nc.last_cont_slot = cslot
+				nc.last_cont_item = citem
+				nc.last_cont_amt = camt
+				if cid == 0 and cslot < 28 then
+					nc.inv_id[cslot as usize] = citem
+					nc.inv_amt[cslot as usize] = camt
+				elseif cid == 1 and cslot < 11 then
+					nc.equip_id[cslot as usize] = citem
+					nc.equip_amt[cslot as usize] = camt
+				elseif cid == 2 and cslot < 32 then
+					nc.bank_id[cslot as usize] = citem
+					nc.bank_amt[cslot as usize] = camt
+				end
 				nc.container_count += 1
 			elseif hdr.opcode == proto.S2C_COMBAT_HIT then
 				if hdr.length ~= 8 then
 					net_client_disconnect(nc)
 					return -1
 				end
-				nc.last_hit_dmg = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
-				nc.last_hit_hp = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
+				local tkind: u8 = pt[poff + 0]
+				local tidx: u8 = pt[poff + 1]
+				local hit_dmg: u16 = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
+				local hit_hp: u16 = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
+				nc.last_hit_dmg = hit_dmg
+				nc.last_hit_hp = hit_hp
+				nc.hitsplat_dmg = hit_dmg
+				nc.hitsplat_hp = hit_hp
+				nc.hitsplat_npc = tidx
+				nc.hitsplat_kind = tkind
+				nc.hitsplat_active = 1
+				nc.hitsplat_until_ns = now_ns + 1_800_000_000
+				nc.hitsplat_x = -1.0
+				nc.hitsplat_z = -1.0
+				nc.hitsplat_hp_max = 10
+				if tkind == 1 then
+					local found_slot: i32 = -1
+					local ni: u32 = 0
+					while ni < MAX_NET_NPCS do
+						if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == tidx then
+							found_slot = ni as i32
+							break
+						end
+						ni += 1
+					end
+					if found_slot < 0 then
+						ni = 0
+						while ni < MAX_NET_NPCS do
+							if nc.npcs[ni as usize].entity_id ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == tidx then
+								found_slot = ni as i32
+								break
+							end
+							ni += 1
+						end
+					end
+					if found_slot >= 0 then
+						nc.hitsplat_x = (nc.npcs[found_slot as usize].curr_x as f32) + 0.5
+						nc.hitsplat_z = (nc.npcs[found_slot as usize].curr_y as f32) + 0.5
+						if nc.npcs[found_slot as usize].npc_type == 100 then
+							nc.hitsplat_hp_max = 5
+						else
+							nc.hitsplat_hp_max = 10
+						end
+					end
+				elseif tkind == 0 then
+					nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
+					nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
+					if nc.hp_max > 0 then
+						nc.hitsplat_hp_max = nc.hp_max as u16
+					else
+						nc.hitsplat_hp_max = 10
+					end
+				end
 				nc.hit_count += 1
 			end
 

@@ -19,6 +19,16 @@ export struct HudLayout
 end
 const assert(sizeof(HudLayout) == 56)
 
+export struct SwFb
+    pixels:    *u32
+    w:         u32
+    h:         u32
+    stride_px: u32
+    _pad:      u32
+end
+const assert(sizeof(SwFb) == 24)
+const assert(alignof(SwFb) == 8)
+
 struct FbTarget
     pixels:    *u32
     w:         u32
@@ -136,10 +146,16 @@ region text
         if rw <= 0 or rh <= 0 then
             return
         end
+        local bx: i64 = (rx as i64) + (rw as i64) - 1
+        local by: i64 = (ry as i64) + (rh as i64) - 1
         fill_rect(fb, rx, ry, rw, 1, col)
-        fill_rect(fb, rx, ry + rh - 1, rw, 1, col)
+        if by >= 0 and by < (fb.h as i64) then
+            fill_rect(fb, rx, by as i32, rw, 1, col)
+        end
         fill_rect(fb, rx, ry, 1, rh, col)
-        fill_rect(fb, rx + rw - 1, ry, 1, rh, col)
+        if bx >= 0 and bx < (fb.w as i64) then
+            fill_rect(fb, bx as i32, ry, 1, rh, col)
+        end
     end
 
     function draw_rect_border2(fb: *const FbTarget, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
@@ -551,6 +567,210 @@ region text
 
         // 2..5. Composite anchored RS2 HD HUD + cursor
         render_hud_overlay(pixels, w, h, stride_px, tick, cursor_xy)
+    end
+
+    // ---- M15 Software Framebuffer Drawing & 5x7 Bitmap Font Primitives ----
+
+    export function draw_rect_filled(fb: *SwFb, x: i32, y: i32, w: i32, h: i32, col: u32)
+        if fb == (0 as *SwFb) or (fb.pixels as u64) == 0 or fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+            return
+        end
+        if w <= 0 or h <= 0 then
+            return
+        end
+        local iw64: i64 = fb.w as i64
+        local ih64: i64 = fb.h as i64
+        local x0: i64 = x as i64
+        local y0: i64 = y as i64
+        local x1: i64 = x0 + (w as i64)
+        local y1: i64 = y0 + (h as i64)
+        if x0 < 0 then
+            x0 = 0
+        end
+        if y0 < 0 then
+            y0 = 0
+        end
+        if x1 > iw64 then
+            x1 = iw64
+        end
+        if y1 > ih64 then
+            y1 = ih64
+        end
+        if x0 >= x1 or y0 >= y1 then
+            return
+        end
+        local pixels: *u32 = fb.pixels
+        local stride: usize = fb.stride_px as usize
+        local py: i64 = y0
+        while py < y1 do
+            local row_base: usize = (py as usize) * stride
+            local px: i64 = x0
+            while px < x1 do
+                pixels[row_base + (px as usize)] = col
+                px = px + 1
+            end
+            py = py + 1
+        end
+    end
+
+    export function draw_rect_outline(fb: *SwFb, x: i32, y: i32, w: i32, h: i32, col: u32)
+        if fb == (0 as *SwFb) or w <= 0 or h <= 0 or fb.w > 32768 or fb.h > 32768 then
+            return
+        end
+        local bx: i64 = (x as i64) + (w as i64) - 1
+        local by: i64 = (y as i64) + (h as i64) - 1
+        draw_rect_filled(fb, x, y, w, 1, col)
+        if by >= 0 and by < (fb.h as i64) then
+            draw_rect_filled(fb, x, by as i32, w, 1, col)
+        end
+        draw_rect_filled(fb, x, y, 1, h, col)
+        if bx >= 0 and bx < (fb.w as i64) then
+            draw_rect_filled(fb, bx as i32, y, 1, h, col)
+        end
+    end
+
+    // Zero-rodata 5x7 uppercase ASCII + digits + punctuation bitmap glyphs.
+    // Encodes 7 rows of 5 bits (bit 4 = leftmost column, bit 0 = rightmost column) in bits 0..34.
+    function glyph_5x7(ch_in: u8): u64
+        local ch: u8 = ch_in
+        if ch >= 97 and ch <= 122 then
+            ch = ch - 32
+        end
+        match ch
+        when 48 then return 14 | (17 << 5) | (19 << 10) | (21 << 15) | (25 << 20) | (17 << 25) | (14 << 30) // '0'
+        when 49 then return  4 | (12 << 5) | ( 4 << 10) | ( 4 << 15) | ( 4 << 20) | ( 4 << 25) | (14 << 30) // '1'
+        when 50 then return 14 | (17 << 5) | ( 1 << 10) | ( 2 << 15) | ( 4 << 20) | ( 8 << 25) | (31 << 30) // '2'
+        when 51 then return 30 | ( 1 << 5) | ( 1 << 10) | (14 << 15) | ( 1 << 20) | ( 1 << 25) | (30 << 30) // '3'
+        when 52 then return  2 | ( 6 << 5) | (10 << 10) | (18 << 15) | (31 << 20) | ( 2 << 25) | ( 2 << 30) // '4'
+        when 53 then return 31 | (16 << 5) | (30 << 10) | ( 1 << 15) | ( 1 << 20) | (17 << 25) | (14 << 30) // '5'
+        when 54 then return 14 | (16 << 5) | (30 << 10) | (17 << 15) | (17 << 20) | (17 << 25) | (14 << 30) // '6'
+        when 55 then return 31 | ( 1 << 5) | ( 2 << 10) | ( 4 << 15) | ( 8 << 20) | ( 8 << 25) | ( 8 << 30) // '7'
+        when 56 then return 14 | (17 << 5) | (17 << 10) | (14 << 15) | (17 << 20) | (17 << 25) | (14 << 30) // '8'
+        when 57 then return 14 | (17 << 5) | (17 << 10) | (15 << 15) | ( 1 << 20) | ( 2 << 25) | (12 << 30) // '9'
+        when 65 then return 14 | (17 << 5) | (17 << 10) | (31 << 15) | (17 << 20) | (17 << 25) | (17 << 30) // 'A'
+        when 66 then return 30 | (17 << 5) | (17 << 10) | (30 << 15) | (17 << 20) | (17 << 25) | (30 << 30) // 'B'
+        when 67 then return 14 | (17 << 5) | (16 << 10) | (16 << 15) | (16 << 20) | (17 << 25) | (14 << 30) // 'C'
+        when 68 then return 28 | (18 << 5) | (17 << 10) | (17 << 15) | (17 << 20) | (18 << 25) | (28 << 30) // 'D'
+        when 69 then return 31 | (16 << 5) | (16 << 10) | (30 << 15) | (16 << 20) | (16 << 25) | (31 << 30) // 'E'
+        when 70 then return 31 | (16 << 5) | (16 << 10) | (30 << 15) | (16 << 20) | (16 << 25) | (16 << 30) // 'F'
+        when 71 then return 14 | (17 << 5) | (16 << 10) | (19 << 15) | (17 << 20) | (17 << 25) | (15 << 30) // 'G'
+        when 72 then return 17 | (17 << 5) | (17 << 10) | (31 << 15) | (17 << 20) | (17 << 25) | (17 << 30) // 'H'
+        when 73 then return 14 | ( 4 << 5) | ( 4 << 10) | ( 4 << 15) | ( 4 << 20) | ( 4 << 25) | (14 << 30) // 'I'
+        when 74 then return  7 | ( 2 << 5) | ( 2 << 10) | ( 2 << 15) | (18 << 20) | (18 << 25) | (12 << 30) // 'J'
+        when 75 then return 17 | (18 << 5) | (20 << 10) | (24 << 15) | (20 << 20) | (18 << 25) | (17 << 30) // 'K'
+        when 76 then return 16 | (16 << 5) | (16 << 10) | (16 << 15) | (16 << 20) | (16 << 25) | (31 << 30) // 'L'
+        when 77 then return 17 | (27 << 5) | (21 << 10) | (21 << 15) | (17 << 20) | (17 << 25) | (17 << 30) // 'M'
+        when 78 then return 17 | (25 << 5) | (21 << 10) | (19 << 15) | (17 << 20) | (17 << 25) | (17 << 30) // 'N'
+        when 79 then return 14 | (17 << 5) | (17 << 10) | (17 << 15) | (17 << 20) | (17 << 25) | (14 << 30) // 'O'
+        when 80 then return 30 | (17 << 5) | (17 << 10) | (30 << 15) | (16 << 20) | (16 << 25) | (16 << 30) // 'P'
+        when 81 then return 14 | (17 << 5) | (17 << 10) | (17 << 15) | (21 << 20) | (18 << 25) | (13 << 30) // 'Q'
+        when 82 then return 30 | (17 << 5) | (17 << 10) | (30 << 15) | (20 << 20) | (18 << 25) | (17 << 30) // 'R'
+        when 83 then return 15 | (16 << 5) | (16 << 10) | (14 << 15) | ( 1 << 20) | ( 1 << 25) | (30 << 30) // 'S'
+        when 84 then return 31 | ( 4 << 5) | ( 4 << 10) | ( 4 << 15) | ( 4 << 20) | ( 4 << 25) | ( 4 << 30) // 'T'
+        when 85 then return 17 | (17 << 5) | (17 << 10) | (17 << 15) | (17 << 20) | (17 << 25) | (14 << 30) // 'U'
+        when 86 then return 17 | (17 << 5) | (17 << 10) | (17 << 15) | (17 << 20) | (10 << 25) | ( 4 << 30) // 'V'
+        when 87 then return 17 | (17 << 5) | (17 << 10) | (21 << 15) | (21 << 20) | (27 << 25) | (17 << 30) // 'W'
+        when 88 then return 17 | (17 << 5) | (10 << 10) | ( 4 << 15) | (10 << 20) | (17 << 25) | (17 << 30) // 'X'
+        when 89 then return 17 | (17 << 5) | (10 << 10) | ( 4 << 15) | ( 4 << 20) | ( 4 << 25) | ( 4 << 30) // 'Y'
+        when 90 then return 31 | ( 1 << 5) | ( 2 << 10) | ( 4 << 15) | ( 8 << 20) | (16 << 25) | (31 << 30) // 'Z'
+        when 58 then return  0 | ( 4 << 5) | ( 4 << 10) | ( 0 << 15) | ( 4 << 20) | ( 4 << 25) | ( 0 << 30) // ':'
+        when 47 then return  1 | ( 1 << 5) | ( 2 << 10) | ( 4 << 15) | ( 8 << 20) | (16 << 25) | (16 << 30) // '/'
+        when 45 then return  0 | ( 0 << 5) | ( 0 << 10) | (31 << 15) | ( 0 << 20) | ( 0 << 25) | ( 0 << 30) // '-'
+        when 43 then return  0 | ( 4 << 5) | ( 4 << 10) | (31 << 15) | ( 4 << 20) | ( 4 << 25) | ( 0 << 30) // '+'
+        when 33 then return  4 | ( 4 << 5) | ( 4 << 10) | ( 4 << 15) | ( 4 << 20) | ( 0 << 25) | ( 4 << 30) // '!'
+        when 46 then return  0 | ( 0 << 5) | ( 0 << 10) | ( 0 << 15) | ( 0 << 20) | ( 0 << 25) | ( 4 << 30) // '.'
+        when 37 then return 25 | (25 << 5) | ( 2 << 10) | ( 4 << 15) | ( 8 << 20) | (19 << 25) | (19 << 30) // '%'
+        else return 0 // ' ' and unsupported
+        end
+    end
+
+    export function draw_char_5x7(fb: *SwFb, x: i32, y: i32, ch: u8, col: u32)
+        if fb == (0 as *SwFb) or (fb.pixels as u64) == 0 or fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+            return
+        end
+        local bits: u64 = glyph_5x7(ch)
+        if bits == 0 then
+            return
+        end
+        local iw64: i64 = fb.w as i64
+        local ih64: i64 = fb.h as i64
+        local stride: usize = fb.stride_px as usize
+        local pixels: *u32 = fb.pixels
+        local row: i32 = 0
+        while row < 7 do
+            local py: i64 = (y as i64) + (row as i64)
+            if py >= 0 and py < ih64 then
+                local row_bits: u32 = ((bits >> ((row * 5) as u64)) & 31) as u32
+                local row_base: usize = (py as usize) * stride
+                local c: i32 = 0
+                while c < 5 do
+                    local mask: u32 = 1 << ((4 - c) as u32)
+                    if (row_bits & mask) ~= 0 then
+                        local px: i64 = (x as i64) + (c as i64)
+                        if px >= 0 and px < iw64 then
+                            pixels[row_base + (px as usize)] = col
+                        end
+                    end
+                    c = c + 1
+                end
+            end
+            row = row + 1
+        end
+    end
+
+    export function draw_text_5x7(fb: *SwFb, x: i32, y: i32, s: *const u8, col: u32)
+        if fb == (0 as *SwFb) or s == (0 as *const u8) or fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 then
+            return
+        end
+        local iw64: i64 = fb.w as i64
+        local ih64: i64 = fb.h as i64
+        local y64: i64 = y as i64
+        local sy64: i64 = y64 + 1
+        local i: usize = 0
+        while s[i] ~= 0 do
+            local cx: i64 = (x as i64) + ((i as i64) * 6)
+            if cx >= iw64 then
+                break
+            end
+            if cx + 6 > 0 then
+                local ch: u8 = s[i]
+                local sx: i64 = cx + 1
+                if sx >= -5 and sx < iw64 and sy64 >= -7 and sy64 < ih64 then
+                    draw_char_5x7(fb, sx as i32, sy64 as i32, ch, 0xFF000000)
+                end
+                if cx >= -5 and y64 >= -7 and y64 < ih64 then
+                    draw_char_5x7(fb, cx as i32, y, ch, col)
+                end
+            end
+            i = i + 1
+        end
+    end
+
+    export function draw_u32_5x7(fb: *SwFb, x: i32, y: i32, val: u32, col: u32)
+        if fb == (0 as *SwFb) then
+            return
+        end
+        local rev: [12]u8
+        local buf: [12]u8
+        local n: usize = 0
+        if val == 0 then
+            buf[0] = 48
+            buf[1] = 0
+        else
+            local v: u32 = val
+            while v > 0 and n < 10 do
+                rev[n] = (48 + (v % 10)) as u8
+                v = v / 10
+                n = n + 1
+            end
+            local i: usize = 0
+            while i < n do
+                buf[i] = rev[n - 1 - i]
+                i = i + 1
+            end
+            buf[n] = 0
+        end
+        draw_text_5x7(fb, x, y, &buf[0], col)
     end
 
 end
