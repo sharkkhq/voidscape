@@ -2,6 +2,7 @@
 
 import "std/host_exe.asm" as host
 import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 import "std/toml.asm" as toml
 import "common/crash.asm" as crash
@@ -16,6 +17,7 @@ emit host.start_main(entry_fn=tmain.run_test)
 emit tmain.rodata
 
 emit osfs.text
+emit vm.text
 emit smem.text
 emit toml.text
 emit crash.text
@@ -24,5 +26,5 @@ emit tmain.text
 
 align host.PAGE_SIZE
 text_end:
-emit host.footer
+	emit host.footer
 mem_end:

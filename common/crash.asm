@@ -16,6 +16,8 @@ import "std/os/fs.asm" as osfs
 
 CRASH_MAGIC   = 0x53524356 // advise:ignore prefix-stutter
 CRASH_VERSION = 1 // advise:ignore prefix-stutter
+_CRASH_NONE32 = 0xFFFFFFFF
+_ERR_EINTR    = -4
 
 // ---- CrashRecord (64 bytes, C layout) ----
 struct CrashRecord, layout=c
@@ -60,22 +62,12 @@ contract crash_record_init
 end
 
 // hydro: function crash_record_write_fd(fd: i64, rec: *const u8): i64
-if_abi darwin
-	contract crash_record_write_fd
-		inputs    abi.arg0, abi.arg1
-		outputs   abi.ret0
-		clobbers  abi.arg2, abi.ret1, abi.syscall_clobbers, flags
-		stack_max 0
-		stack_net 0
-	end
-else
-	contract crash_record_write_fd
-		inputs    abi.arg0, abi.arg1
-		outputs   abi.ret0
-		clobbers  abi.arg2, abi.syscall_clobbers, flags
-		stack_max 0
-		stack_net 0
-	end
+contract crash_record_write_fd
+	inputs    abi.arg0, abi.arg1
+	outputs   abi.ret0
+	clobbers  abi.volatile_gp, abi.lr, flags
+	stack_max 64
+	stack_net 0
 end
 
 // ---- Executable Code Region (0 bytes emitted until `emit crash.text`) ----
@@ -104,28 +96,58 @@ crash_record_init: // advise:ignore prefix-stutter
 		mem64[out + CrashRecord.fault_pc] = fpc
 		mem64[out + CrashRecord.fault_sp] = fsp
 		mem64[out + CrashRecord.world_cycle] = t0
-		mem32[out + CrashRecord.player_idx] = t0:32
-		mem32[out + CrashRecord.npc_idx] = t0:32
 		mem32[out + CrashRecord.frame_count] = t0:32
 		mem32[out + CrashRecord.crc32c] = t0:32
 		mem64[out + CrashRecord.reserved] = t0
+
+		movi @t0:32, _CRASH_NONE32
+		mem32[out + CrashRecord.player_idx] = t0:32
+		mem32[out + CrashRecord.npc_idx] = t0:32
 
 		r0 = 1
 		ret
 	end
 
-// crash_record_write_fd(arg0=fd, arg1=rec) -> ret0=bytes written (64) or negative errno
+// crash_record_write_fd(arg0=fd, arg1=rec) -> ret0=64 on full write, or < 0 on invalid fd / rec / write error.
+// Loops over short writes and retries -EINTR (-4) using only async-signal-safe osfs.write.
 align 16
 crash_record_write_fd: // advise:ignore prefix-stutter
 	do
-		let rec @ abi.arg1, len @ abi.arg2, r0 @ abi.ret0
+		let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, r0 @ abi.ret0, t0 @ abi.t0
+		let fd_s @ abi.s0, ptr_s @ abi.s1, rem_s @ abi.s2
 
-		if rec == 0 then
+		if a0 <s 0 then
+			r0 = -1
+			ret
+		end
+		if a1 == 0 then
 			r0 = -1
 			ret
 		end
 
-		len = CrashRecord.SIZE
-		tail_invoke osfs.write
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+			fd_s  := a0
+			ptr_s := a1
+			rem_s = CrashRecord.SIZE
+
+			while rem_s >u 0 do
+				a0 := fd_s
+				a1 := ptr_s
+				a2 := rem_s
+				invoke osfs.write
+				t0 = _ERR_EINTR
+				if r0 == t0 then
+					continue
+				end
+				if r0 <=s 0 then
+					goto .done
+				end
+				ptr_s += r0
+				rem_s -= r0
+			end
+			r0 = CrashRecord.SIZE
+			.done:
+		end
+		ret
 	end
 end

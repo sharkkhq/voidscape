@@ -2,6 +2,7 @@
 // Async-Signal-Safe CrashRecord Writer & Dec 2009 Content TOML Validation Suite
 
 import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 import "std/toml.asm" as toml
 import "common/crash.asm" as crash
@@ -22,14 +23,18 @@ region text
 	end
 
 	function validate_toml_file(path: *const u8, min_tables: u32): bool
-		local buf: [3584]u8
-		local n: isize = osfs.read_file_buf(path, &buf[0], 3584)
-		if n <= 0 then
+		local buf: *u8 = vm.alloc_rw(65536)
+		if (buf as u64) == 0 then
+			return false
+		end
+		local n: isize = osfs.read_file_buf(path, buf, 65536)
+		if n <= 0 or n >= 65536 then
+			vm.free(buf, 65536)
 			return false
 		end
 		local parser: toml.TomlParser
 		local ev: toml.TomlEvent
-		toml.init(&parser, &buf[0] as *const u8, n as usize)
+		toml.init(&parser, buf as *const u8, n as usize)
 		local tables: u32 = 0
 		while true do
 			local kind: i64 = toml.next(&parser, &ev)
@@ -37,12 +42,14 @@ region text
 				break
 			end
 			if kind == toml.TOML_ERR then
+				vm.free(buf, 65536)
 				return false
 			end
 			if kind == toml.TOML_ARRAY_TABLE then
 				tables += 1
 			end
 		end
+		vm.free(buf, 65536)
 		return tables >= min_tables
 	end
 
@@ -93,25 +100,25 @@ region text
 			return 10
 		end
 
-		// ---- 3. T-15: Ava's Accumulator & Obsidian + Berserker Necklace ----
+		// ---- 3. T-15: Dec 2009 Ava's Accumulator (72%, NOT 80% OSRS Assembler) & Obsidian + Berserker ----
 		if era.avas_saves_ammo(true, true, 0) then
 			return 11
 		end
-		if not era.avas_saves_ammo(true, false, 50) or era.avas_saves_ammo(true, false, 90) then
+		if not era.avas_saves_ammo(true, false, 71) or era.avas_saves_ammo(true, false, 72) then
 			return 12
 		end
 		if era.obsidian_berserker_max_hit(30, true, true) ~= 36 or era.obsidian_berserker_max_hit(30, true, false) ~= 30 then
 			return 13
 		end
 
-		// ---- 4. T-16: Saradomin Brew, Spicy Stew, Iron Smelting & Dec 2009 Era Lock ----
-		// Base 99 HP -> cap = 99 + 14 + 2 = 115; Base 99 Def -> 99 + 19 + 2 = 120
-		if era.sara_brew_heal(99, 99) ~= 115 or era.sara_brew_def_boost(99) ~= 120 then
+		// ---- 4. T-16: Saradomin Brew (Rocktail overheal safe), Spicy Stew, Iron Smelting & Dec 2009 Era Lock ----
+		// Base 99 HP -> cap = 99 + 14 + 2 = 115; Base 10 HP already at 20 (Rocktail) stays 20 (no self-damage!)
+		if era.sara_brew_heal(99, 99) ~= 115 or era.sara_brew_heal(10, 20) ~= 20 or era.sara_brew_def_boost(99) ~= 120 then
 			return 14
 		end
 		local stew_lo: i32 = era.spicy_stew_delta(3, 0)
 		local stew_hi: i32 = era.spicy_stew_delta(3, 12)
-		if stew_lo ~= -6 or stew_hi ~= 6 then
+		if stew_lo ~= -6 or stew_hi ~= 6 or era.spicy_stew_delta(4, 0) ~= 0 then
 			return 15
 		end
 		if not era.iron_smelt_succeeds(true, 1) or not era.iron_smelt_succeeds(false, 0) or era.iron_smelt_succeeds(false, 1) then
@@ -121,8 +128,8 @@ region text
 			return 17
 		end
 
-		// ---- 5. T-18: Guilds, 7 Diaries (Easy/Med/Hard), BoB & 3 Spellbooks (Vengeance / Ice Barrage) ----
-		if not era.warriors_guild_can_enter(65, 65) or not era.warriors_guild_can_enter(99, 1) or era.warriors_guild_can_enter(64, 65) then
+		// ---- 5. T-18: Guilds, 7 Diaries (Easy/Med/Hard), All 6 BoBs (+1 PvP IDs) & 3 Spellbooks ----
+		if not era.warriors_guild_can_enter(65, 65) or not era.warriors_guild_can_enter(99, 1) or not era.warriors_guild_can_enter(100, 1) or era.warriors_guild_can_enter(64, 65) then
 			return 18
 		end
 		if era.mining_guild_hidden_boost() ~= 0 then
@@ -134,7 +141,10 @@ region text
 		if not era.ardougne_cloak3_lever_immune(true) or era.ardougne_cloak3_lever_immune(false) then
 			return 21
 		end
-		if era.summoning_bob_slots(era.FAMILIAR_SPIRIT_TERRORBIRD) ~= 12 or era.summoning_bob_slots(era.FAMILIAR_WAR_TORTOISE) ~= 18 or era.summoning_bob_slots(era.FAMILIAR_PACK_YAK) ~= 30 then
+		if era.summoning_bob_slots(era.FAMILIAR_THORNY_SNAIL) ~= 3 or era.summoning_bob_slots(era.FAMILIAR_SPIRIT_KALPHITE) ~= 6 or era.summoning_bob_slots(era.FAMILIAR_BULL_ANT) ~= 9 then
+			return 32
+		end
+		if era.summoning_bob_slots(era.FAMILIAR_SPIRIT_TERRORBIRD) ~= 12 or era.summoning_bob_slots(era.FAMILIAR_WAR_TORTOISE) ~= 18 or era.summoning_bob_slots(era.FAMILIAR_PACK_YAK + 1) ~= 30 then
 			return 22
 		end
 		if era.vengeance_recoil_damage(40, true) ~= 30 or era.vengeance_recoil_damage(40, false) ~= 0 then
@@ -144,12 +154,24 @@ region text
 			return 24
 		end
 
-		// ---- 6. Async-Signal-Safe common/crash.asm CrashRecord Write & Readback ----
+		// ---- 6. Async-Signal-Safe common/crash.asm CrashRecord Init, Sentinels, Null/FD Guards & Readback ----
 		local rec: [64]u8
+		if crash.crash_record_init(0 as *u8, 11, 0, 0) ~= 0 then
+			return 33
+		end
 		if crash.crash_record_init(&rec[0], 11, 0x401234, 0x7FFF0000) ~= 1 then
 			return 25
 		end
-		local crash_path: *const u8 = "voidscape-m14-crash.bin"
+		// Verify player_idx (+40) and npc_idx (+44) are initialized to 0xFFFFFFFF sentinel (not 0)
+		local p_sent: u32 = (rec[40] as u32) | ((rec[41] as u32) << 8) | ((rec[42] as u32) << 16) | ((rec[43] as u32) << 24)
+		local n_sent: u32 = (rec[44] as u32) | ((rec[45] as u32) << 8) | ((rec[46] as u32) << 16) | ((rec[47] as u32) << 24)
+		if p_sent ~= 0xFFFFFFFF or n_sent ~= 0xFFFFFFFF then
+			return 34
+		end
+		if crash.crash_record_write_fd(-1, &rec[0] as *const u8) >= 0 or crash.crash_record_write_fd(1, 0 as *const u8) >= 0 then
+			return 35
+		end
+		local crash_path: *const u8 = "build/voidscape-m14-crash.bin"
 		osfs.unlink(crash_path)
 		local cfd: i64 = osfs.open_write_trunc(crash_path)
 		if cfd < 0 then

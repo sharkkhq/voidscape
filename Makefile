@@ -260,12 +260,15 @@ test-m13: client $(BUILD_DIR)/test_client_m13
 test-m14: $(BUILD_DIR)/test_compliance_m14
 	$(BUILD_DIR)/test_compliance_m14
 
-audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
+audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm client/spine.asm toolkit/spine.asm script/host.asm render/rhi.asm render/shaders/world.asm
 	@for tgt in sysv_x64 aapcs64 darwin_a64 darwin_x64 win64_a64; do \
 		mkdir -p build/$$tgt; \
-		$(SAPPHIRE) build --target $$tgt $(SAPPHIRE_FLAGS) server/spine.asm -o build/$$tgt/voidscape-server || exit 1; \
-		$(SAPPHIRE) build --target $$tgt $(SAPPHIRE_FLAGS) client/spine.asm -o build/$$tgt/voidscape-client || exit 1; \
-		$(SAPPHIRE) build --target $$tgt $(SAPPHIRE_FLAGS) toolkit/spine.asm -o build/$$tgt/voidscape-toolkit || exit 1; \
+		sf=""; \
+		if [ "$$tgt" = "darwin_a64" ] || [ "$$tgt" = "darwin_x64" ]; then sf="--sign-macho"; fi; \
+		$(SAPPHIRE) build --target $$tgt $$sf $(SAPPHIRE_FLAGS) server/spine.asm -o build/$$tgt/voidscape-server -m build/$$tgt/voidscape-server.map || exit 1; \
+		$(SAPPHIRE) build --target $$tgt $$sf $(SAPPHIRE_FLAGS) client/spine.asm -o build/$$tgt/voidscape-client -m build/$$tgt/voidscape-client.map || exit 1; \
+		$(SAPPHIRE) build --target $$tgt $$sf $(SAPPHIRE_FLAGS) toolkit/spine.asm -o build/$$tgt/voidscape-toolkit -m build/$$tgt/voidscape-toolkit.map || exit 1; \
+		if [ "$$tgt" != "win64_a64" ]; then chmod +x build/$$tgt/voidscape-server build/$$tgt/voidscape-client build/$$tgt/voidscape-toolkit; fi; \
 		ls -lh build/$$tgt/voidscape-server build/$$tgt/voidscape-client build/$$tgt/voidscape-toolkit; \
 	done
 

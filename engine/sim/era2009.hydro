@@ -27,6 +27,9 @@ export const VENGEANCE_COOLDOWN_TICKS: u32 = 50
 export const ICE_BARRAGE_FREEZE_TICKS: u32 = 33
 
 // Canonical RS2 Summoning familiar NPC IDs
+export const FAMILIAR_THORNY_SNAIL:      u32 = 6806
+export const FAMILIAR_SPIRIT_KALPHITE:   u32 = 6994
+export const FAMILIAR_BULL_ANT:          u32 = 6867
 export const FAMILIAR_SPIRIT_TERRORBIRD: u32 = 6794
 export const FAMILIAR_BUNYIP: u32            = 6813
 export const FAMILIAR_WAR_TORTOISE: u32      = 6815
@@ -112,25 +115,24 @@ region text
 		if c == (0 as *CannonState) then
 			return -1
 		end
-		if c.active == 0 then
+		if c.active == 0 or c.decay_ticks == 0 then
+			c.active = 0
 			return -1
 		end
 
 		c.dir = (((c.dir as u32) + 1) & 7) as u8
 
-		if c.decay_ticks > 0 then
-			c.decay_ticks -= 1
-		end
-		if c.decay_ticks == 0 then
-			c.active = 0
-			return -1
-		end
-
+		local dmg: i32 = -1
 		if has_target and (c.balls > 0) then
 			c.balls -= 1
-			return (rng_u32 % 31) as i32
+			dmg = (rng_u32 % 31) as i32
 		end
-		return -1
+
+		c.decay_ticks -= 1
+		if c.decay_ticks == 0 then
+			c.active = 0
+		end
+		return dmg
 	end
 
 	// =========================================================================
@@ -173,8 +175,8 @@ region text
 	// T-15: Passive Gear & Set Modifiers
 	// =========================================================================
 
-	// Ava's Accumulator ammo recovery: metallic torso blocks recovery (0%);
-	// otherwise 80% recover/save (rng_pct % 100 < 80).
+	// Canonical Dec 2009 Ava's Accumulator ammo recovery (Spec §2.9.3 & T-15):
+	// metallic torso blocks recovery (0%); otherwise 72% auto-saved (8% drop, 20% break; NOT 80% OSRS Assembler).
 	export function avas_saves_ammo(
 		wearing_accumulator: bool,
 		metallic_torso: bool,
@@ -183,7 +185,7 @@ region text
 		if (not wearing_accumulator) or metallic_torso then
 			return false
 		end
-		return (rng_pct % 100) < 80
+		return (rng_pct % 100) < 72
 	end
 
 	// Berserker Necklace + Obsidian melee weapon: +20% max hit (floor(base * 120 / 100)).
@@ -207,10 +209,13 @@ region text
 	// =========================================================================
 
 	// Saradomin Brew HP heal: delta = floor(base_hp * 15 / 100) + 2;
-	// cap = base_hp + delta; returns min(cap, cur_hp + delta).
+	// cap = base_hp + delta; never damages player if cur_hp already exceeds cap (e.g. Rocktail overheal).
 	export function sara_brew_heal(base_hp: u32, cur_hp: u32): u32
 		local delta: u64 = (((base_hp as u64) * 15) / 100) + 2
 		local cap: u64 = (base_hp as u64) + delta
+		if (cur_hp as u64) >= cap then
+			return cur_hp
+		end
 		local healed: u64 = (cur_hp as u64) + delta
 		if healed > cap then
 			healed = cap
@@ -230,9 +235,9 @@ region text
 		return boosted as u32
 	end
 
-	// Spicy Stew stat delta: 1 dose -> [-2..+2], 2 doses -> [-4..+4], 3 doses -> [-6..+6].
+	// Spicy Stew stat delta: 1 dose -> [-2..+2], 2 doses -> [-4..+4], 3 doses -> [-6..+6]; 0 or >3 -> 0.
 	export function spicy_stew_delta(doses: u32, rng_u32: u32): i32
-		if doses == 0 then
+		if doses == 0 or doses > 3 then
 			return 0
 		end
 		if doses == 1 then
@@ -261,9 +266,9 @@ region text
 	// T-18: Skill Guilds, 7 Achievement Diaries, Summoning BoB & 3 Spellbooks
 	// =========================================================================
 
-	// Warriors' Guild entry requires base Attack == 99, base Strength == 99, or base Atk + Str >= 130.
+	// Warriors' Guild entry requires base Attack >= 99, base Strength >= 99, or base Atk + Str >= 130.
 	export function warriors_guild_can_enter(atk_lvl: u32, str_lvl: u32): bool
-		if (atk_lvl == 99) or (str_lvl == 99) then
+		if (atk_lvl >= 99) or (str_lvl >= 99) then
 			return true
 		end
 		return ((atk_lvl as u64) + (str_lvl as u64)) >= 130
@@ -284,14 +289,22 @@ region text
 		return wearing_cloak3
 	end
 
-	// Beast of Burden (BoB) inventory slot capacity for canonical Dec 2009 familiars.
+	// Beast of Burden (BoB) inventory slot capacity for all 6 canonical Dec 2009 general BoBs (+1 PvP IDs).
 	export function summoning_bob_slots(familiar_id: u32): u32
-		match familiar_id
-		when FAMILIAR_SPIRIT_TERRORBIRD then return 12
-		when FAMILIAR_WAR_TORTOISE      then return 18
-		when FAMILIAR_PACK_YAK          then return 30
-		else return 0
+		if familiar_id == FAMILIAR_THORNY_SNAIL or familiar_id == (FAMILIAR_THORNY_SNAIL + 1) then
+			return 3
+		elseif familiar_id == FAMILIAR_SPIRIT_KALPHITE or familiar_id == (FAMILIAR_SPIRIT_KALPHITE + 1) then
+			return 6
+		elseif familiar_id == FAMILIAR_BULL_ANT or familiar_id == (FAMILIAR_BULL_ANT + 1) then
+			return 9
+		elseif familiar_id == FAMILIAR_SPIRIT_TERRORBIRD or familiar_id == (FAMILIAR_SPIRIT_TERRORBIRD + 1) then
+			return 12
+		elseif familiar_id == FAMILIAR_WAR_TORTOISE or familiar_id == (FAMILIAR_WAR_TORTOISE + 1) then
+			return 18
+		elseif familiar_id == FAMILIAR_PACK_YAK or familiar_id == (FAMILIAR_PACK_YAK + 1) then
+			return 30
 		end
+		return 0
 	end
 
 	// Lunar Vengeance recoil: floor(hit_taken * 3 / 4) when active and hit_taken > 0, else 0.
