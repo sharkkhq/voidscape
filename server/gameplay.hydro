@@ -1,0 +1,956 @@
+// server/gameplay.hydro — Voidscape Authoritative Live Gameplay Simulation Layer (Milestone M11)
+// 100% deterministic integer-only math (ZERO f32/f64) for x86_64 == aarch64 replay parity.
+
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/engine/sim/xp.hydro.asm" as xp
+import "build/gen/engine/sim/container.hydro.asm" as container
+import "build/gen/engine/sim/varp.hydro.asm" as varp
+import "build/gen/engine/sim/combat.hydro.asm" as combat
+import "build/gen/engine/sim/prayer.hydro.asm" as prayer
+import "build/gen/engine/sim/farming.hydro.asm" as farming
+import "build/gen/engine/sim/pvp.hydro.asm" as pvp
+import "build/gen/engine/econ/ge.hydro.asm" as ge
+import "build/gen/engine/npc/drops.hydro.asm" as drops
+import "build/gen/engine/npc/bosses.hydro.asm" as bosses
+import "build/gen/server/world.hydro.asm" as world
+
+// ---- Simulation Capacity Constants ----
+
+export const SIM_MAX_PLAYERS: u32  = 16
+export const SIM_MAX_NPCS: u32     = 16
+export const SIM_BANK_SLOTS: u32   = 32
+export const SIM_FARM_PATCHES: u32 = 4
+
+// ---- Canonical 2009 RS2 Quest Varps ----
+// Cook's Assistant Varp 29: 0 = not started, 1 = started, 2 = complete.
+export const VARP_COOKS_ASSISTANT: u32 = 29
+
+// ---- Canonical 2009 RS2 Item IDs ----
+
+export const ITEM_COINS: u32           = 995
+export const ITEM_BRONZE_SCIMITAR: u32 = 1321
+export const ITEM_RUNE_SCIMITAR: u32   = 1333
+export const ITEM_EGG: u32             = 1944
+export const ITEM_BUCKET_OF_MILK: u32  = 1927
+export const ITEM_POT_OF_FLOUR: u32    = 1933
+export const ITEM_BONES: u32           = 526
+
+// ---- Container IDs ----
+
+export const CONT_INV: u8   = 0
+export const CONT_EQUIP: u8 = 1
+export const CONT_BANK: u8  = 2
+
+// ---- NPC Type IDs ----
+
+const NPC_TYPE_GOBLIN: u16 = 100
+const NPC_TYPE_COOK: u16   = 278
+
+// ---- Skill Indices ----
+
+const SKILL_ATTACK: u32    = 0
+const SKILL_DEFENCE: u32   = 1
+const SKILL_STRENGTH: u32  = 2
+const SKILL_HITPOINTS: u32 = 3
+const SKILL_PRAYER: u32    = 5
+
+// ---- Equipment Slot Indices ----
+
+const EQUIP_WEAPON: u32 = 3
+
+// ---- Combat / Respawn Constants ----
+
+const TARGET_KIND_PLAYER: u8 = 0
+const TARGET_KIND_NPC: u8    = 1
+const GOBLIN_RESPAWN_TICKS: u16 = 25
+const MELEE_ATTACK_SPEED: u8    = 4
+const FARM_TICKS_PER_MIN: u64   = 100
+
+// ---- Simulation Structs ----
+
+export struct CombatHitEvent
+	attacker_pid: u16
+	target_kind:  u8
+	target_idx:   u8
+	dmg:          u16
+	target_hp:    u16
+end
+const assert(sizeof(CombatHitEvent) == 8)
+const assert(alignof(CombatHitEvent) == 2)
+const assert(offsetof(CombatHitEvent, attacker_pid) == 0)
+const assert(offsetof(CombatHitEvent, target_kind) == 2)
+const assert(offsetof(CombatHitEvent, target_idx) == 3)
+const assert(offsetof(CombatHitEvent, dmg) == 4)
+const assert(offsetof(CombatHitEvent, target_hp) == 6)
+
+export struct PlayerSim
+	active:       u8
+	attack_cd:    u8
+	pvp_ep:       u8
+	prayer_book:  u8
+	target_npc:   u16
+	quest_points: u16
+	combat_rng:   u64
+	xp:           [24]u32
+	cur_lvl:      [24]u8
+	base_lvl:     [24]u8
+	inv:          container.Container
+	inv_slots:    [28]container.ItemSlot
+	equip:        container.Container
+	equip_slots:  [11]container.ItemSlot
+	bank:         container.Container
+	bank_slots:   [32]container.ItemSlot
+	pray:         prayer.PrayerState
+	farm:         [4]farming.FarmPatch
+	varps:        varp.VarpStore
+end
+const assert(sizeof(PlayerSim) == 9328)
+const assert(alignof(PlayerSim) == 8)
+const assert(offsetof(PlayerSim, active) == 0)
+const assert(offsetof(PlayerSim, attack_cd) == 1)
+const assert(offsetof(PlayerSim, pvp_ep) == 2)
+const assert(offsetof(PlayerSim, prayer_book) == 3)
+const assert(offsetof(PlayerSim, target_npc) == 4)
+const assert(offsetof(PlayerSim, quest_points) == 6)
+const assert(offsetof(PlayerSim, combat_rng) == 8)
+const assert(offsetof(PlayerSim, xp) == 16)
+const assert(offsetof(PlayerSim, cur_lvl) == 112)
+const assert(offsetof(PlayerSim, base_lvl) == 136)
+const assert(offsetof(PlayerSim, inv) == 160)
+const assert(offsetof(PlayerSim, inv_slots) == 184)
+const assert(offsetof(PlayerSim, equip) == 408)
+const assert(offsetof(PlayerSim, equip_slots) == 432)
+const assert(offsetof(PlayerSim, bank) == 520)
+const assert(offsetof(PlayerSim, bank_slots) == 544)
+const assert(offsetof(PlayerSim, pray) == 800)
+const assert(offsetof(PlayerSim, farm) == 816)
+const assert(offsetof(PlayerSim, varps) == 880)
+
+export struct NpcSim
+	active:     u8
+	alive:      u8
+	npc_type:   u16
+	hp_cur:     u16
+	hp_max:     u16
+	def_lvl:    u16
+	respawn_cd: u16
+	max_hit:    u8
+	_pad:       [3]u8
+end
+const assert(sizeof(NpcSim) == 16)
+const assert(alignof(NpcSim) == 2)
+const assert(offsetof(NpcSim, active) == 0)
+const assert(offsetof(NpcSim, alive) == 1)
+const assert(offsetof(NpcSim, npc_type) == 2)
+const assert(offsetof(NpcSim, hp_cur) == 4)
+const assert(offsetof(NpcSim, hp_max) == 6)
+const assert(offsetof(NpcSim, def_lvl) == 8)
+const assert(offsetof(NpcSim, respawn_cd) == 10)
+const assert(offsetof(NpcSim, max_hit) == 12)
+const assert(offsetof(NpcSim, _pad) == 13)
+
+export struct SimWorld
+	tick_count:  u64
+	farm_minute: u64
+	ge_book:     ge.GeBook
+	jad:         bosses.JadState
+	npcs:        [16]NpcSim
+	players:     [16]PlayerSim
+end
+const assert(sizeof(SimWorld) == 152608)
+const assert(alignof(SimWorld) == 8)
+const assert(offsetof(SimWorld, tick_count) == 0)
+const assert(offsetof(SimWorld, farm_minute) == 8)
+const assert(offsetof(SimWorld, ge_book) == 16)
+const assert(offsetof(SimWorld, jad) == 3096)
+const assert(offsetof(SimWorld, npcs) == 3104)
+const assert(offsetof(SimWorld, players) == 3360)
+
+region text
+
+	// Deterministic SplitMix64 PRNG step (100% integer-only).
+	function rng_next(state: *u64): u64
+		local s: u64 = state[0] + 0x9E3779B97F4A7C15
+		state[0] = s
+		local z: u64 = s
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+		return z ^ (z >> 31)
+	end
+
+	// Returns true if item_id stacks in inventory.
+	function item_is_stackable(item_id: u32): bool
+		if item_id == ITEM_COINS then
+			return true
+		end
+		return false
+	end
+
+	// Canonical 2009 Grand Exchange guide price lookup for gameplay items.
+	function ge_guide_price(item_id: u32): u32
+		match item_id
+		when ITEM_BRONZE_SCIMITAR then return 32
+		when ITEM_RUNE_SCIMITAR   then return 25000
+		when ITEM_EGG             then return 50
+		when ITEM_BUCKET_OF_MILK  then return 60
+		when ITEM_POT_OF_FLOUR    then return 50
+		when ITEM_BONES           then return 70
+		else return 100
+		end
+	end
+
+	// Credits items/coins to player inventory via atomic ContainerTx, falling back to bank if inventory is full.
+	function credit_player_item(p: *PlayerSim, item_id: u32, amount: u32): bool
+		if amount == 0 or item_id == 0 then
+			return true
+		end
+		local stk: bool = item_is_stackable(item_id)
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		container.tx_stage_add(&tx, &p.inv, item_id, amount, stk)
+		if container.tx_commit(&tx) then
+			return true
+		end
+		container.tx_begin(&tx)
+		container.tx_stage_add(&tx, &p.bank, item_id, amount, true)
+		return container.tx_commit(&tx)
+	end
+
+	// Computes prayer Attack and Strength percentage multipliers (100 = 1.00x).
+	function prayer_melee_multipliers(ps: *const prayer.PrayerState): (u32, u32)
+		local atk_pct: u32 = 100
+		local str_pct: u32 = 100
+		local mask: u32 = ps.active_mask
+		if mask == 0 then
+			return atk_pct, str_pct
+		end
+		if ps.book == prayer.BOOK_STANDARD then
+			if (mask & ((1 as u32) << prayer.PRAY_PIETY)) ~= 0 then
+				return 120, 123
+			elseif (mask & ((1 as u32) << prayer.PRAY_CHIVALRY)) ~= 0 then
+				return 115, 118
+			end
+			if (mask & ((1 as u32) << prayer.PRAY_INCREDIBLE_REFLEXES)) ~= 0 then
+				atk_pct = 115
+			elseif (mask & ((1 as u32) << prayer.PRAY_IMPROVED_REFLEXES)) ~= 0 then
+				atk_pct = 110
+			elseif (mask & ((1 as u32) << prayer.PRAY_CLARITY_OF_THOUGHT)) ~= 0 then
+				atk_pct = 105
+			end
+			if (mask & ((1 as u32) << prayer.PRAY_ULTIMATE_STRENGTH)) ~= 0 then
+				str_pct = 115
+			elseif (mask & ((1 as u32) << prayer.PRAY_SUPERHUMAN_STRENGTH)) ~= 0 then
+				str_pct = 110
+			elseif (mask & ((1 as u32) << prayer.PRAY_BURST_OF_STRENGTH)) ~= 0 then
+				str_pct = 105
+			end
+		elseif ps.book == prayer.BOOK_CURSES then
+			if (mask & ((1 as u32) << prayer.CURSE_TURMOIL)) ~= 0 then
+				return 115, 123
+			end
+		end
+		return atk_pct, str_pct
+	end
+
+	// Weapon Attack & Strength bonuses for equipped weapon slot.
+	function weapon_bonuses(weapon_id: u32): (i32, i32)
+		match weapon_id
+		when ITEM_BRONZE_SCIMITAR then return 7, 6
+		when ITEM_RUNE_SCIMITAR   then return 45, 44
+		else return 0, 0
+		end
+	end
+
+	// Clears a single FarmPatch to EMPTY.
+	function clear_farm_patch(fp: *farming.FarmPatch)
+		fp.crop_id = 0
+		fp.stage = 0
+		fp.max_stage = 0
+		fp.compost = farming.COMPOST_NONE
+		fp.state = farming.PATCH_EMPTY
+		fp.lives = 0
+		fp.protected = 0
+		fp.cycle_minutes = 0
+		fp.disease_base_q8 = 0
+		fp._pad[0] = 0
+		fp._pad[1] = 0
+		fp._pad[2] = 0
+		fp._pad[3] = 0
+		fp._pad[4] = 0
+	end
+
+	// Initializes SimWorld: zeroes state, initializes GE book, Jad state, and spawns Goblin (slot 0) + Cook (slot 1).
+	export function sim_init(s: *SimWorld)
+		if s == (0 as *SimWorld) then
+			return
+		end
+		s.tick_count = 0
+		s.farm_minute = 0
+		ge.ge_book_init(&s.ge_book)
+		bosses.jad_init(&s.jad)
+
+		local ni: u32 = 0
+		while ni < SIM_MAX_NPCS do
+			s.npcs[ni].active = 0
+			s.npcs[ni].alive = 0
+			s.npcs[ni].npc_type = 0
+			s.npcs[ni].hp_cur = 0
+			s.npcs[ni].hp_max = 0
+			s.npcs[ni].def_lvl = 0
+			s.npcs[ni].respawn_cd = 0
+			s.npcs[ni].max_hit = 0
+			s.npcs[ni]._pad[0] = 0
+			s.npcs[ni]._pad[1] = 0
+			s.npcs[ni]._pad[2] = 0
+			ni += 1
+		end
+
+		// Slot 0: Lumbridge Goblin (attackable)
+		s.npcs[0].active = 1
+		s.npcs[0].alive = 1
+		s.npcs[0].npc_type = NPC_TYPE_GOBLIN
+		s.npcs[0].hp_cur = 5
+		s.npcs[0].hp_max = 5
+		s.npcs[0].def_lvl = 1
+		s.npcs[0].respawn_cd = 0
+		s.npcs[0].max_hit = 1
+
+		// Slot 1: Lumbridge Cook (Cook's Assistant quest giver)
+		s.npcs[1].active = 1
+		s.npcs[1].alive = 1
+		s.npcs[1].npc_type = NPC_TYPE_COOK
+		s.npcs[1].hp_cur = 10
+		s.npcs[1].hp_max = 10
+		s.npcs[1].def_lvl = 1
+		s.npcs[1].respawn_cd = 0
+		s.npcs[1].max_hit = 0
+
+		local pi: u32 = 0
+		while pi < SIM_MAX_PLAYERS do
+			s.players[pi].active = 0
+			s.players[pi].attack_cd = 0
+			s.players[pi].pvp_ep = 0
+			s.players[pi].prayer_book = prayer.BOOK_STANDARD
+			s.players[pi].target_npc = 0
+			s.players[pi].quest_points = 0
+			s.players[pi].combat_rng = 0
+			local si: u32 = 0
+			while si < types.SKILL_COUNT do
+				s.players[pi].xp[si] = 0
+				s.players[pi].cur_lvl[si] = 1
+				s.players[pi].base_lvl[si] = 1
+				si += 1
+			end
+			container.container_init(&s.players[pi].inv, &s.players[pi].inv_slots[0], container.INV_SLOTS, 0)
+			container.container_init(&s.players[pi].equip, &s.players[pi].equip_slots[0], container.EQUIP_SLOTS, 0)
+			container.container_init(&s.players[pi].bank, &s.players[pi].bank_slots[0], SIM_BANK_SLOTS, 1)
+			prayer.prayer_init(&s.players[pi].pray, prayer.BOOK_STANDARD, 1, 0)
+			local fi: u32 = 0
+			while fi < SIM_FARM_PATCHES do
+				clear_farm_patch(&s.players[pi].farm[fi])
+				fi += 1
+			end
+			varp.varp_init(&s.players[pi].varps)
+			pi += 1
+		end
+	end
+
+	// Initializes player simulation slot `pid` with starter stats, containers, items, varps, and prayer.
+	export function sim_player_init(s: *SimWorld, w: *world.WorldState, pid: u32)
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return
+		end
+		local p: *PlayerSim = &s.players[pid]
+		p.active = 1
+		p.attack_cd = 0
+		p.pvp_ep = 0
+		p.prayer_book = prayer.BOOK_STANDARD
+		p.target_npc = 0
+		p.quest_points = 0
+		p.combat_rng = 0x9E3779B97F4A7C15 ^ ((pid as u64) * 0xBF58476D1CE4E5B9)
+
+		local si: u32 = 0
+		while si < types.SKILL_COUNT do
+			p.xp[si] = 0
+			p.cur_lvl[si] = 1
+			p.base_lvl[si] = 1
+			si += 1
+		end
+
+		local xp_10: u32 = xp.xp_for_level(10)
+		local xp_43: u32 = xp.xp_for_level(43)
+
+		p.xp[SKILL_ATTACK] = xp_10
+		p.cur_lvl[SKILL_ATTACK] = 10
+		p.base_lvl[SKILL_ATTACK] = 10
+
+		p.xp[SKILL_DEFENCE] = xp_10
+		p.cur_lvl[SKILL_DEFENCE] = 10
+		p.base_lvl[SKILL_DEFENCE] = 10
+
+		p.xp[SKILL_STRENGTH] = xp_10
+		p.cur_lvl[SKILL_STRENGTH] = 10
+		p.base_lvl[SKILL_STRENGTH] = 10
+
+		p.xp[SKILL_HITPOINTS] = xp_10
+		p.cur_lvl[SKILL_HITPOINTS] = 10
+		p.base_lvl[SKILL_HITPOINTS] = 10
+
+		p.xp[SKILL_PRAYER] = xp_43
+		p.cur_lvl[SKILL_PRAYER] = 43
+		p.base_lvl[SKILL_PRAYER] = 43
+
+		container.container_init(&p.inv, &p.inv_slots[0], container.INV_SLOTS, 0)
+		container.container_init(&p.equip, &p.equip_slots[0], container.EQUIP_SLOTS, 0)
+		container.container_init(&p.bank, &p.bank_slots[0], SIM_BANK_SLOTS, 1)
+
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		container.tx_stage_add(&tx, &p.inv, ITEM_COINS, 1000, true)
+		container.tx_stage_add(&tx, &p.inv, ITEM_BRONZE_SCIMITAR, 1, false)
+		container.tx_stage_add(&tx, &p.inv, ITEM_EGG, 1, false)
+		container.tx_stage_add(&tx, &p.inv, ITEM_BUCKET_OF_MILK, 1, false)
+		container.tx_stage_add(&tx, &p.inv, ITEM_POT_OF_FLOUR, 1, false)
+		container.tx_commit(&tx)
+
+		varp.varp_init(&p.varps)
+		prayer.prayer_init(&p.pray, prayer.BOOK_STANDARD, 43, 0)
+
+		local fi: u32 = 0
+		while fi < SIM_FARM_PATCHES do
+			clear_farm_patch(&p.farm[fi])
+			fi += 1
+		end
+
+		if w ~= (0 as *world.WorldState) then
+			w.players[pid].hp_cur = 10
+			w.players[pid].hp_max = 10
+			w.players[pid].pray_cur = 43
+			w.players[pid].pray_max = 43
+		end
+	end
+
+	// Deactivates player simulation slot `pid`.
+	export function sim_player_clear(s: *SimWorld, pid: u32)
+		if s == (0 as *SimWorld) or pid >= SIM_MAX_PLAYERS then
+			return
+		end
+		s.players[pid].active = 0
+		s.players[pid].attack_cd = 0
+		s.players[pid].target_npc = 0
+		s.players[pid].pray.active_mask = 0
+	end
+
+	// Awards XP to skill_id, saturating at 200,000,000, recalculating base_lvl and bumping cur_lvl.
+	export function sim_add_xp(s: *SimWorld, pid: u32, skill_id: u32, xp_gain: u32): u8
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return 0
+		end
+		if skill_id >= types.SKILL_COUNT or s.players[pid].active == 0 then
+			return 0
+		end
+		local p: *PlayerSim = &s.players[pid]
+		local next_xp: u64 = (p.xp[skill_id] as u64) + (xp_gain as u64)
+		if next_xp > (xp.MAX_SKILL_XP as u64) then
+			next_xp = xp.MAX_SKILL_XP as u64
+		end
+		p.xp[skill_id] = next_xp as u32
+		local new_lvl: u8 = xp.level_for_xp(next_xp as u32) as u8
+		if new_lvl > p.base_lvl[skill_id] then
+			p.base_lvl[skill_id] = new_lvl
+			if p.cur_lvl[skill_id] < new_lvl then
+				p.cur_lvl[skill_id] = new_lvl
+			end
+		end
+		return p.base_lvl[skill_id]
+	end
+
+	// Validates player & alive attackable NPC, sets 1-based target_npc, and queues walk adjacent if far.
+	export function sim_handle_attack_npc(s: *SimWorld, w: *world.WorldState, pid: u32, npc_idx: u16): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		local nidx: u32 = npc_idx as u32
+		if nidx >= SIM_MAX_NPCS then
+			return false
+		end
+		if s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
+			return false
+		end
+		if s.npcs[nidx].npc_type == NPC_TYPE_COOK then
+			return false
+		end
+
+		s.players[pid].target_npc = npc_idx + 1
+
+		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
+			local px: i32 = w.players[pid].x as i32
+			local py: i32 = w.players[pid].y as i32
+			local nx: i32 = w.npcs[nidx].x as i32
+			local ny: i32 = w.npcs[nidx].y as i32
+			local dx: i32 = px - nx
+			if dx < 0 then dx = -dx end
+			local dy: i32 = py - ny
+			if dy < 0 then dy = -dy end
+			local dist: i32 = dx
+			if dy > dist then dist = dy end
+
+			if dist > 1 then
+				local dest_x: i32 = nx
+				local dest_y: i32 = ny
+				if px < nx then
+					dest_x = nx - 1
+				elseif px > nx then
+					dest_x = nx + 1
+				elseif py < ny then
+					dest_y = ny - 1
+				elseif py > ny then
+					dest_y = ny + 1
+				end
+				if dest_x >= 0 and dest_y >= 0 then
+					world.world_queue_walk(w, pid, dest_x as u16, dest_y as u16, w.players[pid].run_enabled)
+				end
+			end
+		end
+
+		return true
+	end
+
+	// Toggles a Standard Prayer or Ancient Curse, enforcing canonical 2009 mutual exclusions.
+	export function sim_handle_toggle_prayer(s: *SimWorld, pid: u32, book: u8, prayer_idx: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		if book ~= prayer.BOOK_STANDARD and book ~= prayer.BOOK_CURSES then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.pray.book ~= book then
+			p.pray.book = book
+			p.prayer_book = book
+			p.pray.active_mask = 0
+			p.pray.drain_counter = 0
+		end
+		return prayer.prayer_toggle(&p.pray, prayer_idx)
+	end
+
+	// Atomically equips an item from inv_slot into equip_slot via ContainerTx, swapping any existing item back to inv.
+	export function sim_handle_equip_item(s: *SimWorld, pid: u32, inv_slot: u32, equip_slot: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		if inv_slot >= container.INV_SLOTS or equip_slot >= container.EQUIP_SLOTS then
+			return false
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+		local item_id: u32 = p.inv_slots[inv_slot].item_id
+		local inv_amt: u32 = p.inv_slots[inv_slot].amount
+		if item_id == 0 or inv_amt == 0 then
+			return false
+		end
+
+		local old_id: u32 = p.equip_slots[equip_slot].item_id
+		local old_amt: u32 = p.equip_slots[equip_slot].amount
+		if old_id == item_id and old_amt > 0 then
+			return true
+		end
+
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		container.tx_stage_remove(&tx, &p.inv, item_id, 1)
+		if old_id ~= 0 and old_amt > 0 then
+			container.tx_stage_remove(&tx, &p.equip, old_id, old_amt)
+			container.tx_stage_add(&tx, &p.inv, old_id, old_amt, item_is_stackable(old_id))
+		end
+		container.tx_stage_add(&tx, &p.equip, item_id, 1, false)
+		if not container.tx_commit(&tx) then
+			return false
+		end
+
+		// Ensure the newly equipped item resides in the exact target equip_slot.
+		if p.equip_slots[equip_slot].item_id ~= item_id then
+			local ei: u32 = 0
+			while ei < container.EQUIP_SLOTS do
+				if ei ~= equip_slot and p.equip_slots[ei].item_id == item_id and p.equip_slots[ei].amount > 0 then
+					container.container_swap(&p.equip, ei, equip_slot)
+					break
+				end
+				ei += 1
+			end
+		end
+
+		return true
+	end
+
+	// Atomic ContainerTx bank deposit (is_withdraw == 0: inv -> bank) or withdraw (is_withdraw != 0: bank -> inv).
+	export function sim_handle_bank_op(s: *SimWorld, pid: u32, is_withdraw: u8, item_id: u32, amount: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 or item_id == 0 or amount == 0 then
+			return false
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		if is_withdraw == 0 then
+			container.tx_stage_remove(&tx, &p.inv, item_id, amount)
+			container.tx_stage_add(&tx, &p.bank, item_id, amount, true)
+		else
+			container.tx_stage_remove(&tx, &p.bank, item_id, amount)
+			container.tx_stage_add(&tx, &p.inv, item_id, amount, item_is_stackable(item_id))
+		end
+		return container.tx_commit(&tx)
+	end
+
+	// Validates +/-5% guide band, atomically escrows coins/items via ContainerTx, places & matches on GeBook,
+	// and atomically credits matched seller coins and buyer items (plus buyer price-improvement refund).
+	// Returns GE slot index (0..63) on success, -1 on validation/funds failure, -2 if book full.
+	export function sim_handle_ge_offer(
+		s: *SimWorld,
+		pid: u32,
+		is_sell: u8,
+		item_id: u32,
+		unit_price: u32,
+		qty: u32
+	): i32
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return -1
+		end
+		if s.players[pid].active == 0 or item_id == 0 or qty == 0 or unit_price == 0 then
+			return -1
+		end
+
+		local guide: u32 = ge_guide_price(item_id)
+		if not ge.ge_price_in_band(unit_price, guide) then
+			return -1
+		end
+
+		local total_cost: u64 = (unit_price as u64) * (qty as u64)
+		if is_sell == 0 and total_cost > (container.INT32_MAX as u64) then
+			return -1
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+
+		// Atomically escrow coins (buy) or items (sell)
+		local escrow_tx: container.ContainerTx
+		container.tx_begin(&escrow_tx)
+		if is_sell == 0 then
+			container.tx_stage_remove(&escrow_tx, &p.inv, ITEM_COINS, total_cost as u32)
+		else
+			container.tx_stage_remove(&escrow_tx, &p.inv, item_id, qty)
+		end
+		if not container.tx_commit(&escrow_tx) then
+			return -1
+		end
+
+		// Snapshot existing book fill/settlement state to compute exact match deltas
+		local prev_filled: [64]u32
+		local prev_coins: [64]u64
+		local i: u32 = 0
+		while i < ge.GE_MAX_OFFERS do
+			prev_filled[i] = s.ge_book.offers[i].qty_filled
+			prev_coins[i] = s.ge_book.offers[i].coins_settled
+			i += 1
+		end
+
+		local offer: ge.GeOffer
+		offer.offer_id = 0
+		offer.player_id = pid
+		offer.item_id = item_id
+		offer.unit_price = unit_price
+		offer.qty_total = qty
+		offer.qty_filled = 0
+		offer.coins_settled = 0
+		offer.created_tick = s.tick_count
+		if is_sell ~= 0 then
+			offer.is_sell = 1
+		else
+			offer.is_sell = 0
+		end
+		offer.state = ge.GE_ACTIVE
+		offer._pad[0] = 0
+		offer._pad[1] = 0
+		offer._pad[2] = 0
+		offer._pad[3] = 0
+		offer._pad[4] = 0
+		offer._pad[5] = 0
+
+		local slot: i32 = ge.ge_place_and_match(&s.ge_book, &offer, guide)
+		if slot < 0 then
+			// Refund escrowed coins/items on placement failure
+			if is_sell == 0 then
+				credit_player_item(p, ITEM_COINS, total_cost as u32)
+			else
+				credit_player_item(p, item_id, qty)
+			end
+			return slot
+		end
+
+		local slot_u: u32 = slot as u32
+
+		// Credit incoming offer's immediate fills & coin settlements
+		local in_filled: u32 = s.ge_book.offers[slot_u].qty_filled
+		local in_coins: u64 = s.ge_book.offers[slot_u].coins_settled
+		if is_sell == 0 then
+			if in_filled > 0 then
+				credit_player_item(p, item_id, in_filled)
+			end
+			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
+				credit_player_item(p, ITEM_COINS, in_coins as u32)
+			end
+		else
+			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
+				credit_player_item(p, ITEM_COINS, in_coins as u32)
+			end
+		end
+
+		// Credit all matched resting counterparty offers
+		i = 0
+		while i < ge.GE_MAX_OFFERS do
+			if i ~= slot_u then
+				local cur_f: u32 = s.ge_book.offers[i].qty_filled
+				local cur_c: u64 = s.ge_book.offers[i].coins_settled
+				local df: u32 = 0
+				if cur_f > prev_filled[i] then
+					df = cur_f - prev_filled[i]
+				end
+				local dc: u64 = 0
+				if cur_c > prev_coins[i] then
+					dc = cur_c - prev_coins[i]
+				end
+				if df > 0 or dc > 0 then
+					local cpid: u32 = s.ge_book.offers[i].player_id
+					if cpid >= 1 and cpid < SIM_MAX_PLAYERS and s.players[cpid].active ~= 0 then
+						local cp: *PlayerSim = &s.players[cpid]
+						if s.ge_book.offers[i].is_sell ~= 0 then
+							if dc > 0 and dc <= (container.INT32_MAX as u64) then
+								credit_player_item(cp, ITEM_COINS, dc as u32)
+							end
+						else
+							if df > 0 then
+								credit_player_item(cp, s.ge_book.offers[i].item_id, df)
+							end
+							if dc > 0 and dc <= (container.INT32_MAX as u64) then
+								credit_player_item(cp, ITEM_COINS, dc as u32)
+							end
+						end
+					end
+				end
+			end
+			i += 1
+		end
+
+		return slot
+	end
+
+	// Advances the authoritative gameplay simulation by 1 deterministic 600ms tick.
+	// Emits CombatHitEvent records into out_hits[0..max_hits) and returns the number emitted.
+	export function sim_step_tick(s: *SimWorld, w: *world.WorldState, out_hits: *CombatHitEvent, max_hits: u32): u32
+		if s == (0 as *SimWorld) then
+			return 0
+		end
+
+		s.tick_count += 1
+		local hits_emitted: u32 = 0
+
+		// 1. Step prayer drain and melee combat per active player
+		local pid: u32 = 1
+		while pid < SIM_MAX_PLAYERS do
+			if s.players[pid].active ~= 0 then
+				local p: *PlayerSim = &s.players[pid]
+
+				// Clamp PvP EP safely to canonical cap
+				if (p.pvp_ep as u32) > pvp.EP_MAX_PCT then
+					p.pvp_ep = pvp.EP_MAX_PCT as u8
+				end
+
+				// Prayer drain
+				prayer.prayer_tick_drain(&p.pray)
+				p.cur_lvl[SKILL_PRAYER] = p.pray.points
+				if w ~= (0 as *world.WorldState) then
+					w.players[pid].pray_cur = p.pray.points
+				end
+
+				// Attack cooldown tick
+				if p.attack_cd > 0 then
+					p.attack_cd -= 1
+				end
+
+				// Melee combat resolution
+				if p.target_npc > 0 then
+					local nidx: u32 = (p.target_npc - 1) as u32
+					if nidx >= SIM_MAX_NPCS or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
+						p.target_npc = 0
+					elseif p.attack_cd == 0 then
+						local in_range: bool = true
+						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
+							local dx: i32 = (w.players[pid].x as i32) - (w.npcs[nidx].x as i32)
+							if dx < 0 then dx = -dx end
+							local dy: i32 = (w.players[pid].y as i32) - (w.npcs[nidx].y as i32)
+							if dy < 0 then dy = -dy end
+							local dist: i32 = dx
+							if dy > dist then dist = dy end
+							if dist > 1 then
+								in_range = false
+							end
+						end
+
+						if in_range then
+							local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
+							local eq_atk, eq_str = weapon_bonuses(p.equip_slots[EQUIP_WEAPON].item_id)
+
+							local minp: combat.MeleeInput
+							minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
+							minp.str_lvl = p.cur_lvl[SKILL_STRENGTH] as u32
+							minp.stance_atk = 3
+							minp.stance_str = 0
+							minp.equip_atk = eq_atk
+							minp.equip_str = eq_str
+							minp.pray_atk_pct = pray_atk
+							minp.pray_str_pct = pray_str
+							minp.turmoil_atk_bonus = 0
+							minp.turmoil_str_bonus = 0
+							minp.void_melee = 0
+							minp.slayer_mask = 0
+							minp.salve_tier = combat.SALVE_NONE
+							minp._pad = 0
+
+							local max_hit: u32 = combat.melee_max_hit(&minp)
+							local atk_roll: u64 = combat.melee_attack_roll(&minp)
+							local def_roll: u64 = ((s.npcs[nidx].def_lvl as u64) + 9) * 64
+
+							local r_acc: u64 = rng_next(&p.combat_rng)
+							local hit: bool = xp.roll_hit_check(atk_roll, def_roll, r_acc)
+							local dmg: u32 = 0
+							if hit and max_hit > 0 then
+								local r_dmg: u64 = rng_next(&p.combat_rng)
+								dmg = (r_dmg % ((max_hit as u64) + 1)) as u32
+							end
+							if dmg > (s.npcs[nidx].hp_cur as u32) then
+								dmg = s.npcs[nidx].hp_cur as u32
+							end
+
+							s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+							p.attack_cd = MELEE_ATTACK_SPEED
+
+							if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
+								out_hits[hits_emitted].attacker_pid = pid as u16
+								out_hits[hits_emitted].target_kind = TARGET_KIND_NPC
+								out_hits[hits_emitted].target_idx = nidx as u8
+								out_hits[hits_emitted].dmg = dmg as u16
+								out_hits[hits_emitted].target_hp = s.npcs[nidx].hp_cur
+								hits_emitted += 1
+							end
+
+							if dmg > 0 then
+								sim_add_xp(s, pid, SKILL_ATTACK, dmg * 4)
+								local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, dmg)
+								if w ~= (0 as *world.WorldState) then
+									w.players[pid].hp_max = new_hp_lvl
+								end
+							end
+
+							if s.npcs[nidx].hp_cur == 0 then
+								s.npcs[nidx].alive = 0
+								s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
+								p.target_npc = 0
+
+								// Roll 2009 weighted Goblin drop table
+								local table: [3]drops.DropEntry
+								table[0].item_id = ITEM_BONES
+								table[0].qty_min = 1
+								table[0].qty_max = 1
+								table[0].weight = 50
+
+								table[1].item_id = ITEM_COINS
+								table[1].qty_min = 5
+								table[1].qty_max = 5
+								table[1].weight = 35
+
+								table[2].item_id = ITEM_BRONZE_SCIMITAR
+								table[2].qty_min = 1
+								table[2].qty_max = 1
+								table[2].weight = 15
+
+								local r_drop: u64 = rng_next(&p.combat_rng)
+								local didx: i32 = drops.drop_roll_weighted(&table[0], 3, 100, (r_drop & 0xFFFFFFFF) as u32)
+								if didx >= 0 and didx < 3 then
+									local d_item: u32 = table[didx as u32].item_id
+									local d_qty: u32 = table[didx as u32].qty_min as u32
+									local dtx: container.ContainerTx
+									container.tx_begin(&dtx)
+									container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(d_item))
+									container.tx_commit(&dtx)
+								end
+							end
+						end
+					end
+				end
+			end
+			pid += 1
+		end
+
+		// 2. Step NPC respawn timers
+		local ni: u32 = 0
+		while ni < SIM_MAX_NPCS do
+			if s.npcs[ni].active ~= 0 and s.npcs[ni].alive == 0 then
+				if s.npcs[ni].respawn_cd > 0 then
+					s.npcs[ni].respawn_cd -= 1
+				end
+				if s.npcs[ni].respawn_cd == 0 then
+					s.npcs[ni].alive = 1
+					s.npcs[ni].hp_cur = s.npcs[ni].hp_max
+				end
+			end
+			ni += 1
+		end
+
+		// 3. Every 100 ticks (1 minute), advance global farming growth clock
+		if (s.tick_count % FARM_TICKS_PER_MIN) == 0 then
+			local prev_min: u64 = s.farm_minute
+			s.farm_minute += 1
+			local cur_min: u64 = s.farm_minute
+
+			pid = 1
+			while pid < SIM_MAX_PLAYERS do
+				if s.players[pid].active ~= 0 then
+					local fi: u32 = 0
+					while fi < SIM_FARM_PATCHES do
+						local st: u8 = s.players[pid].farm[fi].state
+						if st == farming.PATCH_GROWING or st == farming.PATCH_DISEASED then
+							local wins: u32 = farming.farming_windows_crossed(
+								prev_min,
+								cur_min,
+								s.players[pid].farm[fi].cycle_minutes as u32
+							)
+							local wi: u32 = 0
+							while wi < wins do
+								local rf: u64 = rng_next(&s.players[pid].combat_rng)
+								farming.farming_advance_cycle(&s.players[pid].farm[fi], (rf & 0xFF) as u8)
+								wi += 1
+							end
+						end
+						fi += 1
+					end
+				end
+				pid += 1
+			end
+		end
+
+		return hits_emitted
+	end
+
+end

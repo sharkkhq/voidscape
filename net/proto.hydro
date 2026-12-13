@@ -12,6 +12,11 @@ export const C2S_INTERACT_NPC: u16 = 0x0004
 export const C2S_INTERACT_LOC: u16 = 0x0005
 export const C2S_CHAT: u16         = 0x0006
 export const C2S_LOGOUT: u16       = 0x0007
+export const C2S_ATTACK_NPC: u16   = 0x0008
+export const C2S_TOGGLE_PRAYER: u16 = 0x0009
+export const C2S_EQUIP_ITEM: u16   = 0x000A
+export const C2S_BANK_OP: u16      = 0x000B
+export const C2S_GE_OFFER: u16     = 0x000C
 
 // ---- Server -> Client State Opcodes (S2C_*) ----
 
@@ -23,6 +28,10 @@ export const S2C_GNI_SYNC: u16       = 0x0104
 export const S2C_SKILL_UPDATE: u16   = 0x0105
 export const S2C_CHAT_MSG: u16       = 0x0106
 export const S2C_ORBS_UPDATE: u16    = 0x0107
+export const S2C_VARP_UPDATE: u16    = 0x0108
+export const S2C_CONTAINER_SLOT: u16 = 0x0109
+export const S2C_QUEST_MSG: u16      = 0x010A
+export const S2C_COMBAT_HIT: u16     = 0x010B
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -109,6 +118,128 @@ const assert(offsetof(PktOrbsUpdate, run_energy) == 4)
 const assert(offsetof(PktOrbsUpdate, summ_cur) == 5)
 const assert(offsetof(PktOrbsUpdate, flags) == 6)
 const assert(offsetof(PktOrbsUpdate, _pad) == 7)
+
+export struct PktInteractNpc, packed
+	npc_idx: u16
+	op:      u8
+	_pad:    u8
+end
+const assert(sizeof(PktInteractNpc) == 4)
+const assert(alignof(PktInteractNpc) == 1)
+const assert(offsetof(PktInteractNpc, npc_idx) == 0)
+const assert(offsetof(PktInteractNpc, op) == 2)
+const assert(offsetof(PktInteractNpc, _pad) == 3)
+
+export struct PktAttackNpc, packed
+	npc_idx: u16
+	_pad:    u16
+end
+const assert(sizeof(PktAttackNpc) == 4)
+const assert(alignof(PktAttackNpc) == 1)
+const assert(offsetof(PktAttackNpc, npc_idx) == 0)
+const assert(offsetof(PktAttackNpc, _pad) == 2)
+
+export struct PktTogglePrayer, packed
+	book:       u8
+	prayer_idx: u8
+	_pad:       u16
+end
+const assert(sizeof(PktTogglePrayer) == 4)
+const assert(alignof(PktTogglePrayer) == 1)
+const assert(offsetof(PktTogglePrayer, book) == 0)
+const assert(offsetof(PktTogglePrayer, prayer_idx) == 1)
+const assert(offsetof(PktTogglePrayer, _pad) == 2)
+
+export struct PktEquipItem, packed
+	inv_slot:   u16
+	equip_slot: u16
+end
+const assert(sizeof(PktEquipItem) == 4)
+const assert(alignof(PktEquipItem) == 1)
+const assert(offsetof(PktEquipItem, inv_slot) == 0)
+const assert(offsetof(PktEquipItem, equip_slot) == 2)
+
+export struct PktBankOp, packed
+	is_withdraw: u8
+	_pad:        [3]u8
+	item_id:     u32
+	amount:      u32
+end
+const assert(sizeof(PktBankOp) == 12)
+const assert(alignof(PktBankOp) == 1)
+const assert(offsetof(PktBankOp, is_withdraw) == 0)
+const assert(offsetof(PktBankOp, _pad) == 1)
+const assert(offsetof(PktBankOp, item_id) == 4)
+const assert(offsetof(PktBankOp, amount) == 8)
+
+export struct PktGeOffer, packed
+	is_sell:    u8
+	_pad:       [3]u8
+	item_id:    u32
+	unit_price: u32
+	qty:        u32
+end
+const assert(sizeof(PktGeOffer) == 16)
+const assert(alignof(PktGeOffer) == 1)
+const assert(offsetof(PktGeOffer, is_sell) == 0)
+const assert(offsetof(PktGeOffer, _pad) == 1)
+const assert(offsetof(PktGeOffer, item_id) == 4)
+const assert(offsetof(PktGeOffer, unit_price) == 8)
+const assert(offsetof(PktGeOffer, qty) == 12)
+
+export struct PktSkillUpdate, packed
+	skill_id: u8
+	level:    u8
+	_pad:     u16
+	xp:       u32
+end
+const assert(sizeof(PktSkillUpdate) == 8)
+const assert(alignof(PktSkillUpdate) == 1)
+const assert(offsetof(PktSkillUpdate, skill_id) == 0)
+const assert(offsetof(PktSkillUpdate, level) == 1)
+const assert(offsetof(PktSkillUpdate, _pad) == 2)
+const assert(offsetof(PktSkillUpdate, xp) == 4)
+
+export struct PktVarpUpdate, packed
+	varp_id: u16
+	_pad:    u16
+	value:   u32
+end
+const assert(sizeof(PktVarpUpdate) == 8)
+const assert(alignof(PktVarpUpdate) == 1)
+const assert(offsetof(PktVarpUpdate, varp_id) == 0)
+const assert(offsetof(PktVarpUpdate, _pad) == 2)
+const assert(offsetof(PktVarpUpdate, value) == 4)
+
+export struct PktContainerSlot, packed
+	container_id: u8
+	slot:         u8
+	_pad:         u16
+	item_id:      u32
+	amount:       u32
+end
+const assert(sizeof(PktContainerSlot) == 12)
+const assert(alignof(PktContainerSlot) == 1)
+const assert(offsetof(PktContainerSlot, container_id) == 0)
+const assert(offsetof(PktContainerSlot, slot) == 1)
+const assert(offsetof(PktContainerSlot, _pad) == 2)
+const assert(offsetof(PktContainerSlot, item_id) == 4)
+const assert(offsetof(PktContainerSlot, amount) == 8)
+
+export struct PktCombatHit, packed
+	target_kind: u8
+	target_idx:  u8
+	dmg:         u16
+	target_hp:   u16
+	_pad:        u16
+end
+const assert(sizeof(PktCombatHit) == 8)
+const assert(alignof(PktCombatHit) == 1)
+const assert(offsetof(PktCombatHit, target_kind) == 0)
+const assert(offsetof(PktCombatHit, target_idx) == 1)
+const assert(offsetof(PktCombatHit, dmg) == 2)
+const assert(offsetof(PktCombatHit, target_hp) == 4)
+const assert(offsetof(PktCombatHit, _pad) == 6)
 
 // ---- Wire Framing & Noise AEAD Record Codec ----
 
