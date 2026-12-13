@@ -1,9 +1,11 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M9)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M13)
 // Supports:
-//   --version         prints "voidscape-client 0.9.0 (m9)" and exits 0
-//   --headless-smoke  queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
-//                     1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
-//   (default)         opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
+//   --version              prints "voidscape-client 0.13.0 (m13)" and exits 0
+//   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
+//                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
+//   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
+//                          with active mixer voices, asserts 0 underruns
+//   (default)              opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
 import "std/os/window.asm" as win
@@ -13,17 +15,24 @@ import "std/os/time.asm" as ostime
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
 import "render/rhi.asm" as rhi
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 
-const INITIAL_BUF_BYTES: usize      = 8388608 // 8 MiB per buffer (color, depth, pick)
-const BACKEND_BYTES:     usize      = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
-const CHUNK_ALLOC_BYTES: usize      = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
+const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
+const BACKEND_BYTES:          usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
+const CHUNK_ALLOC_BYTES:      usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
 const NET_CLIENT_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(NetClient) == 2984)
+const AUDIO_HOST_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(AudioHost) == 2184)
+const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
+const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
 
 // Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
 const EVDEV_KEY_ESC:   i32 = 1
@@ -750,6 +759,72 @@ region text
         return 0
     end
 
+    function run_selftest_audio_soak(): i64
+        local ah_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
+        if (ah_mem as u64) == 0 then
+            write_stdout("[FAIL] voidscape-client audio-soak: vm.alloc_rw failed\n")
+            return 1
+        end
+        local ah: *audio_mod.AudioHost = ah_mem as *audio_mod.AudioHost
+        if not audio_mod.audio_host_open(ah, true) then
+            vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
+            write_stdout("[FAIL] voidscape-client audio-soak: audio_host_open failed\n")
+            return 1
+        end
+
+        // Synthesize deterministic 256-sample PCM tone and trigger active looping spatial voices
+        local tone: [256]i16
+        local s: u32 = 0
+        while s < 256 do
+            local phase: u32 = s & 31
+            local amp: i32 = 0
+            if phase < 16 then
+                amp = ((phase as i32) * 512) - 4096
+            else
+                amp = (((32 - phase) as i32) * 512) - 4096
+            end
+            tone[s as usize] = amp as i16
+            s = s + 1
+        end
+
+        mixer_mod.mixer_set_listener(&ah.mixer, 32, 32)
+        local v0: i32 = mixer_mod.mixer_play_sfx(&ah.mixer, &tone[0], 256, 32, 32)
+        local v1: i32 = mixer_mod.mixer_play_sfx(&ah.mixer, &tone[0], 256, 36, 32)
+        local v2: i32 = mixer_mod.mixer_play_sfx(&ah.mixer, &tone[0], 256, 28, 34)
+        if v0 < 0 or v1 < 0 or v2 < 0 then
+            audio_mod.audio_host_close(ah)
+            vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
+            write_stdout("[FAIL] voidscape-client audio-soak: mixer_play_sfx failed\n")
+            return 2
+        end
+        ah.mixer.voices[v0 as usize].looping = 1
+        ah.mixer.voices[v1 as usize].looping = 1
+        ah.mixer.voices[v2 as usize].looping = 1
+
+        // Mix 256 blocks * 256 frames = 65,536 stereo frames @ 48 kHz
+        local blk: u32 = 0
+        while blk < 256 do
+            local wr: i32 = audio_mod.audio_host_pump_block(ah, audio_mod.AUDIO_BLOCK_FRAMES)
+            if wr ~= (audio_mod.AUDIO_BLOCK_FRAMES as i32) then
+                audio_mod.audio_host_close(ah)
+                vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
+                write_stdout("[FAIL] voidscape-client audio-soak: pump_block failed\n")
+                return 3
+            end
+            blk = blk + 1
+        end
+
+        local ok: bool = ah.underruns == 0 and ah.frames_mixed == 65536
+        audio_mod.audio_host_close(ah)
+        vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
+        if not ok then
+            write_stdout("[FAIL] voidscape-client audio-soak: underrun or frame mismatch\n")
+            return 4
+        end
+        write_stdout("[PASS] voidscape-client audio-soak: 65536 frames, 0 underruns\n")
+        return 0
+    end
+
     function run_interactive(platform_ctx: u64, connect_arg: *const u8): i64
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
@@ -882,6 +957,32 @@ region text
         local router: inp.InputRouter
         inp.input_init(&router)
 
+        // M13 Presentation State: 14-tab HUD + World Map 755, AudioHost (live w/ headless fallback), PlayerMeshCache
+        local hud_state_mem: *u8 = vm.alloc_rw(HUD_STATE_ALLOC_BYTES)
+        local hud_state: *hud_mod.HudState = 0 as *hud_mod.HudState
+        if (hud_state_mem as u64) ~= 0 then
+            hud_state = hud_state_mem as *hud_mod.HudState
+            hud_mod.hud_state_init(hud_state, true)
+        end
+
+        local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
+        local audio_host: *audio_mod.AudioHost = 0 as *audio_mod.AudioHost
+        if (audio_mem as u64) ~= 0 then
+            audio_host = audio_mem as *audio_mod.AudioHost
+            if not audio_mod.audio_host_open(audio_host, false) then
+                vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
+                audio_mem = nil
+                audio_host = 0 as *audio_mod.AudioHost
+            end
+        end
+
+        local mesh_cache_mem: *u8 = vm.alloc_rw(MESH_CACHE_ALLOC_BYTES)
+        local mesh_cache: *kit_mod.PlayerMeshCache = 0 as *kit_mod.PlayerMeshCache
+        if (mesh_cache_mem as u64) ~= 0 then
+            mesh_cache = mesh_cache_mem as *kit_mod.PlayerMeshCache
+            kit_mod.mesh_cache_init(mesh_cache)
+        end
+
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
@@ -904,6 +1005,9 @@ region text
                             running = false
                         elseif inp.input_handle_hotkey(&router, ev.a as u32) then
                             // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
+                            if hud_state ~= (0 as *hud_mod.HudState) then
+                                hud_mod.hud_set_tab(hud_state, router.active_tab as u32)
+                            end
                         elseif ev.a == EVDEV_KEY_LEFT then
                             key_left = true
                         elseif ev.a == EVDEV_KEY_RIGHT then
@@ -1217,10 +1321,25 @@ region text
                 win.present(&window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
             end
 
+            if audio_host ~= (0 as *audio_mod.AudioHost) then
+                mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
+                audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES)
+            end
+
             tick = tick + 1
             ostime.sleep_ns(16000000)
         end
 
+        if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
+            vm.free(mesh_cache_mem, MESH_CACHE_ALLOC_BYTES)
+        end
+        if audio_host ~= (0 as *audio_mod.AudioHost) then
+            audio_mod.audio_host_close(audio_host)
+            vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
+        end
+        if hud_state ~= (0 as *hud_mod.HudState) then
+            vm.free(hud_state_mem, HUD_STATE_ALLOC_BYTES)
+        end
         win.close(&window)
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
@@ -1234,11 +1353,14 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.9.0 (m9)\n")
+            write_stdout("voidscape-client 0.13.0 (m13)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
             return run_headless_smoke()
+        end
+        if cli.has_flag(argc, argv, "--selftest-audio-soak") ~= 0 then
+            return run_selftest_audio_soak()
         end
         local connect_arg: *const u8 = cli.find_flag(argc, argv, "--connect")
         return run_interactive(platform_ctx, connect_arg)

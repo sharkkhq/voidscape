@@ -10,6 +10,7 @@ import "std/os/vm.asm" as vm
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/os/net.asm" as osnet
+import "std/os/audio.asm" as os_audio
 import "std/mem.asm" as mem
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
@@ -21,11 +22,15 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
 import "render/rhi.asm" as rhi
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
+import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/client/net_client.hydro.asm" as netc
@@ -61,11 +66,15 @@ _client_entry:
 		ret
 	end
 
+	emit mixer_mod.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit kit_mod.text
 	emit inp.text
+	emit audio_mod.text
+	emit hud_mod.text
 	emit rhi.text
 	emit rhi.rodata
 	emit proto.text
@@ -81,6 +90,7 @@ _client_entry:
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
+	emit os_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -151,11 +161,15 @@ _start:
 		bl _sys_exit_group
 	end
 
+	emit mixer_mod.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit kit_mod.text
 	emit inp.text
+	emit audio_mod.text
+	emit hud_mod.text
 	emit rhi.text
 	emit rhi.rodata
 	emit proto.text
@@ -176,6 +190,8 @@ _start:
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
+	emit os_audio.text
+	emit os_audio.rodata
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -222,11 +238,15 @@ _start:
 		ret
 	end
 
+	emit mixer_mod.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit kit_mod.text
 	emit inp.text
+	emit audio_mod.text
+	emit hud_mod.text
 	emit rhi.text
 	emit proto.text
 	emit sync.text
@@ -239,6 +259,7 @@ _start:
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
+	emit os_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -261,6 +282,7 @@ rdata_start:
 	emit osfs.rdata
 	emit ostime.rdata
 	emit osnet.rdata
+	emit os_audio.rdata
 	emit rng.rdata
 	align 8
 iat_start:
@@ -268,6 +290,7 @@ iat_start:
 	emit osfs.iat
 	emit ostime.iat
 	emit osnet.iat
+	emit os_audio.iat
 	emit rng.iat
 iat_end:
 	align 4
@@ -276,6 +299,7 @@ idt_start:
 	emit osfs.idt
 	emit ostime.idt
 	emit osnet.idt
+	emit os_audio.idt
 	emit rng.idt
 	fill 20, 0
 idt_end:

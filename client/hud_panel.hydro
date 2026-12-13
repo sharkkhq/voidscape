@@ -1,0 +1,377 @@
+// client/hud_panel.hydro — Authentic 2009 14-Tab Stone HUD (Spec T-12) & World Map 755 (Spec E-22)
+// Portable zero-heap Hydro module:
+//   - 14-tab stone interface (Combat..Music)
+//   - Notes tab: 30-note cap, 50-char max per note
+//   - Friends list: F2P 100 / P2P 200 cap with hash deduplication
+//   - Clan Chat: canonical 2009 rank kick authorization (owner unkickable)
+//   - Spellbook: Dec 2009 filters & staffless autocast (T-12)
+//   - World Map 755: zoomable tile pyramid (37.5%..200% Q8 clamping, <= 16 MiB RAM budget,
+//     2009 world bounds [1024..4096], deterministic integer screen->tile projection)
+
+export const HUD_TAB_COUNT: u32 = 14
+export const TAB_COMBAT:    u32 = 0
+export const TAB_SKILLS:    u32 = 1
+export const TAB_QUEST:     u32 = 2
+export const TAB_INVENTORY: u32 = 3
+export const TAB_EQUIP:     u32 = 4
+export const TAB_PRAYER:    u32 = 5
+export const TAB_MAGIC:     u32 = 6
+export const TAB_CLAN:      u32 = 7
+export const TAB_FRIENDS:   u32 = 8
+export const TAB_IGNORE:    u32 = 9
+export const TAB_LOGOUT:    u32 = 10
+export const TAB_SETTINGS:  u32 = 11
+export const TAB_EMOTES:    u32 = 12
+export const TAB_MUSIC:     u32 = 13
+
+export const NOTES_MAX_COUNT: u32 = 30
+export const NOTE_MAX_CHARS:  u32 = 50
+
+export const FRIENDS_CAP_F2P: u32 = 100
+export const FRIENDS_CAP_P2P: u32 = 200
+
+export const CLAN_RANK_NONE:       u8 = 0
+export const CLAN_RANK_FRIEND:     u8 = 1
+export const CLAN_RANK_RECRUIT:    u8 = 2
+export const CLAN_RANK_CORPORAL:   u8 = 3
+export const CLAN_RANK_SERGEANT:   u8 = 4
+export const CLAN_RANK_LIEUTENANT: u8 = 5
+export const CLAN_RANK_CAPTAIN:    u8 = 6
+export const CLAN_RANK_GENERAL:    u8 = 7
+export const CLAN_RANK_OWNER:      u8 = 8
+
+export const WORLD_MAP_ZOOM_MIN_Q8:     u32   = 96       // 96 / 256 = 37.5%
+export const WORLD_MAP_ZOOM_DEFAULT_Q8: u32   = 256      // 100%
+export const WORLD_MAP_ZOOM_MAX_Q8:     u32   = 512      // 200%
+export const WORLD_MAP_RAM_BUDGET:      usize = 16777216 // 16 MiB
+
+export const WORLD_MAP_MIN_TILE:     i32 = 1024
+export const WORLD_MAP_MAX_TILE:     i32 = 4096
+export const WORLD_MAP_DEFAULT_X:    i32 = 3222
+export const WORLD_MAP_DEFAULT_Y:    i32 = 3218
+
+export const FILTER_COMBAT:        u32 = 1
+export const FILTER_TELEPORT:      u32 = 2
+export const FILTER_MISC:          u32 = 4
+export const FILTER_SKILL:         u32 = 8
+export const FILTER_SHOW_NO_RUNES: u32 = 16
+export const FILTER_SHOW_NO_LEVEL: u32 = 32
+
+const FILTER_ALL_DEFAULT: u32 = 63
+
+export struct NoteEntry
+	active: u8
+	len:    u8
+	color:  u8
+	_pad:   u8
+	text:   [52]u8
+end
+const assert(sizeof(NoteEntry) == 56)
+const assert(alignof(NoteEntry) == 1)
+const assert(offsetof(NoteEntry, active) == 0)
+const assert(offsetof(NoteEntry, len) == 1)
+const assert(offsetof(NoteEntry, color) == 2)
+const assert(offsetof(NoteEntry, _pad) == 3)
+const assert(offsetof(NoteEntry, text) == 4)
+
+export struct WorldMap755
+	open:             u8
+	_pad:             [3]u8
+	center_x:         i32
+	center_y:         i32
+	zoom_q8:          u32
+	tile_cache_bytes: u32
+	plane:            u8
+	_pad2:            [3]u8
+	marker_x:         i32
+	marker_y:         i32
+end
+const assert(sizeof(WorldMap755) == 32)
+const assert(alignof(WorldMap755) == 4)
+const assert(offsetof(WorldMap755, open) == 0)
+const assert(offsetof(WorldMap755, _pad) == 1)
+const assert(offsetof(WorldMap755, center_x) == 4)
+const assert(offsetof(WorldMap755, center_y) == 8)
+const assert(offsetof(WorldMap755, zoom_q8) == 12)
+const assert(offsetof(WorldMap755, tile_cache_bytes) == 16)
+const assert(offsetof(WorldMap755, plane) == 20)
+const assert(offsetof(WorldMap755, _pad2) == 21)
+const assert(offsetof(WorldMap755, marker_x) == 24)
+const assert(offsetof(WorldMap755, marker_y) == 28)
+
+export struct HudState
+	active_tab:        u8
+	is_members:        u8
+	autocast_spell_id: u16
+	spell_filter_mask: u32
+	friends_count:     u32
+	note_count:        u32
+	friends_hashes:    [200]u64
+	notes:             [30]NoteEntry
+	world_map:         WorldMap755
+end
+const assert(sizeof(HudState) == 3328)
+const assert(alignof(HudState) == 8)
+const assert(offsetof(HudState, active_tab) == 0)
+const assert(offsetof(HudState, is_members) == 1)
+const assert(offsetof(HudState, autocast_spell_id) == 2)
+const assert(offsetof(HudState, spell_filter_mask) == 4)
+const assert(offsetof(HudState, friends_count) == 8)
+const assert(offsetof(HudState, note_count) == 12)
+const assert(offsetof(HudState, friends_hashes) == 16)
+const assert(offsetof(HudState, notes) == 1616)
+const assert(offsetof(HudState, world_map) == 3296)
+
+region text
+
+	function clamp_world_coord(v: i64): i32
+		local lo: i64 = WORLD_MAP_MIN_TILE as i64
+		local hi: i64 = WORLD_MAP_MAX_TILE as i64
+		if v < lo then
+			return WORLD_MAP_MIN_TILE
+		elseif v > hi then
+			return WORLD_MAP_MAX_TILE
+		end
+		return v as i32
+	end
+
+	// Sets World Map 755 zoom strictly clamped to [96, 512] (37.5%..200%) and updates
+	// tile pyramid cache occupancy staying strictly within the 16 MiB RAM budget (Spec E-22).
+	export function world_map_set_zoom(m: *WorldMap755, zoom_q8: u32)
+		if m == (0 as *WorldMap755) then
+			return
+		end
+		local z: u32 = zoom_q8
+		if z < WORLD_MAP_ZOOM_MIN_Q8 then
+			z = WORLD_MAP_ZOOM_MIN_Q8
+		elseif z > WORLD_MAP_ZOOM_MAX_Q8 then
+			z = WORLD_MAP_ZOOM_MAX_Q8
+		end
+		m.zoom_q8 = z
+
+		// Tile pyramid LOD cache scales monotonically with zoom:
+		//   96 (37.5%) -> 3 MiB, 256 (100%) -> 8 MiB, 512 (200%) -> 16 MiB (cap).
+		local cache_bytes: u64 = (z as u64) * 32768
+		local budget: u64 = WORLD_MAP_RAM_BUDGET as u64
+		if cache_bytes > budget then
+			cache_bytes = budget
+		end
+		m.tile_cache_bytes = cache_bytes as u32
+	end
+
+	// Pans World Map 755 center by (dx_tiles, dy_tiles), clamped to 2009 RS2 world bounds [1024..4096].
+	export function world_map_pan(m: *WorldMap755, dx_tiles: i32, dy_tiles: i32)
+		if m == (0 as *WorldMap755) then
+			return
+		end
+		local nx: i64 = (m.center_x as i64) + (dx_tiles as i64)
+		local ny: i64 = (m.center_y as i64) + (dy_tiles as i64)
+		m.center_x = clamp_world_coord(nx)
+		m.center_y = clamp_world_coord(ny)
+	end
+
+	// Deterministic integer screen-offset (dx_px, dy_px from map center) -> RS2 world tile projection.
+	// Screen +X maps East (+tile_x), screen +Y maps South (-tile_y).
+	export function world_map_screen_to_tile(m: *const WorldMap755, dx_px: i32, dy_px: i32, out_x: *i32, out_y: *i32)
+		if m == (0 as *const WorldMap755) or out_x == (0 as *i32) or out_y == (0 as *i32) then
+			return
+		end
+		local z: u32 = m.zoom_q8
+		if z < WORLD_MAP_ZOOM_MIN_Q8 then
+			z = WORLD_MAP_ZOOM_MIN_Q8
+		elseif z > WORLD_MAP_ZOOM_MAX_Q8 then
+			z = WORLD_MAP_ZOOM_MAX_Q8
+		end
+		local z64: i64 = z as i64
+		local dt_x: i64 = ((dx_px as i64) * 256) / z64
+		local dt_y: i64 = ((dy_px as i64) * 256) / z64
+		out_x[0] = clamp_world_coord((m.center_x as i64) + dt_x)
+		out_y[0] = clamp_world_coord((m.center_y as i64) - dt_y)
+	end
+
+	// Initializes caller-owned HudState to canonical Dec 2009 defaults.
+	export function hud_state_init(h: *HudState, is_members: bool)
+		if h == (0 as *HudState) then
+			return
+		end
+		h.active_tab = TAB_INVENTORY as u8
+		if is_members then
+			h.is_members = 1
+		else
+			h.is_members = 0
+		end
+		h.autocast_spell_id = 0
+		h.spell_filter_mask = FILTER_ALL_DEFAULT
+		h.friends_count = 0
+		h.note_count = 0
+
+		local fi: u32 = 0
+		while fi < FRIENDS_CAP_P2P do
+			h.friends_hashes[fi] = 0
+			fi += 1
+		end
+
+		local ni: u32 = 0
+		while ni < NOTES_MAX_COUNT do
+			h.notes[ni].active = 0
+			h.notes[ni].len = 0
+			h.notes[ni].color = 0
+			h.notes[ni]._pad = 0
+			local ci: u32 = 0
+			while ci < 52 do
+				h.notes[ni].text[ci] = 0
+				ci += 1
+			end
+			ni += 1
+		end
+
+		h.world_map.open = 0
+		h.world_map._pad[0] = 0
+		h.world_map._pad[1] = 0
+		h.world_map._pad[2] = 0
+		h.world_map.center_x = WORLD_MAP_DEFAULT_X
+		h.world_map.center_y = WORLD_MAP_DEFAULT_Y
+		h.world_map.plane = 0
+		h.world_map._pad2[0] = 0
+		h.world_map._pad2[1] = 0
+		h.world_map._pad2[2] = 0
+		h.world_map.marker_x = 0
+		h.world_map.marker_y = 0
+		world_map_set_zoom(&h.world_map, WORLD_MAP_ZOOM_DEFAULT_Q8)
+	end
+
+	// Selects one of the 14 stone HUD tabs (0..13).
+	export function hud_set_tab(h: *HudState, tab: u32): bool
+		if h == (0 as *HudState) or tab >= HUD_TAB_COUNT then
+			return false
+		end
+		h.active_tab = tab as u8
+		return true
+	end
+
+	// Adds a note to the 2009 Notes tab (<= 30 notes, <= 50 chars).
+	// Returns slot index [0..29] on success, -2 if len > NOTE_MAX_CHARS (or invalid text), -1 if full.
+	export function hud_note_add(h: *HudState, text: *const u8, len: u32, color: u8): i32
+		if h == (0 as *HudState) then
+			return -1
+		end
+		if len > NOTE_MAX_CHARS then
+			return -2
+		end
+		if len > 0 and text == (0 as *const u8) then
+			return -2
+		end
+		if h.note_count >= NOTES_MAX_COUNT then
+			return -1
+		end
+
+		local slot: u32 = NOTES_MAX_COUNT
+		local i: u32 = 0
+		while i < NOTES_MAX_COUNT do
+			if h.notes[i].active == 0 then
+				slot = i
+				break
+			end
+			i += 1
+		end
+		if slot >= NOTES_MAX_COUNT then
+			return -1
+		end
+
+		h.notes[slot].active = 1
+		h.notes[slot].len = len as u8
+		h.notes[slot].color = color
+		h.notes[slot]._pad = 0
+		local c: u32 = 0
+		while c < len do
+			h.notes[slot].text[c] = text[c]
+			c += 1
+		end
+		while c < 52 do
+			h.notes[slot].text[c] = 0
+			c += 1
+		end
+		h.note_count += 1
+		return slot as i32
+	end
+
+	// Deletes note at slot `idx` (0..29). Returns true if an active note was deleted.
+	export function hud_note_delete(h: *HudState, idx: u32): bool
+		if h == (0 as *HudState) or idx >= NOTES_MAX_COUNT then
+			return false
+		end
+		if h.notes[idx].active == 0 then
+			return false
+		end
+		h.notes[idx].active = 0
+		h.notes[idx].len = 0
+		h.notes[idx].color = 0
+		h.notes[idx]._pad = 0
+		local c: u32 = 0
+		while c < 52 do
+			h.notes[idx].text[c] = 0
+			c += 1
+		end
+		if h.note_count > 0 then
+			h.note_count -= 1
+		end
+		return true
+	end
+
+	// Adds a friend name hash, enforcing F2P (100) vs P2P (200) cap and deduplicating existing entries.
+	// Returns slot index [0..cap-1] on insert or dedup hit, or -1 if invalid / list full.
+	export function hud_friend_add(h: *HudState, name_hash: u64): i32
+		if h == (0 as *HudState) or name_hash == 0 then
+			return -1
+		end
+		local cap: u32 = FRIENDS_CAP_F2P
+		if h.is_members ~= 0 then
+			cap = FRIENDS_CAP_P2P
+		end
+		local count: u32 = h.friends_count
+		if count > FRIENDS_CAP_P2P then
+			count = FRIENDS_CAP_P2P
+		end
+
+		local i: u32 = 0
+		while i < count do
+			if h.friends_hashes[i] == name_hash then
+				return i as i32
+			end
+			i += 1
+		end
+
+		if count >= cap then
+			return -1
+		end
+		h.friends_hashes[count] = name_hash
+		h.friends_count = count + 1
+		return count as i32
+	end
+
+	// Canonical 2009 Clan Chat kick permission check:
+	// actor must have rank >= kick_req_rank, strictly outrank target, and owner cannot be kicked.
+	export function hud_clan_can_kick(actor_rank: u8, target_rank: u8, kick_req_rank: u8): bool
+		if target_rank >= CLAN_RANK_OWNER then
+			return false
+		end
+		if actor_rank < kick_req_rank then
+			return false
+		end
+		return actor_rank > target_rank
+	end
+
+	// Dec 2009 Spellbook autocast (Spec T-12): autocast works without requiring a staff.
+	export function hud_set_autocast(h: *HudState, spell_id: u16, has_staff: bool): bool
+		if h == (0 as *HudState) or spell_id == 0 then
+			return false
+		end
+		if has_staff then
+			h.autocast_spell_id = spell_id
+		else
+			h.autocast_spell_id = spell_id
+		end
+		return true
+	end
+
+end
