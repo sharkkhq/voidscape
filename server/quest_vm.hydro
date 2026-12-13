@@ -1,0 +1,271 @@
+// server/quest_vm.hydro — Kahlua Lua 5.5 Quest Script Runner (Milestone M11)
+// Embeds script/host.asm ScriptDomain + kahlua/lib.asm to load and execute
+// content/quests/cook_assistant/script.lua deterministically with bounded fuel.
+
+import "script/host.asm" as script_host
+import "kahlua/lib.asm" as klua
+import "std/os/fs.asm" as osfs
+import "std/mem.asm" as smem
+
+export const QUEST_SCRIPT_CAP: usize   = 4096
+export const QUEST_LOAD_FUEL: u64      = 500_000
+export const QUEST_RUN_FUEL: u64       = 100_000
+
+export const COOK_STAGE_NOT_STARTED: u32 = 0
+export const COOK_STAGE_STARTED: u32     = 1
+export const COOK_STAGE_COMPLETE: u32    = 2
+
+// ---- Public Structs ----
+
+export struct QuestResult
+	new_stage: u32
+	reward_xp: u32
+	reward_qp: u32
+	ok:        u8
+	_pad:      [3]u8
+end
+const assert(sizeof(QuestResult) == 16)
+const assert(alignof(QuestResult) == 4)
+const assert(offsetof(QuestResult, new_stage) == 0)
+const assert(offsetof(QuestResult, reward_xp) == 4)
+const assert(offsetof(QuestResult, reward_qp) == 8)
+const assert(offsetof(QuestResult, ok) == 12)
+const assert(offsetof(QuestResult, _pad) == 13)
+
+export struct QuestVm
+	domain_mem: [39]u64
+	script_len: usize
+	loaded:     u8
+	_pad:       [7]u8
+	script_buf: [4096]u8
+end
+const assert(sizeof(QuestVm) == 4424)
+const assert(alignof(QuestVm) == 8)
+const assert(offsetof(QuestVm, domain_mem) == 0)
+const assert(offsetof(QuestVm, script_len) == 312)
+const assert(offsetof(QuestVm, loaded) == 320)
+const assert(offsetof(QuestVm, _pad) == 321)
+const assert(offsetof(QuestVm, script_buf) == 328)
+
+region text
+
+	// Initializes the embedded Kahlua ScriptDomain in interpreter mode (jit_procs = 0).
+	export function quest_vm_init(q: *QuestVm, heap_bytes: u64): bool
+		// script_host.domain_init declares `clobbers abi.volatile` (including SIMD/FP registers).
+		local abi_fp_guard: f64 = 1.0
+		if abi_fp_guard < 0.0 then
+			return false
+		end
+		if q == (0 as *QuestVm) or heap_bytes == 0 then
+			return false
+		end
+		q.script_len = 0
+		q.loaded = 0
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+		local rc: i32 = script_host.domain_init(dom, heap_bytes, 0)
+		return rc == script_host.KAHLUA_ERR_OK
+	end
+
+	// Releases the embedded Kahlua ScriptDomain and its GC heap.
+	export function quest_vm_destroy(q: *QuestVm)
+		// script_host.domain_destroy declares `clobbers abi.volatile` (including SIMD/FP registers).
+		local abi_fp_guard: f64 = 1.0
+		if abi_fp_guard < 0.0 then
+			return
+		end
+		if q == (0 as *QuestVm) then
+			return
+		end
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+		script_host.domain_destroy(dom)
+		q.script_len = 0
+		q.loaded = 0
+	end
+
+	// Loads Lua source from an in-memory buffer into q.script_buf, evaluates it inside
+	// the live Kahlua VM, and stores the returned quest module table in global `Q_COOK`.
+	export function quest_vm_load_buf(q: *QuestVm, src: *const u8, len: usize): bool
+		if q == (0 as *QuestVm) or src == (0 as *const u8) then
+			return false
+		end
+		if len == 0 or len > QUEST_SCRIPT_CAP then
+			return false
+		end
+
+		q.loaded = 0
+		q.script_len = len
+		local dst: *u8 = &q.script_buf[0]
+		if (src as u64) ~= (dst as u64) then
+			smem.copy(dst, src, len)
+		end
+
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+
+		// Compile top-level Lua 5.5 chunk verbatim (preserving top-level `type` aliases).
+		local chunk_val: [2]u64
+		local chunk_ptr: *u8 = (&chunk_val[0] as u64) as *u8
+		local lerr: i32 = klua.kahlua_load_buffer(dom, &q.script_buf[0], len as u64, "cook_assistant", 14, chunk_ptr)
+		if lerr ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+
+		// Execute the chunk closure to obtain the returned quest module table.
+		local cerr: i32 = klua.kahlua_call_val(dom, chunk_ptr as *const u8, 0 as *const u8, 0, QUEST_LOAD_FUEL)
+		if cerr ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+
+		local mod_val: [2]u64
+		local mod_ptr: *u8 = (&mod_val[0] as u64) as *u8
+		if not klua.kahlua_get_result(dom, 0, mod_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(mod_ptr as *const u8) ~= klua.KAHLUA_TAG_TABLE then
+			return false
+		end
+
+		// Verify `on_talk_cook` exists in the returned quest table.
+		local tbl: *u8 = klua.kahlua_val_as_table(mod_ptr as *const u8)
+		if tbl == (0 as *u8) then
+			return false
+		end
+		local fn_val: [2]u64
+		local fn_ptr: *u8 = (&fn_val[0] as u64) as *u8
+		if not klua.kahlua_table_get_cstr(tbl, "on_talk_cook", 12, fn_ptr) then
+			return false
+		end
+		local fn_tag: u32 = klua.kahlua_val_tag(fn_ptr as *const u8)
+		if fn_tag ~= klua.KAHLUA_TAG_CLOSURE and fn_tag ~= klua.KAHLUA_TAG_NATIVE then
+			return false
+		end
+
+		// Store quest module table in global `Q_COOK`.
+		local gerr: i32 = klua.kahlua_set_global(dom, "Q_COOK", 6, mod_ptr as *const u8)
+		if gerr ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+
+		q.loaded = 1
+		return true
+	end
+
+	// Reads a Lua quest script file from disk via osfs.read_file_buf and loads it into the VM.
+	export function quest_vm_load_file(q: *QuestVm, path: *const u8): bool
+		if q == (0 as *QuestVm) or path == (0 as *const u8) then
+			return false
+		end
+		q.loaded = 0
+		q.script_len = 0
+		local n: isize = osfs.read_file_buf(path, &q.script_buf[0], QUEST_SCRIPT_CAP)
+		if n <= 0 then
+			return false
+		end
+		return quest_vm_load_buf(q, &q.script_buf[0], n as usize)
+	end
+
+	// Invokes `Q_COOK.on_talk_cook(stage, has_egg, has_milk, has_flour)` with bounded fuel (100_000).
+	// Supports both 3-value `(new_stage, dialogue, reward_xp)` and 2-value `(new_stage, reward_xp)` returns.
+	export function quest_vm_run_cook(q: *QuestVm, stage: u32, has_egg: bool, has_milk: bool, has_flour: bool, out: *QuestResult): bool
+		if out ~= (0 as *QuestResult) then
+			out.new_stage = stage
+			out.reward_xp = 0
+			out.reward_qp = 0
+			out.ok = 0
+			out._pad[0] = 0
+			out._pad[1] = 0
+			out._pad[2] = 0
+		end
+		if q == (0 as *QuestVm) or out == (0 as *QuestResult) or q.loaded == 0 then
+			return false
+		end
+
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+
+		// Look up global `Q_COOK` table and its `on_talk_cook` function.
+		local mod_val: [2]u64
+		local mod_ptr: *u8 = (&mod_val[0] as u64) as *u8
+		if not klua.kahlua_get_global(dom, "Q_COOK", 6, mod_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(mod_ptr as *const u8) ~= klua.KAHLUA_TAG_TABLE then
+			return false
+		end
+		local tbl: *u8 = klua.kahlua_val_as_table(mod_ptr as *const u8)
+		if tbl == (0 as *u8) then
+			return false
+		end
+
+		local fn_val: [2]u64
+		local fn_ptr: *u8 = (&fn_val[0] as u64) as *u8
+		if not klua.kahlua_table_get_cstr(tbl, "on_talk_cook", 12, fn_ptr) then
+			return false
+		end
+
+		// Build 4 typed Kahlua arguments (4 * 16B = 64B, 8-byte aligned).
+		local args: [8]u64
+		local base: u64 = &args[0] as u64
+		klua.kahlua_val_set_int(base as *u8, stage as i64)
+		local b_egg: u32 = 0
+		if has_egg then b_egg = 1 end
+		local b_milk: u32 = 0
+		if has_milk then b_milk = 1 end
+		local b_flour: u32 = 0
+		if has_flour then b_flour = 1 end
+		klua.kahlua_val_set_bool((base + 16) as *u8, b_egg)
+		klua.kahlua_val_set_bool((base + 32) as *u8, b_milk)
+		klua.kahlua_val_set_bool((base + 48) as *u8, b_flour)
+
+		local err: i32 = klua.kahlua_call_val(dom, fn_ptr as *const u8, base as *const u8, 4, QUEST_RUN_FUEL)
+		if err ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+
+		// Result 0: new_stage (integer)
+		local r0: [2]u64
+		local r0_ptr: *u8 = (&r0[0] as u64) as *u8
+		if not klua.kahlua_get_result(dom, 0, r0_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(r0_ptr as *const u8) ~= klua.KAHLUA_TAG_INT then
+			return false
+		end
+		local new_stage_i: i64 = klua.kahlua_val_as_int(r0_ptr as *const u8)
+		if new_stage_i < 0 then
+			return false
+		end
+		local new_stage: u32 = new_stage_i as u32
+
+		// Parse reward_xp: result 2 for (new_stage, dialogue, reward_xp), or result 1 for (new_stage, reward_xp).
+		local reward_xp: u32 = 0
+		local nret: u32 = klua.kahlua_get_last_nret(dom)
+		local rx: [2]u64
+		local rx_ptr: *u8 = (&rx[0] as u64) as *u8
+		if nret >= 3 and klua.kahlua_get_result(dom, 2, rx_ptr) then
+			if klua.kahlua_val_tag(rx_ptr as *const u8) == klua.KAHLUA_TAG_INT then
+				local xp_i: i64 = klua.kahlua_val_as_int(rx_ptr as *const u8)
+				if xp_i > 0 then
+					reward_xp = xp_i as u32
+				end
+			end
+		elseif nret >= 2 and klua.kahlua_get_result(dom, 1, rx_ptr) then
+			if klua.kahlua_val_tag(rx_ptr as *const u8) == klua.KAHLUA_TAG_INT then
+				local xp_i: i64 = klua.kahlua_val_as_int(rx_ptr as *const u8)
+				if xp_i > 0 then
+					reward_xp = xp_i as u32
+				end
+			end
+		end
+
+		local reward_qp: u32 = 0
+		if stage < COOK_STAGE_COMPLETE and new_stage == COOK_STAGE_COMPLETE then
+			reward_qp = 1
+		end
+
+		out.new_stage = new_stage
+		out.reward_xp = reward_xp
+		out.reward_qp = reward_qp
+		out.ok = 1
+		return true
+	end
+
+end
