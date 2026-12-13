@@ -1,0 +1,269 @@
+// tests/test_client_m13.hydro — Milestone M13 Audio Soak (E-15), BonePose16 & PlayerMeshCache (E-22),
+// 14-Tab Stone HUD, 2009 Social/Notes/Clan/Autocast (T-12) & World Map 755 Verification Suite
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/client/audio_host.hydro.asm" as audio_host
+import "build/gen/render/kit_mesh.hydro.asm" as kit_mesh
+import "build/gen/client/hud_panel.hydro.asm" as hud_panel
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_msg(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	export function run_test(): i64
+		// ---- 1. E-15 Real-Time Audio Mixer Soak (CTX_RING_ONLY) + 500th-Track Air Guitar ----
+		local ah_mem: *u8 = vm.alloc_rw(4096)
+		if (ah_mem as u64) == 0 then
+			return 1
+		end
+		local ah: *audio_host.AudioHost = (ah_mem as u64) as *audio_host.AudioHost
+		if not audio_host.audio_host_open(ah, true) then
+			vm.free(ah_mem, 4096)
+			return 2
+		end
+
+		local pcm_sample: [64]i16
+		local si: u32 = 0
+		while si < 64 do
+			pcm_sample[si as usize] = ((si as i32) * 200 - 6400) as i16
+			si += 1
+		end
+		mixer_mod.mixer_set_listener(&ah.mixer, 32, 32)
+		mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 33, 32)
+
+		local blk: u32 = 0
+		while blk < 256 do
+			local wr: i32 = audio_host.audio_host_pump_block(ah, 256)
+			if wr ~= 256 then
+				audio_host.audio_host_close(ah)
+				vm.free(ah_mem, 4096)
+				return 3
+			end
+			blk += 1
+		end
+		if ah.frames_mixed ~= 65536 or ah.underruns ~= 0 then
+			audio_host.audio_host_close(ah)
+			vm.free(ah_mem, 4096)
+			return 4
+		end
+
+		// Music track unlock table: 499 tracks -> Air Guitar still locked; 500th unlocks Air Guitar!
+		local tid: u32 = 0
+		while tid < 499 do
+			if not audio_host.audio_host_unlock_track(ah, tid) then
+				return 5
+			end
+			tid += 1
+		end
+		// Duplicate unlock must be idempotent
+		if audio_host.audio_host_unlock_track(ah, 10) then
+			return 6
+		end
+		if ah.tracks_unlocked ~= 499 or ah.air_guitar_unlocked ~= 0 then
+			return 7
+		end
+		if not audio_host.audio_host_unlock_track(ah, 499) then
+			return 8
+		end
+		if ah.tracks_unlocked ~= 500 or ah.air_guitar_unlocked ~= 1 or not audio_host.audio_host_has_track(ah, 499) then
+			return 9
+		end
+		audio_host.audio_host_close(ah)
+		vm.free(ah_mem, 4096)
+
+		// ---- 2. E-22 BonePose16 Interpolation & 128-Slot PlayerMeshCache (10,000 Swaps, 0 Leaks) ----
+		local pose_a: kit_mesh.BonePose16
+		local pose_b: kit_mesh.BonePose16
+		local pose_mid: kit_mesh.BonePose16
+		kit_mesh.bone_pose_identity(&pose_a)
+		kit_mesh.bone_pose_identity(&pose_b)
+		pose_b.bones[0].tx_q8 = 512
+		pose_b.bones[0].rx_q14 = 8192
+		kit_mesh.bone_pose_lerp(&pose_a, &pose_b, 16384, &pose_mid)
+		if pose_mid.bones[0].tx_q8 ~= 256 or pose_mid.bones[0].rx_q14 ~= 4096 then
+			return 10
+		end
+		// Clamp t_q15 > 32768
+		kit_mesh.bone_pose_lerp(&pose_a, &pose_b, 50000, &pose_mid)
+		if pose_mid.bones[0].tx_q8 ~= 512 then
+			return 11
+		end
+
+		local mc_mem: *u8 = vm.alloc_rw(16384)
+		if (mc_mem as u64) == 0 then
+			return 12
+		end
+		local mc: *kit_mesh.PlayerMeshCache = (mc_mem as u64) as *kit_mesh.PlayerMeshCache
+		kit_mesh.mesh_cache_init(mc)
+
+		// Duplicate outfits must share 1 slot
+		local key1: kit_mesh.PlayerKitKey
+		smem.zero(&key1 as *u8, sizeof(kit_mesh.PlayerKitKey))
+		key1.equip_ids[3] = 4151
+		key1.body_colors = 0x11223344
+		local s1: u32 = kit_mesh.mesh_cache_acquire(mc, &key1)
+		local s2: u32 = kit_mesh.mesh_cache_acquire(mc, &key1)
+		if s1 == kit_mesh.CACHE_INVALID or s1 ~= s2 or mc.active_slots ~= 1 or mc.hits ~= 1 or mc.misses ~= 1 then
+			return 13
+		end
+		if not kit_mesh.mesh_cache_release(mc, s1) or mc.active_slots ~= 1 then
+			return 14
+		end
+		if not kit_mesh.mesh_cache_release(mc, s2) or mc.active_slots ~= 0 then
+			return 15
+		end
+
+		// 10,000 appearance swaps with zero free-list leaks
+		local swap: u32 = 0
+		while swap < 10000 do
+			local k: kit_mesh.PlayerKitKey
+			smem.zero(&k as *u8, sizeof(kit_mesh.PlayerKitKey))
+			k.equip_ids[3] = 1000 + (swap % 255)
+			k.body_colors = swap
+			local sl: u32 = kit_mesh.mesh_cache_acquire(mc, &k)
+			if sl == kit_mesh.CACHE_INVALID then
+				return 16
+			end
+			if not kit_mesh.mesh_cache_release(mc, sl) then
+				return 17
+			end
+			swap += 1
+		end
+		if mc.active_slots ~= 0 then
+			return 18
+		end
+
+		// Pin all 128 distinct slots -> 129th distinct outfit must return CACHE_INVALID
+		local pinned: [128]u32
+		local pi: u32 = 0
+		while pi < 128 do
+			local k: kit_mesh.PlayerKitKey
+			smem.zero(&k as *u8, sizeof(kit_mesh.PlayerKitKey))
+			k.equip_ids[0] = 5000 + pi
+			pinned[pi as usize] = kit_mesh.mesh_cache_acquire(mc, &k)
+			if pinned[pi as usize] == kit_mesh.CACHE_INVALID then
+				return 19
+			end
+			pi += 1
+		end
+		local k_extra: kit_mesh.PlayerKitKey
+		smem.zero(&k_extra as *u8, sizeof(kit_mesh.PlayerKitKey))
+		k_extra.equip_ids[0] = 9999
+		if kit_mesh.mesh_cache_acquire(mc, &k_extra) ~= kit_mesh.CACHE_INVALID then
+			return 20
+		end
+		pi = 0
+		while pi < 128 do
+			kit_mesh.mesh_cache_release(mc, pinned[pi as usize])
+			pi += 1
+		end
+		if mc.active_slots ~= 0 then
+			return 21
+		end
+		vm.free(mc_mem, 16384)
+
+		// ---- 3. T-12 14-Tab HUD, 30 Notes/50 Chars, 100 F2P / 200 P2P Friends, Clan Kick, Staffless Autocast & World Map 755 ----
+		local hud_mem: *u8 = vm.alloc_rw(4096)
+		if (hud_mem as u64) == 0 then
+			return 22
+		end
+		local h: *hud_panel.HudState = (hud_mem as u64) as *hud_panel.HudState
+
+		// F2P cap = 100 friends
+		hud_panel.hud_state_init(h, false)
+		if not hud_panel.hud_set_tab(h, 13) or hud_panel.hud_set_tab(h, 14) then
+			return 23
+		end
+		local fi: u32 = 0
+		while fi < 100 do
+			if hud_panel.hud_friend_add(h, (fi as u64) + 1) < 0 then
+				return 24
+			end
+			fi += 1
+		end
+		if hud_panel.hud_friend_add(h, 999) >= 0 then
+			return 25
+		end
+
+		// P2P cap = 200 friends
+		hud_panel.hud_state_init(h, true)
+		fi = 0
+		while fi < 200 do
+			if hud_panel.hud_friend_add(h, (fi as u64) + 1) < 0 then
+				return 26
+			end
+			fi += 1
+		end
+		if hud_panel.hud_friend_add(h, 999) >= 0 then
+			return 27
+		end
+
+		// 30 notes cap + 50 char cap
+		local long_note: *const u8 = "01234567890123456789012345678901234567890123456789X"
+		if hud_panel.hud_note_add(h, long_note, 51, 0) ~= -2 then
+			return 28
+		end
+		local ni: u32 = 0
+		while ni < 30 do
+			if hud_panel.hud_note_add(h, "Slayer task: Abyssal demons", 27, 1) < 0 then
+				return 29
+			end
+			ni += 1
+		end
+		if hud_panel.hud_note_add(h, "Overflow note", 13, 0) ~= -1 then
+			return 30
+		end
+		if not hud_panel.hud_note_delete(h, 0) or hud_panel.hud_note_add(h, "Reused slot", 11, 0) ~= 0 then
+			return 31
+		end
+
+		// Clan chat rank kick checks
+		if not hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_CAPTAIN, hud_panel.CLAN_RANK_SERGEANT, hud_panel.CLAN_RANK_LIEUTENANT) then
+			return 32
+		end
+		if hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_CAPTAIN, hud_panel.CLAN_RANK_GENERAL, hud_panel.CLAN_RANK_LIEUTENANT) then
+			return 33
+		end
+		if hud_panel.hud_clan_can_kick(hud_panel.CLAN_RANK_OWNER, hud_panel.CLAN_RANK_OWNER, hud_panel.CLAN_RANK_LIEUTENANT) then
+			return 34
+		end
+
+		// Dec 2009 staffless autocast (T-12)
+		if not hud_panel.hud_set_autocast(h, 1189, false) or h.autocast_spell_id ~= 1189 then
+			return 35
+		end
+
+		// World Map 755 zoom clamping (37.5%..200%) & <= 16 MiB RAM budget (E-22)
+		hud_panel.world_map_set_zoom(&h.world_map, 10)
+		if h.world_map.zoom_q8 ~= hud_panel.WORLD_MAP_ZOOM_MIN_Q8 or (h.world_map.tile_cache_bytes as usize) > hud_panel.WORLD_MAP_RAM_BUDGET then
+			return 36
+		end
+		hud_panel.world_map_set_zoom(&h.world_map, 999)
+		if h.world_map.zoom_q8 ~= hud_panel.WORLD_MAP_ZOOM_MAX_Q8 or (h.world_map.tile_cache_bytes as usize) > hud_panel.WORLD_MAP_RAM_BUDGET then
+			return 37
+		end
+		hud_panel.world_map_pan(&h.world_map, -10000, 10000)
+		if h.world_map.center_x ~= 1024 or h.world_map.center_y ~= 4096 then
+			return 38
+		end
+
+		vm.free(hud_mem, 4096)
+
+		write_msg("[PASS] test_client_m13 (E-15 audio soak/Air Guitar, E-22 BonePose16/10k MeshCache, T-12 HUD/Map 755)\n", 101)
+		return 0
+	end
+
+end
