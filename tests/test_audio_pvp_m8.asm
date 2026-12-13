@@ -199,6 +199,23 @@ main:
 				goto .done
 			end
 
+			// Edge case: dx = INT32_MIN (0x80000000) -> L=0, R=0 without abs overflow
+			movi @a0, 0x80000000
+			a1 = 0
+			movi @a2, 32768
+			a3 := lr_out
+			invoke mixer.mixer_calc_spatial_gains
+			t0 = mem32[lr_out + 0]
+			if t0 ~= 0 then
+				r0 = 19
+				goto .done
+			end
+			t0 = mem32[lr_out + 4]
+			if t0 ~= 0 then
+				r0 = 19
+				goto .done
+			end
+
 			// ================================================================
 			// 3. Audio Mixer: Stereo panning (East -> R > L, West -> L > R)
 			// ================================================================
@@ -395,6 +412,60 @@ main:
 				goto .done
 			end
 
+			// 48.16 cursor_q16 >= (2^32 << 16): non-looping stops, looping wraps cleanly
+			a0 := mx
+			invoke mixer.mixer_init
+			a0 := mx
+			a1 := pcm_pos
+			a2 = 8
+			a3 = 0
+			a4 = 0
+			invoke mixer.mixer_play_sfx
+			// Voice 0 starts at AudioMixer.voices (+16); cursor_q16 at +16 (+32 total), active at +32 (+48), looping at +33 (+49)
+			movi @t0, 0x0001000000000000
+			mem64[mx + 32] = t0
+			a0 := mx
+			a1 := out_buf
+			a2 = 1
+			invoke mixer.mixer_render_stereo_i16
+			t0 = mem8[mx + 48]
+			if t0 ~= 0 then
+				r0 = 32
+				goto .done
+			end
+			t0 = mem16[out_buf + 0]
+			if t0 ~= 0 then
+				r0 = 33
+				goto .done
+			end
+
+			// Now looping = 1 with cursor_q16 = 0x0001000000000000 -> wraps to idx 0, renders +20000, stays active
+			a0 := mx
+			a1 := pcm_pos
+			a2 = 8
+			a3 = 0
+			a4 = 0
+			invoke mixer.mixer_play_sfx
+			movi @t0, 0x0001000000000000
+			mem64[mx + 32] = t0
+			t0 = 1
+			mem8[mx + 49] = t0
+			a0 := mx
+			a1 := out_buf
+			a2 = 1
+			invoke mixer.mixer_render_stereo_i16
+			t0 = mem8[mx + 48]
+			if t0 ~= 1 then
+				r0 = 34
+				goto .done
+			end
+			t0 = mem16[out_buf + 0]
+			movi @t1, 20000
+			if t0 ~= t1 then
+				r0 = 35
+				goto .done
+			end
+
 			// ================================================================
 			// 5. PvP/BH Combat Brackets
 			// ================================================================
@@ -502,7 +573,7 @@ main:
 				goto .done
 			end
 
-			// Clamp to 100%
+			// Clamp to 100% (including u32::MAX minutes_elapsed without overflow)
 			a0 = 90
 			movi @a1, 75000
 			a2 = 1
@@ -511,6 +582,16 @@ main:
 			invoke pvp.pvp_ep_tick_accrue
 			if r0 ~= 100 then
 				r0 = 54
+				goto .done
+			end
+			a0 = 0
+			movi @a1, 75000
+			a2 = 1
+			a3 = 1
+			movi @a4, 0xFFFFFFFF
+			invoke pvp.pvp_ep_tick_accrue
+			if r0 ~= 100 then
+				r0 = 55
 				goto .done
 			end
 
@@ -722,10 +803,10 @@ main:
 			end
 
 			// Print pass banner
-			a0 = 1
+			a0 = io.STDOUT_FD
 			addr @a1, msg_pass
 			a2 = MSG_PASS_LEN
-			invoke io.write
+			invoke io.write_all
 			t0 = MSG_PASS_LEN
 			if r0 ~= t0 then
 				r0 = 110

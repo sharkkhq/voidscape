@@ -292,10 +292,10 @@ region text
 		hash_soak_state(players, npcs, out_hash32)
 
 		local t1: u64 = ostime.clock_monotonic_ns()
-		if t1 >= t0 then
+		if t1 > t0 then
 			return t1 - t0
 		end
-		return 0
+		return 1
 	end
 
 end

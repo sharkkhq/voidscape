@@ -141,6 +141,9 @@ region text
 
 	// Initializes TzTok-Jad at canonical 250 HP with healers not yet spawned.
 	export function jad_init(j: *JadState)
+		if j == (0 as *JadState) then
+			return
+		end
 		j.hp = JAD_MAX_HP
 		j.max_hp = JAD_MAX_HP
 		j.healers_spawned = 0
@@ -151,6 +154,9 @@ region text
 	// Applies damage to TzTok-Jad. Returns 4 (Yt-HurKot healer count) when Jad
 	// crosses <= 50% HP while alive and healers_spawned == 0; returns 0 otherwise.
 	export function jad_on_damage(j: *JadState, dmg: u32): u32
+		if j == (0 as *JadState) or j.hp == 0 then
+			return 0
+		end
 		if dmg >= (j.hp as u32) then
 			j.hp = 0
 			return 0
@@ -167,11 +173,11 @@ region text
 	// Heals TzTok-Jad. If Jad reaches full HP (max_hp), resets healers_spawned = 0
 	// and marks healed_to_full = 1 so crossing <= 50% HP again respawns healers.
 	export function jad_on_heal(j: *JadState, amt: u32)
-		if j.hp == 0 then
+		if j == (0 as *JadState) or j.hp == 0 then
 			return
 		end
-		local nhp: u32 = (j.hp as u32) + amt
-		if nhp >= (j.max_hp as u32) then
+		local nhp: u64 = (j.hp as u64) + (amt as u64)
+		if nhp >= (j.max_hp as u64) then
 			j.hp = j.max_hp
 			j.healers_spawned = 0
 			j.healed_to_full = 1
@@ -186,6 +192,9 @@ region text
 
 	// Initializes a Tormented Demon at 326 HP with active Fire Shield.
 	export function td_init(td: *TdState, init_pray: u8, init_atk: u8)
+		if td == (0 as *TdState) then
+			return
+		end
 		td.hp = TD_MAX_HP
 		td.max_hp = TD_MAX_HP
 		td.shield_off_ticks = 0
@@ -197,6 +206,9 @@ region text
 
 	// Advances Tormented Demon by 1 game tick (0.6s), decrementing shield_off_ticks.
 	export function td_tick(td: *TdState)
+		if td == (0 as *TdState) then
+			return
+		end
 		if td.shield_off_ticks > 0 then
 			td.shield_off_ticks = td.shield_off_ticks - 1
 		end
@@ -213,7 +225,7 @@ region text
 		raw_dmg: u32,
 		is_darklight: bool
 	): u32
-		if td.hp == 0 or style > STYLE_MAGIC then
+		if td == (0 as *TdState) or td.hp == 0 or style > STYLE_MAGIC then
 			return 0
 		end
 		if style == td.pray_style then
@@ -264,6 +276,9 @@ region text
 
 	// Initializes a Wilderness Revenant with given max HP and finite heal charges.
 	export function rev_init(r: *RevState, max_hp: u16, heals_left: u8)
+		if r == (0 as *RevState) then
+			return
+		end
 		r.hp = max_hp
 		r.max_hp = max_hp
 		r.heals_left = heals_left
@@ -273,6 +288,9 @@ region text
 
 	// Advances Revenant heal cooldown by 1 game tick.
 	export function rev_tick(r: *RevState)
+		if r == (0 as *RevState) then
+			return
+		end
 		if r.heal_cd > 0 then
 			r.heal_cd = r.heal_cd - 1
 		end
@@ -280,10 +298,10 @@ region text
 
 	// Attempts a Revenant food-heal:
 	// Triggers when hp > 0, hp * 2 <= max_hp, heals_left > 0, and heal_cd == 0.
-	// Sets heal_cd = 15, decrements heals_left, heals max_hp / 4 capped at max_hp.
+	// Sets heal_cd = 15, decrements heals_left, heals max(1, max_hp / 4) capped at max_hp.
 	// Returns actual HP healed (0 if did not heal).
 	export function rev_try_heal(r: *RevState): u32
-		if r.max_hp == 0 or r.hp == 0 then
+		if r == (0 as *RevState) or r.max_hp == 0 or r.hp == 0 then
 			return 0
 		end
 		if ((r.hp as u32) * 2) > (r.max_hp as u32) then
@@ -297,6 +315,9 @@ region text
 		r.heals_left = r.heals_left - 1
 
 		local heal: u32 = (r.max_hp as u32) / 4
+		if heal < 1 then
+			heal = 1
+		end
 		local nhp: u32 = (r.hp as u32) + heal
 		if nhp > (r.max_hp as u32) then
 			nhp = r.max_hp as u32

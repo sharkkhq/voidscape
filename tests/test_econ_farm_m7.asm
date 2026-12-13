@@ -106,6 +106,20 @@ main:
 				goto .done
 			end
 
+			// Ceil rounding on guide 101: ceil(101 * 105 / 100) == 107, floor(101 * 95 / 100) == 95
+			a0 = 101
+			invoke ge.ge_guide_min
+			if r0 ~= 95 then
+				r0 = 11
+				goto .done
+			end
+			a0 = 101
+			invoke ge.ge_guide_max
+			if r0 ~= 107 then
+				r0 = 11
+				goto .done
+			end
+
 			// Reject 94 and 106 on guide 100
 			a0 = 94
 			a1 = 100
@@ -353,6 +367,29 @@ main:
 				goto .done
 			end
 
+			// Verify b.next_id = 0xFFFFFFFF wraps cleanly to 1 (never 0)
+			movi @t0, 0xFFFFFFFF
+			mem32[book + ge.GeBook.next_id] = t0
+			t0 = 4
+			mem32[offer + ge.GeOffer.player_id] = t0
+			t0 = 100
+			mem32[offer + ge.GeOffer.unit_price] = t0
+			t0 = 1
+			mem32[offer + ge.GeOffer.qty_total] = t0
+			a0 := book
+			a1 := offer
+			a2 = 100
+			invoke ge.ge_place_and_match
+			if r0 <s 0 then
+				r0 = 37
+				goto .done
+			end
+			t0 = mem32[book + ge.GeBook.next_id]
+			if t0 ~= 1 then
+				r0 = 38
+				goto .done
+			end
+
 			// ================================================================
 			// 3. T-06: 2009 QP Trade Limit (5k..10k F2P, 5k..60k P2P)
 			// ================================================================
@@ -562,6 +599,16 @@ main:
 				goto .done
 			end
 
+			// Verify advance_cycle on PATCH_READY is a no-op, and max_stage == 0 plants READY
+			a0 := patch
+			a1 = 0
+			invoke farm.farming_advance_cycle
+			t0 = mem8[patch + farm.FarmPatch.state]
+			if t0 ~= farm.PATCH_READY then
+				r0 = 66
+				goto .done
+			end
+
 			// ================================================================
 			// 7. T-07: DISEASED -> DEAD
 			// ================================================================
@@ -588,6 +635,38 @@ main:
 			t0 = mem8[patch + farm.FarmPatch.state]
 			if t0 ~= farm.PATCH_DEAD then
 				r0 = 68
+				goto .done
+			end
+
+			// Verify advance_cycle & harvest_one on PATCH_DEAD are safe no-ops
+			a0 := patch
+			a1 = 200
+			invoke farm.farming_advance_cycle
+			t0 = mem8[patch + farm.FarmPatch.state]
+			if t0 ~= farm.PATCH_DEAD then
+				r0 = 69
+				goto .done
+			end
+			a0 := patch
+			a1 = 1
+			a2 = 0
+			invoke farm.farming_harvest_one
+			if r0 ~= 0 then
+				r0 = 69
+				goto .done
+			end
+
+			// Verify max_stage == 0 plants directly as PATCH_READY
+			a0 := patch
+			movi @a1, 207
+			a2 = 0
+			a3 = 20
+			a4 = 50
+			a5 = farm.COMPOST_NONE
+			invoke farm.farming_plant
+			t0 = mem8[patch + farm.FarmPatch.state]
+			if t0 ~= farm.PATCH_READY then
+				r0 = 69
 				goto .done
 			end
 

@@ -44,7 +44,11 @@ region text
 
 	// 2009 PvP World combat bracket delta: floor(0.10 * CL) + 5 + wildy_lvl
 	export function pvp_bracket_delta(combat_lvl: u32, wildy_lvl: u32): u32
-		return (combat_lvl / 10) + 5 + wildy_lvl
+		local d: u64 = ((combat_lvl as u64) / 10) + 5 + (wildy_lvl as u64)
+		if d > 0xFFFFFFFF then
+			return 0xFFFFFFFF
+		end
+		return d as u32
 	end
 
 	// Returns true if attacker (cl_a) can attack target (cl_b) at wildy_lvl.

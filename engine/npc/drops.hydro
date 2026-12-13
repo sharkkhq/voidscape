@@ -51,7 +51,16 @@ region text
 		local acc: u64 = 0
 		local i: u32 = 0
 		while i < count do
-			acc = acc + (entries[i].weight as u64)
+			if i > 2147483647 then
+				return -1
+			end
+			local w: u64 = entries[i].weight as u64
+			local next_acc: u64 = acc + w
+			if next_acc < acc then
+				acc = 0xFFFFFFFFFFFFFFFF
+			else
+				acc = next_acc
+			end
 			if r < acc then
 				return i as i32
 			end

@@ -287,13 +287,44 @@ region text
     end
 
     function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter)
-        if router.menu_open == 0 or router.menu_w <= 0 or router.menu_h <= 0 then
+        if rt == (0 as *rast.RenderTarget3D) or router == (0 as *const inp.InputRouter) then
             return
         end
-        local mx: i32 = router.menu_x
-        local my: i32 = router.menu_y
-        local mw: i32 = router.menu_w
-        local mh: i32 = router.menu_h
+        if router.menu_open == 0 or router.menu_w <= 0 or router.menu_h <= 0 or rt.width == 0 or rt.height == 0 then
+            return
+        end
+        local vpw: i64 = rt.width as i64
+        local vph: i64 = rt.height as i64
+        local mw64: i64 = router.menu_w as i64
+        local mh64: i64 = router.menu_h as i64
+        if mw64 > vpw then
+            mw64 = vpw
+        end
+        if mh64 > vph then
+            mh64 = vph
+        end
+        local mx64: i64 = router.menu_x as i64
+        local my64: i64 = router.menu_y as i64
+        if mx64 + mw64 > vpw then
+            mx64 = vpw - mw64
+        end
+        if mx64 < 0 then
+            mx64 = 0
+        end
+        if my64 + mh64 > vph then
+            my64 = vph - mh64
+        end
+        if my64 < 0 then
+            my64 = 0
+        end
+        if mw64 <= 0 or mh64 <= 0 then
+            return
+        end
+
+        local mx: i32 = mx64 as i32
+        local my: i32 = my64 as i32
+        local mw: i32 = mw64 as i32
+        local mh: i32 = mh64 as i32
 
         // Dark-stone background & border
         fill_rect_rt(rt, mx, my, mw, mh, 0xFF2B241C)
@@ -302,16 +333,41 @@ region text
         fill_rect_rt(rt, mx, my, 1, mh, 0xFF6B5D4A)
         fill_rect_rt(rt, mx + mw - 1, my, 1, mh, 0xFF6B5D4A)
 
-        // Header strip ("Choose Option")
-        fill_rect_rt(rt, mx + 1, my + 1, mw - 2, inp.CTX_MENU_HDR_H - 2, 0xFF1E1913)
-        fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
+        if mw <= 2 or mh <= 2 then
+            return
+        end
+        local inner_bottom: i32 = my + mh - 1
 
+        // Header strip ("Choose Option"), clipped strictly inside menu border
+        local hdr_h: i32 = inp.CTX_MENU_HDR_H - 2
+        if (my + 1 + hdr_h) > inner_bottom then
+            hdr_h = inner_bottom - (my + 1)
+        end
+        if hdr_h > 0 then
+            fill_rect_rt(rt, mx + 1, my + 1, mw - 2, hdr_h, 0xFF1E1913)
+        end
+        if mw > 8 and (my + 10) <= inner_bottom then
+            fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
+        end
+
+        local count: u32 = router.menu_count
+        if count > inp.CTX_MENU_MAX then
+            count = inp.CTX_MENU_MAX
+        end
         local hov: i32 = inp.ctx_menu_hit_row(router, router.cursor_x, router.cursor_y)
         local i: u32 = 0
-        while i < router.menu_count do
+        while i < count do
             local ry: i32 = my + inp.CTX_MENU_HDR_H + (i as i32) * inp.CTX_MENU_ROW_H
-            if (i as i32) == hov then
-                fill_rect_rt(rt, mx + 2, ry, mw - 4, inp.CTX_MENU_ROW_H - 1, 0xFF4A3F31)
+            if ry >= inner_bottom then
+                break
+            end
+            local row_avail_h: i32 = inner_bottom - ry
+            if (i as i32) == hov and mw > 4 then
+                local hh: i32 = inp.CTX_MENU_ROW_H - 1
+                if hh > row_avail_h then
+                    hh = row_avail_h
+                end
+                fill_rect_rt(rt, mx + 2, ry, mw - 4, hh, 0xFF4A3F31)
             end
             local pip_col: u32 = 0xFFB8ADA0
             local act: u16 = router.menu[i].action_code
@@ -322,8 +378,12 @@ region text
             elseif act == inp.ACT_EXAMINE then
                 pip_col = 0xFF4AC8E8
             end
-            fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
-            fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
+            if mw >= 14 and row_avail_h >= 10 then
+                fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
+            end
+            if mw > 24 and row_avail_h >= 8 then
+                fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
+            end
             i = i + 1
         end
     end
@@ -745,49 +805,52 @@ region text
                         end
                     elseif ev.c == wabi.BTN_RIGHT and is_press then
                         inp.ctx_menu_clear(&router)
-                        local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
-                        local npc_id: u32 = 42
-                        if has_pick and ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
-                            local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
-                            local rkind: u32 = rpid >> 29
-                            if rkind == terr_mod.PICK_TILE then
-                                walk_tid = (rpid >> 12) & 0x1FFFF
-                            elseif rkind == terr_mod.PICK_NPC then
-                                npc_id = (rpid >> 12) & 0x1FFFF
+                        if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
+                            fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
+                            local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
+                            local npc_id: u32 = 42
+                            if has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                                local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                                local rkind: u32 = rpid >> 29
+                                if rkind == terr_mod.PICK_TILE then
+                                    walk_tid = (rpid >> 12) & 0x1FFFF
+                                elseif rkind == terr_mod.PICK_NPC then
+                                    npc_id = (rpid >> 12) & 0x1FFFF
+                                end
                             end
+                            inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
+                            local e_walk: inp.ContextMenuEntry
+                            e_walk.action_code = inp.ACT_WALK_HERE
+                            e_walk.priority = inp.PRIO_WALK_HERE
+                            e_walk.target_kind = inp.TARGET_TILE
+                            e_walk.target_sub = 0
+                            e_walk._pad = 0
+                            e_walk.target_id = walk_tid
+                            e_walk.label_id = 0
+                            inp.ctx_menu_push(&router, &e_walk)
+
+                            local e_exam: inp.ContextMenuEntry
+                            e_exam.action_code = inp.ACT_EXAMINE
+                            e_exam.priority = inp.PRIO_EXAMINE
+                            e_exam.target_kind = inp.TARGET_NPC
+                            e_exam.target_sub = 0
+                            e_exam._pad = 0
+                            e_exam.target_id = npc_id
+                            e_exam.label_id = 0
+                            inp.ctx_menu_push(&router, &e_exam)
+
+                            local e_cancel: inp.ContextMenuEntry
+                            e_cancel.action_code = inp.ACT_CANCEL
+                            e_cancel.priority = inp.PRIO_CANCEL
+                            e_cancel.target_kind = inp.TARGET_NONE
+                            e_cancel.target_sub = 0
+                            e_cancel._pad = 0
+                            e_cancel.target_id = 0
+                            e_cancel.label_id = 0
+                            inp.ctx_menu_push(&router, &e_cancel)
+
+                            inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
                         end
-                        inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
-                        local e_walk: inp.ContextMenuEntry
-                        e_walk.action_code = inp.ACT_WALK_HERE
-                        e_walk.priority = inp.PRIO_WALK_HERE
-                        e_walk.target_kind = inp.TARGET_TILE
-                        e_walk.target_sub = 0
-                        e_walk._pad = 0
-                        e_walk.target_id = walk_tid
-                        e_walk.label_id = 0
-                        inp.ctx_menu_push(&router, &e_walk)
-
-                        local e_exam: inp.ContextMenuEntry
-                        e_exam.action_code = inp.ACT_EXAMINE
-                        e_exam.priority = inp.PRIO_EXAMINE
-                        e_exam.target_kind = inp.TARGET_NPC
-                        e_exam.target_sub = 0
-                        e_exam._pad = 0
-                        e_exam.target_id = npc_id
-                        e_exam.label_id = 0
-                        inp.ctx_menu_push(&router, &e_exam)
-
-                        local e_cancel: inp.ContextMenuEntry
-                        e_cancel.action_code = inp.ACT_CANCEL
-                        e_cancel.priority = inp.PRIO_CANCEL
-                        e_cancel.target_kind = inp.TARGET_NONE
-                        e_cancel.target_sub = 0
-                        e_cancel._pad = 0
-                        e_cancel.target_id = 0
-                        e_cancel.label_id = 0
-                        inp.ctx_menu_push(&router, &e_cancel)
-
-                        inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
                     elseif ev.c == wabi.BTN_LEFT and is_press then
                         if router.menu_open ~= 0 then
                             local hit_row: i32 = inp.ctx_menu_hit_row(&router, ev.a, ev.b)

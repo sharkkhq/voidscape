@@ -290,6 +290,27 @@ main:
 				goto .done
 			end
 
+			// Edge case: Jad starting <= 50% HP (hp=100, healers_spawned=0) + u32::MAX heal overflow check
+			a0 := p0
+			invoke bosses.jad_init
+			t0 = 100
+			mem16[p0 + bosses.JadState.hp] = t0
+			a0 := p0
+			a1 = 10
+			invoke bosses.jad_on_damage
+			if r0 ~= 4 then
+				r0 = 37
+				goto .done
+			end
+			a0 := p0
+			movi @a1, 0xFFFFFFFF
+			invoke bosses.jad_on_heal
+			t0 = mem16[p0 + bosses.JadState.hp]
+			if t0 ~= 250 then
+				r0 = 38
+				goto .done
+			end
+
 			// ================================================================
 			// 2. Barrows Chest, Gem/Mega-Rare RoW, Weighted Roll, Charms, Clue
 			// ================================================================
@@ -609,6 +630,19 @@ main:
 				goto .done
 			end
 
+			// Edge case: td_on_hit when td.hp == 0 returns 0
+			t0 = 0
+			mem16[p0 + bosses.TdState.hp] = t0
+			a0 := p0
+			a1 = bosses.STYLE_RANGED
+			a2 = 40
+			a3 = 1
+			invoke bosses.td_on_hit
+			if r0 ~= 0 then
+				r0 = 81
+				goto .done
+			end
+
 			// ================================================================
 			// 4. Corporeal Beast Non-Spear Halving & Revenant Heal + 15-Tick CD
 			// ================================================================
@@ -636,7 +670,15 @@ main:
 			a2 = 2
 			invoke bosses.rev_init
 
-			// Above 50% (hp=51) -> no heal
+			// Above 50% (hp=51) and overhealed (hp=120 > max_hp=100) -> no heal
+			t0 = 120
+			mem16[p0 + bosses.RevState.hp] = t0
+			a0 := p0
+			invoke bosses.rev_try_heal
+			if r0 ~= 0 then
+				r0 = 87
+				goto .done
+			end
 			t0 = 51
 			mem16[p0 + bosses.RevState.hp] = t0
 			a0 := p0

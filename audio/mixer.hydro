@@ -85,6 +85,9 @@ region text
 	// dy = src_y - listener_y
 	// out_lr[0] = gain_l_q15, out_lr[1] = gain_r_q15.
 	export function mixer_calc_spatial_gains(dx: i32, dy: i32, base_q15: u32, out_lr: *u32)
+		if out_lr == (0 as *u32) then
+			return
+		end
 		local adx: u32 = abs_i32_to_u32(dx)
 		local ady: u32 = abs_i32_to_u32(dy)
 		local dist: u32 = adx
@@ -127,6 +130,9 @@ region text
 	end
 
 	export function mixer_init(m: *AudioMixer)
+		if m == (0 as *AudioMixer) then
+			return
+		end
 		m.listener_x = 0
 		m.listener_y = 0
 		m.master_q15 = GAIN_UNITY_Q15
@@ -154,6 +160,9 @@ region text
 	end
 
 	export function mixer_set_listener(m: *AudioMixer, lx: i32, ly: i32)
+		if m == (0 as *AudioMixer) then
+			return
+		end
 		m.listener_x = lx
 		m.listener_y = ly
 		local lr: [2]u32
@@ -171,7 +180,7 @@ region text
 	end
 
 	export function mixer_play_sfx(m: *AudioMixer, pcm: *const i16, count: u32, sx: i32, sy: i32): i32
-		if pcm == (0 as *const i16) or count == 0 then
+		if m == (0 as *AudioMixer) or pcm == (0 as *const i16) or count == 0 then
 			return -1
 		end
 		local i: u32 = 0
@@ -206,6 +215,9 @@ region text
 	// Renders `frame_count` stereo frames (L, R interleaved i16) with linear interpolation
 	// and saturating i32/i64 -> [-32768, 32767] clamping.
 	export function mixer_render_stereo_i16(m: *AudioMixer, out_lr_i16: *i16, frame_count: u32)
+		if m == (0 as *AudioMixer) or frame_count == 0 or out_lr_i16 == (0 as *i16) then
+			return
+		end
 		local master: i64 = m.master_q15 as i64
 		local f: u32 = 0
 		while f < frame_count do
@@ -218,22 +230,25 @@ region text
 					if cnt == 0 or (m.voices[v].pcm_i16 as u64) == 0 then
 						m.voices[v].active = 0
 					else
+						local cnt64: u64 = cnt as u64
 						local cur: u64 = m.voices[v].cursor_q16
-						local idx: u32 = (cur >> 16) as u32
-						if idx >= cnt then
+						local raw_idx: u64 = cur >> 16
+						if raw_idx >= cnt64 then
 							if m.voices[v].looping ~= 0 then
-								idx = idx % cnt
-								cur = ((idx as u64) << 16) | (cur & 65535)
+								raw_idx = raw_idx % cnt64
+								cur = (raw_idx << 16) | (cur & 65535)
+								m.voices[v].cursor_q16 = cur
 							else
 								m.voices[v].active = 0
 							end
 						end
 
 						if m.voices[v].active ~= 0 then
+							local idx: usize = raw_idx as usize
 							local pcm: *const i16 = m.voices[v].pcm_i16
 							local s0: i64 = pcm[idx] as i64
 							local s1: i64 = s0
-							if idx + 1 < cnt then
+							if raw_idx + 1 < cnt64 then
 								s1 = pcm[idx + 1] as i64
 							elseif m.voices[v].looping ~= 0 then
 								s1 = pcm[0] as i64
@@ -246,9 +261,9 @@ region text
 
 							local next_cur: u64 = cur + (m.voices[v].step_q16 as u64)
 							local next_idx: u64 = next_cur >> 16
-							if next_idx >= (cnt as u64) then
+							if next_idx >= cnt64 then
 								if m.voices[v].looping ~= 0 then
-									local wrap_idx: u64 = next_idx % (cnt as u64)
+									local wrap_idx: u64 = next_idx % cnt64
 									m.voices[v].cursor_q16 = (wrap_idx << 16) | (next_cur & 65535)
 								else
 									m.voices[v].cursor_q16 = next_cur
@@ -277,7 +292,7 @@ region text
 				acc_r = -32768
 			end
 
-			local out_idx: u32 = f * 2
+			local out_idx: usize = (f as usize) * 2
 			out_lr_i16[out_idx] = acc_l as i16
 			out_lr_i16[out_idx + 1] = acc_r as i16
 			f += 1

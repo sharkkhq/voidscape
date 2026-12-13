@@ -177,6 +177,10 @@ main:
 			a5 += arena
 			invoke replay.soak_run_deterministic
 			elapsed := r0
+			if elapsed == 0 then
+				r0 = 19
+				goto .done
+			end
 
 			// Assert avg_ms_per_tick < 100 ms (elapsed_ns < 2,000,000,000 ns)
 			movi @t0, MAX_ELAPSED_NS
@@ -210,6 +214,10 @@ main:
 			movi @a5, OFF_HASH2
 			a5 += arena
 			invoke replay.soak_run_deterministic
+			if r0 == 0 then
+				r0 = 29
+				goto .done
+			end
 
 			movi @a0, OFF_HASH1
 			a0 += arena
@@ -252,6 +260,10 @@ main:
 			movi @a5, OFF_HASH3
 			a5 += arena
 			invoke replay.soak_run_deterministic
+			if r0 == 0 then
+				r0 = 39
+				goto .done
+			end
 
 			movi @a0, OFF_HASH1
 			a0 += arena

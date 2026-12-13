@@ -50,7 +50,7 @@ const assert(offsetof(FarmPatch, _pad) == 11)
 region text
 
 	// Exact RS2 global growth clock window crossings:
-	// (cur_min / cycle_min) - (prev_min / cycle_min).
+	// (cur_min / cycle_min) - (prev_min / cycle_min), clamped to u32 max.
 	export function farming_windows_crossed(prev_min: u64, cur_min: u64, cycle_min: u32): u32
 		if (cycle_min == 0) or (cur_min <= prev_min) then
 			return 0
@@ -61,7 +61,11 @@ region text
 		if cur_w <= prev_w then
 			return 0
 		end
-		return (cur_w - prev_w) as u32
+		local diff: u64 = cur_w - prev_w
+		if diff > 0xFFFFFFFF then
+			return 0xFFFFFFFF
+		end
+		return diff as u32
 	end
 
 	// Plants a crop in the patch, setting initial harvest lives = 3 + compost (3/4/5).
@@ -73,6 +77,9 @@ region text
 		disease_q8: u8,
 		compost: u8
 	)
+		if p == (0 as *FarmPatch) then
+			return
+		end
 		local comp: u8 = compost
 		if comp > COMPOST_SUPER then
 			comp = COMPOST_SUPER
@@ -124,6 +131,9 @@ region text
 	// DISEASED -> DEAD; GROWING rolls disease (rng_byte < chance -> DISEASED),
 	// otherwise stage += 1 (stage == max_stage -> READY).
 	export function farming_advance_cycle(p: *FarmPatch, rng_byte: u8)
+		if p == (0 as *FarmPatch) then
+			return
+		end
 		if p.state == PATCH_DISEASED then
 			p.state = PATCH_DEAD
 			return
@@ -136,7 +146,9 @@ region text
 			p.state = PATCH_DISEASED
 			return
 		end
-		p.stage += 1
+		if p.stage < p.max_stage then
+			p.stage += 1
+		end
 		if p.stage >= p.max_stage then
 			p.stage = p.max_stage
 			p.state = PATCH_READY
@@ -145,6 +157,9 @@ region text
 
 	// Cures a diseased patch (DISEASED -> GROWING). Returns true if cured.
 	export function farming_cure(p: *FarmPatch): bool
+		if p == (0 as *FarmPatch) then
+			return false
+		end
 		if p.state ~= PATCH_DISEASED then
 			return false
 		end
@@ -157,6 +172,9 @@ region text
 	// On non-save, decrements lives; clears patch to EMPTY when lives == 0.
 	// Returns true if 1 crop was harvested, false if patch is not READY or depleted.
 	export function farming_harvest_one(p: *FarmPatch, has_secateurs: bool, rng_u32: u32): bool
+		if p == (0 as *FarmPatch) then
+			return false
+		end
 		if (p.state ~= PATCH_READY) or (p.lives == 0) then
 			return false
 		end
