@@ -1,0 +1,302 @@
+// engine/econ/ge.hydro — December 2009 Grand Exchange Order-Matching Engine & QP Trade Limit
+// 100% deterministic integer-only math (ZERO f32/f64).
+// Matches RuneScape 2009 Game Design Spec §5.3 & §5.4.2.
+
+export const GE_EMPTY: u8 = 0
+export const GE_ACTIVE: u8 = 1
+export const GE_PARTIAL: u8 = 2
+export const GE_COMPLETED: u8 = 3
+export const GE_ABORTED: u8 = 4
+
+export const GE_MAX_OFFERS: u32 = 64
+export const GE_BUY_WINDOW_TICKS: u32 = 24000
+
+export struct GeOffer
+	offer_id:      u32
+	player_id:     u32
+	item_id:       u32
+	unit_price:    u32
+	qty_total:     u32
+	qty_filled:    u32
+	coins_settled: u64
+	created_tick:  u64
+	is_sell:       u8
+	state:         u8
+	_pad:          [6]u8
+end
+const assert(sizeof(GeOffer) == 48)
+const assert(alignof(GeOffer) == 8)
+const assert(offsetof(GeOffer, offer_id) == 0)
+const assert(offsetof(GeOffer, player_id) == 4)
+const assert(offsetof(GeOffer, item_id) == 8)
+const assert(offsetof(GeOffer, unit_price) == 12)
+const assert(offsetof(GeOffer, qty_total) == 16)
+const assert(offsetof(GeOffer, qty_filled) == 20)
+const assert(offsetof(GeOffer, coins_settled) == 24)
+const assert(offsetof(GeOffer, created_tick) == 32)
+const assert(offsetof(GeOffer, is_sell) == 40)
+const assert(offsetof(GeOffer, state) == 41)
+const assert(offsetof(GeOffer, _pad) == 42)
+
+export struct GeBook
+	next_id: u32
+	count:   u32
+	offers:  [64]GeOffer
+end
+const assert(sizeof(GeBook) == 3080)
+const assert(alignof(GeBook) == 8)
+const assert(offsetof(GeBook, next_id) == 0)
+const assert(offsetof(GeBook, count) == 4)
+const assert(offsetof(GeBook, offers) == 8)
+
+region text
+
+	// Canonical 2009 -5% Guide Price Band floor (Spec §5.3.2):
+	// max(1, floor(guide_price * 95 / 100)), u64-safe.
+	export function ge_guide_min(guide_price: u32): u32
+		local raw: u64 = ((guide_price as u64) * 95) / 100
+		if raw < 1 then
+			return 1
+		end
+		return raw as u32
+	end
+
+	// Canonical 2009 +5% Guide Price Band ceiling (Spec §5.3.2):
+	// max(min, ceil(guide_price * 105 / 100)), u64-safe & clamped to u32 max.
+	export function ge_guide_max(guide_price: u32): u32
+		local lo: u64 = ge_guide_min(guide_price) as u64
+		local raw: u64 = ((guide_price as u64) * 105 + 99) / 100
+		if raw < lo then
+			raw = lo
+		end
+		if raw > 4294967295 then
+			raw = 4294967295
+		end
+		return raw as u32
+	end
+
+	// Returns true iff price lies within the canonical +/-5% guide band.
+	export function ge_price_in_band(price: u32, guide_price: u32): bool
+		if guide_price == 0 then
+			return false
+		end
+		local lo: u32 = ge_guide_min(guide_price)
+		local hi: u32 = ge_guide_max(guide_price)
+		return (price >= lo) and (price <= hi)
+	end
+
+	// Initializes an empty GE order book.
+	export function ge_book_init(b: *GeBook)
+		b.next_id = 1
+		b.count = 0
+		local i: u32 = 0
+		while i < GE_MAX_OFFERS do
+			b.offers[i].offer_id = 0
+			b.offers[i].player_id = 0
+			b.offers[i].item_id = 0
+			b.offers[i].unit_price = 0
+			b.offers[i].qty_total = 0
+			b.offers[i].qty_filled = 0
+			b.offers[i].coins_settled = 0
+			b.offers[i].created_tick = 0
+			b.offers[i].is_sell = 0
+			b.offers[i].state = GE_EMPTY
+			b.offers[i]._pad[0] = 0
+			b.offers[i]._pad[1] = 0
+			b.offers[i]._pad[2] = 0
+			b.offers[i]._pad[3] = 0
+			b.offers[i]._pad[4] = 0
+			b.offers[i]._pad[5] = 0
+			i += 1
+		end
+	end
+
+	// Places an offer (after +/-5% guide band validation) and greedily matches it
+	// against resting opposing offers using Price-Time priority (best price, then
+	// earliest created_tick, then lowest offer_id). Execution price is ALWAYS the
+	// resting maker's unit_price; seller receives exec_price * fill_qty and buyer
+	// receives surplus refund (buy_price - exec_price) * fill_qty in coins_settled.
+	// Returns the assigned slot index (0..63) on success, -1 on validation error,
+	// or -2 if the order book is full.
+	export function ge_place_and_match(b: *GeBook, offer: *const GeOffer, guide_price: u32): i32
+		if (offer.qty_total == 0) or (offer.item_id == 0) then
+			return -1
+		end
+		if not ge_price_in_band(offer.unit_price, guide_price) then
+			return -1
+		end
+
+		// Find first EMPTY slot
+		local slot: u32 = GE_MAX_OFFERS
+		local i: u32 = 0
+		while i < GE_MAX_OFFERS do
+			if b.offers[i].state == GE_EMPTY then
+				slot = i
+				break
+			end
+			i += 1
+		end
+		if slot >= GE_MAX_OFFERS then
+			return -2
+		end
+
+		local oid: u32 = b.next_id
+		b.next_id += 1
+
+		b.offers[slot].offer_id = oid
+		b.offers[slot].player_id = offer.player_id
+		b.offers[slot].item_id = offer.item_id
+		b.offers[slot].unit_price = offer.unit_price
+		b.offers[slot].qty_total = offer.qty_total
+		b.offers[slot].qty_filled = 0
+		b.offers[slot].coins_settled = 0
+		b.offers[slot].created_tick = offer.created_tick
+		b.offers[slot].is_sell = offer.is_sell
+		b.offers[slot].state = GE_ACTIVE
+		b.offers[slot]._pad[0] = 0
+		b.offers[slot]._pad[1] = 0
+		b.offers[slot]._pad[2] = 0
+		b.offers[slot]._pad[3] = 0
+		b.offers[slot]._pad[4] = 0
+		b.offers[slot]._pad[5] = 0
+		b.count += 1
+
+		local in_is_sell: u8 = b.offers[slot].is_sell
+		local in_item: u32 = b.offers[slot].item_id
+		local in_price: u32 = b.offers[slot].unit_price
+
+		while b.offers[slot].qty_filled < b.offers[slot].qty_total do
+			local best: u32 = GE_MAX_OFFERS
+			local j: u32 = 0
+			while j < GE_MAX_OFFERS do
+				if j ~= slot then
+					local st: u8 = b.offers[j].state
+					if (st == GE_ACTIVE) or (st == GE_PARTIAL) then
+						if (b.offers[j].item_id == in_item) and (b.offers[j].qty_filled < b.offers[j].qty_total) then
+							local cand_sell: u8 = b.offers[j].is_sell
+							local opp: bool = ((in_is_sell == 0) and (cand_sell ~= 0)) or ((in_is_sell ~= 0) and (cand_sell == 0))
+							if opp then
+								local cand_price: u32 = b.offers[j].unit_price
+								local crosses: bool = false
+								if in_is_sell == 0 then
+									crosses = (in_price >= cand_price)
+								else
+									crosses = (cand_price >= in_price)
+								end
+								if crosses then
+									if best >= GE_MAX_OFFERS then
+										best = j
+									else
+										local best_price: u32 = b.offers[best].unit_price
+										local better: bool = false
+										if in_is_sell == 0 then
+											if cand_price < best_price then
+												better = true
+											elseif cand_price == best_price then
+												if b.offers[j].created_tick < b.offers[best].created_tick then
+													better = true
+												elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
+													better = true
+												end
+											end
+										else
+											if cand_price > best_price then
+												better = true
+											elseif cand_price == best_price then
+												if b.offers[j].created_tick < b.offers[best].created_tick then
+													better = true
+												elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
+													better = true
+												end
+											end
+										end
+										if better then
+											best = j
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+				j += 1
+			end
+
+			if best >= GE_MAX_OFFERS then
+				break
+			end
+
+			local rem_in: u32 = b.offers[slot].qty_total - b.offers[slot].qty_filled
+			local rem_mk: u32 = b.offers[best].qty_total - b.offers[best].qty_filled
+			local fill_qty: u32 = rem_in
+			if rem_mk < fill_qty then
+				fill_qty = rem_mk
+			end
+
+			// Execution price is ALWAYS the resting maker's unit_price (Spec §5.3.3).
+			local exec_price: u64 = b.offers[best].unit_price as u64
+			local fill_u64: u64 = fill_qty as u64
+
+			b.offers[slot].qty_filled += fill_qty
+			b.offers[best].qty_filled += fill_qty
+
+			if in_is_sell == 0 then
+				// Incoming BUY matched against resting SELL:
+				// Seller gets exec_price * fill_qty; Buyer gets (buy_price - exec_price) * fill_qty refund.
+				b.offers[best].coins_settled += exec_price * fill_u64
+				local buy_u64: u64 = in_price as u64
+				if buy_u64 > exec_price then
+					b.offers[slot].coins_settled += (buy_u64 - exec_price) * fill_u64
+				end
+			else
+				// Incoming SELL matched against resting BUY:
+				// Seller gets exec_price * fill_qty; resting Buyer paid exact limit price (0 surplus).
+				b.offers[slot].coins_settled += exec_price * fill_u64
+			end
+
+			if b.offers[best].qty_filled >= b.offers[best].qty_total then
+				b.offers[best].state = GE_COMPLETED
+			elseif b.offers[best].qty_filled > 0 then
+				b.offers[best].state = GE_PARTIAL
+			end
+
+			if b.offers[slot].qty_filled >= b.offers[slot].qty_total then
+				b.offers[slot].state = GE_COMPLETED
+			elseif b.offers[slot].qty_filled > 0 then
+				b.offers[slot].state = GE_PARTIAL
+			end
+		end
+
+		return slot as i32
+	end
+
+	// Remaining 4-hour rolling buy limit capacity (Spec §5.3.4).
+	export function ge_buy_limit_remaining(used_in_window: u32, limit_4h: u32): u32
+		if used_in_window >= limit_4h then
+			return 0
+		end
+		return limit_4h - used_in_window
+	end
+
+	// Canonical 2009 Free Trade Limit (Spec §5.4.2):
+	// floor(5000 + clamp(qp - 10, 0, 260) * 55000 / 260), capped at 10,000 F2P / 60,000 P2P.
+	export function trade_limit_2009(quest_points: u32, is_members: bool): u32
+		local qp_clamped: u64 = 0
+		if quest_points > 10 then
+			qp_clamped = (quest_points - 10) as u64
+			if qp_clamped > 260 then
+				qp_clamped = 260
+			end
+		end
+		local raw: u64 = 5000 + (qp_clamped * 55000) / 260
+		local cap: u64 = 10000
+		if is_members then
+			cap = 60000
+		end
+		if raw > cap then
+			raw = cap
+		end
+		return raw as u32
+	end
+
+end

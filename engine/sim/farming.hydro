@@ -1,0 +1,179 @@
+// engine/sim/farming.hydro — RS2 Global Farming Growth Clock & Harvest-Lives Engine
+// 100% deterministic integer-only math (ZERO f32/f64).
+// Matches RuneScape 2009 Game Design Spec §4.4.4.
+
+export const PATCH_EMPTY: u8 = 0
+export const PATCH_GROWING: u8 = 1
+export const PATCH_DISEASED: u8 = 2
+export const PATCH_DEAD: u8 = 3
+export const PATCH_READY: u8 = 4
+
+export const COMPOST_NONE: u8 = 0
+export const COMPOST_NORMAL: u8 = 1
+export const COMPOST_SUPER: u8 = 2
+
+// Canonical RS2 global growth cycle windows (minutes)
+export const CYCLE_5M: u16 = 5
+export const CYCLE_10M: u16 = 10
+export const CYCLE_20M: u16 = 20
+export const CYCLE_40M: u16 = 40
+export const CYCLE_80M: u16 = 80
+export const CYCLE_160M: u16 = 160
+export const CYCLE_320M: u16 = 320
+export const CYCLE_640M: u16 = 640
+
+export struct FarmPatch
+	crop_id:         u16
+	stage:           u8
+	max_stage:       u8
+	compost:         u8
+	state:           u8
+	lives:           u8
+	protected:       u8
+	cycle_minutes:   u16
+	disease_base_q8: u8
+	_pad:            [5]u8
+end
+const assert(sizeof(FarmPatch) == 16)
+const assert(alignof(FarmPatch) == 2)
+const assert(offsetof(FarmPatch, crop_id) == 0)
+const assert(offsetof(FarmPatch, stage) == 2)
+const assert(offsetof(FarmPatch, max_stage) == 3)
+const assert(offsetof(FarmPatch, compost) == 4)
+const assert(offsetof(FarmPatch, state) == 5)
+const assert(offsetof(FarmPatch, lives) == 6)
+const assert(offsetof(FarmPatch, protected) == 7)
+const assert(offsetof(FarmPatch, cycle_minutes) == 8)
+const assert(offsetof(FarmPatch, disease_base_q8) == 10)
+const assert(offsetof(FarmPatch, _pad) == 11)
+
+region text
+
+	// Exact RS2 global growth clock window crossings:
+	// (cur_min / cycle_min) - (prev_min / cycle_min).
+	export function farming_windows_crossed(prev_min: u64, cur_min: u64, cycle_min: u32): u32
+		if (cycle_min == 0) or (cur_min <= prev_min) then
+			return 0
+		end
+		local c: u64 = cycle_min as u64
+		local prev_w: u64 = prev_min / c
+		local cur_w: u64 = cur_min / c
+		if cur_w <= prev_w then
+			return 0
+		end
+		return (cur_w - prev_w) as u32
+	end
+
+	// Plants a crop in the patch, setting initial harvest lives = 3 + compost (3/4/5).
+	export function farming_plant(
+		p: *FarmPatch,
+		crop_id: u16,
+		max_stage: u8,
+		cycle_min: u16,
+		disease_q8: u8,
+		compost: u8
+	)
+		local comp: u8 = compost
+		if comp > COMPOST_SUPER then
+			comp = COMPOST_SUPER
+		end
+		p.crop_id = crop_id
+		p.stage = 0
+		p.max_stage = max_stage
+		p.compost = comp
+		if max_stage == 0 then
+			p.state = PATCH_READY
+		else
+			p.state = PATCH_GROWING
+		end
+		p.lives = 3 + comp
+		p.protected = 0
+		p.cycle_minutes = cycle_min
+		p.disease_base_q8 = disease_q8
+		p._pad[0] = 0
+		p._pad[1] = 0
+		p._pad[2] = 0
+		p._pad[3] = 0
+		p._pad[4] = 0
+	end
+
+	// Disease chance in Q8 (0..255):
+	// 0 if protected; base if no compost; base/2 if normal compost (0.5x);
+	// base/5 if supercompost (0.2x); minimum 1 when base > 0 and unprotected.
+	export function farming_disease_chance_q8(base_q8: u8, compost: u8, is_protected: u8): u32
+		if is_protected ~= 0 then
+			return 0
+		end
+		if base_q8 == 0 then
+			return 0
+		end
+		local b: u32 = base_q8 as u32
+		local res: u32 = b
+		if compost == COMPOST_NORMAL then
+			res = b / 2
+		elseif compost >= COMPOST_SUPER then
+			res = b / 5
+		end
+		if res < 1 then
+			res = 1
+		end
+		return res
+	end
+
+	// Advances the patch by one global growth cycle window:
+	// DISEASED -> DEAD; GROWING rolls disease (rng_byte < chance -> DISEASED),
+	// otherwise stage += 1 (stage == max_stage -> READY).
+	export function farming_advance_cycle(p: *FarmPatch, rng_byte: u8)
+		if p.state == PATCH_DISEASED then
+			p.state = PATCH_DEAD
+			return
+		end
+		if p.state ~= PATCH_GROWING then
+			return
+		end
+		local chance: u32 = farming_disease_chance_q8(p.disease_base_q8, p.compost, p.protected)
+		if (rng_byte as u32) < chance then
+			p.state = PATCH_DISEASED
+			return
+		end
+		p.stage += 1
+		if p.stage >= p.max_stage then
+			p.stage = p.max_stage
+			p.state = PATCH_READY
+		end
+	end
+
+	// Cures a diseased patch (DISEASED -> GROWING). Returns true if cured.
+	export function farming_cure(p: *FarmPatch): bool
+		if p.state ~= PATCH_DISEASED then
+			return false
+		end
+		p.state = PATCH_GROWING
+		return true
+	end
+
+	// Harvests one crop from a READY patch:
+	// Rolls save chance (base 50%, +10% multiplicative boost -> 55% with Magic Secateurs).
+	// On non-save, decrements lives; clears patch to EMPTY when lives == 0.
+	// Returns true if 1 crop was harvested, false if patch is not READY or depleted.
+	export function farming_harvest_one(p: *FarmPatch, has_secateurs: bool, rng_u32: u32): bool
+		if (p.state ~= PATCH_READY) or (p.lives == 0) then
+			return false
+		end
+		local save_pct: u32 = 50
+		if has_secateurs then
+			save_pct = (save_pct * 110) / 100
+		end
+		local roll: u32 = rng_u32 % 100
+		if roll >= save_pct then
+			p.lives -= 1
+			if p.lives == 0 then
+				p.state = PATCH_EMPTY
+				p.crop_id = 0
+				p.stage = 0
+			end
+		end
+		return true
+	end
+
+end
