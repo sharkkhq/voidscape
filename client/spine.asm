@@ -16,6 +16,7 @@ import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/main.hydro.asm" as cmain
 
 if_abi darwin
@@ -52,6 +53,7 @@ _client_entry:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit inp.text
 	emit rhi.text
 	emit rhi.rodata
 	emit cmain.text
@@ -129,6 +131,7 @@ _start:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit inp.text
 	emit rhi.text
 	emit rhi.rodata
 	emit cmain.text
@@ -186,6 +189,7 @@ _start:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit rast.text
+	emit inp.text
 	emit rhi.text
 	emit cmain.text
 	emit win.text

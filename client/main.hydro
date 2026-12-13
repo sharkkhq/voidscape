@@ -1,6 +1,6 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M1)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M9)
 // Supports:
-//   --version         prints "voidscape-client 0.1.0 (m1)" and exits 0
+//   --version         prints "voidscape-client 0.9.0 (m9)" and exits 0
 //   --headless-smoke  queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                     1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   (default)         opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
@@ -17,6 +17,7 @@ import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/input.hydro.asm" as inp
 
 const INITIAL_BUF_BYTES: usize = 8388608 // 8 MiB per buffer (color, depth, pick)
 const BACKEND_BYTES:     usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
@@ -234,6 +235,99 @@ region text
         return (dx * dx + dy * dy) <= (hit_r * hit_r)
     end
 
+    function point_in_minimap_disc(px: i32, py: i32, hud: *const fb.HudLayout): bool
+        if px < 0 or py < 0 or hud.minimap_size < 16 then
+            return false
+        end
+        local mm_r: i32 = (hud.minimap_size as i32) / 2
+        local cx: i64 = ((hud.minimap_x as i32) + mm_r) as i64
+        local cy: i64 = ((hud.minimap_y as i32) + mm_r) as i64
+        local dx: i64 = (px as i64) - cx
+        local dy: i64 = (py as i64) - cy
+        local r64: i64 = mm_r as i64
+        return (dx * dx + dy * dy) <= (r64 * r64)
+    end
+
+    function fill_rect_rt(rt: *rast.RenderTarget3D, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
+        if rw <= 0 or rh <= 0 then
+            return
+        end
+        local iw64: i64 = rt.width as i64
+        local ih64: i64 = rt.height as i64
+        local x0: i64 = rx as i64
+        local y0: i64 = ry as i64
+        local x1: i64 = x0 + (rw as i64)
+        local y1: i64 = y0 + (rh as i64)
+        if x0 < 0 then
+            x0 = 0
+        end
+        if y0 < 0 then
+            y0 = 0
+        end
+        if x1 > iw64 then
+            x1 = iw64
+        end
+        if y1 > ih64 then
+            y1 = ih64
+        end
+        if x0 >= x1 or y0 >= y1 then
+            return
+        end
+        local stride: usize = rt.stride_px as usize
+        local y: i64 = y0
+        while y < y1 do
+            local row_base: usize = (y as usize) * stride
+            local x: i64 = x0
+            while x < x1 do
+                rt.color[row_base + (x as usize)] = col
+                x = x + 1
+            end
+            y = y + 1
+        end
+    end
+
+    function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter)
+        if router.menu_open == 0 or router.menu_w <= 0 or router.menu_h <= 0 then
+            return
+        end
+        local mx: i32 = router.menu_x
+        local my: i32 = router.menu_y
+        local mw: i32 = router.menu_w
+        local mh: i32 = router.menu_h
+
+        // Dark-stone background & border
+        fill_rect_rt(rt, mx, my, mw, mh, 0xFF2B241C)
+        fill_rect_rt(rt, mx, my, mw, 1, 0xFF6B5D4A)
+        fill_rect_rt(rt, mx, my + mh - 1, mw, 1, 0xFF6B5D4A)
+        fill_rect_rt(rt, mx, my, 1, mh, 0xFF6B5D4A)
+        fill_rect_rt(rt, mx + mw - 1, my, 1, mh, 0xFF6B5D4A)
+
+        // Header strip ("Choose Option")
+        fill_rect_rt(rt, mx + 1, my + 1, mw - 2, inp.CTX_MENU_HDR_H - 2, 0xFF1E1913)
+        fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
+
+        local hov: i32 = inp.ctx_menu_hit_row(router, router.cursor_x, router.cursor_y)
+        local i: u32 = 0
+        while i < router.menu_count do
+            local ry: i32 = my + inp.CTX_MENU_HDR_H + (i as i32) * inp.CTX_MENU_ROW_H
+            if (i as i32) == hov then
+                fill_rect_rt(rt, mx + 2, ry, mw - 4, inp.CTX_MENU_ROW_H - 1, 0xFF4A3F31)
+            end
+            local pip_col: u32 = 0xFFB8ADA0
+            local act: u16 = router.menu[i].action_code
+            if act == inp.ACT_ATTACK then
+                pip_col = 0xFFD63838
+            elseif act == inp.ACT_WALK_HERE then
+                pip_col = 0xFFE8C84A
+            elseif act == inp.ACT_EXAMINE then
+                pip_col = 0xFF4AC8E8
+            end
+            fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
+            fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
+            i = i + 1
+        end
+    end
+
     function point_in_hud(px: i32, py: i32, hud: *const fb.HudLayout): bool
         if px < 0 or py < 0 then
             return true
@@ -289,8 +383,8 @@ region text
         rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
     end
 
-    // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay
-    function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState)
+    // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay + context menu
+    function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter)
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
         rast.rt3d_clear(rt, SKY_RGBA)
 
@@ -341,6 +435,11 @@ region text
 
         // 6. Composite RS2 HD HUD directly over the 3D scene
         fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
+
+        // 7. Composite live 2009 priority context menu overlay on top of HUD if open
+        if router ~= (0 as *const inp.InputRouter) and router.menu_open ~= 0 then
+            draw_context_menu(rt, router)
+        end
     end
 
     function smoke_one_res(fbs: *FrameBuffers, chunk: *const terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
@@ -377,7 +476,9 @@ region text
         ws.tick      = 1
         ws._pad      = 0
         ws.cursor_xy = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
-        render_world_frame(&rt, cam, chunk, &ws)
+        local router: inp.InputRouter
+        inp.input_init(&router)
+        render_world_frame(&rt, cam, chunk, &ws, &router)
 
         // Verify R32_UINT picking hits Player (PICK_PLAYER, index 1)
         local ndc: [4]f32
@@ -419,7 +520,7 @@ region text
             return false
         end
 
-        render_world_frame(&rt, cam, chunk, &ws)
+        render_world_frame(&rt, cam, chunk, &ws, &router)
         local crc2: u32 = crc32c.hash(fbs.color as *const u8, need)
         if crc1 ~= crc2 then
             return false
@@ -577,6 +678,8 @@ region text
         local surf: wabi.Surface
         local rt: rast.RenderTarget3D
         local hud: fb.HudLayout
+        local router: inp.InputRouter
+        inp.input_init(&router)
 
         while running do
             win.pump(&window)
@@ -588,8 +691,10 @@ region text
                     local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
                     local released: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
                     if pressed then
-                        if ev.a == EVDEV_KEY_ESC or ev.a == EVDEV_KEY_Q then
+                        if ev.a == EVDEV_KEY_Q then
                             running = false
+                        elseif inp.input_handle_hotkey(&router, ev.a as u32) then
+                            // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
                         elseif ev.a == EVDEV_KEY_LEFT then
                             key_left = true
                         elseif ev.a == EVDEV_KEY_RIGHT then
@@ -613,6 +718,9 @@ region text
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
                     cursor_x = ev.a
                     cursor_y = ev.b
+                    router.cursor_x = ev.a
+                    router.cursor_y = ev.b
+                    inp.drag_update(&router, ev.a, ev.b)
                     if mmb_drag then
                         local ddx: f32 = (ev.a - drag_x) as f32
                         local ddy: f32 = (ev.b - drag_y) as f32
@@ -623,6 +731,8 @@ region text
                 elseif ev.kind == wabi.EV_POINTER_BUTTON then
                     cursor_x = ev.a
                     cursor_y = ev.b
+                    router.cursor_x = ev.a
+                    router.cursor_y = ev.b
                     local is_press: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
                     local is_release: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
                     if ev.c == wabi.BTN_MIDDLE then
@@ -633,26 +743,116 @@ region text
                         elseif is_release then
                             mmb_drag = false
                         end
+                    elseif ev.c == wabi.BTN_RIGHT and is_press then
+                        inp.ctx_menu_clear(&router)
+                        local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
+                        local npc_id: u32 = 42
+                        if has_pick and ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                            local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                            local rkind: u32 = rpid >> 29
+                            if rkind == terr_mod.PICK_TILE then
+                                walk_tid = (rpid >> 12) & 0x1FFFF
+                            elseif rkind == terr_mod.PICK_NPC then
+                                npc_id = (rpid >> 12) & 0x1FFFF
+                            end
+                        end
+                        inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
+                        local e_walk: inp.ContextMenuEntry
+                        e_walk.action_code = inp.ACT_WALK_HERE
+                        e_walk.priority = inp.PRIO_WALK_HERE
+                        e_walk.target_kind = inp.TARGET_TILE
+                        e_walk.target_sub = 0
+                        e_walk._pad = 0
+                        e_walk.target_id = walk_tid
+                        e_walk.label_id = 0
+                        inp.ctx_menu_push(&router, &e_walk)
+
+                        local e_exam: inp.ContextMenuEntry
+                        e_exam.action_code = inp.ACT_EXAMINE
+                        e_exam.priority = inp.PRIO_EXAMINE
+                        e_exam.target_kind = inp.TARGET_NPC
+                        e_exam.target_sub = 0
+                        e_exam._pad = 0
+                        e_exam.target_id = npc_id
+                        e_exam.label_id = 0
+                        inp.ctx_menu_push(&router, &e_exam)
+
+                        local e_cancel: inp.ContextMenuEntry
+                        e_cancel.action_code = inp.ACT_CANCEL
+                        e_cancel.priority = inp.PRIO_CANCEL
+                        e_cancel.target_kind = inp.TARGET_NONE
+                        e_cancel.target_sub = 0
+                        e_cancel._pad = 0
+                        e_cancel.target_id = 0
+                        e_cancel.label_id = 0
+                        inp.ctx_menu_push(&router, &e_cancel)
+
+                        inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
                     elseif ev.c == wabi.BTN_LEFT and is_press then
-                        fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
-                        if point_in_compass(ev.a, ev.b, &hud) then
-                            cam_mod.camera_snap_north(&cam)
-                        elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
-                            if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
-                                local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
-                                if (pid >> 29) == terr_mod.PICK_TILE then
-                                    local packed_tile: u32 = (pid >> 12) & 0x1FFFF
-                                    local ttx: u32 = (packed_tile >> 6) & 63
-                                    local ttz: u32 = packed_tile & 63
-                                    target_x = (ttx as f32) + 0.5
-                                    target_z = (ttz as f32) + 0.5
+                        if router.menu_open ~= 0 then
+                            local hit_row: i32 = inp.ctx_menu_hit_row(&router, ev.a, ev.b)
+                            if hit_row >= 0 then
+                                local ridx: u32 = hit_row as u32
+                                local act: u16 = router.menu[ridx].action_code
+                                if act == inp.ACT_WALK_HERE and router.menu[ridx].target_kind == inp.TARGET_TILE then
+                                    local pt: u32 = router.menu[ridx].target_id
+                                    local wtx: u32 = (pt >> 6) & 63
+                                    local wtz: u32 = pt & 63
+                                    target_x = (wtx as f32) + 0.5
+                                    target_z = (wtz as f32) + 0.5
+                                elseif act == inp.ACT_ATTACK then
+                                    target_x = 35.5
+                                    target_z = 30.5
+                                end
+                            end
+                            inp.ctx_menu_clear(&router)
+                        else
+                            fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
+                            if point_in_compass(ev.a, ev.b, &hud) then
+                                cam_mod.camera_snap_north(&cam)
+                            elseif point_in_minimap_disc(ev.a, ev.b, &hud) then
+                                local mm_r: i32 = (hud.minimap_size as i32) / 2
+                                local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+                                local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+                                local px_per_tile: f32 = (mm_r as f32) / 16.0
+                                local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, (ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
+                                if mtx < 1 then
+                                    mtx = 1
+                                elseif mtx > 62 then
+                                    mtx = 62
+                                end
+                                if mtz < 1 then
+                                    mtz = 1
+                                elseif mtz > 62 then
+                                    mtz = 62
+                                end
+                                target_x = (mtx as f32) + 0.5
+                                target_z = (mtz as f32) + 0.5
+                            elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
+                                if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                                    local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                                    if (pid >> 29) == terr_mod.PICK_TILE then
+                                        local packed_tile: u32 = (pid >> 12) & 0x1FFFF
+                                        local ttx: u32 = (packed_tile >> 6) & 63
+                                        local ttz: u32 = packed_tile & 63
+                                        target_x = (ttx as f32) + 0.5
+                                        target_z = (ttz as f32) + 0.5
+                                    end
                                 end
                             end
                         end
                     end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
                     cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)
+                elseif ev.kind == wabi.EV_FOCUS then
+                    if ev.flags == 0 then
+                        inp.drag_abort(&router)
+                        inp.ctx_menu_clear(&router)
+                        mmb_drag = false
+                    end
                 elseif ev.kind == wabi.EV_RESIZE then
+                    inp.drag_abort(&router)
+                    inp.ctx_menu_clear(&router)
                     if ev.a > 0 and ev.b > 0 then
                         cur_w = ev.a as u32
                         cur_h = ev.b as u32
@@ -718,7 +918,7 @@ region text
                 ws.tick      = tick
                 ws._pad      = 0
                 ws.cursor_xy = fb.pack_cursor(cursor_x, cursor_y)
-                render_world_frame(&rt, &cam, chunk, &ws)
+                render_world_frame(&rt, &cam, chunk, &ws, &router)
                 has_pick = true
 
                 surf.pixels       = fbs.color as u64
@@ -743,7 +943,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.1.0 (m1)\n")
+            write_stdout("voidscape-client 0.9.0 (m9)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
