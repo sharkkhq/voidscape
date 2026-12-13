@@ -448,6 +448,39 @@ region text
         rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
     end
 
+    function resolve_online_entity_tile(nc: *const netc.NetClient, rkind: u32, eid: u32, out_x: *u32, out_z: *u32): bool
+        if nc == (0 as *const netc.NetClient) or nc.logged_in == 0 then
+            return false
+        end
+        if rkind == terr_mod.PICK_NPC then
+            local i: u32 = 0
+            while i < netc.MAX_NET_NPCS do
+                if nc.npcs[i as usize].active ~= 0 and (nc.npcs[i as usize].entity_id as u32) == eid then
+                    out_x[0] = (nc.npcs[i as usize].curr_x as u32) & 63
+                    out_z[0] = (nc.npcs[i as usize].curr_y as u32) & 63
+                    return true
+                end
+                i += 1
+            end
+        elseif rkind == terr_mod.PICK_PLAYER then
+            if (nc.local_pid as u32) == eid then
+                out_x[0] = (nc.local_player.curr_x as u32) & 63
+                out_z[0] = (nc.local_player.curr_y as u32) & 63
+                return true
+            end
+            local i: u32 = 0
+            while i < netc.MAX_NET_PLAYERS do
+                if nc.remote_players[i as usize].active ~= 0 and (nc.remote_players[i as usize].entity_id as u32) == eid then
+                    out_x[0] = (nc.remote_players[i as usize].curr_x as u32) & 63
+                    out_z[0] = (nc.remote_players[i as usize].curr_y as u32) & 63
+                    return true
+                end
+                i += 1
+            end
+        end
+        return false
+    end
+
     // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay + context menu
     function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient)
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
@@ -456,30 +489,33 @@ region text
         // 2. Render visible Lumbridge 64x64 terrain tiles
         rast.render_terrain_visible(rt, cam, chunk, ws.tick)
 
-        // 3. Render Local Player avatar (PICK_PLAYER)
+        // 3. Render Local Player avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
         local hp: f32 = terr_mod.terrain_height_at(chunk, ws.player_x as u32, ws.player_z as u32)
         local local_idx: u32 = 1
         local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
-        if online and nc.local_pid ~= 0 then
+        local online_ready: bool = online and nc.logged_in ~= 0
+        if online_ready and nc.local_pid ~= 0 then
             local_idx = nc.local_pid as u32
         end
-        local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, local_idx, 0)
         local box: [6]f32
-        box[0] = ws.player_x
-        box[1] = hp
-        box[2] = ws.player_z
-        box[3] = 0.65
-        box[4] = 1.45
-        box[5] = 0.65
-        rast.render_box_entity(rt, cam, &box[0], PLAYER_BODY_RGBA, player_pid)
+        if not online or online_ready then
+            local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, local_idx, 0)
+            box[0] = ws.player_x
+            box[1] = hp
+            box[2] = ws.player_z
+            box[3] = 0.65
+            box[4] = 1.45
+            box[5] = 0.65
+            rast.render_box_entity(rt, cam, &box[0], PLAYER_BODY_RGBA, player_pid)
 
-        box[0] = ws.player_x
-        box[1] = hp + 1.45
-        box[2] = ws.player_z
-        box[3] = 0.42
-        box[4] = 0.42
-        box[5] = 0.42
-        rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, player_pid)
+            box[0] = ws.player_x
+            box[1] = hp + 1.45
+            box[2] = ws.player_z
+            box[3] = 0.42
+            box[4] = 0.42
+            box[5] = 0.42
+            rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, player_pid)
+        end
 
         // 4. Render Remote Players & NPCs (live synced when online, or offline Goblin)
         if online then
@@ -921,36 +957,61 @@ region text
                         if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
+                            local picked_npc: bool = false
                             local npc_id: u32 = 42
+                            local have_walk: bool = false
                             if has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                 local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                 local rkind: u32 = rpid >> 29
+                                local reid: u32 = (rpid >> 12) & 0x1FFFF
                                 if rkind == terr_mod.PICK_TILE then
-                                    walk_tid = (rpid >> 12) & 0x1FFFF
+                                    walk_tid = reid
+                                    have_walk = true
                                 elseif rkind == terr_mod.PICK_NPC then
-                                    npc_id = (rpid >> 12) & 0x1FFFF
+                                    picked_npc = true
+                                    npc_id = reid
+                                    local ex: u32 = 35
+                                    local ez: u32 = 30
+                                    if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
+                                        walk_tid = ((ex & 63) << 6) | (ez & 63)
+                                    else
+                                        walk_tid = (35 << 6) | 30
+                                    end
+                                    have_walk = true
+                                elseif rkind == terr_mod.PICK_PLAYER then
+                                    local ex: u32 = 0
+                                    local ez: u32 = 0
+                                    if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
+                                        walk_tid = ((ex & 63) << 6) | (ez & 63)
+                                        have_walk = true
+                                    end
                                 end
                             end
-                            inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
-                            local e_walk: inp.ContextMenuEntry
-                            e_walk.action_code = inp.ACT_WALK_HERE
-                            e_walk.priority = inp.PRIO_WALK_HERE
-                            e_walk.target_kind = inp.TARGET_TILE
-                            e_walk.target_sub = 0
-                            e_walk._pad = 0
-                            e_walk.target_id = walk_tid
-                            e_walk.label_id = 0
-                            inp.ctx_menu_push(&router, &e_walk)
-
-                            local e_exam: inp.ContextMenuEntry
-                            e_exam.action_code = inp.ACT_EXAMINE
-                            e_exam.priority = inp.PRIO_EXAMINE
-                            e_exam.target_kind = inp.TARGET_NPC
-                            e_exam.target_sub = 0
-                            e_exam._pad = 0
-                            e_exam.target_id = npc_id
-                            e_exam.label_id = 0
-                            inp.ctx_menu_push(&router, &e_exam)
+                            if picked_npc then
+                                inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
+                            end
+                            if have_walk then
+                                local e_walk: inp.ContextMenuEntry
+                                e_walk.action_code = inp.ACT_WALK_HERE
+                                e_walk.priority = inp.PRIO_WALK_HERE
+                                e_walk.target_kind = inp.TARGET_TILE
+                                e_walk.target_sub = 0
+                                e_walk._pad = 0
+                                e_walk.target_id = walk_tid
+                                e_walk.label_id = 0
+                                inp.ctx_menu_push(&router, &e_walk)
+                            end
+                            if picked_npc then
+                                local e_exam: inp.ContextMenuEntry
+                                e_exam.action_code = inp.ACT_EXAMINE
+                                e_exam.priority = inp.PRIO_EXAMINE
+                                e_exam.target_kind = inp.TARGET_NPC
+                                e_exam.target_sub = 0
+                                e_exam._pad = 0
+                                e_exam.target_id = npc_id
+                                e_exam.label_id = 0
+                                inp.ctx_menu_push(&router, &e_exam)
+                            end
 
                             local e_cancel: inp.ContextMenuEntry
                             e_cancel.action_code = inp.ACT_CANCEL
@@ -975,14 +1036,21 @@ region text
                                     local wtx: u32 = (pt >> 6) & 63
                                     local wtz: u32 = pt & 63
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                        netc.net_client_send_walk(nc, wtx as u16, wtz as u16, 1)
+                                        if nc.logged_in ~= 0 then
+                                            netc.net_client_send_walk(nc, wtx as u16, wtz as u16, 1)
+                                        end
                                     else
                                         target_x = (wtx as f32) + 0.5
                                         target_z = (wtz as f32) + 0.5
                                     end
                                 elseif act == inp.ACT_ATTACK then
+                                    local atk_id: u32 = router.menu[ridx].target_id
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                        netc.net_client_send_walk(nc, 35, 30, 1)
+                                        local ex: u32 = 38
+                                        local ez: u32 = 32
+                                        if nc.logged_in ~= 0 and resolve_online_entity_tile(nc, terr_mod.PICK_NPC, atk_id, &ex, &ez) then
+                                            netc.net_client_send_walk(nc, ex as u16, ez as u16, 1)
+                                        end
                                     else
                                         target_x = 35.5
                                         target_z = 30.5
@@ -1011,7 +1079,9 @@ region text
                                     mtz = 62
                                 end
                                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                    netc.net_client_send_walk(nc, mtx as u16, mtz as u16, 1)
+                                    if nc.logged_in ~= 0 then
+                                        netc.net_client_send_walk(nc, mtx as u16, mtz as u16, 1)
+                                    end
                                 else
                                     target_x = (mtx as f32) + 0.5
                                     target_z = (mtz as f32) + 0.5
@@ -1019,12 +1089,29 @@ region text
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                     local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
-                                    if (pid >> 29) == terr_mod.PICK_TILE then
-                                        local packed_tile: u32 = (pid >> 12) & 0x1FFFF
-                                        local ttx: u32 = (packed_tile >> 6) & 63
-                                        local ttz: u32 = packed_tile & 63
+                                    local pkind: u32 = pid >> 29
+                                    local peid: u32 = (pid >> 12) & 0x1FFFF
+                                    local ttx: u32 = 0
+                                    local ttz: u32 = 0
+                                    local has_dst: bool = false
+                                    if pkind == terr_mod.PICK_TILE then
+                                        ttx = (peid >> 6) & 63
+                                        ttz = peid & 63
+                                        has_dst = true
+                                    elseif pkind == terr_mod.PICK_NPC or pkind == terr_mod.PICK_PLAYER then
+                                        if resolve_online_entity_tile(nc, pkind, peid, &ttx, &ttz) then
+                                            has_dst = true
+                                        elseif nc == (0 as *netc.NetClient) and pkind == terr_mod.PICK_NPC then
+                                            ttx = 35
+                                            ttz = 30
+                                            has_dst = true
+                                        end
+                                    end
+                                    if has_dst then
                                         if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                            netc.net_client_send_walk(nc, ttx as u16, ttz as u16, 1)
+                                            if nc.logged_in ~= 0 then
+                                                netc.net_client_send_walk(nc, ttx as u16, ttz as u16, 1)
+                                            end
                                         else
                                             target_x = (ttx as f32) + 0.5
                                             target_z = (ttz as f32) + 0.5

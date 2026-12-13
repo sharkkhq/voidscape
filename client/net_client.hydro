@@ -205,6 +205,16 @@ region text
 		end
 	end
 
+	function is_wouldblock(fd: i64, rv: isize): bool
+		if rv == -11 or rv == -35 then
+			return true
+		end
+		if rv == -1 then
+			return osnet.socket_error(fd) == 0
+		end
+		return false
+	end
+
 	function recv_exact_nb(fd: i64, dst: *u8, need: usize, deadline_ns: u64): bool
 		if need == 0 then
 			return true
@@ -223,11 +233,13 @@ region text
 				got += n as usize
 			elseif n == 0 then
 				return false
-			else
+			elseif is_wouldblock(fd, n) then
 				if ostime.clock_monotonic_ns() >= deadline_ns then
 					return false
 				end
 				ostime.sleep_ns(1_000_000)
+			else
+				return false
 			end
 		end
 		return true
@@ -324,9 +336,15 @@ region text
 			while oct_idx < 4 do
 				local val: u32 = 0
 				local digits: u32 = 0
+				local first_zero: bool = false
 				while pos < colon and s[pos] ~= 46 do
 					local ch: u8 = s[pos]
 					if ch < 48 or ch > 57 then
+						return false
+					end
+					if digits == 0 and ch == 48 then
+						first_zero = true
+					elseif first_zero then
 						return false
 					end
 					val = val * 10 + ((ch - 48) as u32)
@@ -356,11 +374,14 @@ region text
 				oct_idx += 1
 			end
 			ipv4_net = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
+			if ipv4_net == 0 then
+				return false
+			end
 		end
 
-		// Parse port part (1..65535)
+		// Parse port part (1..65535, no leading zeros)
 		local ppos: usize = colon + 1
-		if s[ppos] == 0 then
+		if s[ppos] == 0 or s[ppos] == 48 then
 			return false
 		end
 		local port_u32: u32 = 0
@@ -396,6 +417,8 @@ region text
 		end
 		if nc.connected ~= 0 and nc.fd >= 0 then
 			send_noise_pkt(nc, proto.C2S_LOGOUT, 0 as *const u8, 0)
+		end
+		if nc.fd >= 0 then
 			osnet.close(nc.fd as i32)
 		end
 		smem.secure_zero(&nc.tx as *u8, 48)
@@ -465,6 +488,8 @@ region text
 			return false
 		end
 		local fd: i64 = nc.fd
+		// Switch socket non-blocking BEFORE Msg 2 wait so HANDSHAKE_TIMEOUT_NS is actually enforced
+		osnet.set_nonblock(fd, 1)
 		local hs_buf: [256]u8
 		local pt_buf: [256]u8
 		local deadline: u64 = ostime.clock_monotonic_ns() + HANDSHAKE_TIMEOUT_NS
@@ -541,10 +566,17 @@ region text
 	end
 
 	export function net_client_send_ping(nc: *NetClient): bool
-		return send_noise_pkt(nc, proto.C2S_PING, 0 as *const u8, 0)
+		if not send_noise_pkt(nc, proto.C2S_PING, 0 as *const u8, 0) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
 	end
 
 	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
 		local payload: [6]u8
 		payload[0] = (dest_x & 0xFF) as u8
 		payload[1] = ((dest_x >> 8) & 0xFF) as u8
@@ -552,7 +584,11 @@ region text
 		payload[3] = ((dest_y >> 8) & 0xFF) as u8
 		payload[4] = run_ctrl
 		payload[5] = 0
-		return send_noise_pkt(nc, proto.C2S_WALK, &payload[0], 6)
+		if not send_noise_pkt(nc, proto.C2S_WALK, &payload[0], 6) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
 	end
 
 	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
@@ -571,8 +607,11 @@ region text
 			elseif n == 0 then
 				net_client_disconnect(nc)
 				return -1
-			else
+			elseif is_wouldblock(nc.fd, n) then
 				break
+			else
+				net_client_disconnect(nc)
+				return -1
 			end
 		end
 
@@ -645,11 +684,15 @@ region text
 				local py: u16 = (pt[poff + 6] as u16) | ((pt[poff + 7] as u16) << 8)
 				local pl: u8  = pt[poff + 8]
 				nc.local_player.plane = pl
-				nc.local_player.prev_x = px
-				nc.local_player.prev_y = py
-				nc.local_player.curr_x = px
-				nc.local_player.curr_y = py
-				nc.local_player.step_tick_ns = now_ns
+				// Only snap coordinates if local_player has not yet been initialized (never clobber active interpolation)
+				if nc.local_player.active == 0 then
+					nc.local_player.active = 1
+					nc.local_player.prev_x = px
+					nc.local_player.prev_y = py
+					nc.local_player.curr_x = px
+					nc.local_player.curr_y = py
+					nc.local_player.step_tick_ns = now_ns
+				end
 			elseif hdr.opcode == proto.S2C_ORBS_UPDATE then
 				if hdr.length ~= 8 then
 					net_client_disconnect(nc)
@@ -694,7 +737,7 @@ region text
 						end
 						fi += 1
 					end
-					if slot < 0 then
+					if slot < 0 and od.move_kind == sync.MOVE_TELE then
 						fi = 0
 						while fi < MAX_NET_PLAYERS do
 							if nc.remote_players[fi as usize].active == 0 then
@@ -754,7 +797,7 @@ region text
 						end
 						fi += 1
 					end
-					if slot < 0 then
+					if slot < 0 and nd.move_kind == sync.MOVE_TELE then
 						fi = 0
 						while fi < MAX_NET_NPCS do
 							if nc.npcs[fi as usize].active == 0 then

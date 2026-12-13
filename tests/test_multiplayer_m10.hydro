@@ -106,12 +106,32 @@ region text
 		if netc.net_parse_host_port("127.0.0.1:70000", &ip, &port) then
 			return 8
 		end
+		if netc.net_parse_host_port("0177.0.0.1:80", &ip, &port) then
+			return 40
+		end
+		if netc.net_parse_host_port("127.0.0.1:0080", &ip, &port) then
+			return 41
+		end
+		if netc.net_parse_host_port("0.0.0.0:43594", &ip, &port) then
+			return 42
+		end
+		if netc.net_parse_host_port("127.0.0.1:43594x", &ip, &port) then
+			return 43
+		end
+		if netc.net_parse_host_port("127.0.0.1:", &ip, &port) then
+			return 44
+		end
+		if netc.net_parse_host_port("127.0.1:80", &ip, &port) then
+			return 45
+		end
 
-		// ---- 2. Test net_client_interp_f32 ----
+		// ---- 2. Test net_client_interp_f32 (forward, negative delta, clamping & clock skew) ----
 		local i0: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_000_000_000)
 		local i1: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_300_000_000)
 		local i2: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 1_600_000_000)
 		local i3: f32 = netc.net_client_interp_f32(32, 34, 1_000_000_000, 2_000_000_000)
+		local i4: f32 = netc.net_client_interp_f32(34, 32, 1_000_000_000, 1_300_000_000)
+		local i5: f32 = netc.net_client_interp_f32(34, 32, 1_000_000_000, 900_000_000)
 		if i0 < 32.49 or i0 > 32.51 then
 			return 9
 		end
@@ -123,6 +143,12 @@ region text
 		end
 		if i3 < 34.49 or i3 > 34.51 then
 			return 12
+		end
+		if i4 < 33.49 or i4 > 33.51 then
+			return 46
+		end
+		if i5 < 34.49 or i5 > 34.51 then
+			return 47
 		end
 
 		// ---- 3. Allocate WorldState, Reactor, and 2 NetClients ----
@@ -167,7 +193,7 @@ region text
 			return 17
 		end
 		if not netc.net_client_connect_begin(c2, &st2, LOOPBACK_IPV4_NET, srv_port) then
-			osnet.close(c1.fd as i32)
+			netc.net_client_disconnect(c1)
 			reactor.reactor_close(r)
 			osnet.close(lfd as i32)
 			return 18
@@ -202,12 +228,9 @@ region text
 			return 23
 		end
 
-		// Both clients must see each other at (32, 32) and Goblin NPC (type 100) at (38, 32)
+		// Both clients see Goblin NPC (type 100) at (38, 32) on login; c2 sees c1 at (32, 32)
 		local rx: u16 = 0
 		local ry: u16 = 0
-		if not find_remote_player(c1, c2.local_pid, &rx, &ry) or rx ~= 32 or ry ~= 32 then
-			return 24
-		end
 		if not find_remote_player(c2, c1.local_pid, &rx, &ry) or rx ~= 32 or ry ~= 32 then
 			return 25
 		end
@@ -227,7 +250,10 @@ region text
 			return 29
 		end
 
-		// ---- 6. Concurrent C2S_WALK + 2 authoritative 600ms ticks ----
+		// ---- 6. Concurrent C2S_WALK + Moving Goblin NPC (GNI MOVE_WALK) over 2 authoritative 600ms ticks ----
+		// Aggro Goblin 0 onto Client 1 so Goblin walks West (38,32) -> (37,32) -> (36,32) via GNI MOVE_WALK
+		w.npcs[0].target_player = c1.local_pid
+
 		// Client 1 runs East: (32,32) -> (36,32) in 2 ticks (2 steps/tick)
 		// Client 2 walks North: (32,32) -> (32,36) => reaches (32,34) after 2 ticks (1 step/tick)
 		if not netc.net_client_send_walk(c1, 36, 32, 1) then
@@ -238,16 +264,25 @@ region text
 		end
 		poll_until_idle(c1, c2, r, base_ns + 20_000_000)
 
-		// Tick 1 (600 ms)
+		// Tick 1 (600 ms): c1 sees c2 via masked MOVE_TELE + both step; Goblin walks West (38 -> 37)
 		poll_until_idle(c1, c2, r, base_ns + TICK_NS + 1_000_000)
-		// Tick 2 (1200 ms)
-		poll_until_idle(c1, c2, r, base_ns + TICK_NS * 2 + 1_000_000)
+		// Tick 2 (1200 ms): c1 (34->36), c2 (33->34), Goblin (37->36)
+		local tick2_ns: u64 = base_ns + TICK_NS * 2 + 1_000_000
+		poll_until_idle(c1, c2, r, tick2_ns)
 
 		if w.tick_count ~= 2 then
 			return 32
 		end
 		if c1.local_player.curr_x ~= 36 or c1.local_player.curr_y ~= 32 or c1.run_energy ~= 98 then
 			return 33
+		end
+		if c1.local_player.prev_x ~= 34 or c1.local_player.prev_y ~= 32 then
+			return 48
+		end
+		// Verify live mid-tick 600ms interpolation on synced c1.local_player (34 -> 36 at +300ms == 35.5)
+		local live_mid: f32 = netc.net_client_interp_f32(c1.local_player.prev_x, c1.local_player.curr_x, c1.local_player.step_tick_ns, tick2_ns + 300_000_000)
+		if live_mid < 35.49 or live_mid > 35.51 then
+			return 49
 		end
 		if c2.local_player.curr_x ~= 32 or c2.local_player.curr_y ~= 34 or c2.run_energy ~= 100 then
 			return 34
@@ -258,19 +293,74 @@ region text
 		if not find_remote_player(c2, c1.local_pid, &rx, &ry) or rx ~= 36 or ry ~= 32 then
 			return 36
 		end
+		// Verify Goblin walked West to (36, 32) on both clients via GNI MOVE_WALK
+		if not find_npc_at(c1, 100, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+			return 50
+		end
+		if not find_npc_at(c2, 100, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+			return 51
+		end
 
-		// ---- 7. Clean disconnect & peer eviction on next tick ----
+		// ---- 7. Late-joining 3rd client must learn moved peers WITHOUT snapping c1's interpolation ----
+		local c3_mem: *u8 = vm.alloc_rw(4096)
+		if (c3_mem as u64) == 0 then
+			return 52
+		end
+		local c3: *netc.NetClient = (c3_mem as u64) as *netc.NetClient
+		local st3: noise.NoiseState
+		if not netc.net_client_connect_begin(c3, &st3, LOOPBACK_IPV4_NET, srv_port) then
+			return 53
+		end
+		reactor.reactor_step(r, tick2_ns + 10_000_000, 5)
+		if not netc.net_client_connect_finish(c3, &st3, tick2_ns + 15_000_000) then
+			return 54
+		end
+		local rr: u32 = 0
+		while rr < 6 do
+			reactor.reactor_step(r, tick2_ns + 20_000_000, 2)
+			netc.net_client_poll(c1, tick2_ns + 20_000_000)
+			netc.net_client_poll(c3, tick2_ns + 20_000_000)
+			rr += 1
+		end
+		if c3.logged_in == 0 or not find_remote_player(c3, c1.local_pid, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+			return 55
+		end
+		// Critical invariant: c1's ongoing interpolation prev_x == 34 was NOT snapped by c3's login!
+		if c1.local_player.prev_x ~= 34 or c1.local_player.curr_x ~= 36 then
+			return 56
+		end
+		netc.net_client_disconnect(c3)
+		vm.free(c3_mem, 4096)
+
+		// ---- 8. Clean disconnect & peer eviction + NPC aggro clear + stalled handshake timeout ----
+		local stalled_fd: i64 = osnet.tcp_connect(LOOPBACK_IPV4_NET, srv_port)
+		if stalled_fd < 0 then
+			return 57
+		end
+		reactor.reactor_step(r, tick2_ns + 30_000_000, 5)
+
 		netc.net_client_disconnect(c2)
-		poll_until_idle(c1, c2, r, base_ns + TICK_NS * 3 + 1_000_000)
+		// Advance past TICK_NS * 3 AND past HANDSHAKE_TIMEOUT_NS (5s) so stalled peer is evicted
+		local tick3_ns: u64 = tick2_ns + reactor.HANDSHAKE_TIMEOUT_NS + 100_000_000
+		poll_until_idle(c1, c2, r, tick3_ns)
+		osnet.close(stalled_fd as i32)
 
 		if w.player_count ~= 1 then
 			return 37
+		end
+		if r.active_conns ~= 1 then
+			return 58
 		end
 		if count_active_remote(c1) ~= 0 then
 			return 38
 		end
 
 		netc.net_client_disconnect(c1)
+		// Verify world_remove_player cleared Goblin's target_player aggro
+		poll_until_idle(c1, c2, r, tick3_ns + 10_000_000)
+		if w.npcs[0].target_player ~= 0 then
+			return 59
+		end
 		reactor.reactor_close(r)
 		osnet.close(lfd as i32)
 		vm.free(c2_mem, 4096)
