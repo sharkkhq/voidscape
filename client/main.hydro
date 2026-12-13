@@ -1,6 +1,6 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M16)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M18)
 // Supports:
-//   --version              prints "voidscape-client 0.16.0 (m16)" and exits 0
+//   --version              prints "voidscape-client 0.18.0 (m18)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
@@ -2470,7 +2470,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.16.0 (m16)\n")
+            write_stdout("voidscape-client 0.18.0 (m18)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then

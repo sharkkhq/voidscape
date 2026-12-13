@@ -468,8 +468,6 @@ region text
 		end
 		if nc.connected ~= 0 and nc.fd >= 0 then
 			send_noise_pkt(nc, proto.C2S_LOGOUT, 0 as *const u8, 0)
-		end
-		if nc.fd >= 0 then
 			osnet.close(nc.fd as i32)
 		end
 		smem.secure_zero(&nc.tx as *u8, 48)
@@ -510,7 +508,7 @@ region text
 		if nc == (0 as *NetClient) or st == (0 as *noise.NoiseState) then
 			return false
 		end
-		if nc.connected ~= 0 or nc.fd > 0 then
+		if nc.connected ~= 0 then
 			net_client_disconnect(nc)
 		end
 		smem.zero(nc as *u8, sizeof(NetClient))
@@ -863,6 +861,38 @@ region text
 		payload[14] = ((qty >> 16) & 0xFF) as u8
 		payload[15] = ((qty >> 24) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_GE_OFFER, &payload[0], 16) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_skill_action(nc: *NetClient, skill_kind: u8, node_tier: u8, aux_flag: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = skill_kind
+		payload[1] = node_tier
+		payload[2] = (aux_flag & 0xFF) as u8
+		payload[3] = ((aux_flag >> 8) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_SKILL_ACTION, &payload[0], 4) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_cast_spell(nc: *NetClient, spell_id: u16, target_idx: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		payload[0] = (spell_id & 0xFF) as u8
+		payload[1] = ((spell_id >> 8) & 0xFF) as u8
+		payload[2] = (target_idx & 0xFF) as u8
+		payload[3] = ((target_idx >> 8) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_CAST_SPELL, &payload[0], 4) then
 			net_client_disconnect(nc)
 			return false
 		end

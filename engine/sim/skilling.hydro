@@ -1,0 +1,650 @@
+// engine/sim/skilling.hydro — Dec 2009 Skilling & Live Era-2009 Action Engine (Milestone M18)
+// 100% pure-integer deterministic Hydro (ZERO f32/f64, zero OS dependencies).
+// Covers Woodcutting, Mining, Fishing, Cooking, Firemaking, Iron Smelting, Slayer Helm, and 2009 Spells.
+
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+
+// ---- Canonical Skill IDs (mirrors common/types.hydro SkillId) ----
+const SKILL_COOKING: u8     = 7
+const SKILL_WOODCUTTING: u8 = 8
+const SKILL_FISHING: u8     = 10
+const SKILL_FIREMAKING: u8  = 11
+const SKILL_SMITHING: u8    = 13
+const SKILL_MINING: u8      = 14
+
+// ---- Skill Action Kind Constants ----
+export const SKILL_ACT_WOODCUT: u8     = 1
+export const SKILL_ACT_MINE: u8        = 2
+export const SKILL_ACT_FISH: u8        = 3
+export const SKILL_ACT_COOK: u8        = 4
+export const SKILL_ACT_FIREMAKE: u8    = 5
+export const SKILL_ACT_SMELT_IRON: u8  = 6
+export const SKILL_ACT_SLAYER_KILL: u8 = 7
+
+// ---- Canonical 2009 Skilling Item IDs ----
+// Logs
+export const ITEM_LOGS: u32        = 1511
+export const ITEM_OAK_LOGS: u32    = 1521
+export const ITEM_WILLOW_LOGS: u32 = 1519
+export const ITEM_YEW_LOGS: u32    = 1515
+export const ITEM_MAGIC_LOGS: u32  = 1513
+
+// Ores & Bars
+export const ITEM_COPPER_ORE: u32  = 436
+export const ITEM_IRON_ORE: u32    = 440
+export const ITEM_COAL: u32        = 453
+export const ITEM_MITHRIL_ORE: u32 = 447
+export const ITEM_RUNITE_ORE: u32  = 451
+export const ITEM_IRON_BAR: u32    = 2351
+
+// Fish (Raw & Cooked) & Byproducts
+export const ITEM_RAW_SHRIMPS: u32  = 317
+export const ITEM_RAW_TROUT: u32    = 335
+export const ITEM_RAW_LOBSTER: u32  = 377
+export const ITEM_RAW_SHARK: u32    = 383
+export const ITEM_RAW_ROCKTAIL: u32 = 15270
+export const ITEM_SHRIMPS: u32      = 315
+export const ITEM_TROUT: u32        = 333
+export const ITEM_LOBSTER: u32      = 379
+export const ITEM_SHARK: u32        = 385
+export const ITEM_ROCKTAIL: u32     = 15272
+export const ITEM_BURNT_FISH: u32   = 323
+export const ITEM_ASHES: u32        = 592
+
+// ---- Canonical 2009 Spell Constants ----
+export const SPELL_WIND_STRIKE: u16 = 1
+export const SPELL_FIRE_SURGE: u16  = 2
+export const SPELL_ICE_BARRAGE: u16 = 3
+export const SPELL_VENGEANCE: u16   = 4
+
+const ICE_BARRAGE_IMMUNITY_TICKS: u32 = 3
+
+// ---- Result Struct: SkillActionResult (24 bytes) ----
+export struct SkillActionResult
+	ok:              u8
+	skill_id:        u8
+	success:         u8
+	_pad0:           u8
+	xp_award:        u32
+	consume_item_id: u32
+	produce_item_id: u32
+	produce_amount:  u32
+	respawn_ticks:   u32
+end
+const assert(sizeof(SkillActionResult) == 24)
+const assert(alignof(SkillActionResult) == 4)
+const assert(offsetof(SkillActionResult, ok) == 0)
+const assert(offsetof(SkillActionResult, skill_id) == 1)
+const assert(offsetof(SkillActionResult, success) == 2)
+const assert(offsetof(SkillActionResult, _pad0) == 3)
+const assert(offsetof(SkillActionResult, xp_award) == 4)
+const assert(offsetof(SkillActionResult, consume_item_id) == 8)
+const assert(offsetof(SkillActionResult, produce_item_id) == 12)
+const assert(offsetof(SkillActionResult, produce_amount) == 16)
+const assert(offsetof(SkillActionResult, respawn_ticks) == 20)
+
+// ---- Result Struct: SpellCastResult (16 bytes) ----
+export struct SpellCastResult
+	ok:                u8
+	freeze_applied:    u8
+	veng_armed:        u8
+	_pad:              u8
+	max_hit:           u16
+	magic_xp:          u16
+	freeze_until_tick: u32
+	veng_ready_tick:   u32
+end
+const assert(sizeof(SpellCastResult) == 16)
+const assert(alignof(SpellCastResult) == 4)
+const assert(offsetof(SpellCastResult, ok) == 0)
+const assert(offsetof(SpellCastResult, freeze_applied) == 1)
+const assert(offsetof(SpellCastResult, veng_armed) == 2)
+const assert(offsetof(SpellCastResult, _pad) == 3)
+const assert(offsetof(SpellCastResult, max_hit) == 4)
+const assert(offsetof(SpellCastResult, magic_xp) == 6)
+const assert(offsetof(SpellCastResult, freeze_until_tick) == 8)
+const assert(offsetof(SpellCastResult, veng_ready_tick) == 12)
+
+region text
+
+	function zero_skill_result(out: *SkillActionResult)
+		out.ok = 0
+		out.skill_id = 0
+		out.success = 0
+		out._pad0 = 0
+		out.xp_award = 0
+		out.consume_item_id = 0
+		out.produce_item_id = 0
+		out.produce_amount = 0
+		out.respawn_ticks = 0
+	end
+
+	function zero_spell_result(out: *SpellCastResult)
+		out.ok = 0
+		out.freeze_applied = 0
+		out.veng_armed = 0
+		out._pad = 0
+		out.max_hit = 0
+		out.magic_xp = 0
+		out.freeze_until_tick = 0
+		out.veng_ready_tick = 0
+	end
+
+	// Pure-integer RS2 gathering roll: threshold in [1, 256] linearly scaled across levels 1..99.
+	// Succeeds iff (rng_roll & 255) < threshold.
+	function gather_roll_succeeds(level: u32, low: u32, high: u32, rng_roll: u32): bool
+		local lv: u64 = level as u64
+		if lv < 1 then
+			lv = 1
+		end
+		if lv > 99 then
+			lv = 99
+		end
+		local num: u64 = (low as u64) * (99 - lv) + (high as u64) * (lv - 1) + 49
+		local thresh: u64 = 1 + (num / 98)
+		if thresh > 256 then
+			thresh = 256
+		end
+		return ((rng_roll & 255) as u64) < thresh
+	end
+
+	function sat_add_u32(a: u32, b: u32): u32
+		local sum: u64 = (a as u64) + (b as u64)
+		if sum > 0xFFFFFFFF then
+			return 0xFFFFFFFF
+		end
+		return sum as u32
+	end
+
+	// =========================================================================
+	// Woodcutting: 0=Regular, 1=Oak, 2=Willow, 3=Yew, 4=Magic
+	// =========================================================================
+	export function skill_resolve_woodcut(
+		wc_lvl: u32,
+		tier: u8,
+		rng_roll: u32,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local item_id: u32 = 0
+		local respawn: u32 = 0
+		local low: u32 = 0
+		local high: u32 = 0
+
+		match tier
+		when 0 then
+			req_lvl = 1
+			xp = 25
+			item_id = ITEM_LOGS
+			respawn = 60
+			low = 64
+			high = 200
+		when 1 then
+			req_lvl = 15
+			xp = 38
+			item_id = ITEM_OAK_LOGS
+			respawn = 14
+			low = 32
+			high = 160
+		when 2 then
+			req_lvl = 30
+			xp = 68
+			item_id = ITEM_WILLOW_LOGS
+			respawn = 14
+			low = 16
+			high = 128
+		when 3 then
+			req_lvl = 60
+			xp = 175
+			item_id = ITEM_YEW_LOGS
+			respawn = 100
+			low = 8
+			high = 96
+		when 4 then
+			req_lvl = 75
+			xp = 250
+			item_id = ITEM_MAGIC_LOGS
+			respawn = 200
+			low = 4
+			high = 64
+		else
+			return false
+		end
+
+		if wc_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_WOODCUTTING
+		if gather_roll_succeeds(wc_lvl, low, high, rng_roll) then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = item_id
+			out.produce_amount = 1
+			out.respawn_ticks = respawn
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Mining: 0=Copper, 1=Iron, 2=Coal, 3=Mithril, 4=Runite
+	// =========================================================================
+	export function skill_resolve_mine(
+		mine_lvl: u32,
+		tier: u8,
+		rng_roll: u32,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local item_id: u32 = 0
+		local respawn: u32 = 0
+		local low: u32 = 0
+		local high: u32 = 0
+
+		match tier
+		when 0 then
+			req_lvl = 1
+			xp = 18
+			item_id = ITEM_COPPER_ORE
+			respawn = 4
+			low = 64
+			high = 200
+		when 1 then
+			req_lvl = 15
+			xp = 35
+			item_id = ITEM_IRON_ORE
+			respawn = 9
+			low = 32
+			high = 176
+		when 2 then
+			req_lvl = 30
+			xp = 50
+			item_id = ITEM_COAL
+			respawn = 50
+			low = 16
+			high = 128
+		when 3 then
+			req_lvl = 55
+			xp = 80
+			item_id = ITEM_MITHRIL_ORE
+			respawn = 200
+			low = 8
+			high = 96
+		when 4 then
+			req_lvl = 85
+			xp = 125
+			item_id = ITEM_RUNITE_ORE
+			respawn = 1200
+			low = 4
+			high = 64
+		else
+			return false
+		end
+
+		if mine_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_MINING
+		if gather_roll_succeeds(mine_lvl, low, high, rng_roll) then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = item_id
+			out.produce_amount = 1
+			out.respawn_ticks = respawn
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Fishing: 0=Shrimps, 1=Trout, 2=Lobster, 3=Shark, 4=Rocktail
+	// =========================================================================
+	export function skill_resolve_fish(
+		fish_lvl: u32,
+		tier: u8,
+		rng_roll: u32,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local item_id: u32 = 0
+		local low: u32 = 0
+		local high: u32 = 0
+
+		match tier
+		when 0 then
+			req_lvl = 1
+			xp = 10
+			item_id = ITEM_RAW_SHRIMPS
+			low = 48
+			high = 200
+		when 1 then
+			req_lvl = 20
+			xp = 50
+			item_id = ITEM_RAW_TROUT
+			low = 24
+			high = 160
+		when 2 then
+			req_lvl = 40
+			xp = 90
+			item_id = ITEM_RAW_LOBSTER
+			low = 16
+			high = 128
+		when 3 then
+			req_lvl = 76
+			xp = 110
+			item_id = ITEM_RAW_SHARK
+			low = 8
+			high = 96
+		when 4 then
+			req_lvl = 90
+			xp = 380
+			item_id = ITEM_RAW_ROCKTAIL
+			low = 6
+			high = 80
+		else
+			return false
+		end
+
+		if fish_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_FISHING
+		if gather_roll_succeeds(fish_lvl, low, high, rng_roll) then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = item_id
+			out.produce_amount = 1
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Cooking: 0=Shrimps, 1=Trout, 2=Lobster, 3=Shark, 4=Rocktail
+	// =========================================================================
+	export function skill_resolve_cook(
+		cook_lvl: u32,
+		tier: u8,
+		rng_roll: u32,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local stop_burn: u32 = 0
+		local xp: u32 = 0
+		local raw_id: u32 = 0
+		local cooked_id: u32 = 0
+
+		match tier
+		when 0 then
+			req_lvl = 1
+			stop_burn = 34
+			xp = 30
+			raw_id = ITEM_RAW_SHRIMPS
+			cooked_id = ITEM_SHRIMPS
+		when 1 then
+			req_lvl = 15
+			stop_burn = 49
+			xp = 70
+			raw_id = ITEM_RAW_TROUT
+			cooked_id = ITEM_TROUT
+		when 2 then
+			req_lvl = 40
+			stop_burn = 74
+			xp = 120
+			raw_id = ITEM_RAW_LOBSTER
+			cooked_id = ITEM_LOBSTER
+		when 3 then
+			req_lvl = 80
+			stop_burn = 94
+			xp = 210
+			raw_id = ITEM_RAW_SHARK
+			cooked_id = ITEM_SHARK
+		when 4 then
+			req_lvl = 93
+			stop_burn = 99
+			xp = 225
+			raw_id = ITEM_RAW_ROCKTAIL
+			cooked_id = ITEM_ROCKTAIL
+		else
+			return false
+		end
+
+		if cook_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_COOKING
+		out.consume_item_id = raw_id
+		out.produce_amount = 1
+
+		local succeeded: bool = false
+		if cook_lvl >= stop_burn then
+			succeeded = true
+		else
+			local span: u64 = (stop_burn - req_lvl) as u64
+			local delta: u64 = (cook_lvl - req_lvl) as u64
+			local thresh: u64 = 128 + ((128 * delta) / span)
+			succeeded = ((rng_roll & 255) as u64) < thresh
+		end
+
+		if succeeded then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = cooked_id
+		else
+			out.success = 0
+			out.xp_award = 0
+			out.produce_item_id = ITEM_BURNT_FISH
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Firemaking: 0=Regular, 1=Oak, 2=Willow, 3=Yew, 4=Magic
+	// =========================================================================
+	export function skill_resolve_firemake(
+		fm_lvl: u32,
+		tier: u8,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local log_id: u32 = 0
+
+		match tier
+		when 0 then
+			req_lvl = 1
+			xp = 40
+			log_id = ITEM_LOGS
+		when 1 then
+			req_lvl = 15
+			xp = 60
+			log_id = ITEM_OAK_LOGS
+		when 2 then
+			req_lvl = 30
+			xp = 90
+			log_id = ITEM_WILLOW_LOGS
+		when 3 then
+			req_lvl = 60
+			xp = 203
+			log_id = ITEM_YEW_LOGS
+		when 4 then
+			req_lvl = 75
+			xp = 304
+			log_id = ITEM_MAGIC_LOGS
+		else
+			return false
+		end
+
+		if fm_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_FIREMAKING
+		out.success = 1
+		out.xp_award = xp
+		out.consume_item_id = log_id
+		out.produce_item_id = ITEM_ASHES
+		out.produce_amount = 1
+		return true
+	end
+
+	// =========================================================================
+	// Iron Ore Smelting (Dec 2009: flat 50%, or 100% with Ring of Forging)
+	// =========================================================================
+	export function skill_resolve_smelt_iron(
+		smith_lvl: u32,
+		has_ring_of_forging: u8,
+		rng_roll: u32,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		if smith_lvl < 15 then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_SMITHING
+		out.consume_item_id = ITEM_IRON_ORE
+
+		if era.iron_smelt_succeeds(has_ring_of_forging ~= 0, rng_roll) then
+			out.success = 1
+			out.xp_award = 13
+			out.produce_item_id = ITEM_IRON_BAR
+			out.produce_amount = 1
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Slayer Helmet Bonus (+16.6% = 7/6 on Slayer task)
+	// =========================================================================
+	export function skill_slayer_helm_bonus(base_roll: u32, on_task: u8): u32
+		if on_task ~= 0 then
+			local boosted: u64 = ((base_roll as u64) * 7) / 6
+			if boosted > 0xFFFFFFFF then
+				return 0xFFFFFFFF
+			end
+			return boosted as u32
+		end
+		return base_roll
+	end
+
+	// =========================================================================
+	// Canonical 2009 Spell Resolution (Modern, Ancient, Lunar)
+	// =========================================================================
+	export function skill_resolve_spell(
+		magic_lvl: u32,
+		spell_id: u16,
+		now_tick: u32,
+		target_freeze_end: u32,
+		last_veng_tick: u32,
+		out: *SpellCastResult
+	): bool
+		if out == (0 as *SpellCastResult) then
+			return false
+		end
+		zero_spell_result(out)
+
+		match spell_id
+		when SPELL_WIND_STRIKE then
+			if magic_lvl < 1 then
+				return false
+			end
+			out.ok = 1
+			out.max_hit = 2
+			out.magic_xp = 6
+			return true
+		when SPELL_FIRE_SURGE then
+			if magic_lvl < 95 then
+				return false
+			end
+			out.ok = 1
+			out.max_hit = 28
+			out.magic_xp = 61
+			return true
+		when SPELL_ICE_BARRAGE then
+			if magic_lvl < 94 then
+				return false
+			end
+			out.ok = 1
+			out.max_hit = 30
+			out.magic_xp = 52
+
+			local immune_ticks: u32 = 0
+			if target_freeze_end > 0 then
+				local immune_until: u64 = (target_freeze_end as u64) + (ICE_BARRAGE_IMMUNITY_TICKS as u64)
+				if (now_tick as u64) < immune_until then
+					immune_ticks = (immune_until - (now_tick as u64)) as u32
+				end
+			end
+
+			local freeze_dur: u32 = era.ice_barrage_freeze_ticks(immune_ticks)
+			if freeze_dur > 0 then
+				out.freeze_applied = 1
+				out.freeze_until_tick = sat_add_u32(now_tick, freeze_dur)
+			else
+				out.freeze_applied = 0
+				out.freeze_until_tick = target_freeze_end
+			end
+			return true
+		when SPELL_VENGEANCE then
+			if magic_lvl < 94 then
+				return false
+			end
+			if last_veng_tick > 0 then
+				local ready_at: u64 = (last_veng_tick as u64) + (era.VENGEANCE_COOLDOWN_TICKS as u64)
+				if (now_tick as u64) < ready_at then
+					out.veng_ready_tick = sat_add_u32(last_veng_tick, era.VENGEANCE_COOLDOWN_TICKS)
+					return false
+				end
+			end
+			out.ok = 1
+			out.veng_armed = 1
+			out.max_hit = 0
+			out.magic_xp = 112
+			out.veng_ready_tick = sat_add_u32(now_tick, era.VENGEANCE_COOLDOWN_TICKS)
+			return true
+		else
+			return false
+		end
+	end
+
+end

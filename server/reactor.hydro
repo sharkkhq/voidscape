@@ -13,6 +13,7 @@ import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "build/gen/server/persist.hydro.asm" as persist
@@ -838,6 +839,87 @@ region text
 		return 1
 	end
 
+	function handle_skill_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, skill_kind: u8, node_tier: u8, aux_flag: u16): i32
+		if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+			local prev_inv_rev: u32 = ps.inv.revision
+			local out_skill_id: u8 = 0
+			if gameplay.sim_handle_skill_action(r.sim, slot.pid, skill_kind, node_tier, aux_flag, &out_skill_id) then
+				if (out_skill_id as u32) < 24 then
+					if not send_skill_update(r, slot, slot_idx, out_skill_id, ps.base_lvl[out_skill_id as usize], ps.xp[out_skill_id as usize]) then
+						return -1
+					end
+				end
+				if ps.inv.revision ~= prev_inv_rev then
+					if not send_full_inv(r, slot, slot_idx, ps) then
+						return -1
+					end
+				end
+			end
+		end
+		return 1
+	end
+
+	function handle_cast_spell(r: *Reactor, slot: *ConnSlot, slot_idx: u32, spell_id: u16, target_idx: u16): i32
+		if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+			local prev_inv_rev: u32 = ps.inv.revision
+			local hit: gameplay.CombatHitEvent
+			hit.attacker_pid = 0
+			hit.target_kind = 0
+			hit.target_idx = 0
+			hit.dmg = 0
+			hit.target_hp = 0
+			if gameplay.sim_handle_cast_spell(r.sim, r.world, slot.pid, spell_id, target_idx, &hit) then
+				if not send_skill_update(r, slot, slot_idx, 6, ps.base_lvl[6], ps.xp[6]) then
+					return -1
+				end
+				if ps.inv.revision ~= prev_inv_rev then
+					if not send_full_inv(r, slot, slot_idx, ps) then
+						return -1
+					end
+				end
+				if spell_id ~= skilling.SPELL_VENGEANCE then
+					if not send_skill_update(r, slot, slot_idx, 3, ps.base_lvl[3], ps.xp[3]) then
+						return -1
+					end
+					local sync_buf: [256]u8
+					local ci: u32 = 0
+					while ci < MAX_CONNS do
+						if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+							local cslot: *ConnSlot = &r.conns[ci as usize]
+							local send_ok: bool = true
+							if not send_combat_hit(r, ci, hit.target_kind, hit.target_idx, hit.dmg, hit.target_hp) then
+								send_ok = false
+							end
+							if send_ok and hit.target_hp == 0 then
+								local new_nmask: u16 = 0
+								local nlen: usize = world.world_build_gni_masked(r.world, cslot.pid, cslot.known_npcs, &new_nmask, &sync_buf[0], 256)
+								if nlen > 0 then
+									if not send_noise_pkt(r, cslot, ci, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
+										send_ok = false
+									end
+								end
+								if send_ok then
+									cslot.known_npcs = new_nmask
+								end
+							end
+							if not send_ok then
+								if ci == slot_idx then
+									return -1
+								else
+									conn_close(r, ci)
+								end
+							end
+						end
+						ci += 1
+					end
+				end
+			end
+		end
+		return 1
+	end
+
 	// Processes one complete buffered message/frame for slot `idx`.
 	// Returns: 1 = consumed a frame (may have more), 0 = need more bytes, -1 = disconnect.
 	function process_one_frame(r: *Reactor, idx: u32, now_ns: u64): i32
@@ -929,6 +1011,9 @@ region text
 			end
 
 			if hdr.opcode == proto.C2S_PING then
+				if hdr.length ~= 0 then
+					return -1
+				end
 				if not send_noise_pkt(r, slot, idx, proto.S2C_PONG, 0 as *const u8, 0) then
 					return -1
 				end
@@ -1000,6 +1085,21 @@ region text
 					return -1
 				end
 				return handle_ge_offer(r, idx, &rx_pt[0], poff)
+			elseif hdr.opcode == proto.C2S_SKILL_ACTION then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local skill_kind: u8 = rx_pt[poff + 0]
+				local node_tier: u8  = rx_pt[poff + 1]
+				local aux_flag: u16  = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				return handle_skill_action(r, slot, idx, skill_kind, node_tier, aux_flag)
+			elseif hdr.opcode == proto.C2S_CAST_SPELL then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local spell_id: u16   = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				local target_idx: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				return handle_cast_spell(r, slot, idx, spell_id, target_idx)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else

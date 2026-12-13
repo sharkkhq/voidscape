@@ -9,6 +9,8 @@ import "build/gen/engine/sim/combat.hydro.asm" as combat
 import "build/gen/engine/sim/prayer.hydro.asm" as prayer
 import "build/gen/engine/sim/farming.hydro.asm" as farming
 import "build/gen/engine/sim/pvp.hydro.asm" as pvp
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 import "build/gen/engine/econ/ge.hydro.asm" as ge
 import "build/gen/engine/npc/drops.hydro.asm" as drops
 import "build/gen/engine/npc/bosses.hydro.asm" as bosses
@@ -36,6 +38,7 @@ export const ITEM_EGG: u32             = 1944
 export const ITEM_BUCKET_OF_MILK: u32  = 1927
 export const ITEM_POT_OF_FLOUR: u32    = 1933
 export const ITEM_BONES: u32           = 526
+export const ITEM_RING_OF_FORGING: u32 = 2568
 
 // ---- Container IDs ----
 
@@ -50,15 +53,23 @@ const NPC_TYPE_COOK: u16   = 278
 
 // ---- Skill Indices ----
 
-const SKILL_ATTACK: u32    = 0
-const SKILL_DEFENCE: u32   = 1
-const SKILL_STRENGTH: u32  = 2
-const SKILL_HITPOINTS: u32 = 3
-const SKILL_PRAYER: u32    = 5
+const SKILL_ATTACK: u32      = 0
+const SKILL_DEFENCE: u32     = 1
+const SKILL_STRENGTH: u32    = 2
+const SKILL_HITPOINTS: u32   = 3
+const SKILL_PRAYER: u32      = 5
+const SKILL_MAGIC: u32       = 6
+const SKILL_COOKING: u32     = 7
+const SKILL_WOODCUTTING: u32 = 8
+const SKILL_FISHING: u32     = 10
+const SKILL_FIREMAKING: u32  = 11
+const SKILL_SMITHING: u32    = 13
+const SKILL_MINING: u32      = 14
 
 // ---- Equipment Slot Indices ----
 
 const EQUIP_WEAPON: u32 = 3
+const EQUIP_RING: u32   = 10
 
 // ---- Combat / Respawn Constants ----
 
@@ -66,6 +77,7 @@ const TARGET_KIND_PLAYER: u8 = 0
 const TARGET_KIND_NPC: u8    = 1
 const GOBLIN_RESPAWN_TICKS: u16 = 25
 const MELEE_ATTACK_SPEED: u8    = 4
+const MAGIC_ATTACK_SPEED: u8    = 5
 const FARM_TICKS_PER_MIN: u64   = 100
 
 // ---- Simulation Structs ----
@@ -103,10 +115,13 @@ export struct PlayerSim
 	bank:         container.Container
 	bank_slots:   [32]container.ItemSlot
 	pray:         prayer.PrayerState
-	farm:         [4]farming.FarmPatch
-	varps:        varp.VarpStore
+	farm:            [4]farming.FarmPatch
+	varps:           varp.VarpStore
+	veng_ready_tick: u32
+	veng_armed:      u8
+	_m18_pad:        [3]u8
 end
-const assert(sizeof(PlayerSim) == 9328)
+const assert(sizeof(PlayerSim) == 9336)
 const assert(alignof(PlayerSim) == 8)
 const assert(offsetof(PlayerSim, active) == 0)
 const assert(offsetof(PlayerSim, attack_cd) == 1)
@@ -127,6 +142,9 @@ const assert(offsetof(PlayerSim, bank_slots) == 544)
 const assert(offsetof(PlayerSim, pray) == 800)
 const assert(offsetof(PlayerSim, farm) == 816)
 const assert(offsetof(PlayerSim, varps) == 880)
+const assert(offsetof(PlayerSim, veng_ready_tick) == 9328)
+const assert(offsetof(PlayerSim, veng_armed) == 9332)
+const assert(offsetof(PlayerSim, _m18_pad) == 9333)
 
 export struct NpcSim
 	active:     u8
@@ -152,23 +170,26 @@ const assert(offsetof(NpcSim, max_hit) == 12)
 const assert(offsetof(NpcSim, _pad) == 13)
 
 export struct SimWorld
-	tick_count:  u64
-	farm_minute: u64
-	ge_book:     ge.GeBook
-	jad:         bosses.JadState
-	npcs:        [16]NpcSim
-	players:     [16]PlayerSim
-	content:     *const content.ContentStore
+	tick_count:       u64
+	farm_minute:      u64
+	ge_book:          ge.GeBook
+	jad:              bosses.JadState
+	npcs:             [16]NpcSim
+	npc_freeze_until: [16]u32
+	players:          [16]PlayerSim
+	content:          *const content.ContentStore
 end
-const assert(sizeof(SimWorld) == 152616)
+const assert(sizeof(SimWorld) == 152808)
+const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
 const assert(offsetof(SimWorld, tick_count) == 0)
 const assert(offsetof(SimWorld, farm_minute) == 8)
 const assert(offsetof(SimWorld, ge_book) == 16)
 const assert(offsetof(SimWorld, jad) == 3096)
 const assert(offsetof(SimWorld, npcs) == 3104)
-const assert(offsetof(SimWorld, players) == 3360)
-const assert(offsetof(SimWorld, content) == 152608)
+const assert(offsetof(SimWorld, npc_freeze_until) == 3360)
+const assert(offsetof(SimWorld, players) == 3424)
+const assert(offsetof(SimWorld, content) == 152800)
 
 region text
 
@@ -255,6 +276,7 @@ region text
 		match item_id
 		when ITEM_BRONZE_SCIMITAR then return EQUIP_WEAPON as i32
 		when ITEM_RUNE_SCIMITAR   then return EQUIP_WEAPON as i32
+		when ITEM_RING_OF_FORGING then return EQUIP_RING as i32
 		else return -1
 		end
 	end
@@ -369,6 +391,7 @@ region text
 			s.npcs[ni]._pad[0] = 0
 			s.npcs[ni]._pad[1] = 0
 			s.npcs[ni]._pad[2] = 0
+			s.npc_freeze_until[ni] = 0
 			ni += 1
 		end
 
@@ -418,6 +441,11 @@ region text
 				fi += 1
 			end
 			varp.varp_init(&s.players[pi].varps)
+			s.players[pi].veng_ready_tick = 0
+			s.players[pi].veng_armed = 0
+			s.players[pi]._m18_pad[0] = 0
+			s.players[pi]._m18_pad[1] = 0
+			s.players[pi]._m18_pad[2] = 0
 			pi += 1
 		end
 	end
@@ -482,6 +510,11 @@ region text
 
 		varp.varp_init(&p.varps)
 		prayer.prayer_init(&p.pray, prayer.BOOK_STANDARD, 43, 0)
+		p.veng_ready_tick = 0
+		p.veng_armed = 0
+		p._m18_pad[0] = 0
+		p._m18_pad[1] = 0
+		p._m18_pad[2] = 0
 
 		local fi: u32 = 0
 		while fi < SIM_FARM_PATCHES do
@@ -783,6 +816,8 @@ region text
 		s.players[pid].attack_cd = 0
 		s.players[pid].target_npc = 0
 		s.players[pid].pray.active_mask = 0
+		s.players[pid].veng_ready_tick = 0
+		s.players[pid].veng_armed = 0
 	end
 
 	// Awards XP to skill_id, saturating at 200,000,000, recalculating base_lvl and bumping cur_lvl.
@@ -1103,6 +1138,247 @@ region text
 		return slot
 	end
 
+	// Authoritative live skilling handler (Woodcutting, Mining, Fishing, Cooking, Firemaking, Iron Smelting).
+	// Uses SplitMix64 RNG, atomic ContainerTx for consume/produce, and saturating XP/level progression.
+	export function sim_handle_skill_action(
+		s: *SimWorld,
+		pid: u32,
+		skill_kind: u8,
+		node_tier: u8,
+		aux_flag: u16,
+		out_skill_id: *u8
+	): bool
+		if s == (0 as *SimWorld) then
+			return false
+		end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+		local rng_roll: u32 = (rng_next(&p.combat_rng) & 0xFFFFFFFF) as u32
+
+		local res: skilling.SkillActionResult
+		local ok: bool = false
+		match skill_kind
+		when skilling.SKILL_ACT_WOODCUT then
+			ok = skilling.skill_resolve_woodcut(p.cur_lvl[SKILL_WOODCUTTING] as u32, node_tier, rng_roll, &res)
+		when skilling.SKILL_ACT_MINE then
+			ok = skilling.skill_resolve_mine(p.cur_lvl[SKILL_MINING] as u32, node_tier, rng_roll, &res)
+		when skilling.SKILL_ACT_FISH then
+			ok = skilling.skill_resolve_fish(p.cur_lvl[SKILL_FISHING] as u32, node_tier, rng_roll, &res)
+		when skilling.SKILL_ACT_COOK then
+			ok = skilling.skill_resolve_cook(p.cur_lvl[SKILL_COOKING] as u32, node_tier, rng_roll, &res)
+		when skilling.SKILL_ACT_FIREMAKE then
+			ok = skilling.skill_resolve_firemake(p.cur_lvl[SKILL_FIREMAKING] as u32, node_tier, &res)
+		when skilling.SKILL_ACT_SMELT_IRON then
+			local has_ring: u8 = 0
+			if p.equip_slots[EQUIP_RING].item_id == ITEM_RING_OF_FORGING and p.equip_slots[EQUIP_RING].amount > 0 then
+				has_ring = 1
+			end
+			ok = skilling.skill_resolve_smelt_iron(p.cur_lvl[SKILL_SMITHING] as u32, has_ring, rng_roll, &res)
+		else
+			return false
+		end
+
+		if not ok or res.ok == 0 then
+			return false
+		end
+
+		local has_consume: bool = res.consume_item_id ~= 0
+		local has_produce: bool = (res.produce_item_id ~= 0) and (res.produce_amount > 0)
+		if has_consume or has_produce then
+			local tx: container.ContainerTx
+			container.tx_begin(&tx)
+			if has_consume then
+				container.tx_stage_remove(&tx, &p.inv, res.consume_item_id, 1)
+			end
+			if has_produce then
+				container.tx_stage_add(&tx, &p.inv, res.produce_item_id, res.produce_amount, item_is_stackable(s.content, res.produce_item_id))
+			end
+			if not container.tx_commit(&tx) then
+				return false
+			end
+		end
+
+		if res.xp_award > 0 then
+			sim_add_xp(s, pid, res.skill_id as u32, res.xp_award)
+		end
+
+		if out_skill_id ~= (0 as *u8) then
+			out_skill_id[0] = res.skill_id
+		end
+		return true
+	end
+
+	// Rolls the 2009 weighted Goblin drop table and commits the drop to player inventory.
+	function roll_goblin_drop(s: *SimWorld, p: *PlayerSim)
+		local table: [3]drops.DropEntry
+		table[0].item_id = ITEM_BONES
+		table[0].qty_min = 1
+		table[0].qty_max = 1
+		table[0].weight = 50
+
+		table[1].item_id = ITEM_COINS
+		table[1].qty_min = 5
+		table[1].qty_max = 5
+		table[1].weight = 35
+
+		table[2].item_id = ITEM_BRONZE_SCIMITAR
+		table[2].qty_min = 1
+		table[2].qty_max = 1
+		table[2].weight = 15
+
+		local r_drop: u64 = rng_next(&p.combat_rng)
+		local didx: i32 = drops.drop_roll_weighted(&table[0], 3, 100, (r_drop & 0xFFFFFFFF) as u32)
+		if didx >= 0 and didx < 3 then
+			local d_item: u32 = table[didx as u32].item_id
+			local d_qty: u32 = table[didx as u32].qty_min as u32
+			local dtx: container.ContainerTx
+			container.tx_begin(&dtx)
+			container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(s.content, d_item))
+			container.tx_commit(&dtx)
+		end
+	end
+
+	// Authoritative live 2009 spell casting handler (Wind Strike, Fire Surge, Ice Barrage, Vengeance).
+	export function sim_handle_cast_spell(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		spell_id: u16,
+		target_idx: u16,
+		out_hit: *CombatHitEvent
+	): bool
+		if s == (0 as *SimWorld) or w == (0 as *world.WorldState) then
+			return false
+		end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+		local now_tick: u32 = (w.tick_count & 0xFFFFFFFF) as u32
+		local cres: skilling.SpellCastResult
+
+		if spell_id == skilling.SPELL_VENGEANCE then
+			if p.veng_armed ~= 0 then
+				return false
+			end
+			if p.veng_ready_tick > 0 and now_tick < p.veng_ready_tick then
+				return false
+			end
+			local last_veng_tick: u32 = 0
+			if p.veng_ready_tick > era.VENGEANCE_COOLDOWN_TICKS then
+				last_veng_tick = p.veng_ready_tick - era.VENGEANCE_COOLDOWN_TICKS
+			end
+			if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, 0, last_veng_tick, &cres) or cres.ok == 0 then
+				return false
+			end
+			p.veng_ready_tick = cres.veng_ready_tick
+			p.veng_armed = cres.veng_armed
+			if cres.magic_xp > 0 then
+				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
+			end
+			return true
+		end
+
+		if spell_id ~= skilling.SPELL_WIND_STRIKE and spell_id ~= skilling.SPELL_FIRE_SURGE and spell_id ~= skilling.SPELL_ICE_BARRAGE then
+			return false
+		end
+
+		if p.attack_cd ~= 0 then
+			return false
+		end
+
+		local nidx: u32 = target_idx as u32
+		if nidx >= SIM_MAX_NPCS or nidx >= world.MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
+			return false
+		end
+		if s.npcs[nidx].npc_type == NPC_TYPE_COOK then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		local dx: i32 = (w.players[pid].x as i32) - (w.npcs[nidx].x as i32)
+		if dx < 0 then dx = -dx end
+		local dy: i32 = (w.players[pid].y as i32) - (w.npcs[nidx].y as i32)
+		if dy < 0 then dy = -dy end
+		if dx > 10 or dy > 10 then
+			return false
+		end
+
+		if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, s.npc_freeze_until[nidx], 0, &cres) or cres.ok == 0 then
+			return false
+		end
+
+		p.attack_cd = MAGIC_ATTACK_SPEED
+
+		if cres.freeze_applied ~= 0 then
+			s.npc_freeze_until[nidx] = cres.freeze_until_tick
+		end
+
+		local r_dmg: u64 = rng_next(&p.combat_rng)
+		local dmg: u32 = (r_dmg % ((cres.max_hit as u64) + 1)) as u32
+		if dmg > (s.npcs[nidx].hp_cur as u32) then
+			dmg = s.npcs[nidx].hp_cur as u32
+		end
+		s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+
+		if out_hit ~= (0 as *CombatHitEvent) then
+			out_hit.attacker_pid = pid as u16
+			out_hit.target_kind = TARGET_KIND_NPC
+			out_hit.target_idx = nidx as u8
+			out_hit.dmg = dmg as u16
+			out_hit.target_hp = s.npcs[nidx].hp_cur
+		end
+
+		local magic_xp: u32 = (cres.magic_xp as u32) + dmg * 2
+		if magic_xp > 0 then
+			sim_add_xp(s, pid, SKILL_MAGIC, magic_xp)
+		end
+
+		if dmg > 0 then
+			local hp_xp: u32 = (dmg * 4) / 3
+			if hp_xp > 0 then
+				local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
+				local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
+				w.players[pid].hp_max = new_hp_lvl
+				if new_hp_lvl > old_hp_lvl then
+					w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+				end
+			end
+		end
+
+		if s.npcs[nidx].hp_cur == 0 then
+			s.npcs[nidx].alive = 0
+			s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
+			s.npc_freeze_until[nidx] = 0
+			local t_pid: u32 = 1
+			while t_pid < SIM_MAX_PLAYERS do
+				if s.players[t_pid].active ~= 0 and s.players[t_pid].target_npc == target_idx + 1 then
+					s.players[t_pid].target_npc = 0
+				end
+				t_pid += 1
+			end
+			w.npcs[nidx].active = 0
+			w.npcs[nidx].target_player = 0
+			roll_goblin_drop(s, p)
+		end
+
+		return true
+	end
+
 	// Advances the authoritative gameplay simulation by 1 deterministic 600ms tick.
 	// Emits CombatHitEvent records into out_hits[0..max_hits) and returns the number emitted.
 	export function sim_step_tick(s: *SimWorld, w: *world.WorldState, out_hits: *CombatHitEvent, max_hits: u32): u32
@@ -1217,6 +1493,7 @@ region text
 							if s.npcs[nidx].hp_cur == 0 then
 								s.npcs[nidx].alive = 0
 								s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
+								s.npc_freeze_until[nidx] = 0
 								p.target_npc = 0
 								if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
 									w.npcs[nidx].active = 0
@@ -1224,32 +1501,7 @@ region text
 								end
 
 								// Roll 2009 weighted Goblin drop table
-								local table: [3]drops.DropEntry
-								table[0].item_id = ITEM_BONES
-								table[0].qty_min = 1
-								table[0].qty_max = 1
-								table[0].weight = 50
-
-								table[1].item_id = ITEM_COINS
-								table[1].qty_min = 5
-								table[1].qty_max = 5
-								table[1].weight = 35
-
-								table[2].item_id = ITEM_BRONZE_SCIMITAR
-								table[2].qty_min = 1
-								table[2].qty_max = 1
-								table[2].weight = 15
-
-								local r_drop: u64 = rng_next(&p.combat_rng)
-								local didx: i32 = drops.drop_roll_weighted(&table[0], 3, 100, (r_drop & 0xFFFFFFFF) as u32)
-								if didx >= 0 and didx < 3 then
-									local d_item: u32 = table[didx as u32].item_id
-									local d_qty: u32 = table[didx as u32].qty_min as u32
-									local dtx: container.ContainerTx
-									container.tx_begin(&dtx)
-									container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(s.content, d_item))
-									container.tx_commit(&dtx)
-								end
+								roll_goblin_drop(s, p)
 							end
 						end
 					end
@@ -1268,6 +1520,7 @@ region text
 				if s.npcs[ni].respawn_cd == 0 then
 					s.npcs[ni].alive = 1
 					s.npcs[ni].hp_cur = s.npcs[ni].hp_max
+					s.npc_freeze_until[ni] = 0
 					if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
 						w.npcs[ni].active = 1
 						w.npcs[ni].x = w.npcs[ni].spawn_x

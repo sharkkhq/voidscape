@@ -17,6 +17,8 @@ export const C2S_TOGGLE_PRAYER: u16 = 0x0009
 export const C2S_EQUIP_ITEM: u16   = 0x000A
 export const C2S_BANK_OP: u16      = 0x000B
 export const C2S_GE_OFFER: u16     = 0x000C
+export const C2S_SKILL_ACTION: u16 = 0x000D
+export const C2S_CAST_SPELL: u16   = 0x000E
 
 // ---- Server -> Client State Opcodes (S2C_*) ----
 
@@ -186,6 +188,26 @@ const assert(offsetof(PktGeOffer, _pad) == 1)
 const assert(offsetof(PktGeOffer, item_id) == 4)
 const assert(offsetof(PktGeOffer, unit_price) == 8)
 const assert(offsetof(PktGeOffer, qty) == 12)
+
+export struct PktSkillAction, packed
+	skill_kind: u8
+	node_tier:  u8
+	aux_flag:   u16
+end
+const assert(sizeof(PktSkillAction) == 4)
+const assert(alignof(PktSkillAction) == 1)
+const assert(offsetof(PktSkillAction, skill_kind) == 0)
+const assert(offsetof(PktSkillAction, node_tier) == 1)
+const assert(offsetof(PktSkillAction, aux_flag) == 2)
+
+export struct PktCastSpell, packed
+	spell_id:   u16
+	target_idx: u16
+end
+const assert(sizeof(PktCastSpell) == 4)
+const assert(alignof(PktCastSpell) == 1)
+const assert(offsetof(PktCastSpell, spell_id) == 0)
+const assert(offsetof(PktCastSpell, target_idx) == 2)
 
 export struct PktSkillUpdate, packed
 	skill_id: u8
