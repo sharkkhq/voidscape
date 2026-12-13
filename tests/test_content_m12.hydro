@@ -1,0 +1,164 @@
+// tests/test_content_m12.hydro — Milestone M12 Runtime .rpak Asset Loader, Kahlua Script Extraction & Fail-Closed Hot-Reload Test
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "std/crypto/blake3.asm" as blake3
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/content_loader.hydro.asm" as content
+import "build/gen/toolkit/packer.hydro.asm" as packer
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_msg(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	export function run_test(): i64
+		local pak_path: *const u8 = "voidscape-m12-test.rpak"
+		osfs.unlink(pak_path)
+
+		// 1. Pack live content/ directory into an atomic .rpak archive
+		local work: *u8 = vm.alloc_rw(packer.PACKER_MIN_WORK_BYTES)
+		if (work as u64) == 0 then
+			return 1
+		end
+		local pak_bytes: i64 = packer.rpak_pack_content(pak_path, work, packer.PACKER_MIN_WORK_BYTES)
+		vm.free(work, packer.PACKER_MIN_WORK_BYTES)
+		if pak_bytes <= 64 then
+			osfs.unlink(pak_path)
+			return 2
+		end
+
+		// 2. Load .rpak archive into ContentStore
+		local cs_mem: *u8 = vm.alloc_rw(8192)
+		if (cs_mem as u64) == 0 then
+			osfs.unlink(pak_path)
+			return 3
+		end
+		local cs: *content.ContentStore = (cs_mem as u64) as *content.ContentStore
+		if not content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) then
+			vm.free(cs_mem, 8192)
+			osfs.unlink(pak_path)
+			return 4
+		end
+		if not content.content_load_rpak(cs, pak_path) then
+			content.content_destroy(cs)
+			vm.free(cs_mem, 8192)
+			osfs.unlink(pak_path)
+			return 5
+		end
+		if cs.loaded == 0 or cs.reload_gen ~= 1 or cs.item_count < 5 or cs.npc_count < 4 or cs.cook_lua_len == 0 then
+			content.content_destroy(cs)
+			vm.free(cs_mem, 8192)
+			osfs.unlink(pak_path)
+			return 6
+		end
+
+		// 3. Verify parsed ItemDefs & NpcDefs from starter.toml and lumbridge.toml
+		local coins: *const content.ItemDef = content.content_find_item(cs, 995)
+		local bscim: *const content.ItemDef = content.content_find_item(cs, 1321)
+		local rscim: *const content.ItemDef = content.content_find_item(cs, 1333)
+		if coins == (0 as *const content.ItemDef) or coins.stackable == 0 or coins.equip_slot ~= content.EQUIP_SLOT_NONE then
+			return 7
+		end
+		if bscim == (0 as *const content.ItemDef) or bscim.equip_slot ~= content.EQUIP_SLOT_WEAPON or bscim.slash_atk ~= 7 or bscim.melee_str ~= 6 then
+			return 8
+		end
+		if rscim == (0 as *const content.ItemDef) or rscim.value ~= 25600 then
+			return 9
+		end
+		local goblin: *const content.NpcDef = content.content_find_npc(cs, 100)
+		local cow: *const content.NpcDef = content.content_find_npc(cs, 81)
+		local hans: *const content.NpcDef = content.content_find_npc(cs, 0)
+		if goblin == (0 as *const content.NpcDef) or goblin.max_hp ~= 5 or goblin.attackable == 0 then
+			return 10
+		end
+		if cow == (0 as *const content.NpcDef) or cow.max_hp ~= 8 or cow.size ~= 2 then
+			return 11
+		end
+		if hans == (0 as *const content.NpcDef) or hans.attackable ~= 0 then
+			return 12
+		end
+
+		// 4. Execute Kahlua Cook's Assistant loaded directly from .rpak chunk
+		local q_mem: *u8 = vm.alloc_rw(8192)
+		if (q_mem as u64) == 0 then
+			return 13
+		end
+		local qvm: *qvm_mod.QuestVm = (q_mem as u64) as *qvm_mod.QuestVm
+		if not qvm_mod.quest_vm_init(qvm, 1048576) then
+			return 14
+		end
+		if not qvm_mod.quest_vm_load_buf(qvm, &cs.cook_lua[0], cs.cook_lua_len) then
+			return 15
+		end
+		local qres: qvm_mod.QuestResult
+		if not qvm_mod.quest_vm_run_cook(qvm, 0, false, false, false, &qres) or qres.new_stage ~= 1 or qres.reward_xp ~= 0 then
+			return 16
+		end
+		if not qvm_mod.quest_vm_run_cook(qvm, 1, true, true, true, &qres) or qres.new_stage ~= 2 or qres.reward_xp ~= 300 or qres.reward_qp ~= 1 then
+			return 17
+		end
+		qvm_mod.quest_vm_destroy(qvm)
+		vm.free(q_mem, 8192)
+
+		// 5. Hot-reload checks:
+		// 5a. Unchanged archive returns 0 (reload_gen stays 1)
+		if content.content_check_hot_reload(cs, pak_path) ~= 0 or cs.reload_gen ~= 1 then
+			return 18
+		end
+
+		// 5b. Corrupt archive on disk returns -1 and preserves prior valid ContentStore state!
+		local raw: *u8 = vm.alloc_rw(65536)
+		if (raw as u64) == 0 then
+			return 19
+		end
+		local nread: isize = osfs.read_file_buf(pak_path, raw, 65536)
+		if (nread as i64) ~= pak_bytes then
+			return 20
+		end
+		// Flip 1 byte in payload without updating BLAKE3/CRC32C
+		raw[(nread - 1) as usize] = raw[(nread - 1) as usize] ^ 0xFF
+		osfs.write_file_all(pak_path, raw as *const u8, nread as usize)
+		if content.content_check_hot_reload(cs, pak_path) ~= -1 then
+			return 21
+		end
+		// Prior valid items/NPCs/reload_gen MUST remain intact (fail-closed)
+		if cs.reload_gen ~= 1 or content.content_find_item(cs, 1321) == (0 as *const content.ItemDef) then
+			return 22
+		end
+
+		// 5c. Valid updated archive (TOC[0].reserved bumped inside [64..len) + BLAKE3 recomputed) returns 1 and bumps reload_gen -> 2
+		raw[(nread - 1) as usize] = raw[(nread - 1) as usize] ^ 0xFF
+		local toc0: *rpak.RpakTocEntry = ((raw as u64) + 64) as *rpak.RpakTocEntry
+		toc0.reserved = 1
+		// Recompute BLAKE3 over [64..len)
+		local body_ptr: *const u8 = ((raw as u64) + 64) as *const u8
+		local root_dst: *u8 = ((raw as u64) + 32) as *u8
+		blake3.hash(body_ptr, (nread as usize) - 64, root_dst, 32)
+		osfs.write_file_all(pak_path, raw as *const u8, nread as usize)
+		vm.free(raw, 65536)
+
+		if content.content_check_hot_reload(cs, pak_path) ~= 1 or cs.reload_gen ~= 2 then
+			return 23
+		end
+
+		content.content_destroy(cs)
+		vm.free(cs_mem, 8192)
+		osfs.unlink(pak_path)
+
+		write_msg("[PASS] test_content_m12 (pack -> .rpak load -> TOML items/NPCs -> Kahlua quest -> fail-closed hot-reload)\n", 106)
+		return 0
+	end
+
+end

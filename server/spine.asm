@@ -10,7 +10,9 @@ import "std/os/poll.asm" as poll
 import "std/str.asm" as sstr
 import "std/mem.asm" as smem
 import "std/fmt.asm" as sfmt
+import "std/toml.asm" as toml
 import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
 import "std/ds/hashmap.asm" as hm
 import "std/compress/lz4.asm" as lz4
 import "std/storage/wal.asm" as wal
@@ -40,6 +42,8 @@ import "../build/gen/server/world.hydro.asm" as world
 import "../build/gen/server/gameplay.hydro.asm" as gameplay
 import "../build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "../build/gen/server/persist.hydro.asm" as persist
+import "../build/gen/common/rpak.hydro.asm" as rpak
+import "../build/gen/common/content_loader.hydro.asm" as content
 import "../build/gen/server/reactor.hydro.asm" as reactor
 import "../build/gen/server/main.hydro.asm" as srv
 
@@ -82,7 +86,9 @@ _start:
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
+	emit toml.text
 	emit crc32c.text
+	emit blake3.text
 	emit hm.text
 	emit lz4.text
 	emit wal.text
@@ -112,6 +118,8 @@ _start:
 	emit gameplay.text
 	emit qvm_mod.text
 	emit persist.text
+	emit rpak.text
+	emit content.text
 	emit reactor.text
 	emit srv.text
 
@@ -122,6 +130,7 @@ rdata_start:
 	emit crc32c.rodata
 	emit script_host.rodata
 	emit qvm_mod.rodata
+	emit content.rodata
 	emit reactor.rodata
 	emit srv.rodata
 	emit osfs.rdata
@@ -167,6 +176,7 @@ else
 	emit crc32c.rodata
 	emit script_host.rodata
 	emit qvm_mod.rodata
+	emit content.rodata
 	emit reactor.rodata
 	emit srv.rodata
 
@@ -181,7 +191,9 @@ else
 	emit sstr.text
 	emit smem.text
 	emit sfmt.text
+	emit toml.text
 	emit crc32c.text
+	emit blake3.text
 	emit hm.text
 	emit lz4.text
 	emit wal.text
@@ -211,6 +223,8 @@ else
 	emit gameplay.text
 	emit qvm_mod.text
 	emit persist.text
+	emit rpak.text
+	emit content.text
 	emit reactor.text
 	emit srv.text
 

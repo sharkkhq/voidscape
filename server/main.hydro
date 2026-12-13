@@ -14,6 +14,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/server/reactor.hydro.asm" as reactor
 
 const STDOUT_FD: i64 = 1
@@ -25,6 +26,7 @@ const WORLD_ARENA_BYTES: usize = 65536
 const REACTOR_ARENA_BYTES: usize = 32768
 const SIM_ARENA_BYTES: usize = 262144
 const QVM_ARENA_BYTES: usize = 8192
+const CONTENT_ARENA_BYTES: usize = 8192
 const QVM_HEAP_BYTES: u64 = 1048576
 const LOOPBACK_IPV4_NET: u32 = 0x0100007F
 
@@ -296,7 +298,7 @@ end
 
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
-function cmd_listen(port_str: *const u8): i64
+function cmd_listen(port_str: *const u8, rpak_path: *const u8): i64
 	local slen: usize = sstr.len(port_str)
 	local port_u64, ok = sfmt.parse_u64(port_str, slen)
 	if not ok or port_u64 > 65535 then
@@ -354,9 +356,43 @@ function cmd_listen(port_str: *const u8): i64
 	local sim: *gameplay.SimWorld = (sim_mem as u64) as *gameplay.SimWorld
 	local qvm: *qvm_mod.QuestVm = (qvm_mem as u64) as *qvm_mod.QuestVm
 	gameplay.sim_init(sim)
+
+	local cs_mem: *u8 = 0 as *u8
+	local cs: *content.ContentStore = 0 as *content.ContentStore
+	local cs_loaded: bool = false
+	if rpak_path ~= (0 as *const u8) then
+		cs_mem = vm.alloc_rw(CONTENT_ARENA_BYTES)
+		if cs_mem ~= (0 as *u8) then
+			cs = (cs_mem as u64) as *content.ContentStore
+			if content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) and content.content_load_rpak(cs, rpak_path) then
+				cs_loaded = true
+				print_cstr(STDOUT_FD, "[OK] loaded .rpak archive: ")
+				print_cstr(STDOUT_FD, rpak_path)
+				print_cstr(STDOUT_FD, "\n")
+			else
+				content.content_destroy(cs)
+				vm.free(cs_mem, CONTENT_ARENA_BYTES)
+				cs_mem = 0 as *u8
+				cs = 0 as *content.ContentStore
+				print_cstr(STDERR_FD, "[ERR] failed to load --rpak archive\n")
+				reactor.reactor_close(r)
+				osnet.close(lfd as i32)
+				vm.free(qvm_mem, QVM_ARENA_BYTES)
+				vm.free(sim_mem, SIM_ARENA_BYTES)
+				vm.free(rmem, REACTOR_ARENA_BYTES)
+				vm.free(mem, WORLD_ARENA_BYTES)
+				return 6
+			end
+		end
+	end
+
 	local qvm_ok: bool = qvm_mod.quest_vm_init(qvm, QVM_HEAP_BYTES)
 	if qvm_ok then
-		qvm_mod.quest_vm_load_file(qvm, "content/quests/cook_assistant/script.lua")
+		if cs_loaded and cs.cook_lua_len > 0 then
+			qvm_mod.quest_vm_load_buf(qvm, &cs.cook_lua[0], cs.cook_lua_len)
+		else
+			qvm_mod.quest_vm_load_file(qvm, "content/quests/cook_assistant/script.lua")
+		end
 		reactor.reactor_attach_sim(r, sim, qvm)
 	else
 		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
@@ -376,6 +412,10 @@ function cmd_listen(port_str: *const u8): i64
 	reactor.reactor_close(r)
 	if qvm_ok then
 		qvm_mod.quest_vm_destroy(qvm)
+	end
+	if cs_loaded then
+		content.content_destroy(cs)
+		vm.free(cs_mem, CONTENT_ARENA_BYTES)
 	end
 	osnet.close(lfd as i32)
 	vm.free(qvm_mem, QVM_ARENA_BYTES)
@@ -398,7 +438,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-server 0.2.0 (m2)\n")
+		print_cstr(STDOUT_FD, "voidscape-server 0.12.0 (m12)\n")
 		return 0
 	end
 
@@ -418,7 +458,8 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 
 	local listen_arg: *const u8 = cli.find_flag(argc, argv, "--listen")
 	if listen_arg ~= (0 as *const u8) then
-		return cmd_listen(listen_arg)
+		local rpak_arg: *const u8 = cli.find_flag(argc, argv, "--rpak")
+		return cmd_listen(listen_arg, rpak_arg)
 	end
 
 	print_help()
