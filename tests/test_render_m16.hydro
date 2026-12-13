@@ -1,0 +1,571 @@
+// tests/test_render_m16.hydro — Milestone M16 Render, Skeletal Animation, Multi-Region Streaming & .rpak Regions Test
+// Proves:
+//   1. RHI shader blobs (world_vs, world_fs, pick_fs) & 256-slot RhiCmdRing overflow/null safety
+//   2. BonePose16 humanoid/goblin pose builders, Q15 midpoint symmetry, and PlayerMeshCache acquire/hit/release
+//   3. 4-region procedural terrain generation (Lumbridge, Draynor, Al Kharid, Varrock) with distinct CRC32C hashes,
+//      RegionStreamState chunk transitions, and .rpak Chunk 5 (RPAK_TYPE_REGIONS) pack/validate/extract/TOML parse
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/toml.asm" as toml
+import "std/hash/crc32c.asm" as crc32c
+import "render/rhi.asm" as rhi
+import "build/gen/render/kit_mesh.hydro.asm" as kit_mesh
+import "build/gen/render/terrain.hydro.asm" as terrain
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/toolkit/packer.hydro.asm" as packer
+
+region text
+
+	function read_u32_at(base: *const u8, off: u64): u32
+		local p: *const u32 = ((base as u64) + off) as *const u32
+		return p[0]
+	end
+
+	function fill_draw_cmd(buf: *u8, idx: u32)
+		local b: u32 = 0
+		while b < 32 do
+			buf[b] = (((idx * 13) + (b * 7) + 3) & 0xFF) as u8
+			b += 1
+		end
+	end
+
+	function validate_toml_buf(data: *const u8, len: usize): i32
+		if len == 0 then
+			return -1
+		end
+		// std/toml.asm clobbers farg0/farg1 during float parsing; keep Hydro contract FP-aware
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return -1
+		end
+		local parser: toml.TomlParser
+		local ev: toml.TomlEvent
+		toml.init(&parser, data, len)
+		local events: u32 = 0
+		while true do
+			local kind: i64 = toml.next(&parser, &ev)
+			if kind == toml.TOML_EOF then
+				if events == 0 then
+					return -2
+				end
+				return 0
+			end
+			if kind == toml.TOML_ERR then
+				return -1
+			end
+			events += 1
+		end
+		return 0
+	end
+
+	// =========================================================================
+	// Test 1: RHI Shader Blobs & Command Ring (render/rhi.asm)
+	// =========================================================================
+	function test_rhi_and_cmd_ring(): i64
+		local caps: [32]u8
+		if rhi.rhi_query_caps(0 as *u8) ~= 0 then
+			return 10
+		end
+		if rhi.rhi_query_caps(&caps[0]) ~= 1 then
+			return 11
+		end
+
+		local backend_id: u32   = read_u32_at(&caps[0] as *const u8, 0)
+		local flags: u32        = read_u32_at(&caps[0] as *const u8, 4)
+		local max_tex_dim: u32  = read_u32_at(&caps[0] as *const u8, 8)
+		local msaa_samples: u32 = read_u32_at(&caps[0] as *const u8, 12)
+		local vs_bytes: u32     = read_u32_at(&caps[0] as *const u8, 16)
+		local fs_bytes: u32     = read_u32_at(&caps[0] as *const u8, 20)
+		local pick_bytes: u32   = read_u32_at(&caps[0] as *const u8, 24)
+		local caps_pad: u32     = read_u32_at(&caps[0] as *const u8, 28)
+		if flags == 0 or max_tex_dim < 4096 or msaa_samples < 1 or caps_pad ~= 0 then
+			return 12
+		end
+		if vs_bytes == 0 or fs_bytes == 0 or pick_bytes == 0 then
+			return 12
+		end
+
+		local sz0: u32 = rhi.rhi_get_shader_size(0)
+		local sz1: u32 = rhi.rhi_get_shader_size(1)
+		local sz2: u32 = rhi.rhi_get_shader_size(2)
+		local sz3: u32 = rhi.rhi_get_shader_size(3)
+		if sz0 == 0 or sz1 == 0 or sz2 == 0 or sz3 ~= 0 then
+			return 13
+		end
+		if sz0 ~= vs_bytes or sz1 ~= fs_bytes or sz2 ~= pick_bytes then
+			return 14
+		end
+
+		local ptr0: *const u8 = rhi.rhi_get_shader_ptr(0)
+		local ptr1: *const u8 = rhi.rhi_get_shader_ptr(1)
+		local ptr2: *const u8 = rhi.rhi_get_shader_ptr(2)
+		local ptr3: *const u8 = rhi.rhi_get_shader_ptr(3)
+		if (ptr0 as u64) == 0 or (ptr1 as u64) == 0 or (ptr2 as u64) == 0 or (ptr3 as u64) ~= 0 then
+			return 15
+		end
+		if (ptr0 as u64) == (ptr1 as u64) or (ptr0 as u64) == (ptr2 as u64) or (ptr1 as u64) == (ptr2 as u64) then
+			return 15
+		end
+		if ptr0[0] == 0 or ptr1[0] == 0 or ptr2[0] == 0 then
+			return 15
+		end
+		if backend_id == rhi.RHI_BACKEND_VULKAN then
+			if read_u32_at(ptr0, 0) ~= 0x07230203 or read_u32_at(ptr1, 0) ~= 0x07230203 or read_u32_at(ptr2, 0) ~= 0x07230203 then
+				return 15
+			end
+		elseif read_u32_at(ptr0, 0) == 0 then
+			return 15
+		end
+
+		if rhi.rhi_cmd_reset(0 as *u8, 1280, 720, 7) ~= 0 then
+			return 16
+		end
+		if rhi.rhi_cmd_count(0 as *const u8) ~= 0 then
+			return 17
+		end
+
+		local ring_mem: *u8 = vm.alloc_rw(16384)
+		if (ring_mem as u64) == 0 then
+			return 18
+		end
+
+		local rc: i64 = 0
+		if rhi.rhi_cmd_reset(ring_mem, 1280, 720, 7) ~= 1 then
+			rc = 19
+		end
+		if rc == 0 and rhi.rhi_cmd_count(ring_mem as *const u8) ~= 0 then
+			rc = 20
+		end
+		if rc == 0 then
+			if read_u32_at(ring_mem as *const u8, 8) ~= 0 or read_u32_at(ring_mem as *const u8, 12) ~= 7 or read_u32_at(ring_mem as *const u8, 16) ~= 1280 or read_u32_at(ring_mem as *const u8, 20) ~= 720 then
+				rc = 21
+			end
+		end
+
+		local cmd: [32]u8
+		local first_cmd: [32]u8
+		local last_cmd: [32]u8
+
+		if rc == 0 then
+			local i: u32 = 0
+			while i < 256 do
+				fill_draw_cmd(&cmd[0], i)
+				if i == 0 then
+					local _ = smem.copy(&first_cmd[0], &cmd[0] as *const u8, 32)
+				elseif i == 255 then
+					local _ = smem.copy(&last_cmd[0], &cmd[0] as *const u8, 32)
+				end
+				if rhi.rhi_cmd_push(ring_mem, &cmd[0] as *const u8) ~= 1 then
+					rc = 22
+					break
+				end
+				i += 1
+			end
+		end
+
+		if rc == 0 and rhi.rhi_cmd_count(ring_mem as *const u8) ~= 256 then
+			rc = 23
+		end
+
+		if rc == 0 then
+			local slot0_ptr: *const u8 = ((ring_mem as u64) + 32) as *const u8
+			local slot255_ptr: *const u8 = ((ring_mem as u64) + 32 + (255 * 32)) as *const u8
+			if not smem.eq(slot0_ptr, &first_cmd[0] as *const u8, 32) then
+				rc = 24
+			end
+			if rc == 0 and not smem.eq(slot255_ptr, &last_cmd[0] as *const u8, 32) then
+				rc = 25
+			end
+		end
+
+		// 257th and 258th pushes must overflow and increment dropped_count at offset +8 to 1 then 2
+		if rc == 0 then
+			fill_draw_cmd(&cmd[0], 256)
+			if rhi.rhi_cmd_push(ring_mem, &cmd[0] as *const u8) ~= 0 then
+				rc = 26
+			end
+			if rc == 0 and rhi.rhi_cmd_count(ring_mem as *const u8) ~= 256 then
+				rc = 27
+			end
+			if rc == 0 and read_u32_at(ring_mem as *const u8, 8) ~= 1 then
+				rc = 28
+			end
+			fill_draw_cmd(&cmd[0], 257)
+			if rc == 0 and rhi.rhi_cmd_push(ring_mem, &cmd[0] as *const u8) ~= 0 then
+				rc = 26
+			end
+			if rc == 0 and read_u32_at(ring_mem as *const u8, 8) ~= 2 then
+				rc = 28
+			end
+		end
+
+		// Null pointer safety on rhi_cmd_push
+		if rc == 0 then
+			if rhi.rhi_cmd_push(0 as *u8, &cmd[0] as *const u8) ~= 0 then
+				rc = 29
+			end
+			if rc == 0 and rhi.rhi_cmd_push(ring_mem, 0 as *const u8) ~= 0 then
+				rc = 30
+			end
+		end
+
+		// rhi_cmd_reset must clear draw_count and dropped_count back to 0
+		if rc == 0 then
+			if rhi.rhi_cmd_reset(ring_mem, 1280, 720, 8) ~= 1 then
+				rc = 31
+			end
+			if rc == 0 and rhi.rhi_cmd_count(ring_mem as *const u8) ~= 0 then
+				rc = 32
+			end
+			if rc == 0 and read_u32_at(ring_mem as *const u8, 8) ~= 0 then
+				rc = 33
+			end
+		end
+
+		vm.free(ring_mem, 16384)
+		return rc
+	end
+
+	// =========================================================================
+	// Test 2: Skeletal Pose Builders & PlayerMeshCache (render/kit_mesh.hydro)
+	// =========================================================================
+	function test_skeletal_poses_and_cache(): i64
+		local h_idle: kit_mesh.BonePose16
+		local stride_p: kit_mesh.BonePose16
+		local stride_n: kit_mesh.BonePose16
+		local h_attack: kit_mesh.BonePose16
+		local g_idle: kit_mesh.BonePose16
+		local g_stride: kit_mesh.BonePose16
+		local out: kit_mesh.BonePose16
+
+		kit_mesh.pose_make_humanoid_idle(&h_idle)
+		kit_mesh.pose_make_humanoid_stride(&stride_p, 1)
+		kit_mesh.pose_make_humanoid_stride(&stride_n, -1)
+		kit_mesh.pose_make_humanoid_attack(&h_attack)
+		kit_mesh.pose_make_goblin_idle(&g_idle)
+		kit_mesh.pose_make_goblin_stride(&g_stride, 1)
+
+		// Attack pose swings weapon forward; goblin stride moves left leg forward
+		if h_attack.bones[kit_mesh.BONE_WEAPON].tz_q8 <= h_idle.bones[kit_mesh.BONE_WEAPON].tz_q8 then
+			return 40
+		end
+		if g_stride.bones[kit_mesh.BONE_LEFT_LEG].tz_q8 <= 0 then
+			return 41
+		end
+
+		// t = 0 => exact stride_p
+		kit_mesh.pose_lerp_q15(&stride_p, &stride_n, 0, &out)
+		if not smem.eq((&out) as *const u8, (&stride_p) as *const u8, 256) then
+			return 42
+		end
+
+		// t = 32768 => exact stride_n
+		kit_mesh.pose_lerp_q15(&stride_p, &stride_n, 32768, &out)
+		if not smem.eq((&out) as *const u8, (&stride_n) as *const u8, 256) then
+			return 43
+		end
+
+		// t = 99999 => clamped to endpoint b (stride_n)
+		kit_mesh.pose_lerp_q15(&stride_p, &stride_n, 99999, &out)
+		if not smem.eq((&out) as *const u8, (&stride_n) as *const u8, 256) then
+			return 43
+		end
+
+		// kit_key_from_equip with NULL equip pointer zeroes all 11 equip slots
+		local key_null: kit_mesh.PlayerKitKey
+		local z: u32 = 0
+		while z < 11 do
+			key_null.equip_ids[z] = 0xDEADBEEF
+			z += 1
+		end
+		kit_mesh.kit_key_from_equip(&key_null, 0 as *const u32, 0x1234)
+		if key_null.body_colors ~= 0x1234 then
+			return 43
+		end
+		z = 0
+		while z < 11 do
+			if key_null.equip_ids[z] ~= 0 then
+				return 43
+			end
+			z += 1
+		end
+
+		// t = 16384 => symmetric midpoint averaging left/right leg tz_q8 to 0
+		kit_mesh.pose_lerp_q15(&stride_p, &stride_n, 16384, &out)
+		if out.bones[kit_mesh.BONE_LEFT_LEG].tz_q8 ~= 0 or out.bones[kit_mesh.BONE_RIGHT_LEG].tz_q8 ~= 0 then
+			return 44
+		end
+		if out.bones[kit_mesh.BONE_LEFT_LEG].tz_q8 ~= out.bones[kit_mesh.BONE_RIGHT_LEG].tz_q8 then
+			return 45
+		end
+
+		// Goblin rig is shorter/smaller than humanoid rig
+		if g_idle.bones[kit_mesh.BONE_TORSO].scale_q8 >= h_idle.bones[kit_mesh.BONE_TORSO].scale_q8 then
+			return 46
+		end
+
+		// PlayerMeshCache: Bronze Scimitar (1321) vs Rune Scimitar (1333)
+		local cache_mem: *u8 = vm.alloc_rw(16384)
+		if (cache_mem as u64) == 0 then
+			return 47
+		end
+		local cache: *kit_mesh.PlayerMeshCache = (cache_mem as u64) as *kit_mesh.PlayerMeshCache
+		kit_mesh.mesh_cache_init(cache)
+
+		local eq_bronze: [11]u32
+		local eq_rune: [11]u32
+		local k: u32 = 0
+		while k < 11 do
+			eq_bronze[k] = 0
+			eq_rune[k] = 0
+			k += 1
+		end
+		eq_bronze[3] = 1321
+		eq_rune[3] = 1333
+
+		local key_bronze: kit_mesh.PlayerKitKey
+		local key_rune: kit_mesh.PlayerKitKey
+		kit_mesh.kit_key_from_equip(&key_bronze, &eq_bronze[0] as *const u32, 0x11223344)
+		kit_mesh.kit_key_from_equip(&key_rune, &eq_rune[0] as *const u32, 0x11223344)
+
+		local rc: i64 = 0
+		local slot_b1: u32 = kit_mesh.mesh_cache_acquire(cache, &key_bronze)
+		local slot_r1: u32 = kit_mesh.mesh_cache_acquire(cache, &key_rune)
+		local slot_b2: u32 = kit_mesh.mesh_cache_acquire(cache, &key_bronze)
+
+		if slot_b1 == kit_mesh.CACHE_INVALID or slot_r1 == kit_mesh.CACHE_INVALID then
+			rc = 48
+		elseif slot_b1 == slot_r1 then
+			rc = 49
+		elseif slot_b2 ~= slot_b1 then
+			rc = 50
+		elseif cache.hits ~= 1 or cache.misses ~= 2 or cache.active_slots ~= 2 then
+			rc = 51
+		elseif cache.entries[slot_b1].ref_count ~= 2 or cache.entries[slot_r1].ref_count ~= 1 then
+			rc = 52
+		end
+
+		if rc == 0 then
+			if not kit_mesh.mesh_cache_release(cache, slot_b2) then
+				rc = 53
+			elseif not kit_mesh.mesh_cache_release(cache, slot_b1) then
+				rc = 54
+			elseif not kit_mesh.mesh_cache_release(cache, slot_r1) then
+				rc = 55
+			elseif cache.active_slots ~= 0 or cache.entries[slot_b1].ref_count ~= 0 or cache.entries[slot_r1].ref_count ~= 0 then
+				rc = 56
+			elseif kit_mesh.mesh_cache_release(cache, slot_b1) then
+				rc = 57
+			end
+		end
+
+		vm.free(cache_mem, 16384)
+		return rc
+	end
+
+	// =========================================================================
+	// Test 3: 4-Region Streaming (render/terrain.hydro) & .rpak Chunk 5
+	// =========================================================================
+	function test_regions_and_rpak(): i64
+		local chunk_mem: *u8 = vm.alloc_rw(65536)
+		if (chunk_mem as u64) == 0 then
+			return 60
+		end
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+		local tile_bytes: usize = 4096 * 8
+
+		local rc: i64 = 0
+
+		// Generate all 4 regions and verify distinct non-zero CRC32C hashes
+		local k_lum: u32 = terrain.terrain_generate_region(chunk, 50, 50)
+		local h_lum: u32 = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+
+		local k_dra: u32 = terrain.terrain_generate_region(chunk, 48, 50)
+		local h_dra: u32 = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+
+		local k_alk: u32 = terrain.terrain_generate_region(chunk, 51, 50)
+		local h_alk: u32 = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+
+		local k_var: u32 = terrain.terrain_generate_region(chunk, 50, 53)
+		local h_var: u32 = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+
+		if k_lum ~= 0 or k_dra ~= 1 or k_alk ~= 2 or k_var ~= 3 then
+			rc = 61
+		elseif h_lum == 0 or h_dra == 0 or h_alk == 0 or h_var == 0 then
+			rc = 62
+		elseif h_lum == h_dra or h_lum == h_alk or h_lum == h_var or h_dra == h_alk or h_dra == h_var or h_alk == h_var then
+			rc = 63
+		end
+
+		// Verify RegionStreamState init & transitions across all 4 regions
+		if rc == 0 then
+			local st: terrain.RegionStreamState
+			terrain.region_stream_init(&st, chunk, 50, 50)
+			if st.cur_rx ~= 50 or st.cur_ry ~= 50 or st.region_kind ~= 0 or st.rebuild_count ~= 0 then
+				rc = 64
+			end
+
+			// Same chunk (3232 >> 6 == 50): no rebuild
+			if rc == 0 then
+				if terrain.region_stream_sync(&st, chunk, 3232, 3232, 0) then
+					rc = 65
+				elseif st.rebuild_count ~= 0 then
+					rc = 66
+				end
+			end
+
+			// Transition to Draynor (48, 50)
+			if rc == 0 then
+				if not terrain.region_stream_sync(&st, chunk, (48 * 64) + 16, (50 * 64) + 16, 0) then
+					rc = 67
+				elseif st.cur_rx ~= 48 or st.cur_ry ~= 50 or st.region_kind ~= 1 or st.rebuild_count ~= 1 then
+					rc = 68
+				end
+			end
+
+			// Transition to Al Kharid (51, 50)
+			if rc == 0 then
+				if not terrain.region_stream_sync(&st, chunk, (51 * 64) + 16, (50 * 64) + 16, 0) then
+					rc = 69
+				elseif st.cur_rx ~= 51 or st.cur_ry ~= 50 or st.region_kind ~= 2 or st.rebuild_count ~= 2 then
+					rc = 70
+				end
+			end
+
+			// Transition to Varrock (50, 53)
+			if rc == 0 then
+				if not terrain.region_stream_sync(&st, chunk, (50 * 64) + 16, (53 * 64) + 16, 0) then
+					rc = 71
+				elseif st.cur_rx ~= 50 or st.cur_ry ~= 53 or st.region_kind ~= 3 or st.rebuild_count ~= 3 then
+					rc = 72
+				end
+			end
+
+			// Reject plane == 4 without mutating st.plane or st.rebuild_count, and reject nil safely
+			if rc == 0 then
+				if terrain.region_stream_sync(&st, chunk, (50 * 64) + 16, (53 * 64) + 16, 4) then
+					rc = 80
+				elseif st.plane ~= 0 or st.rebuild_count ~= 3 then
+					rc = 81
+				elseif terrain.region_stream_sync(nil, chunk, 3232, 3232, 0) then
+					rc = 82
+				elseif terrain.region_stream_sync(&st, nil, 3232, 3232, 0) then
+					rc = 83
+				end
+			end
+
+			// Preserve full u32 world coordinates (> 65535) in last_world_x / last_world_y
+			if rc == 0 then
+				local wx_hi: u32 = 70000
+				local wy_hi: u32 = 80000
+				if not terrain.region_stream_sync(&st, chunk, wx_hi, wy_hi, 1) then
+					rc = 84
+				elseif st.last_world_x ~= wx_hi or st.last_world_y ~= wy_hi or st.plane ~= 1 then
+					rc = 85
+				end
+			end
+		end
+
+		vm.free(chunk_mem, 65536)
+		if rc ~= 0 then
+			return rc
+		end
+
+		// Pack build/voidscape-m16-test.rpak, validate, extract Chunk 5 (RPAK_TYPE_REGIONS, id=1), parse TOML, unlink
+		local pak_path: *const u8 = "build/voidscape-m16-test.rpak"
+		osfs.unlink(pak_path)
+
+		local work_mem: *u8 = vm.alloc_rw(packer.PACKER_MIN_WORK_BYTES)
+		local arch_mem: *u8 = vm.alloc_rw(131072)
+		local ext_mem: *u8  = vm.alloc_rw(32768)
+		if (work_mem as u64) == 0 or (arch_mem as u64) == 0 or (ext_mem as u64) == 0 then
+			if (work_mem as u64) ~= 0 then vm.free(work_mem, packer.PACKER_MIN_WORK_BYTES) end
+			if (arch_mem as u64) ~= 0 then vm.free(arch_mem, 131072) end
+			if (ext_mem as u64) ~= 0 then vm.free(ext_mem, 32768) end
+			return 73
+		end
+
+		local pak_sz: i64 = packer.rpak_pack_content(pak_path, work_mem, packer.PACKER_MIN_WORK_BYTES)
+		if pak_sz <= 64 then
+			rc = 74
+		end
+
+		if rc == 0 then
+			local nread: isize = osfs.read_file_buf(pak_path, arch_mem, 131072)
+			if (nread as i64) ~= pak_sz then
+				rc = 75
+			end
+		end
+
+		if rc == 0 then
+			if rpak.rpak_validate_archive(arch_mem as *const u8, pak_sz as usize) ~= 0 then
+				rc = 76
+			end
+		end
+
+		if rc == 0 then
+			local hdr: *const rpak.RpakHeader = (arch_mem as u64) as *const rpak.RpakHeader
+			if hdr.chunk_count ~= 6 then
+				rc = 86
+			end
+		end
+
+		local toc_entry: rpak.RpakTocEntry
+		if rc == 0 then
+			if not rpak.rpak_find_chunk(arch_mem as *const u8, pak_sz as usize, rpak.RPAK_TYPE_REGIONS, 1, &toc_entry) then
+				rc = 77
+			end
+		end
+
+		local raw_len: i64 = 0
+		if rc == 0 then
+			raw_len = rpak.rpak_extract_chunk(arch_mem as *const u8, pak_sz as usize, &toc_entry, ext_mem, 32768)
+			if raw_len <= 100 then
+				rc = 78
+			end
+		end
+
+		if rc == 0 then
+			if validate_toml_buf(ext_mem as *const u8, raw_len as usize) ~= 0 then
+				rc = 79
+			end
+		end
+
+		osfs.unlink(pak_path)
+		vm.free(ext_mem, 32768)
+		vm.free(arch_mem, 131072)
+		vm.free(work_mem, packer.PACKER_MIN_WORK_BYTES)
+		return rc
+	end
+
+	export function run_test(): i64
+		// Keep run_test contract FP-aware since test_regions_and_rpak calls std/toml.asm
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local rc: i64 = test_rhi_and_cmd_ring()
+		if rc ~= 0 then
+			return rc
+		end
+
+		rc = test_skeletal_poses_and_cache()
+		if rc ~= 0 then
+			return rc
+		end
+
+		rc = test_regions_and_rpak()
+		if rc ~= 0 then
+			return rc
+		end
+
+		local msg: *const u8 = "[PASS] test_render_m16 (RHI cmd ring/shaders, BonePose16 walk/attack/goblin, 4-region streaming, .rpak regions chunk)\n"
+		osfs.write(1, msg, sstr.len(msg))
+		return 0
+	end
+
+end
