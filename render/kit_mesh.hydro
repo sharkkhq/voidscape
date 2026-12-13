@@ -7,6 +7,19 @@ export const BONE_COUNT: u32       = 16
 export const KIT_SLOTS: u32        = 11
 export const CACHE_INVALID: u32    = 0xFFFFFFFF
 
+// Canonical humanoid/NPC skeleton bone indices (0..15)
+export const BONE_PELVIS: u32     = 0
+export const BONE_TORSO: u32      = 1
+export const BONE_HEAD: u32       = 2
+export const BONE_LEFT_ARM: u32   = 3
+export const BONE_RIGHT_ARM: u32  = 4
+export const BONE_LEFT_LEG: u32   = 5
+export const BONE_RIGHT_LEG: u32  = 6
+export const BONE_WEAPON: u32     = 7
+export const BONE_SHIELD: u32     = 8
+export const BONE_CAPE: u32       = 9
+export const BONE_HAT: u32        = 10
+
 const FREE_LIST_END: u8          = 0xFF
 const FNV1A_OFFSET_BASIS: u64    = 0xCBF29CE484222325
 const FNV1A_PRIME: u64           = 0x00000100000001B3
@@ -108,7 +121,10 @@ region text
 		return x
 	end
 
-	function kit_key_eq(a: *const PlayerKitKey, b: *const PlayerKitKey): bool
+	export function kit_key_eq(a: *const PlayerKitKey, b: *const PlayerKitKey): bool
+		if a == (0 as *const PlayerKitKey) or b == (0 as *const PlayerKitKey) then
+			return false
+		end
 		if a.body_colors ~= b.body_colors then
 			return false
 		end
@@ -323,6 +339,207 @@ region text
 			end
 		end
 		return true
+	end
+
+	function set_bone_pos(out: *BonePose16, idx: u32, tx: i16, ty: i16, tz: i16, scale: i16)
+		out.bones[idx].tx_q8 = tx
+		out.bones[idx].ty_q8 = ty
+		out.bones[idx].tz_q8 = tz
+		out.bones[idx].rx_q14 = 0
+		out.bones[idx].ry_q14 = 0
+		out.bones[idx].rz_q14 = 0
+		out.bones[idx].scale_q8 = scale
+		out.bones[idx]._pad = 0
+	end
+
+	function set_bone_rot(out: *BonePose16, idx: u32, rx: i16, ry: i16, rz: i16)
+		out.bones[idx].rx_q14 = rx
+		out.bones[idx].ry_q14 = ry
+		out.bones[idx].rz_q14 = rz
+	end
+
+	// Alias for deterministic Q15 linear blend across all 16 bones.
+	export function pose_lerp_q15(a: *const BonePose16, b: *const BonePose16, t_q15: u32, out: *BonePose16)
+		bone_pose_lerp(a, b, t_q15, out)
+	end
+
+	// Canonical RS2 humanoid idle pose (Q8 translations, Q14 rotations, scale_q8 = 256).
+	export function pose_make_humanoid_idle(out: *BonePose16)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		bone_pose_identity(out)
+		set_bone_pos(out, BONE_PELVIS,    0,    140, 0,   256)
+		set_bone_pos(out, BONE_TORSO,     0,    240, 0,   256)
+		set_bone_pos(out, BONE_HEAD,      0,    360, 0,   256)
+		set_bone_pos(out, BONE_LEFT_ARM,  -90,  250, 0,   256)
+		set_bone_pos(out, BONE_RIGHT_ARM, 90,   250, 0,   256)
+		set_bone_pos(out, BONE_LEFT_LEG,  -42,  80,  0,   256)
+		set_bone_pos(out, BONE_RIGHT_LEG, 42,   80,  0,   256)
+		set_bone_pos(out, BONE_WEAPON,    108,  210, 64,  256)
+		set_bone_pos(out, BONE_SHIELD,    -108, 220, 32,  256)
+		set_bone_pos(out, BONE_CAPE,      0,    235, -64, 256)
+		set_bone_pos(out, BONE_HAT,       0,    415, 0,   256)
+	end
+
+	// Extreme humanoid walk-cycle stride pose for pose_lerp_q15:
+	// sign >= 0: left leg forward / right leg back, right arm forward / left arm back, pelvis bob +14.
+	// sign < 0: symmetric opposite stride.
+	export function pose_make_humanoid_stride(out: *BonePose16, sign: i32)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		pose_make_humanoid_idle(out)
+		local dir: i16 = 1
+		if sign < 0 then
+			dir = -1
+		end
+		out.bones[BONE_PELVIS].ty_q8 = 154
+		out.bones[BONE_PELVIS].ry_q14 = 1024 * dir
+		out.bones[BONE_TORSO].ty_q8 = 250
+		out.bones[BONE_TORSO].ry_q14 = -1024 * dir
+		out.bones[BONE_HEAD].ty_q8 = 370
+		out.bones[BONE_HAT].ty_q8 = 425
+
+		out.bones[BONE_LEFT_LEG].tz_q8 = 56 * dir
+		out.bones[BONE_LEFT_LEG].rx_q14 = -8192 * dir
+		out.bones[BONE_RIGHT_LEG].tz_q8 = -56 * dir
+		out.bones[BONE_RIGHT_LEG].rx_q14 = 8192 * dir
+
+		out.bones[BONE_LEFT_ARM].ty_q8 = 256
+		out.bones[BONE_LEFT_ARM].tz_q8 = -48 * dir
+		out.bones[BONE_LEFT_ARM].rx_q14 = 6554 * dir
+		out.bones[BONE_RIGHT_ARM].ty_q8 = 256
+		out.bones[BONE_RIGHT_ARM].tz_q8 = 48 * dir
+		out.bones[BONE_RIGHT_ARM].rx_q14 = -6554 * dir
+
+		out.bones[BONE_WEAPON].ty_q8 = 216
+		out.bones[BONE_WEAPON].tz_q8 = 64 + (48 * dir)
+		out.bones[BONE_WEAPON].rx_q14 = -6554 * dir
+		out.bones[BONE_SHIELD].ty_q8 = 226
+		out.bones[BONE_SHIELD].tz_q8 = 32 - (48 * dir)
+		out.bones[BONE_SHIELD].rx_q14 = 6554 * dir
+
+		out.bones[BONE_CAPE].ty_q8 = 245
+		out.bones[BONE_CAPE].tz_q8 = -80
+		out.bones[BONE_CAPE].rx_q14 = 2458
+	end
+
+	// Melee scimitar slash pose: right arm raised, weapon swung forward, torso leaned forward.
+	export function pose_make_humanoid_attack(out: *BonePose16)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		pose_make_humanoid_idle(out)
+		out.bones[BONE_TORSO].tz_q8 = 24
+		out.bones[BONE_TORSO].rx_q14 = 2458
+		out.bones[BONE_TORSO].ry_q14 = -3277
+		out.bones[BONE_HEAD].tz_q8 = 16
+		out.bones[BONE_HAT].tz_q8 = 16
+
+		out.bones[BONE_RIGHT_ARM].ty_q8 = 310
+		out.bones[BONE_RIGHT_ARM].tz_q8 = 70
+		out.bones[BONE_RIGHT_ARM].rx_q14 = -14746
+
+		out.bones[BONE_WEAPON].tx_q8 = 92
+		out.bones[BONE_WEAPON].ty_q8 = 260
+		out.bones[BONE_WEAPON].tz_q8 = 96
+		out.bones[BONE_WEAPON].rx_q14 = -16384
+
+		out.bones[BONE_LEFT_ARM].tx_q8 = -96
+		out.bones[BONE_LEFT_ARM].ty_q8 = 245
+		out.bones[BONE_LEFT_ARM].tz_q8 = -24
+		out.bones[BONE_LEFT_ARM].rx_q14 = 3277
+
+		out.bones[BONE_SHIELD].tx_q8 = -112
+		out.bones[BONE_SHIELD].ty_q8 = 225
+		out.bones[BONE_SHIELD].tz_q8 = 12
+		out.bones[BONE_SHIELD].rx_q14 = 1638
+
+		out.bones[BONE_CAPE].tz_q8 = -78
+		out.bones[BONE_CAPE].rx_q14 = 3277
+	end
+
+	// Hunched, shorter RS2 Lumbridge Goblin idle rig (scale_q8 = 210).
+	export function pose_make_goblin_idle(out: *BonePose16)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		local i: u32 = 0
+		while i < BONE_COUNT do
+			set_bone_pos(out, i, 0, 0, 0, 210)
+			i += 1
+		end
+		set_bone_pos(out, BONE_PELVIS,    0,    110, 0,   210)
+		set_bone_pos(out, BONE_TORSO,     0,    185, 16,  210)
+		set_bone_rot(out, BONE_TORSO,     3277, 0,   0)
+		set_bone_pos(out, BONE_HEAD,      0,    265, 36,  210)
+		set_bone_rot(out, BONE_HEAD,      1638, 0,   0)
+		set_bone_pos(out, BONE_LEFT_ARM,  -72,  190, 12,  210)
+		set_bone_rot(out, BONE_LEFT_ARM,  0,    0,   1638)
+		set_bone_pos(out, BONE_RIGHT_ARM, 72,   190, 12,  210)
+		set_bone_rot(out, BONE_RIGHT_ARM, 0,    0,   -1638)
+		set_bone_pos(out, BONE_LEFT_LEG,  -48,  64,  0,   210)
+		set_bone_pos(out, BONE_RIGHT_LEG, 48,   64,  0,   210)
+		set_bone_pos(out, BONE_WEAPON,    118,  170, 72,  210)
+		set_bone_rot(out, BONE_WEAPON,    -2458, 0,  0)
+		set_bone_pos(out, BONE_SHIELD,    -116, 175, 28,  210)
+		set_bone_pos(out, BONE_CAPE,      0,    180, -48, 210)
+		set_bone_pos(out, BONE_HAT,       0,    305, 36,  210)
+		set_bone_rot(out, BONE_HAT,       1638, 0,   0)
+	end
+
+	// Extreme Goblin walk-cycle stride pose for pose_lerp_q15.
+	export function pose_make_goblin_stride(out: *BonePose16, sign: i32)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		pose_make_goblin_idle(out)
+		local dir: i16 = 1
+		if sign < 0 then
+			dir = -1
+		end
+		out.bones[BONE_PELVIS].ty_q8 = 122
+		out.bones[BONE_PELVIS].ry_q14 = 1280 * dir
+		out.bones[BONE_TORSO].ty_q8 = 195
+		out.bones[BONE_TORSO].ry_q14 = -1280 * dir
+		out.bones[BONE_HEAD].ty_q8 = 275
+		out.bones[BONE_HAT].ty_q8 = 315
+
+		out.bones[BONE_LEFT_LEG].tz_q8 = 44 * dir
+		out.bones[BONE_LEFT_LEG].rx_q14 = -7373 * dir
+		out.bones[BONE_RIGHT_LEG].tz_q8 = -44 * dir
+		out.bones[BONE_RIGHT_LEG].rx_q14 = 7373 * dir
+
+		out.bones[BONE_LEFT_ARM].tz_q8 = 12 - (40 * dir)
+		out.bones[BONE_LEFT_ARM].rx_q14 = 5734 * dir
+		out.bones[BONE_RIGHT_ARM].tz_q8 = 12 + (40 * dir)
+		out.bones[BONE_RIGHT_ARM].rx_q14 = -5734 * dir
+
+		out.bones[BONE_WEAPON].tz_q8 = 72 + (40 * dir)
+		out.bones[BONE_WEAPON].rx_q14 = -2458 - (5734 * dir)
+		out.bones[BONE_SHIELD].tz_q8 = 28 - (40 * dir)
+		out.bones[BONE_SHIELD].rx_q14 = 5734 * dir
+	end
+
+	// Packs 11 equipment item IDs + body_colors into a PlayerKitKey (null-safe).
+	export function kit_key_from_equip(out: *PlayerKitKey, equip_ids: *const u32, body_colors: u32)
+		if out == (0 as *PlayerKitKey) then
+			return
+		end
+		local i: u32 = 0
+		if equip_ids == (0 as *const u32) then
+			while i < KIT_SLOTS do
+				out.equip_ids[i] = 0
+				i += 1
+			end
+		else
+			while i < KIT_SLOTS do
+				out.equip_ids[i] = equip_ids[i]
+				i += 1
+			end
+		end
+		out.body_colors = body_colors
 	end
 
 end

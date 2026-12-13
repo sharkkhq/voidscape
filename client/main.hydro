@@ -1,6 +1,6 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M15)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M16)
 // Supports:
-//   --version              prints "voidscape-client 0.15.0 (m15)" and exits 0
+//   --version              prints "voidscape-client 0.16.0 (m16)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
@@ -35,6 +35,7 @@ const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 
 const AUDIO_HOST_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
+const RHI_RING_ALLOC_BYTES:   usize = 16384   // 16 KiB (>= RHI_CMD_RING_SIZE == 8224)
 
 // Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
 const EVDEV_KEY_ESC:      i32 = 1
@@ -42,6 +43,10 @@ const EVDEV_KEY_MINUS:    i32 = 12
 const EVDEV_KEY_EQUAL:    i32 = 13
 const EVDEV_KEY_Q:        i32 = 16
 const EVDEV_KEY_M:        i32 = 50
+const EVDEV_KEY_F6:       i32 = 64
+const EVDEV_KEY_F7:       i32 = 65
+const EVDEV_KEY_F8:       i32 = 66
+const EVDEV_KEY_F9:       i32 = 67
 const EVDEV_KEY_KP_MINUS: i32 = 74
 const EVDEV_KEY_KP_PLUS:  i32 = 78
 const EVDEV_KEY_UP:       i32 = 103
@@ -52,17 +57,59 @@ const EVDEV_KEY_DOWN:     i32 = 108
 // 3D Scene Palette (0xAARRGGBB)
 const SKY_RGBA:                u32 = 0xFF6FA8DC
 const PLAYER_BODY_RGBA:        u32 = 0xFF3366CC
+const PLAYER_PANTS_RGBA:       u32 = 0xFF3B3026
 const PLAYER_HEAD_RGBA:        u32 = 0xFFE0B896
 const REMOTE_PLAYER_BODY_RGBA: u32 = 0xFF2E8B57
-const REMOTE_PLAYER_TRIM_RGBA: u32 = 0xFFD4AF37
 const GOBLIN_RGBA:             u32 = 0xFF44AA44
+const GOBLIN_TUNIC_RGBA:       u32 = 0xFF3B6B35
+const GOBLIN_PANTS_RGBA:       u32 = 0xFF4A3828
 const COOK_BODY_RGBA:          u32 = 0xFFF2ECE0
+const COOK_PANTS_RGBA:         u32 = 0xFF3A3530
 const COOK_HAT_RGBA:           u32 = 0xFFFFFFFF
 const NPC_TYPE_GOBLIN:         u16 = 100
 const NPC_TYPE_COOK:           u16 = 278
 const CASTLE_STONE_COL:        u32 = 0xFF969084
+const SANDSTONE_PILLAR_COL:    u32 = 0xFFD4B886
 const TREE_TRUNK_COL:          u32 = 0xFF6B4423
 const TREE_CANOPY_COL:         u32 = 0xFF2D6E2E
+const WILLOW_TRUNK_COL:        u32 = 0xFF4A331C
+const WILLOW_CANOPY_COL:       u32 = 0xFF1F4D26
+
+struct RhiDrawCmd
+    mesh_slot:   u32
+    vert_count:  u32
+    entity_pick: u32
+    color_rgba:  u32
+    pos_x_q8:    i32
+    pos_y_q8:    i32
+    pos_z_q8:    i32
+    flags:       u32
+end
+const assert(sizeof(RhiDrawCmd) == 32)
+
+struct BoneBoxDesc
+    wx:      f32
+    wy:      f32
+    wz:      f32
+    sx:      f32
+    sy:      f32
+    sz:      f32
+    col:     u32
+    pick_id: u32
+end
+
+struct ActorDesc
+    wx:        f32
+    wy:        f32
+    wz:        f32
+    tunic_col: u32
+    pants_col: u32
+    skin_col:  u32
+    weapon_id: u32
+    is_cook:   u32
+    is_goblin: u32
+    pick_id:   u32
+end
 
 struct FrameBuffers
     color:     *u8
@@ -75,13 +122,17 @@ struct FrameBuffers
 end
 
 struct WorldState
-    player_x:  f32
-    player_z:  f32
-    tick:      u32
-    _pad:      u32
-    cursor_xy: u64
-    now_ns:    u64
-    hud_state: *const hud_mod.HudState
+    player_x:          f32
+    player_z:          f32
+    tick:              u32
+    player_moving:     u32
+    cursor_xy:         u64
+    now_ns:            u64
+    hud_state:         *const hud_mod.HudState
+    rhi_ring:          *u8
+    player_mesh_slot:  u32
+    player_vert_count: u32
+    region_stream:     *const terr_mod.RegionStreamState
 end
 
 region text
@@ -865,50 +916,138 @@ region text
         end
         local mx: i32 = ((rt.width as i32) - mw) / 2
         local my: i32 = ((rt.height as i32) - mh) / 2
+        local rkind: u8 = 0
+        if ws.region_stream ~= (0 as *const terr_mod.RegionStreamState) then
+            rkind = ws.region_stream.region_kind
+        end
 
         fb.draw_rect_filled(&sfb, mx, my, mw, mh, 0xFF2B241C)
         fb.draw_rect_outline(&sfb, mx, my, mw, mh, 0xFFD9A638)
         fb.draw_rect_outline(&sfb, mx + 2, my + 2, mw - 4, mh - 4, 0xFF6B5D4A)
 
-        // Title bar
+        // Title bar with active Dec 2009 region name
         fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 20, 0xFF1E1913)
-        fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - LUMBRIDGE", 0xFFFFD700)
-        if mw > 320 then
+        if rkind == 1 then
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - DRAYNOR", 0xFFFFD700)
+        elseif rkind == 2 then
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - AL KHARID", 0xFFFFD700)
+        elseif rkind == 3 then
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - VARROCK", 0xFFFFD700)
+        else
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - LUMBRIDGE", 0xFFFFD700)
+        end
+        if mw > 360 then
             fb.draw_text_5x7(&sfb, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
         end
 
-        // Map canvas
+        // 4-Region Parchment Map Canvas
         local cx0: i32 = mx + 8
         local cy0: i32 = my + 28
         local cw: i32 = mw - 16
         local ch: i32 = mh - 52
-        if cw > 32 and ch > 32 then
-            fb.draw_rect_filled(&sfb, cx0, cy0, cw, ch, 0xFF3A6B35)
+        if cw > 48 and ch > 48 then
+            fb.draw_rect_filled(&sfb, cx0, cy0, cw, ch, 0xFFC2AF86)
             fb.draw_rect_outline(&sfb, cx0, cy0, cw, ch, 0xFF6B5D4A)
 
-            // Stylized Lumbridge River & Castle scaled by zoom_q8
-            local z_pct: i32 = ((wm.zoom_q8 * 100) / 256) as i32
-            local river_w: i32 = (cw * z_pct) / 1000
-            if river_w < 8 then river_w = 8 end
-            if river_w > cw / 3 then river_w = cw / 3 end
-            local mid_x: i32 = cx0 + (cw / 2)
-            local mid_y: i32 = cy0 + (ch / 2)
-            fb.draw_rect_filled(&sfb, mid_x + (cw / 6), cy0 + 2, river_w, ch - 4, 0xFF2A5C8A)
+            local col_w: i32 = (cw - 12) / 3
+            local row_h: i32 = (ch - 10) / 2
+            if col_w < 24 then col_w = 24 end
+            if row_h < 24 then row_h = 24 end
 
-            // Lumbridge Castle footprint
-            local castle_sz: i32 = (40 * z_pct) / 100
-            if castle_sz < 16 then castle_sz = 16 end
-            if castle_sz > ch / 2 then castle_sz = ch / 2 end
-            fb.draw_rect_filled(&sfb, mid_x - castle_sz - 12, mid_y - (castle_sz / 2), castle_sz, castle_sz, 0xFF7B6F5B)
-            fb.draw_rect_outline(&sfb, mid_x - castle_sz - 12, mid_y - (castle_sz / 2), castle_sz, castle_sz, 0xFFD9A638)
+            // 1. VARROCK (north cobblestone plaza, center column)
+            local vx: i32 = cx0 + 6 + col_w
+            local vy: i32 = cy0 + 4
+            local vw: i32 = col_w - 4
+            local vh: i32 = row_h - 4
+            fb.draw_rect_filled(&sfb, vx, vy, vw, vh, 0xFF8C867B)
+            fb.draw_rect_filled(&sfb, vx + (vw / 2) - 5, vy + (vh / 2) - 5, 10, 10, 0xFF2A6FA8)
+            local v_bdr: u32 = 0xFF5A5246
+            if rkind == 3 then v_bdr = 0xFFFFD700 end
+            fb.draw_rect_outline(&sfb, vx, vy, vw, vh, v_bdr)
+            fb.draw_text_5x7(&sfb, vx + 4, vy + 4, "VARROCK", 0xFFFFFFFF)
 
-            // Player dot
-            fb.draw_rect_filled(&sfb, mid_x - 3, mid_y - 3, 7, 7, 0xFFFFFFFF)
-            fb.draw_rect_outline(&sfb, mid_x - 4, mid_y - 4, 9, 9, 0xFFFF3030)
-            fb.draw_text_5x7(&sfb, mid_x + 8, mid_y - 3, "YOU", 0xFFFFFFFF)
+            // 2. DRAYNOR (west marsh, left column)
+            local dx: i32 = cx0 + 4
+            local dy: i32 = cy0 + row_h + 4
+            local dw: i32 = col_w - 2
+            local dh: i32 = row_h - 2
+            fb.draw_rect_filled(&sfb, dx, dy, dw, dh, 0xFF355C34)
+            fb.draw_rect_filled(&sfb, dx + 2, dy + dh - 10, dw - 4, 8, 0xFF2A5C8A)
+            local d_bdr: u32 = 0xFF264024
+            if rkind == 1 then d_bdr = 0xFFFFD700 end
+            fb.draw_rect_outline(&sfb, dx, dy, dw, dh, d_bdr)
+            fb.draw_text_5x7(&sfb, dx + 4, dy + 4, "DRAYNOR", 0xFFE8F0D8)
+
+            // 3. LUMBRIDGE (center castle + River Lum, middle column)
+            local lx: i32 = cx0 + 6 + col_w
+            local ly: i32 = cy0 + row_h + 4
+            local lw: i32 = col_w - 4
+            local lh: i32 = row_h - 2
+            fb.draw_rect_filled(&sfb, lx, ly, lw, lh, 0xFF477D38)
+            local rw: i32 = lw / 8
+            if rw < 6 then rw = 6 end
+            fb.draw_rect_filled(&sfb, lx + lw - rw - 6, ly + 2, rw, lh - 4, 0xFF2A5C8A)
+            local csz: i32 = lw / 4
+            if csz < 12 then csz = 12 end
+            if csz > lh / 2 then csz = lh / 2 end
+            fb.draw_rect_filled(&sfb, lx + 8, ly + (lh / 2) - (csz / 2), csz, csz, 0xFF7B6F5B)
+            fb.draw_rect_outline(&sfb, lx + 8, ly + (lh / 2) - (csz / 2), csz, csz, 0xFFD9A638)
+            local l_bdr: u32 = 0xFF2E5424
+            if rkind == 0 then l_bdr = 0xFFFFD700 end
+            fb.draw_rect_outline(&sfb, lx, ly, lw, lh, l_bdr)
+            fb.draw_text_5x7(&sfb, lx + 4, ly + 4, "LUMBRIDGE", 0xFFFFFFFF)
+
+            // 4. AL KHARID (east golden desert, right column)
+            local ax: i32 = cx0 + 6 + col_w * 2
+            local ay: i32 = cy0 + row_h + 4
+            local aw: i32 = cw - (col_w * 2) - 10
+            local ah: i32 = row_h - 2
+            fb.draw_rect_filled(&sfb, ax, ay, aw, ah, 0xFFCDB986)
+            local psz: i32 = aw / 3
+            if psz < 12 then psz = 12 end
+            if psz > ah / 2 then psz = ah / 2 end
+            fb.draw_rect_filled(&sfb, ax + (aw / 2) - (psz / 2), ay + (ah / 2) - (psz / 2), psz, psz, 0xFFB09A6A)
+            local a_bdr: u32 = 0xFF8C7A52
+            if rkind == 2 then a_bdr = 0xFFFFD700 end
+            fb.draw_rect_outline(&sfb, ax, ay, aw, ah, a_bdr)
+            fb.draw_text_5x7(&sfb, ax + 4, ay + 4, "AL KHARID", 0xFF2B241C)
+
+            // Player dot inside active region box
+            local bx: i32 = lx
+            local by: i32 = ly
+            local bw: i32 = lw
+            local bh: i32 = lh
+            if rkind == 1 then
+                bx = dx; by = dy; bw = dw; bh = dh
+            elseif rkind == 2 then
+                bx = ax; by = ay; bw = aw; bh = ah
+            elseif rkind == 3 then
+                bx = vx; by = vy; bw = vw; bh = vh
+            end
+            local px_i: i32 = (ws.player_x as i32) & 63
+            local pz_i: i32 = (ws.player_z as i32) & 63
+            local dot_x: i32 = bx + ((px_i * bw) / 64)
+            local dot_y: i32 = by + bh - 1 - ((pz_i * bh) / 64)
+            if dot_x < bx + 4 then
+                dot_x = bx + 4
+            elseif dot_x > bx + bw - 5 then
+                dot_x = bx + bw - 5
+            end
+            if dot_y < by + 13 then
+                dot_y = by + 13
+            elseif dot_y > by + bh - 5 then
+                dot_y = by + bh - 5
+            end
+            fb.draw_rect_filled(&sfb, dot_x - 3, dot_y - 3, 7, 7, 0xFFFFFFFF)
+            fb.draw_rect_outline(&sfb, dot_x - 4, dot_y - 4, 9, 9, 0xFFFF3030)
+            local lbl_x: i32 = dot_x + 7
+            if dot_x + 26 > bx + bw - 2 then
+                lbl_x = dot_x - 24
+            end
+            fb.draw_text_5x7(&sfb, lbl_x, dot_y - 3, "YOU", 0xFFFFFFFF)
         end
 
-        // Footer coordinates & zoom percentage
+        // Footer coordinates, zoom percentage & region streaming hint
         local fy: i32 = my + mh - 18
         fb.draw_text_5x7(&sfb, mx + 10, fy, "ZOOM:", 0xFFB8ADA0)
         fb.draw_u32_5x7(&sfb, mx + 44, fy, (wm.zoom_q8 * 100) / 256, 0xFFFFE040)
@@ -916,6 +1055,9 @@ region text
         fb.draw_u32_5x7(&sfb, mx + 124, fy, (ws.player_x as u32), 0xFF80F080)
         fb.draw_text_5x7(&sfb, mx + 144, fy, "/", 0xFFB8ADA0)
         fb.draw_u32_5x7(&sfb, mx + 152, fy, (ws.player_z as u32), 0xFF80F080)
+        if mw > 320 then
+            fb.draw_text_5x7(&sfb, mx + mw - 110, fy, "F6-F9:REGION", 0xFFD9A638)
+        end
     end
 
     function point_in_hud(px: i32, py: i32, hud: *const fb.HudLayout): bool
@@ -964,6 +1106,28 @@ region text
         rast.render_box_entity(rt, cam, &box[0], TREE_CANOPY_COL, pid)
     end
 
+    function draw_willow_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
+        local box: [6]f32
+
+        box[0] = wx
+        box[1] = h
+        box[2] = wz
+        box[3] = 0.45
+        box[4] = 1.8
+        box[5] = 0.45
+        rast.render_box_entity(rt, cam, &box[0], WILLOW_TRUNK_COL, pid)
+
+        box[0] = wx
+        box[1] = h + 1.6
+        box[2] = wz
+        box[3] = 1.9
+        box[4] = 1.8
+        box[5] = 1.9
+        rast.render_box_entity(rt, cam, &box[0], WILLOW_CANOPY_COL, pid)
+    end
+
     function draw_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
         local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
@@ -975,6 +1139,19 @@ region text
         box[4] = 4.2
         box[5] = 1.2
         rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
+    end
+
+    function draw_sandstone_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
+        local box: [6]f32
+        box[0] = wx
+        box[1] = h
+        box[2] = wz
+        box[3] = 1.2
+        box[4] = 4.2
+        box[5] = 1.2
+        rast.render_box_entity(rt, cam, &box[0], SANDSTONE_PILLAR_COL, pid)
     end
 
     function find_online_npc_type(nc: *const netc.NetClient, eid: u32): u16
@@ -1024,15 +1201,144 @@ region text
         return false
     end
 
-    // Renders the complete 3D Lumbridge world + entities + anchored RS2 HD HUD overlay + context menu
+    function draw_bone_box(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, b: *const kit_mod.BoneTransform, d: *const BoneBoxDesc)
+        local sc: f32 = (b.scale_q8 as f32) * 0.00390625
+        if sc <= 0.01 then
+            return
+        end
+        local bx: f32 = d.wx + ((b.tx_q8 as f32) * 0.00390625)
+        local by_c: f32 = d.wy + ((b.ty_q8 as f32) * 0.00390625)
+        local bz: f32 = d.wz + ((b.tz_q8 as f32) * 0.00390625)
+        local rsx: f32 = d.sx * sc
+        local rsy: f32 = d.sy * sc
+        local rsz: f32 = d.sz * sc
+        local box: [6]f32
+        box[0] = bx
+        box[1] = by_c - (rsy * 0.5)
+        box[2] = bz
+        box[3] = rsx
+        box[4] = rsy
+        box[5] = rsz
+        rast.render_box_entity(rt, cam, &box[0], d.col, d.pick_id)
+    end
+
+    function walk_cycle_t_q15(now_ns: u64): u32
+        local phase: u32 = ((now_ns / 16000000) & 63) as u32
+        if phase >= 32 then
+            phase = 63 - phase
+        end
+        return phase * 1057
+    end
+
+    function compute_actor_pose(out: *kit_mod.BonePose16, is_goblin: u32, moving: bool, attacking: bool, now_ns: u64)
+        if is_goblin ~= 0 then
+            if moving then
+                local pa: kit_mod.BonePose16
+                local pb: kit_mod.BonePose16
+                kit_mod.pose_make_goblin_stride(&pa, 1)
+                kit_mod.pose_make_goblin_stride(&pb, -1)
+                kit_mod.pose_lerp_q15(&pa, &pb, walk_cycle_t_q15(now_ns), out)
+            else
+                kit_mod.pose_make_goblin_idle(out)
+            end
+        else
+            if attacking then
+                local pa: kit_mod.BonePose16
+                local pb: kit_mod.BonePose16
+                kit_mod.pose_make_humanoid_idle(&pa)
+                kit_mod.pose_make_humanoid_attack(&pb)
+                kit_mod.pose_lerp_q15(&pa, &pb, walk_cycle_t_q15(now_ns), out)
+            elseif moving then
+                local pa: kit_mod.BonePose16
+                local pb: kit_mod.BonePose16
+                kit_mod.pose_make_humanoid_stride(&pa, 1)
+                kit_mod.pose_make_humanoid_stride(&pb, -1)
+                kit_mod.pose_lerp_q15(&pa, &pb, walk_cycle_t_q15(now_ns), out)
+            else
+                kit_mod.pose_make_humanoid_idle(out)
+            end
+        end
+    end
+
+    function draw_skeletal_actor(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, pose: *const kit_mod.BonePose16, ad: *const ActorDesc)
+        local bd: BoneBoxDesc
+        bd.wx = ad.wx
+        bd.wy = ad.wy
+        bd.wz = ad.wz
+        bd.pick_id = ad.pick_id
+
+        // Left & Right Legs
+        bd.sx = 0.20; bd.sy = 0.62; bd.sz = 0.22; bd.col = ad.pants_col
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_LEFT_LEG],  &bd)
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_RIGHT_LEG], &bd)
+
+        // Torso
+        bd.sx = 0.50; bd.sy = 0.66; bd.sz = 0.34; bd.col = ad.tunic_col
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_TORSO], &bd)
+
+        // Left & Right Arms
+        bd.sx = 0.18; bd.sy = 0.56; bd.sz = 0.20; bd.col = ad.tunic_col
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_LEFT_ARM],  &bd)
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_RIGHT_ARM], &bd)
+
+        // Head
+        bd.sx = 0.36; bd.sy = 0.36; bd.sz = 0.36; bd.col = ad.skin_col
+        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_HEAD], &bd)
+
+        // Cook's Tall White Chef Hat
+        if ad.is_cook ~= 0 then
+            bd.sx = 0.44; bd.sy = 0.34; bd.sz = 0.44; bd.col = COOK_HAT_RGBA
+            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_HAT], &bd)
+        end
+
+        // Goblin Spear & Shield, or Player Equipped Weapon Blade
+        if ad.is_goblin ~= 0 then
+            bd.sx = 0.09; bd.sy = 1.10; bd.sz = 0.09; bd.col = 0xFF8B5E3C
+            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
+            bd.sx = 0.10; bd.sy = 0.46; bd.sz = 0.42; bd.col = 0xFF6B4423
+            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_SHIELD], &bd)
+        elseif ad.weapon_id ~= 0 then
+            local blade_col: u32 = 0xFFB8C4D0
+            if ad.weapon_id == 1321 then
+                blade_col = 0xFFC88A4B
+            elseif ad.weapon_id == 1333 then
+                blade_col = 0xFF56C2C8
+            end
+            bd.sx = 0.10; bd.sy = 0.70; bd.sz = 0.18; bd.col = blade_col
+            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
+        end
+    end
+
+    function rhi_push_actor(ring: *u8, ad: *const ActorDesc, mesh_slot: u32, vert_count: u32, flags: u32)
+        if (ring as u64) == 0 then
+            return
+        end
+        local cmd: RhiDrawCmd
+        cmd.mesh_slot   = mesh_slot
+        cmd.vert_count  = vert_count
+        cmd.entity_pick = ad.pick_id
+        cmd.color_rgba  = ad.tunic_col
+        cmd.pos_x_q8    = (ad.wx * 256.0) as i32
+        cmd.pos_y_q8    = (ad.wy * 256.0) as i32
+        cmd.pos_z_q8    = (ad.wz * 256.0) as i32
+        cmd.flags       = flags
+        rhi.rhi_cmd_push(ring, &cmd as *const u8)
+    end
+
+    // Renders the complete 3D world + skeletal actors + RHI cmd ring + anchored RS2 HD HUD overlay + context menu
     function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient)
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
         rast.rt3d_clear(rt, SKY_RGBA)
 
-        // 2. Render visible Lumbridge 64x64 terrain tiles
+        // 2. Render visible 64x64 region terrain tiles
         rast.render_terrain_visible(rt, cam, chunk, ws.tick)
 
-        // 3. Render Local Player avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
+        // 2b. Reset per-frame RHI command ring before submitting actor draws
+        if (ws.rhi_ring as u64) ~= 0 then
+            rhi.rhi_cmd_reset(ws.rhi_ring, rt.width, rt.height, ws.tick)
+        end
+
+        // 3. Render Local Player skeletal avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
         local hp: f32 = terr_mod.terrain_height_at(chunk, ws.player_x as u32, ws.player_z as u32)
         local local_idx: u32 = 1
         local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
@@ -1040,27 +1346,44 @@ region text
         if online_ready and nc.local_pid ~= 0 then
             local_idx = nc.local_pid as u32
         end
-        local box: [6]f32
+        local pose: kit_mod.BonePose16
+        local ad: ActorDesc
         if not online or online_ready then
             local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, local_idx, 0)
-            box[0] = ws.player_x
-            box[1] = hp
-            box[2] = ws.player_z
-            box[3] = 0.65
-            box[4] = 1.45
-            box[5] = 0.65
-            rast.render_box_entity(rt, cam, &box[0], PLAYER_BODY_RGBA, player_pid)
-
-            box[0] = ws.player_x
-            box[1] = hp + 1.45
-            box[2] = ws.player_z
-            box[3] = 0.42
-            box[4] = 0.42
-            box[5] = 0.42
-            rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, player_pid)
+            local wep_id: u32 = 0
+            local p_moving: bool = ws.player_moving ~= 0
+            local p_attacking: bool = false
+            if online_ready then
+                wep_id = nc.equip_id[3]
+                if nc.local_player.active ~= 0 and (nc.local_player.prev_x ~= nc.local_player.curr_x or nc.local_player.prev_y ~= nc.local_player.curr_y) then
+                    p_moving = true
+                end
+                if nc.hitsplat_active ~= 0 and nc.hitsplat_kind == 1 and ws.now_ns < nc.hitsplat_until_ns then
+                    p_attacking = true
+                end
+            end
+            compute_actor_pose(&pose, 0, p_moving, p_attacking, ws.now_ns)
+            local p_slot: u32 = ws.player_mesh_slot
+            if p_slot >= kit_mod.MESH_CACHE_SLOTS then
+                p_slot = 0
+            end
+            local p_verts: u32 = ws.player_vert_count
+            if p_verts == 0 then
+                p_verts = 240
+            end
+            ad.wx = ws.player_x; ad.wy = hp; ad.wz = ws.player_z
+            ad.tunic_col = PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
+            ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
+            rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
+            draw_skeletal_actor(rt, cam, &pose, &ad)
         end
 
-        // 4. Render Remote Players & NPCs (live synced when online, or offline Goblin)
+        local rkind: u8 = 0
+        if ws.region_stream ~= (0 as *const terr_mod.RegionStreamState) then
+            rkind = ws.region_stream.region_kind
+        end
+
+        // 4. Render Remote Players & NPCs (live synced when online, or offline Goblin in Lumbridge)
         if online then
             local ri: u32 = 0
             while ri < netc.MAX_NET_PLAYERS do
@@ -1069,30 +1392,13 @@ region text
                     local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
                     local rh: f32 = terr_mod.terrain_height_at(chunk, rx as u32, rz as u32)
                     local rpid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, nc.remote_players[ri as usize].entity_id as u32, 0)
-
-                    box[0] = rx
-                    box[1] = rh
-                    box[2] = rz
-                    box[3] = 0.65
-                    box[4] = 1.30
-                    box[5] = 0.65
-                    rast.render_box_entity(rt, cam, &box[0], REMOTE_PLAYER_BODY_RGBA, rpid)
-
-                    box[0] = rx
-                    box[1] = rh + 1.30
-                    box[2] = rz
-                    box[3] = 0.68
-                    box[4] = 0.16
-                    box[5] = 0.68
-                    rast.render_box_entity(rt, cam, &box[0], REMOTE_PLAYER_TRIM_RGBA, rpid)
-
-                    box[0] = rx
-                    box[1] = rh + 1.46
-                    box[2] = rz
-                    box[3] = 0.42
-                    box[4] = 0.42
-                    box[5] = 0.42
-                    rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, rpid)
+                    local r_moving: bool = nc.remote_players[ri as usize].prev_x ~= nc.remote_players[ri as usize].curr_x or nc.remote_players[ri as usize].prev_y ~= nc.remote_players[ri as usize].curr_y
+                    compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
+                    ad.wx = rx; ad.wy = rh; ad.wz = rz
+                    ad.tunic_col = REMOTE_PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
+                    ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
+                    rhi_push_actor(ws.rhi_ring, &ad, 128 + ri, 240, 1)
+                    draw_skeletal_actor(rt, cam, &pose, &ad)
                 end
                 ri = ri + 1
             end
@@ -1104,65 +1410,64 @@ region text
                     local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
                     local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
                     local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
+                    local n_moving: bool = nc.npcs[ni as usize].prev_x ~= nc.npcs[ni as usize].curr_x or nc.npcs[ni as usize].prev_y ~= nc.npcs[ni as usize].curr_y
 
                     if nc.npcs[ni as usize].npc_type == NPC_TYPE_COOK then
-                        box[0] = nx
-                        box[1] = nh
-                        box[2] = nz
-                        box[3] = 0.65
-                        box[4] = 1.40
-                        box[5] = 0.65
-                        rast.render_box_entity(rt, cam, &box[0], COOK_BODY_RGBA, npid)
-
-                        box[0] = nx
-                        box[1] = nh + 1.40
-                        box[2] = nz
-                        box[3] = 0.42
-                        box[4] = 0.36
-                        box[5] = 0.42
-                        rast.render_box_entity(rt, cam, &box[0], PLAYER_HEAD_RGBA, npid)
-
-                        box[0] = nx
-                        box[1] = nh + 1.76
-                        box[2] = nz
-                        box[3] = 0.48
-                        box[4] = 0.34
-                        box[5] = 0.48
-                        rast.render_box_entity(rt, cam, &box[0], COOK_HAT_RGBA, npid)
+                        compute_actor_pose(&pose, 0, n_moving, false, ws.now_ns)
+                        ad.wx = nx; ad.wy = nh; ad.wz = nz
+                        ad.tunic_col = COOK_BODY_RGBA; ad.pants_col = COOK_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
+                        ad.weapon_id = 0; ad.is_cook = 1; ad.is_goblin = 0; ad.pick_id = npid
+                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 280, 2)
+                        draw_skeletal_actor(rt, cam, &pose, &ad)
                     else
-                        box[0] = nx
-                        box[1] = nh
-                        box[2] = nz
-                        box[3] = 0.6
-                        box[4] = 1.3
-                        box[5] = 0.6
-                        rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, npid)
+                        compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
+                        ad.wx = nx; ad.wy = nh; ad.wz = nz
+                        ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
+                        ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = npid
+                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 220, 2)
+                        draw_skeletal_actor(rt, cam, &pose, &ad)
                     end
                 end
                 ni = ni + 1
             end
-        else
+        elseif rkind == 0 then
             local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
             local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
-            box[0] = 35.5
-            box[1] = hg
-            box[2] = 30.5
-            box[3] = 0.6
-            box[4] = 1.3
-            box[5] = 0.6
-            rast.render_box_entity(rt, cam, &box[0], GOBLIN_RGBA, goblin_pid)
+            compute_actor_pose(&pose, 1, false, false, ws.now_ns)
+            ad.wx = 35.5; ad.wy = hg; ad.wz = 30.5
+            ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
+            ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = goblin_pid
+            rhi_push_actor(ws.rhi_ring, &ad, 160, 220, 2)
+            draw_skeletal_actor(rt, cam, &pose, &ad)
         end
 
-        // 5. Render decorative Lumbridge Castle pillars & meadow trees (PICK_LOC)
-        draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
-        draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
-        draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
-        draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
+        // 5. Render region-specific decorative landmarks (PICK_LOC)
+        if rkind == 0 then
+            // Lumbridge Castle pillars & meadow trees
+            draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
+            draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
+            draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
+            draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
 
-        draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
-        draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
-        draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
-        draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+            draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
+            draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
+            draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
+            draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+        elseif rkind == 1 then
+            // Draynor: 2 dark willow trees north of the marsh
+            draw_willow_tree(rt, cam, chunk, 27.5, 42.5, 210)
+            draw_willow_tree(rt, cam, chunk, 37.5, 42.5, 211)
+        elseif rkind == 2 then
+            // Al Kharid: 2 sandstone palace pillars
+            draw_sandstone_pillar(rt, cam, chunk, 34.5, 29.5, 110)
+            draw_sandstone_pillar(rt, cam, chunk, 34.5, 34.5, 111)
+        elseif rkind == 3 then
+            // Varrock: 4 grand plaza stone pillars around the fountain
+            draw_pillar(rt, cam, chunk, 28.5, 28.5, 120)
+            draw_pillar(rt, cam, chunk, 36.5, 28.5, 121)
+            draw_pillar(rt, cam, chunk, 28.5, 36.5, 122)
+            draw_pillar(rt, cam, chunk, 36.5, 36.5, 123)
+        end
 
         // 5b. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
         draw_hitsplat_overlay(rt, cam, chunk, ws, nc)
@@ -1184,7 +1489,7 @@ region text
         end
     end
 
-    function smoke_one_res(fbs: *FrameBuffers, chunk: *const terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
+    function smoke_one_res(fbs: *FrameBuffers, chunk: *terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
         if not fb_ensure(fbs, w, h) then
             return false
         end
@@ -1194,6 +1499,9 @@ region text
         if not verify_hud_layout(w, h, &hud) then
             return false
         end
+
+        local rstream: terr_mod.RegionStreamState
+        terr_mod.region_stream_init(&rstream, chunk, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y)
 
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
@@ -1213,13 +1521,17 @@ region text
         rt._pad      = 0
 
         local ws: WorldState
-        ws.player_x  = player_x
-        ws.player_z  = player_z
-        ws.tick      = 1
-        ws._pad      = 0
-        ws.cursor_xy = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
-        ws.now_ns    = 0
-        ws.hud_state = 0 as *const hud_mod.HudState
+        ws.player_x          = player_x
+        ws.player_z          = player_z
+        ws.tick              = 1
+        ws.player_moving     = 0
+        ws.cursor_xy         = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
+        ws.now_ns            = 0
+        ws.hud_state         = 0 as *const hud_mod.HudState
+        ws.rhi_ring          = nil
+        ws.player_mesh_slot  = 0
+        ws.player_vert_count = 240
+        ws.region_stream     = &rstream
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -1456,7 +1768,8 @@ region text
             return 1
         end
         local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
-        terr_mod.terrain_generate_lumbridge(chunk)
+        local rstream: terr_mod.RegionStreamState
+        terr_mod.region_stream_init(&rstream, chunk, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y)
 
         local window: wabi.Window
         window.backend_storage = backend as u64
@@ -1556,10 +1869,22 @@ region text
 
         local mesh_cache_mem: *u8 = vm.alloc_rw(MESH_CACHE_ALLOC_BYTES)
         local mesh_cache: *kit_mod.PlayerMeshCache = 0 as *kit_mod.PlayerMeshCache
+        local local_mesh_slot: u32 = kit_mod.CACHE_INVALID
+        local local_kit_key: kit_mod.PlayerKitKey
+        local local_kit_valid: bool = false
         if (mesh_cache_mem as u64) ~= 0 then
             mesh_cache = mesh_cache_mem as *kit_mod.PlayerMeshCache
             kit_mod.mesh_cache_init(mesh_cache)
+            kit_mod.kit_key_from_equip(&local_kit_key, 0 as *const u32, PLAYER_BODY_RGBA)
+            local_mesh_slot = kit_mod.mesh_cache_acquire(mesh_cache, &local_kit_key)
+            if local_mesh_slot ~= kit_mod.CACHE_INVALID then
+                local_kit_valid = true
+            end
         end
+
+        local rhi_ring: *u8 = vm.alloc_rw(RHI_RING_ALLOC_BYTES)
+        local last_net_rx: u16 = 0
+        local last_net_ry: u16 = 0
 
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
@@ -1567,6 +1892,47 @@ region text
                 if netc.net_client_poll(nc, now_ns) < 0 then
                     running = false
                     break
+                end
+                if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
+                    if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
+                        local p_plane: u8 = nc.local_player.plane
+                        if p_plane >= 4 then
+                            p_plane = 3
+                        end
+                        terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
+                        last_net_rx = nc.region_x
+                        last_net_ry = nc.region_y
+                    end
+                end
+            end
+
+            if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
+                local cur_key: kit_mod.PlayerKitKey
+                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                    kit_mod.kit_key_from_equip(&cur_key, &nc.equip_id[0], PLAYER_BODY_RGBA)
+                else
+                    kit_mod.kit_key_from_equip(&cur_key, 0 as *const u32, PLAYER_BODY_RGBA)
+                end
+                if not local_kit_valid or not kit_mod.kit_key_eq(&cur_key, &local_kit_key) then
+                    local new_slot: u32 = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
+                    if new_slot ~= kit_mod.CACHE_INVALID then
+                        if local_mesh_slot ~= kit_mod.CACHE_INVALID then
+                            kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
+                        end
+                        local_mesh_slot = new_slot
+                        kit_mod.kit_key_from_equip(&local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
+                        local_kit_valid = true
+                    elseif local_mesh_slot ~= kit_mod.CACHE_INVALID then
+                        kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
+                        local_mesh_slot = kit_mod.CACHE_INVALID
+                        local_kit_valid = false
+                        new_slot = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
+                        if new_slot ~= kit_mod.CACHE_INVALID then
+                            local_mesh_slot = new_slot
+                            kit_mod.kit_key_from_equip(&local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
+                            local_kit_valid = true
+                        end
+                    end
                 end
             end
 
@@ -1581,11 +1947,31 @@ region text
                     if pressed then
                         if ev.a == EVDEV_KEY_Q then
                             running = false
+                        elseif ev.a == EVDEV_KEY_F6 then
+                            inp.ctx_menu_clear(&router)
+                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_LUMBRIDGE_X as u32) * 64 + 32, (terr_mod.REGION_LUMBRIDGE_Y as u32) * 64 + 32, 0)
+                            last_net_rx = terr_mod.REGION_LUMBRIDGE_X
+                            last_net_ry = terr_mod.REGION_LUMBRIDGE_Y
+                        elseif ev.a == EVDEV_KEY_F7 then
+                            inp.ctx_menu_clear(&router)
+                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_DRAYNOR_X as u32) * 64 + 32, (terr_mod.REGION_DRAYNOR_Y as u32) * 64 + 32, 0)
+                            last_net_rx = terr_mod.REGION_DRAYNOR_X
+                            last_net_ry = terr_mod.REGION_DRAYNOR_Y
+                        elseif ev.a == EVDEV_KEY_F8 then
+                            inp.ctx_menu_clear(&router)
+                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_AL_KHARID_X as u32) * 64 + 32, (terr_mod.REGION_AL_KHARID_Y as u32) * 64 + 32, 0)
+                            last_net_rx = terr_mod.REGION_AL_KHARID_X
+                            last_net_ry = terr_mod.REGION_AL_KHARID_Y
+                        elseif ev.a == EVDEV_KEY_F9 then
+                            inp.ctx_menu_clear(&router)
+                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_VARROCK_X as u32) * 64 + 32, (terr_mod.REGION_VARROCK_Y as u32) * 64 + 32, 0)
+                            last_net_rx = terr_mod.REGION_VARROCK_X
+                            last_net_ry = terr_mod.REGION_VARROCK_Y
                         elseif ev.a == EVDEV_KEY_M and hud_state ~= (0 as *hud_mod.HudState) then
                             if hud_state.world_map.open == 0 then
                                 hud_state.world_map.open = 1
-                                hud_state.world_map.center_x = 3200 + (player_x as i32)
-                                hud_state.world_map.center_y = 3200 + (player_z as i32)
+                                hud_state.world_map.center_x = (rstream.cur_rx as i32) * 64 + (player_x as i32)
+                                hud_state.world_map.center_y = (rstream.cur_ry as i32) * 64 + (player_z as i32)
                             else
                                 hud_state.world_map.open = 0
                             end
@@ -1792,8 +2178,8 @@ region text
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
                                 hud_state.world_map.open = 1
-                                hud_state.world_map.center_x = 3200 + (player_x as i32)
-                                hud_state.world_map.center_y = 3200 + (player_z as i32)
+                                hud_state.world_map.center_x = (rstream.cur_rx as i32) * 64 + (player_x as i32)
+                                hud_state.world_map.center_y = (rstream.cur_ry as i32) * 64 + (player_z as i32)
                             elseif point_in_minimap_disc(ev.a, ev.b, &hud) then
                                 local mm_r: i32 = (hud.minimap_size as i32) / 2
                                 local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
@@ -1969,16 +2355,21 @@ region text
             end
 
             // Update player avatar position: 600ms server-tick interpolation when online, else offline glide
+            local player_moving: u32 = 0
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                 if nc.local_player.active ~= 0 then
                     player_x = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
                     player_z = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
+                    if nc.local_player.prev_x ~= nc.local_player.curr_x or nc.local_player.prev_y ~= nc.local_player.curr_y then
+                        player_moving = 1
+                    end
                 end
             else
                 local wx_d: f32 = target_x - player_x
                 local wz_d: f32 = target_z - player_z
                 local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
                 if dist_sq > 0.0025 then
+                    player_moving = 1
                     local dist: f32 = cam_mod.sqrt_f32(dist_sq)
                     local step: f32 = 0.08
                     if dist <= step then
@@ -2008,13 +2399,20 @@ region text
                 rt._pad      = 0
 
                 local ws: WorldState
-                ws.player_x  = player_x
-                ws.player_z  = player_z
-                ws.tick      = tick
-                ws._pad      = 0
-                ws.cursor_xy = fb.pack_cursor(cursor_x, cursor_y)
-                ws.now_ns    = now_ns
-                ws.hud_state = hud_state as *const hud_mod.HudState
+                ws.player_x          = player_x
+                ws.player_z          = player_z
+                ws.tick              = tick
+                ws.player_moving     = player_moving
+                ws.cursor_xy         = fb.pack_cursor(cursor_x, cursor_y)
+                ws.now_ns            = now_ns
+                ws.hud_state         = hud_state as *const hud_mod.HudState
+                ws.rhi_ring          = rhi_ring
+                ws.player_mesh_slot  = local_mesh_slot
+                ws.player_vert_count = 240
+                if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) and local_mesh_slot < kit_mod.MESH_CACHE_SLOTS then
+                    ws.player_vert_count = mesh_cache.entries[local_mesh_slot as usize].vert_count as u32
+                end
+                ws.region_stream     = &rstream
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
@@ -2043,7 +2441,13 @@ region text
             ostime.sleep_ns(16000000)
         end
 
+        if (rhi_ring as u64) ~= 0 then
+            vm.free(rhi_ring, RHI_RING_ALLOC_BYTES)
+        end
         if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
+            if local_mesh_slot ~= kit_mod.CACHE_INVALID then
+                kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
+            end
             vm.free(mesh_cache_mem, MESH_CACHE_ALLOC_BYTES)
         end
         if audio_host ~= (0 as *audio_mod.AudioHost) then
@@ -2066,7 +2470,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.15.0 (m15)\n")
+            write_stdout("voidscape-client 0.16.0 (m16)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
