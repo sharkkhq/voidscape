@@ -1,0 +1,256 @@
+// client/audio_host.hydro — Real-Time Audio Host & 2009 Music Track Unlock Table (Milestone M13)
+// Bridges audio/mixer.hydro (32-voice pure-integer Q15/Q16 PCM mixer) to std/os/audio.asm
+// (supporting both live OS audio with clean headless fallback and deterministic CTX_RING_ONLY
+// soak mode for Spec E-15). Also tracks 640 2009 music tracks with Air Guitar emote unlock at 500.
+
+import "std/os/vm.asm" as vm
+import "std/os/audio.asm" as os_audio
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+
+export const AUDIO_SAMPLE_RATE: u32       = 48000
+export const AUDIO_CHANNELS: u16          = 2
+export const AUDIO_BLOCK_FRAMES: u32      = 256   // 5.33 ms @ 48 kHz
+export const AUDIO_RING_BYTES: usize      = 65536
+export const MUSIC_TRACK_MAX: u32         = 640
+export const AIR_GUITAR_UNLOCK_COUNT: u32 = 500
+
+const AUDIO_RING_FRAMES: u32 = 16384 // 65536 / (2 ch * 2 bytes/sample)
+
+// Layout-identical mirror of std/os/audio.asm AudioConfig (40B, align 8).
+struct AudioOpenConfig
+	sample_rate:   u32
+	channels:      u16
+	format:        u16
+	buffer_frames: u32
+	_pad:          u32
+	ring_buf:      u64
+	ring_bytes:    usize
+	platform_ctx:  u64
+end
+const assert(sizeof(AudioOpenConfig) == 40)
+const assert(alignof(AudioOpenConfig) == 8)
+const assert(offsetof(AudioOpenConfig, sample_rate) == 0)
+const assert(offsetof(AudioOpenConfig, channels) == 4)
+const assert(offsetof(AudioOpenConfig, format) == 6)
+const assert(offsetof(AudioOpenConfig, buffer_frames) == 8)
+const assert(offsetof(AudioOpenConfig, _pad) == 12)
+const assert(offsetof(AudioOpenConfig, ring_buf) == 16)
+const assert(offsetof(AudioOpenConfig, ring_bytes) == 24)
+const assert(offsetof(AudioOpenConfig, platform_ctx) == 32)
+
+export struct AudioHost
+	dev_mem:             [64]u64
+	ring_buf:            *u8
+	ring_bytes:          usize
+	mixer:               mixer_mod.AudioMixer
+	frames_mixed:        u64
+	underruns:           u32
+	opened:              u8
+	headless:            u8
+	air_guitar_unlocked: u8
+	_pad0:               u8
+	tracks_unlocked:     u32
+	_pad1:               u32
+	music_bitmap:        [20]u32
+end
+const assert(sizeof(AudioHost) == 2184)
+const assert(alignof(AudioHost) == 8)
+const assert(offsetof(AudioHost, dev_mem) == 0)
+const assert(offsetof(AudioHost, ring_buf) == 512)
+const assert(offsetof(AudioHost, ring_bytes) == 520)
+const assert(offsetof(AudioHost, mixer) == 528)
+const assert(offsetof(AudioHost, frames_mixed) == 2080)
+const assert(offsetof(AudioHost, underruns) == 2088)
+const assert(offsetof(AudioHost, opened) == 2092)
+const assert(offsetof(AudioHost, headless) == 2093)
+const assert(offsetof(AudioHost, air_guitar_unlocked) == 2094)
+const assert(offsetof(AudioHost, _pad0) == 2095)
+const assert(offsetof(AudioHost, tracks_unlocked) == 2096)
+const assert(offsetof(AudioHost, _pad1) == 2100)
+const assert(offsetof(AudioHost, music_bitmap) == 2104)
+
+region text
+
+	// Uncalled helper: Win64 ARM64 OS DLL calls (os_audio/vm) clobber volatile SIMD registers;
+	// keeps Hydro's emitted contracts ABI-volatile aware without executing any FP math.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	// Opens the real-time audio host (allocates 64 KiB ring buffer via vm.alloc_rw,
+	// initializes the 32-voice mixer, and opens std/os/audio.asm at 48 kHz stereo PCM i16).
+	// When headless_ring_only is false, attempts live OS audio and falls back cleanly to
+	// CTX_RING_ONLY if no audio hardware is attached.
+	export function audio_host_open(ah: *AudioHost, headless_ring_only: bool): bool
+		if ah == (0 as *AudioHost) then
+			return false
+		end
+		if ah.opened ~= 0 then
+			audio_host_close(ah)
+		end
+
+		local i: u32 = 0
+		while i < 64 do
+			ah.dev_mem[i] = 0
+			i += 1
+		end
+		ah.ring_buf = 0 as *u8
+		ah.ring_bytes = 0
+		ah.frames_mixed = 0
+		ah.underruns = 0
+		ah.opened = 0
+		ah.headless = 0
+		ah.air_guitar_unlocked = 0
+		ah._pad0 = 0
+		ah.tracks_unlocked = 0
+		ah._pad1 = 0
+		local b: u32 = 0
+		while b < 20 do
+			ah.music_bitmap[b] = 0
+			b += 1
+		end
+
+		local ring: *u8 = vm.alloc_rw(AUDIO_RING_BYTES)
+		if ring == (0 as *u8) then
+			return false
+		end
+		ah.ring_buf = ring
+		ah.ring_bytes = AUDIO_RING_BYTES
+
+		mixer_mod.mixer_init(&ah.mixer)
+
+		local cfg: AudioOpenConfig
+		cfg.sample_rate = AUDIO_SAMPLE_RATE
+		cfg.channels = AUDIO_CHANNELS
+		cfg.format = os_audio.FMT_PCM_I16 as u16
+		cfg.buffer_frames = AUDIO_RING_FRAMES
+		cfg._pad = 0
+		cfg.ring_buf = ring as u64
+		cfg.ring_bytes = AUDIO_RING_BYTES
+
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		local cfg_ptr: *const os_audio.AudioConfig = (&cfg as u64) as *const os_audio.AudioConfig
+		if headless_ring_only then
+			cfg.platform_ctx = os_audio.CTX_RING_ONLY as u64
+			local rc: i64 = os_audio.open(stream, cfg_ptr)
+			if rc ~= os_audio.OK then
+				vm.free(ring, AUDIO_RING_BYTES)
+				ah.ring_buf = 0 as *u8
+				ah.ring_bytes = 0
+				return false
+			end
+			ah.headless = 1
+		else
+			cfg.platform_ctx = 0
+			local rc: i64 = os_audio.open(stream, cfg_ptr)
+			if rc ~= os_audio.OK then
+				cfg.platform_ctx = os_audio.CTX_RING_ONLY as u64
+				rc = os_audio.open(stream, cfg_ptr)
+				if rc ~= os_audio.OK then
+					vm.free(ring, AUDIO_RING_BYTES)
+					ah.ring_buf = 0 as *u8
+					ah.ring_bytes = 0
+					return false
+				end
+				ah.headless = 1
+			else
+				ah.headless = 0
+			end
+		end
+
+		ah.opened = 1
+		return true
+	end
+
+	// Closes the OS audio stream and releases the ring buffer. Idempotent.
+	export function audio_host_close(ah: *AudioHost)
+		if ah == (0 as *AudioHost) then
+			return
+		end
+		if ah.opened ~= 0 then
+			local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+			os_audio.close(stream)
+			ah.opened = 0
+		end
+		if (ah.ring_buf as u64) ~= 0 and ah.ring_bytes > 0 then
+			vm.free(ah.ring_buf, ah.ring_bytes)
+			ah.ring_buf = 0 as *u8
+			ah.ring_bytes = 0
+		end
+		ah.headless = 0
+	end
+
+	// Mixes up to AUDIO_BLOCK_FRAMES (256) stereo i16 frames into a stack buffer (zero heap
+	// allocations / syscalls in mix!) and writes them to std/os/audio.asm.
+	// In headless CTX_RING_ONLY mode, drains only when the ring would overflow so both
+	// bounded ring-inspection tests and unbounded soak loops succeed with 0 underruns.
+	export function audio_host_pump_block(ah: *AudioHost, frames: u32): i32
+		if ah == (0 as *AudioHost) or ah.opened == 0 then
+			return -1
+		end
+		if frames == 0 then
+			return 0
+		end
+
+		local n: u32 = frames
+		if n > AUDIO_BLOCK_FRAMES then
+			n = AUDIO_BLOCK_FRAMES
+		end
+
+		local pcm: [512]i16
+		mixer_mod.mixer_render_stereo_i16(&ah.mixer, &pcm[0], n)
+
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		if ah.headless ~= 0 then
+			local writable: u32 = os_audio.writable_frames(stream)
+			if writable < n then
+				local need: u32 = n - writable
+				local drain: [512]i16
+				os_audio.read_frames(stream, (&drain[0] as u64) as *u8, need)
+			end
+		end
+
+		local wr: i64 = os_audio.write_frames(stream, (&pcm[0] as u64) as *const u8, n)
+		if wr < 0 then
+			ah.underruns += 1
+			return wr as i32
+		end
+		ah.frames_mixed += wr as u64
+		return wr as i32
+	end
+
+	// Idempotently unlocks music track `track_id` (0..639).
+	// Increments tracks_unlocked only on newly unlocked tracks, unlocks the Air Guitar emote
+	// the instant tracks_unlocked >= 500, and returns true if newly unlocked.
+	export function audio_host_unlock_track(ah: *AudioHost, track_id: u32): bool
+		if ah == (0 as *AudioHost) or track_id >= MUSIC_TRACK_MAX then
+			return false
+		end
+		local word: u32 = track_id >> 5
+		local bit: u32 = (1 as u32) << (track_id & 31)
+		if (ah.music_bitmap[word] & bit) ~= 0 then
+			return false
+		end
+		ah.music_bitmap[word] = ah.music_bitmap[word] | bit
+		ah.tracks_unlocked += 1
+		if ah.tracks_unlocked >= AIR_GUITAR_UNLOCK_COUNT then
+			ah.air_guitar_unlocked = 1
+		end
+		return true
+	end
+
+	// Returns true if music track `track_id` (0..639) has been unlocked.
+	export function audio_host_has_track(ah: *const AudioHost, track_id: u32): bool
+		if ah == (0 as *const AudioHost) or track_id >= MUSIC_TRACK_MAX then
+			return false
+		end
+		local word: u32 = track_id >> 5
+		local bit: u32 = (1 as u32) << (track_id & 31)
+		return (ah.music_bitmap[word] & bit) ~= 0
+	end
+
+end

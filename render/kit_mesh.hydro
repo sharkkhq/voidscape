@@ -1,0 +1,329 @@
+// render/kit_mesh.hydro — BonePose16 Skeletal Interpolation & 128-Slot PlayerMeshCache (Spec E-22)
+// Pure-integer fixed-point Q8/Q14/Q15 skeletal pose blending (zero floats) and
+// deduplicating appearance kit mesh cache with intrusive O(1) free-list slot recycling.
+
+export const MESH_CACHE_SLOTS: u32 = 128
+export const BONE_COUNT: u32       = 16
+export const KIT_SLOTS: u32        = 11
+export const CACHE_INVALID: u32    = 0xFFFFFFFF
+
+const FREE_LIST_END: u8          = 0xFF
+const FNV1A_OFFSET_BASIS: u64    = 0xCBF29CE484222325
+const FNV1A_PRIME: u64           = 0x00000100000001B3
+const BASE_BODY_VERTS: u16       = 240
+const VERTS_PER_EQUIP_SLOT: u16  = 64
+
+export struct BoneTransform
+	tx_q8:    i16
+	ty_q8:    i16
+	tz_q8:    i16
+	rx_q14:   i16
+	ry_q14:   i16
+	rz_q14:   i16
+	scale_q8: i16
+	_pad:     i16
+end
+const assert(sizeof(BoneTransform) == 16)
+const assert(alignof(BoneTransform) == 2)
+const assert(offsetof(BoneTransform, tx_q8) == 0)
+const assert(offsetof(BoneTransform, ty_q8) == 2)
+const assert(offsetof(BoneTransform, tz_q8) == 4)
+const assert(offsetof(BoneTransform, rx_q14) == 6)
+const assert(offsetof(BoneTransform, ry_q14) == 8)
+const assert(offsetof(BoneTransform, rz_q14) == 10)
+const assert(offsetof(BoneTransform, scale_q8) == 12)
+const assert(offsetof(BoneTransform, _pad) == 14)
+
+export struct BonePose16
+	bones: [16]BoneTransform
+end
+const assert(sizeof(BonePose16) == 256)
+const assert(alignof(BonePose16) == 2)
+const assert(offsetof(BonePose16, bones) == 0)
+
+export struct PlayerKitKey
+	equip_ids:   [11]u32
+	body_colors: u32
+end
+const assert(sizeof(PlayerKitKey) == 48)
+const assert(alignof(PlayerKitKey) == 4)
+const assert(offsetof(PlayerKitKey, equip_ids) == 0)
+const assert(offsetof(PlayerKitKey, body_colors) == 44)
+
+export struct MeshCacheEntry
+	key_hash:   u64
+	key:        PlayerKitKey
+	ref_count:  u32
+	active:     u8
+	next_free:  u8
+	vert_count: u16
+end
+const assert(sizeof(MeshCacheEntry) == 64)
+const assert(alignof(MeshCacheEntry) == 8)
+const assert(offsetof(MeshCacheEntry, key_hash) == 0)
+const assert(offsetof(MeshCacheEntry, key) == 8)
+const assert(offsetof(MeshCacheEntry, ref_count) == 56)
+const assert(offsetof(MeshCacheEntry, active) == 60)
+const assert(offsetof(MeshCacheEntry, next_free) == 61)
+const assert(offsetof(MeshCacheEntry, vert_count) == 62)
+
+export struct PlayerMeshCache
+	entries:      [128]MeshCacheEntry
+	free_head:    u32
+	active_slots: u32
+	hits:         u64
+	misses:       u64
+	evictions:    u64
+end
+const assert(sizeof(PlayerMeshCache) == 8224)
+const assert(alignof(PlayerMeshCache) == 8)
+const assert(offsetof(PlayerMeshCache, entries) == 0)
+const assert(offsetof(PlayerMeshCache, free_head) == 8192)
+const assert(offsetof(PlayerMeshCache, active_slots) == 8196)
+const assert(offsetof(PlayerMeshCache, hits) == 8200)
+const assert(offsetof(PlayerMeshCache, misses) == 8208)
+const assert(offsetof(PlayerMeshCache, evictions) == 8216)
+
+region text
+
+	function lerp_i16_q15(v0: i16, v1: i16, t_q15: i64): i16
+		local a: i64 = v0 as i64
+		local b: i64 = v1 as i64
+		local res: i64 = a + (((b - a) * t_q15) >> 15)
+		if res > 32767 then
+			res = 32767
+		elseif res < -32768 then
+			res = -32768
+		end
+		return res as i16
+	end
+
+	function fnv1a_u32(h: u64, v: u32): u64
+		local x: u64 = h
+		x = (x ^ ((v & 0xFF) as u64)) * FNV1A_PRIME
+		x = (x ^ (((v >> 8) & 0xFF) as u64)) * FNV1A_PRIME
+		x = (x ^ (((v >> 16) & 0xFF) as u64)) * FNV1A_PRIME
+		x = (x ^ (((v >> 24) & 0xFF) as u64)) * FNV1A_PRIME
+		return x
+	end
+
+	function kit_key_eq(a: *const PlayerKitKey, b: *const PlayerKitKey): bool
+		if a.body_colors ~= b.body_colors then
+			return false
+		end
+		local i: u32 = 0
+		while i < KIT_SLOTS do
+			if a.equip_ids[i] ~= b.equip_ids[i] then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
+	function kit_calc_vert_count(k: *const PlayerKitKey): u16
+		local verts: u32 = BASE_BODY_VERTS as u32
+		local i: u32 = 0
+		while i < KIT_SLOTS do
+			if k.equip_ids[i] ~= 0 then
+				verts += VERTS_PER_EQUIP_SLOT as u32
+			end
+			i += 1
+		end
+		if verts > 65535 then
+			verts = 65535
+		end
+		return verts as u16
+	end
+
+	// Sets all 16 bones to identity transform (zero translation/rotation, scale_q8 = 256).
+	export function bone_pose_identity(out: *BonePose16)
+		if out == (0 as *BonePose16) then
+			return
+		end
+		local i: u32 = 0
+		while i < BONE_COUNT do
+			out.bones[i].tx_q8 = 0
+			out.bones[i].ty_q8 = 0
+			out.bones[i].tz_q8 = 0
+			out.bones[i].rx_q14 = 0
+			out.bones[i].ry_q14 = 0
+			out.bones[i].rz_q14 = 0
+			out.bones[i].scale_q8 = 256
+			out.bones[i]._pad = 0
+			i += 1
+		end
+	end
+
+	// Deterministic Q15 integer linear blend (t_q15 clamped to 0..32768) across all 16 bones.
+	export function bone_pose_lerp(a: *const BonePose16, b: *const BonePose16, t_q15: u32, out: *BonePose16)
+		if a == (0 as *const BonePose16) or b == (0 as *const BonePose16) or out == (0 as *BonePose16) then
+			return
+		end
+		local t: u32 = t_q15
+		if t > 32768 then
+			t = 32768
+		end
+		local t64: i64 = t as i64
+
+		local i: u32 = 0
+		while i < BONE_COUNT do
+			local tx: i16 = lerp_i16_q15(a.bones[i].tx_q8, b.bones[i].tx_q8, t64)
+			local ty: i16 = lerp_i16_q15(a.bones[i].ty_q8, b.bones[i].ty_q8, t64)
+			local tz: i16 = lerp_i16_q15(a.bones[i].tz_q8, b.bones[i].tz_q8, t64)
+			local rx: i16 = lerp_i16_q15(a.bones[i].rx_q14, b.bones[i].rx_q14, t64)
+			local ry: i16 = lerp_i16_q15(a.bones[i].ry_q14, b.bones[i].ry_q14, t64)
+			local rz: i16 = lerp_i16_q15(a.bones[i].rz_q14, b.bones[i].rz_q14, t64)
+			local sc: i16 = lerp_i16_q15(a.bones[i].scale_q8, b.bones[i].scale_q8, t64)
+
+			out.bones[i].tx_q8 = tx
+			out.bones[i].ty_q8 = ty
+			out.bones[i].tz_q8 = tz
+			out.bones[i].rx_q14 = rx
+			out.bones[i].ry_q14 = ry
+			out.bones[i].rz_q14 = rz
+			out.bones[i].scale_q8 = sc
+			out.bones[i]._pad = 0
+			i += 1
+		end
+	end
+
+	// FNV-1a 64-bit hash over the 48-byte PlayerKitKey (11 equip_ids + body_colors).
+	export function kit_key_hash(k: *const PlayerKitKey): u64
+		if k == (0 as *const PlayerKitKey) then
+			return 0
+		end
+		local h: u64 = FNV1A_OFFSET_BASIS
+		local i: u32 = 0
+		while i < KIT_SLOTS do
+			h = fnv1a_u32(h, k.equip_ids[i])
+			i += 1
+		end
+		h = fnv1a_u32(h, k.body_colors)
+		return h
+	end
+
+	// Initializes all 128 mesh cache entries and links intrusive free-list 0 -> 1 -> ... -> 127 -> 0xFF.
+	export function mesh_cache_init(c: *PlayerMeshCache)
+		if c == (0 as *PlayerMeshCache) then
+			return
+		end
+		local i: u32 = 0
+		while i < MESH_CACHE_SLOTS do
+			c.entries[i].key_hash = 0
+			local s: u32 = 0
+			while s < KIT_SLOTS do
+				c.entries[i].key.equip_ids[s] = 0
+				s += 1
+			end
+			c.entries[i].key.body_colors = 0
+			c.entries[i].ref_count = 0
+			c.entries[i].active = 0
+			if i + 1 < MESH_CACHE_SLOTS then
+				c.entries[i].next_free = (i + 1) as u8
+			else
+				c.entries[i].next_free = FREE_LIST_END
+			end
+			c.entries[i].vert_count = 0
+			i += 1
+		end
+		c.free_head = 0
+		c.active_slots = 0
+		c.hits = 0
+		c.misses = 0
+		c.evictions = 0
+	end
+
+	// Acquires a cache slot for `key`, deduplicating identical active outfits by hash + exact key.
+	// On miss, pops the intrusive free-list (or evicts a ref_count == 0 slot if free-list empty).
+	// Returns slot index [0..127], or CACHE_INVALID if all 128 slots are actively pinned.
+	export function mesh_cache_acquire(c: *PlayerMeshCache, key: *const PlayerKitKey): u32
+		if c == (0 as *PlayerMeshCache) or key == (0 as *const PlayerKitKey) then
+			return CACHE_INVALID
+		end
+
+		local h: u64 = kit_key_hash(key)
+
+		// Pass 1: deduplicate against active entries
+		local i: u32 = 0
+		while i < MESH_CACHE_SLOTS do
+			if c.entries[i].active ~= 0 and c.entries[i].key_hash == h then
+				if kit_key_eq(&c.entries[i].key, key) then
+					c.entries[i].ref_count += 1
+					c.hits += 1
+					return i
+				end
+			end
+			i += 1
+		end
+
+		// Pass 2: pop free-list slot, or evict a ref_count == 0 slot
+		local slot: u32 = CACHE_INVALID
+		if c.free_head < MESH_CACHE_SLOTS then
+			slot = c.free_head
+			local nf: u8 = c.entries[slot].next_free
+			if nf == FREE_LIST_END then
+				c.free_head = CACHE_INVALID
+			else
+				c.free_head = nf as u32
+			end
+			c.active_slots += 1
+		else
+			local e: u32 = 0
+			while e < MESH_CACHE_SLOTS do
+				if c.entries[e].active ~= 0 and c.entries[e].ref_count == 0 then
+					slot = e
+					c.evictions += 1
+					break
+				end
+				e += 1
+			end
+		end
+
+		if slot == CACHE_INVALID then
+			return CACHE_INVALID
+		end
+
+		c.entries[slot].key_hash = h
+		local s: u32 = 0
+		while s < KIT_SLOTS do
+			c.entries[slot].key.equip_ids[s] = key.equip_ids[s]
+			s += 1
+		end
+		c.entries[slot].key.body_colors = key.body_colors
+		c.entries[slot].ref_count = 1
+		c.entries[slot].active = 1
+		c.entries[slot].next_free = FREE_LIST_END
+		c.entries[slot].vert_count = kit_calc_vert_count(key)
+		c.misses += 1
+		return slot
+	end
+
+	// Decrements ref_count for `slot`; when ref_count reaches 0, recycles the slot back onto
+	// the intrusive free-list (zero leaks across unbounded appearance swaps).
+	export function mesh_cache_release(c: *PlayerMeshCache, slot: u32): bool
+		if c == (0 as *PlayerMeshCache) or slot >= MESH_CACHE_SLOTS then
+			return false
+		end
+		if c.entries[slot].active == 0 or c.entries[slot].ref_count == 0 then
+			return false
+		end
+		c.entries[slot].ref_count -= 1
+		if c.entries[slot].ref_count == 0 then
+			c.entries[slot].active = 0
+			c.entries[slot].key_hash = 0
+			c.entries[slot].vert_count = 0
+			if c.free_head < MESH_CACHE_SLOTS then
+				c.entries[slot].next_free = c.free_head as u8
+			else
+				c.entries[slot].next_free = FREE_LIST_END
+			end
+			c.free_head = slot
+			if c.active_slots > 0 then
+				c.active_slots -= 1
+			end
+		end
+		return true
+	end
+
+end
