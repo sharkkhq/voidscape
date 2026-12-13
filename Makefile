@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9
 
 SAPPHIRE_ROOT ?= $(HOME)/projects/sapphire
 SAPPHIRE      ?= $(SAPPHIRE_ROOT)/sapphire
@@ -44,17 +44,18 @@ $(GEN_DIR)/%.hydro.asm: %.hydro | $(GEN_DIR)
 
 # ---- Hydro Dependency Order (generated .hydro.asm imports) ----
 $(GEN_DIR)/engine/world/pathfind.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm
+$(GEN_DIR)/engine/sim/replay.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm
 $(GEN_DIR)/render/raster3d.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
-$(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm
+$(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/input.hydro.asm
 $(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/server/main.hydro.asm: $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/toolkit/packer.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm
 $(GEN_DIR)/toolkit/main.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm
 
-# ---- Executables ----
-SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
+# ---- Executables & Modules ----
+SERVER_HYDRO  := common/types.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/sim/farming.hydro engine/sim/pvp.hydro engine/sim/replay.hydro engine/econ/ge.hydro engine/npc/drops.hydro engine/npc/bosses.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/main.hydro
 TOOLKIT_HYDRO := common/types.hydro common/rpak.hydro toolkit/packer.hydro toolkit/main.hydro
-CLIENT_HYDRO  := common/types.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/input.hydro client/main.hydro
+CLIENT_HYDRO  := common/types.hydro audio/mixer.hydro render/sw_fb.hydro render/camera.hydro render/terrain.hydro render/raster3d.hydro client/input.hydro client/main.hydro
 
 SERVER_GEN  := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(SERVER_HYDRO))
 TOOLKIT_GEN := $(patsubst %.hydro,$(GEN_DIR)/%.hydro.asm,$(TOOLKIT_HYDRO))
@@ -91,6 +92,10 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN)
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_input_m4.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_sim_m5.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_combat_m6.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_econ_farm_m7.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_bosses_m7.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_audio_pvp_m8.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_soak_m9.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
@@ -140,6 +145,22 @@ $(BUILD_DIR)/test_combat_m6: tests/test_combat_m6.asm $(GEN_DIR)/engine/sim/comb
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_combat_m6.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_econ_farm_m7: tests/test_econ_farm_m7.asm $(GEN_DIR)/engine/econ/ge.hydro.asm $(GEN_DIR)/engine/sim/farming.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_econ_farm_m7.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_bosses_m7: tests/test_bosses_m7.asm $(GEN_DIR)/engine/npc/drops.hydro.asm $(GEN_DIR)/engine/npc/bosses.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_bosses_m7.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_audio_pvp_m8: tests/test_audio_pvp_m8.asm $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/engine/sim/pvp.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_audio_pvp_m8.asm -o $@
+	@chmod +x $@
+
+$(BUILD_DIR)/test_soak_m9: tests/test_soak_m9.asm $(GEN_DIR)/engine/sim/replay.hydro.asm $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_soak_m9.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
@@ -171,7 +192,17 @@ test-m5: $(BUILD_DIR)/test_sim_m5
 test-m6: $(BUILD_DIR)/test_combat_m6
 	$(BUILD_DIR)/test_combat_m6
 
-test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6
+test-m7: $(BUILD_DIR)/test_econ_farm_m7 $(BUILD_DIR)/test_bosses_m7
+	$(BUILD_DIR)/test_econ_farm_m7
+	$(BUILD_DIR)/test_bosses_m7
+
+test-m8: $(BUILD_DIR)/test_audio_pvp_m8
+	$(BUILD_DIR)/test_audio_pvp_m8
+
+test-m9: client $(BUILD_DIR)/test_soak_m9
+	$(BUILD_DIR)/test_soak_m9
+
+test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9
 
 clean:
 	rm -rf build
