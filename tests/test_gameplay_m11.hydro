@@ -150,6 +150,20 @@ region text
 			return 18
 		end
 
+		// Negative quest test: double-completion at stage 2 must NOT award extra QP or XP
+		if not netc.net_client_send_interact_npc(c1, 1, 0) then
+			return 40
+		end
+		pump_pair(c1, c2, r, now_ns + 17_000_000)
+		if p1.quest_points ~= 1 or p1.xp[7] ~= 300 then
+			return 41
+		end
+
+		// Negative equip test: non-equippable Coins (inv slot 0) must be rejected
+		if gameplay.sim_handle_equip_item(sim, c1.local_pid as u32, 0, 3) then
+			return 42
+		end
+
 		// ---- 2. Live Equip Bronze Scimitar (inv slot 1 -> equip slot 3) & Bank Deposit/Withdraw ----
 		if not netc.net_client_send_equip_item(c1, 1, 3) then
 			return 19
@@ -172,29 +186,59 @@ region text
 			return 23
 		end
 
-		// ---- 3. Live 2-Player Grand Exchange Match (c2 sells Bronze Scimitar @ 32gp, c1 buys @ 32gp) ----
+		// ---- 3. Live 2-Player Grand Exchange: Negative Band/Coins Tests + Buyer Price-Improvement Refund ----
 		local p2: *gameplay.PlayerSim = &sim.players[c2.local_pid as usize]
-		if not netc.net_client_send_ge_offer(c2, 1, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1) then
+		// Reject untradeable ITEM_COINS and out-of-band prices (guide=32 -> band [30..34])
+		if gameplay.sim_handle_ge_offer(sim, c1.local_pid as u32, 0, gameplay.ITEM_COINS, 100, 1) >= 0 then
+			return 43
+		end
+		if gameplay.sim_handle_ge_offer(sim, c2.local_pid as u32, 1, gameplay.ITEM_BRONZE_SCIMITAR, 29, 1) >= 0 then
+			return 44
+		end
+		if gameplay.sim_handle_ge_offer(sim, c1.local_pid as u32, 0, gameplay.ITEM_BRONZE_SCIMITAR, 35, 1) >= 0 then
+			return 45
+		end
+		// c2 sells Bronze Scimitar @ 30gp (resting), c1 buys @ 34gp -> executes at resting 30gp with +4gp refund to c1!
+		if not netc.net_client_send_ge_offer(c2, 1, gameplay.ITEM_BRONZE_SCIMITAR, 30, 1) then
 			return 24
 		end
 		pump_pair(c1, c2, r, now_ns + 35_000_000)
-		if not netc.net_client_send_ge_offer(c1, 0, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1) then
+		if not netc.net_client_send_ge_offer(c1, 0, gameplay.ITEM_BRONZE_SCIMITAR, 34, 1) then
 			return 25
 		end
 		pump_pair(c1, c2, r, now_ns + 40_000_000)
-		// c1 bought 1 Bronze Scimitar (now has 1 in inv, paid 32gp -> 818gp); c2 received 32gp -> 1032gp
-		if cont.container_count(&p1.inv, gameplay.ITEM_BRONZE_SCIMITAR) ~= 1 or cont.container_count(&p1.inv, gameplay.ITEM_COINS) ~= 818 then
+		// Exact GP conservation: c1 paid 30gp net (850 - 30 = 820gp), c2 received 30gp (1000 + 30 = 1030gp)
+		if cont.container_count(&p1.inv, gameplay.ITEM_BRONZE_SCIMITAR) ~= 1 or cont.container_count(&p1.inv, gameplay.ITEM_COINS) ~= 820 then
 			return 26
 		end
-		if cont.container_count(&p2.inv, gameplay.ITEM_COINS) ~= 1032 then
+		if cont.container_count(&p2.inv, gameplay.ITEM_COINS) ~= 1030 then
 			return 27
 		end
 
-		// ---- 4. Live Prayer Toggle + Melee Combat against Goblin 0 -> Kill & Drop ----
+		// ---- 4. Live Prayer Toggle (Mutual Exclusion & Invalid Guard) + Melee Combat -> Kill, Broadcast & Respawn ----
 		// Toggle Protect from Melee (book=0, prayer_idx=19)
 		if not netc.net_client_send_toggle_prayer(c1, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MELEE as u8) then
 			return 28
 		end
+		pump_pair(c1, c2, r, now_ns + 42_000_000)
+		// Invalid prayer_idx on Curses must fail WITHOUT wiping active Standard Protect from Melee!
+		if gameplay.sim_handle_toggle_prayer(sim, c1.local_pid as u32, pray_mod.BOOK_CURSES, 99) then
+			return 46
+		end
+		if (p1.pray.active_mask & ((1 as u32) << pray_mod.PRAY_PROTECT_MELEE)) == 0 then
+			return 47
+		end
+		// Toggling Protect from Magic must mutually exclude Protect from Melee, then switch back to Melee
+		if not gameplay.sim_handle_toggle_prayer(sim, c1.local_pid as u32, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MAGIC) then
+			return 48
+		end
+		if (p1.pray.active_mask & ((1 as u32) << pray_mod.PRAY_PROTECT_MELEE)) ~= 0 then
+			return 49
+		end
+		if not gameplay.sim_handle_toggle_prayer(sim, c1.local_pid as u32, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MELEE) then
+			return 50
+		end
+
 		// Position c1 adjacent to Goblin at (37, 32) and send C2S_ATTACK_NPC(0)
 		w.players[c1.local_pid as usize].x = 37
 		w.players[c1.local_pid as usize].y = 32
@@ -214,8 +258,12 @@ region text
 			end
 			tick += 1
 		end
-		if not goblin_killed or c1.hit_count == 0 then
+		if not goblin_killed or c1.hit_count == 0 or c2.hit_count == 0 then
 			return 30
+		end
+		// WorldState NPC 0 must be deactivated while dead
+		if w.npcs[0].active ~= 0 then
+			return 51
 		end
 		// Prayer must have drained below 43 over the combat ticks
 		if c1.pray_cur >= 43 then
@@ -225,12 +273,22 @@ region text
 		if p1.xp[0] <= 1154 then
 			return 32
 		end
+		// Advance 25 respawn ticks -> Goblin must respawn alive & active at spawn coords (38, 32)
+		local rt: u64 = 1
+		while rt <= 25 do
+			pump_pair(c1, c2, r, now_ns + TICK_NS * (tick + rt) + 1_000_000)
+			rt += 1
+		end
+		if sim.npcs[0].alive == 0 or w.npcs[0].active == 0 or w.npcs[0].x ~= 38 or w.npcs[0].y ~= 32 then
+			return 52
+		end
 
-		// ---- 5. Crash-Safe WAL/KKV PlayerSaveBlob Persistence Round-Trip ----
-		local save_path: *const u8 = "/tmp/opencode/voidscape-m11-players.kkv"
+		// ---- 5. Crash-Safe WAL/KKV PlayerSaveBlob Persistence + Corruption & Tombstone Tests ----
+		local save_path: *const u8 = "voidscape-m11-players.kkv"
 		osfs.unlink(save_path)
 
 		local ps: persist.PersistStore
+		smem.zero(&ps as *u8, sizeof(persist.PersistStore))
 		if not persist.persist_open(&ps, save_path) then
 			return 33
 		end
@@ -266,21 +324,45 @@ region text
 
 		// Reopen fresh PersistStore from disk (WAL recovery) and verify exact state restored
 		local ps2: persist.PersistStore
+		smem.zero(&ps2 as *u8, sizeof(persist.PersistStore))
 		if not persist.persist_open(&ps2, save_path) then
 			osfs.unlink(save_path)
 			return 35
 		end
 		local blob_in: persist.PlayerSaveBlob
+		smem.zero(&blob_in as *u8, sizeof(persist.PlayerSaveBlob))
 		if not persist.persist_load_blob(&ps2, 1001, &blob_in) then
 			persist.persist_close(&ps2)
 			osfs.unlink(save_path)
 			return 36
 		end
+		if blob_in.quest_points ~= 1 or blob_in.cook_stage ~= 2 or blob_in.xp[7] ~= 300 or blob_in.xp[0] ~= p1.xp[0] then
+			persist.persist_close(&ps2)
+			osfs.unlink(save_path)
+			return 37
+		end
+		// Delete tombstone test + verify non-existent account does not taint blob_in
+		if not persist.persist_delete_blob(&ps2, 1001) then
+			persist.persist_close(&ps2)
+			osfs.unlink(save_path)
+			return 53
+		end
+		if persist.persist_load_blob(&ps2, 1001, &blob_in) then
+			persist.persist_close(&ps2)
+			osfs.unlink(save_path)
+			return 54
+		end
 		persist.persist_close(&ps2)
 		osfs.unlink(save_path)
 
-		if blob_in.quest_points ~= 1 or blob_in.cook_stage ~= 2 or blob_in.xp[7] ~= 300 or blob_in.xp[0] ~= p1.xp[0] then
-			return 37
+		// ---- 6. Hostile Infinite-Loop Kahlua Fuel-Trap Safety Test ----
+		local hostile: *const u8 = "return { on_talk_cook = function(s,e,m,f) while true do end end }"
+		if not qvm_mod.quest_vm_load_buf(qvm, hostile, 65) then
+			return 55
+		end
+		local hres: qvm_mod.QuestResult
+		if qvm_mod.quest_vm_run_cook(qvm, 0, true, true, true, &hres) then
+			return 56
 		end
 
 		// Clean shutdown

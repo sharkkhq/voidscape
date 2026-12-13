@@ -49,13 +49,18 @@ const assert(offsetof(QuestVm, script_buf) == 328)
 
 region text
 
+	// Uncalled helper: script_host.domain_init/destroy declare `clobbers abi.volatile` (including SIMD/FP regs).
+	// Keeps Hydro's emitted contracts ABI-volatile aware without executing any runtime FP instructions.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
 	// Initializes the embedded Kahlua ScriptDomain in interpreter mode (jit_procs = 0).
 	export function quest_vm_init(q: *QuestVm, heap_bytes: u64): bool
-		// script_host.domain_init declares `clobbers abi.volatile` (including SIMD/FP registers).
-		local abi_fp_guard: f64 = 1.0
-		if abi_fp_guard < 0.0 then
-			return false
-		end
 		if q == (0 as *QuestVm) or heap_bytes == 0 then
 			return false
 		end
@@ -68,11 +73,6 @@ region text
 
 	// Releases the embedded Kahlua ScriptDomain and its GC heap.
 	export function quest_vm_destroy(q: *QuestVm)
-		// script_host.domain_destroy declares `clobbers abi.volatile` (including SIMD/FP registers).
-		local abi_fp_guard: f64 = 1.0
-		if abi_fp_guard < 0.0 then
-			return
-		end
 		if q == (0 as *QuestVm) then
 			return
 		end
@@ -149,18 +149,43 @@ region text
 		return true
 	end
 
-	// Reads a Lua quest script file from disk via osfs.read_file_buf and loads it into the VM.
+	// Reads a Lua quest script file from disk and loads it into the VM.
+	// Probes 1 byte past QUEST_SCRIPT_CAP to reject oversized files without silent truncation.
 	export function quest_vm_load_file(q: *QuestVm, path: *const u8): bool
 		if q == (0 as *QuestVm) or path == (0 as *const u8) then
 			return false
 		end
 		q.loaded = 0
 		q.script_len = 0
-		local n: isize = osfs.read_file_buf(path, &q.script_buf[0], QUEST_SCRIPT_CAP)
-		if n <= 0 then
+		local fd: i64 = osfs.open_ro(path)
+		if fd < 0 then
 			return false
 		end
-		return quest_vm_load_buf(q, &q.script_buf[0], n as usize)
+		local total: usize = 0
+		while total < QUEST_SCRIPT_CAP do
+			local n: isize = osfs.read(fd, &q.script_buf[total], QUEST_SCRIPT_CAP - total)
+			if n < 0 then
+				osfs.close(fd)
+				return false
+			end
+			if n == 0 then
+				break
+			end
+			total += n as usize
+		end
+		if total == QUEST_SCRIPT_CAP then
+			local extra: [1]u8
+			local more: isize = osfs.read(fd, &extra[0], 1)
+			if more ~= 0 then
+				osfs.close(fd)
+				return false
+			end
+		end
+		osfs.close(fd)
+		if total == 0 then
+			return false
+		end
+		return quest_vm_load_buf(q, &q.script_buf[0], total)
 	end
 
 	// Invokes `Q_COOK.on_talk_cook(stage, has_egg, has_milk, has_flour)` with bounded fuel (100_000).
@@ -230,7 +255,7 @@ region text
 			return false
 		end
 		local new_stage_i: i64 = klua.kahlua_val_as_int(r0_ptr as *const u8)
-		if new_stage_i < 0 then
+		if new_stage_i < 0 or new_stage_i > (COOK_STAGE_COMPLETE as i64) then
 			return false
 		end
 		local new_stage: u32 = new_stage_i as u32
@@ -243,14 +268,18 @@ region text
 		if nret >= 3 and klua.kahlua_get_result(dom, 2, rx_ptr) then
 			if klua.kahlua_val_tag(rx_ptr as *const u8) == klua.KAHLUA_TAG_INT then
 				local xp_i: i64 = klua.kahlua_val_as_int(rx_ptr as *const u8)
-				if xp_i > 0 then
+				if xp_i > 200_000_000 then
+					reward_xp = 200_000_000
+				elseif xp_i > 0 then
 					reward_xp = xp_i as u32
 				end
 			end
 		elseif nret >= 2 and klua.kahlua_get_result(dom, 1, rx_ptr) then
 			if klua.kahlua_val_tag(rx_ptr as *const u8) == klua.KAHLUA_TAG_INT then
 				local xp_i: i64 = klua.kahlua_val_as_int(rx_ptr as *const u8)
-				if xp_i > 0 then
+				if xp_i > 200_000_000 then
+					reward_xp = 200_000_000
+				elseif xp_i > 0 then
 					reward_xp = xp_i as u32
 				end
 			end

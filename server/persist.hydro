@@ -7,6 +7,7 @@ import "std/storage/wal.asm" as wal
 import "std/ds/hashmap.asm" as hm
 import "std/hash/crc32c.asm" as crc32c
 import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
 
 export const PLAYER_SAVE_MAGIC: u32   = 0x56534156  // "VSAV" LE
 export const PLAYER_SAVE_VERSION: u16 = 1
@@ -97,6 +98,9 @@ region text
 		if ps == (0 as *PersistStore) or path == (0 as *const u8) then
 			return false
 		end
+		if ps.opened ~= 0 then
+			persist_close(ps)
+		end
 		ps.arena = 0 as *u8
 		ps.arena_bytes = 0
 		ps.opened = 0
@@ -165,24 +169,30 @@ region text
 		return true
 	end
 
-	// Loads a player save blob by account_id and verifies size, magic, version, and CRC32C.
+	// Loads a player save blob into a staging buffer, verifies size, magic, version, CRC32C,
+	// and coordinate bounds BEFORE copying into out_blob (never taints out_blob on failure).
 	export function persist_load_blob(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): bool
 		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) then
 			return false
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
-		local dst: *u8 = (out_blob as u64) as *u8
-		local got_len, found = kkv.get(db, account_id, dst, sizeof(PlayerSaveBlob))
+		local tmp: PlayerSaveBlob
+		local tmp_ptr: *u8 = (&tmp as u64) as *u8
+		local got_len, found = kkv.get(db, account_id, tmp_ptr, sizeof(PlayerSaveBlob))
 		if not found or got_len ~= sizeof(PlayerSaveBlob) then
 			return false
 		end
-		if out_blob.magic ~= PLAYER_SAVE_MAGIC or out_blob.version ~= PLAYER_SAVE_VERSION then
+		if tmp.magic ~= PLAYER_SAVE_MAGIC or tmp.version ~= PLAYER_SAVE_VERSION then
 			return false
 		end
-		local expected: u32 = crc32c.hash(dst as *const u8, PLAYER_SAVE_CRC_LEN)
-		if expected ~= out_blob.crc32c then
+		local expected: u32 = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_CRC_LEN)
+		if expected ~= tmp.crc32c then
 			return false
 		end
+		if tmp.x >= 64 or tmp.y >= 64 or tmp.plane >= 4 then
+			return false
+		end
+		smem.copy((out_blob as u64) as *u8, tmp_ptr as *const u8, sizeof(PlayerSaveBlob))
 		return true
 	end
 
