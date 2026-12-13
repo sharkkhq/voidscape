@@ -44,7 +44,7 @@ region text
 		total_weight: u32,
 		rng_u32: u32
 	): i32
-		if count == 0 or total_weight == 0 then
+		if entries == (0 as *const DropEntry) or count == 0 or total_weight == 0 then
 			return -1
 		end
 		local r: u64 = (rng_u32 % total_weight) as u64

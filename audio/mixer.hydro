@@ -70,6 +70,16 @@ region text
 		return x as u32
 	end
 
+	function clamp_diff_i32(a: i32, b: i32): i32
+		local d: i64 = (a as i64) - (b as i64)
+		if d > 2147483647 then
+			return 2147483647
+		elseif d < -2147483648 then
+			return -2147483648
+		end
+		return d as i32
+	end
+
 	// Computes RS2 Chebyshev tile-distance attenuation (<= 15 tiles) and East/West stereo pan gains.
 	// dx = src_x - listener_x (+dx = East / Right, -dx = West / Left)
 	// dy = src_y - listener_y
@@ -150,8 +160,8 @@ region text
 		local i: u32 = 0
 		while i < MIXER_MAX_VOICES do
 			if m.voices[i].active ~= 0 and m.voices[i].spatial ~= 0 then
-				local dx: i32 = m.voices[i].src_x - lx
-				local dy: i32 = m.voices[i].src_y - ly
+				local dx: i32 = clamp_diff_i32(m.voices[i].src_x, lx)
+				local dy: i32 = clamp_diff_i32(m.voices[i].src_y, ly)
 				mixer_calc_spatial_gains(dx, dy, m.voices[i].base_gain_q15 as u32, &lr[0])
 				m.voices[i].gain_l_q15 = lr[0] as u16
 				m.voices[i].gain_r_q15 = lr[1] as u16
@@ -161,15 +171,15 @@ region text
 	end
 
 	export function mixer_play_sfx(m: *AudioMixer, pcm: *const i16, count: u32, sx: i32, sy: i32): i32
-		if count == 0 then
+		if pcm == (0 as *const i16) or count == 0 then
 			return -1
 		end
 		local i: u32 = 0
 		while i < MIXER_MAX_VOICES do
 			if m.voices[i].active == 0 then
 				local lr: [2]u32
-				local dx: i32 = sx - m.listener_x
-				local dy: i32 = sy - m.listener_y
+				local dx: i32 = clamp_diff_i32(sx, m.listener_x)
+				local dy: i32 = clamp_diff_i32(sy, m.listener_y)
 				mixer_calc_spatial_gains(dx, dy, m.sfx_q15 as u32, &lr[0])
 
 				m.voices[i].pcm_i16 = pcm
@@ -205,7 +215,7 @@ region text
 			while v < MIXER_MAX_VOICES do
 				if m.voices[v].active ~= 0 then
 					local cnt: u32 = m.voices[v].sample_count
-					if cnt == 0 then
+					if cnt == 0 or (m.voices[v].pcm_i16 as u64) == 0 then
 						m.voices[v].active = 0
 					else
 						local cur: u64 = m.voices[v].cursor_q16

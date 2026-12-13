@@ -97,6 +97,9 @@ region text
 	// Waves 1..62 use greedy decomposition with thresholds [31, 15, 7, 3, 1].
 	// Wave 63 spawns 1 TzTok-Jad. Out-of-range waves zero `out` and return false.
 	export function fight_cave_generate_wave(wave: u32, out: *WaveSpawns): bool
+		if out == (0 as *WaveSpawns) then
+			return false
+		end
 		out.tz_kih = 0
 		out.tz_kek = 0
 		out.tok_xil = 0
@@ -210,7 +213,7 @@ region text
 		raw_dmg: u32,
 		is_darklight: bool
 	): u32
-		if td.hp == 0 then
+		if td.hp == 0 or style > STYLE_MAGIC then
 			return 0
 		end
 		if style == td.pray_style then
@@ -232,8 +235,8 @@ region text
 			td.hp = ((td.hp as u32) - eff) as u16
 		end
 
-		local new_cum: u32 = (td.cum_dmg as u32) + eff
-		if new_cum >= (TD_PRAY_SWITCH_DMG as u32) then
+		local new_cum: u64 = (td.cum_dmg as u64) + (eff as u64)
+		if new_cum >= (TD_PRAY_SWITCH_DMG as u64) then
 			td.pray_style = style
 			td.cum_dmg = 0
 		else
@@ -280,7 +283,7 @@ region text
 	// Sets heal_cd = 15, decrements heals_left, heals max_hp / 4 capped at max_hp.
 	// Returns actual HP healed (0 if did not heal).
 	export function rev_try_heal(r: *RevState): u32
-		if r.hp == 0 then
+		if r.max_hp == 0 or r.hp == 0 then
 			return 0
 		end
 		if ((r.hp as u32) * 2) > (r.max_hp as u32) then

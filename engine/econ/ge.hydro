@@ -119,6 +119,9 @@ region text
 	// Returns the assigned slot index (0..63) on success, -1 on validation error,
 	// or -2 if the order book is full.
 	export function ge_place_and_match(b: *GeBook, offer: *const GeOffer, guide_price: u32): i32
+		if (b == (0 as *GeBook)) or (offer == (0 as *const GeOffer)) then
+			return -1
+		end
 		if (offer.qty_total == 0) or (offer.item_id == 0) then
 			return -1
 		end
@@ -126,8 +129,9 @@ region text
 			return -1
 		end
 
-		// Find first EMPTY slot
+		// Find first EMPTY slot; if none, reuse a COMPLETED or ABORTED slot.
 		local slot: u32 = GE_MAX_OFFERS
+		local reused: bool = false
 		local i: u32 = 0
 		while i < GE_MAX_OFFERS do
 			if b.offers[i].state == GE_EMPTY then
@@ -135,6 +139,18 @@ region text
 				break
 			end
 			i += 1
+		end
+		if slot >= GE_MAX_OFFERS then
+			i = 0
+			while i < GE_MAX_OFFERS do
+				local st_reuse: u8 = b.offers[i].state
+				if (st_reuse == GE_COMPLETED) or (st_reuse == GE_ABORTED) then
+					slot = i
+					reused = true
+					break
+				end
+				i += 1
+			end
 		end
 		if slot >= GE_MAX_OFFERS then
 			return -2
@@ -159,8 +175,11 @@ region text
 		b.offers[slot]._pad[3] = 0
 		b.offers[slot]._pad[4] = 0
 		b.offers[slot]._pad[5] = 0
-		b.count += 1
+		if not reused then
+			b.count += 1
+		end
 
+		local in_player: u32 = b.offers[slot].player_id
 		local in_is_sell: u8 = b.offers[slot].is_sell
 		local in_item: u32 = b.offers[slot].item_id
 		local in_price: u32 = b.offers[slot].unit_price
@@ -172,7 +191,7 @@ region text
 				if j ~= slot then
 					local st: u8 = b.offers[j].state
 					if (st == GE_ACTIVE) or (st == GE_PARTIAL) then
-						if (b.offers[j].item_id == in_item) and (b.offers[j].qty_filled < b.offers[j].qty_total) then
+						if (b.offers[j].player_id ~= in_player) and (b.offers[j].item_id == in_item) and (b.offers[j].qty_filled < b.offers[j].qty_total) then
 							local cand_sell: u8 = b.offers[j].is_sell
 							local opp: bool = ((in_is_sell == 0) and (cand_sell ~= 0)) or ((in_is_sell ~= 0) and (cand_sell == 0))
 							if opp then
