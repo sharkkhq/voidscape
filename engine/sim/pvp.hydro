@@ -1,0 +1,159 @@
+// engine/sim/pvp.hydro — December 2009 PvP/Bounty Hunter Worlds, EP Hotzones,
+// Pre-Feb 2011 Gravestones & Brawling Gloves
+// 100% integer-only arithmetic (zero floating-point) for bit-exact x86_64 == aarch64 replay parity.
+// Matches RuneScape 2009 Game Design Spec §2.8.2 & §2.8.3 (T-17).
+
+export const EP_MIN_RISK_F2P: u32      = 25000
+export const EP_MIN_RISK_P2P: u32      = 75000
+export const EP_HOTZONE_RATE_30M: u32  = 25
+export const EP_COOLZONE_RATE_30M: u32 = 10
+export const EP_MAX_PCT: u32           = 100
+
+// Pre-Feb 2011 Gravestone tiers & canonical timers (seconds)
+export const GRAVE_TIER_PLAQUE: u32      = 0
+export const GRAVE_TIER_ORNATE: u32      = 1
+export const GRAVE_TIER_FONT: u32        = 2
+export const GRAVE_TIER_ANGEL: u32       = 3
+export const GRAVE_REPAIR_SECS: u32      = 300
+export const GRAVE_BLESS_SECS: u32       = 3600
+export const GRAVE_BLESS_PRAYER_REQ: u32 = 70
+
+// 13 Brawling Gloves IDs (Spec §2.8.3)
+export const BRAWL_AGILITY: u32     = 0
+export const BRAWL_COOKING: u32     = 1
+export const BRAWL_FIREMAKING: u32  = 2
+export const BRAWL_FISHING: u32     = 3
+export const BRAWL_HUNTER: u32      = 4
+export const BRAWL_MINING: u32      = 5
+export const BRAWL_PRAYER: u32      = 6
+export const BRAWL_SMITHING: u32    = 7
+export const BRAWL_THIEVING: u32    = 8
+export const BRAWL_WOODCUTTING: u32 = 9
+export const BRAWL_MELEE: u32       = 10
+export const BRAWL_RANGED: u32      = 11
+export const BRAWL_MAGIC: u32       = 12
+export const BRAWL_COUNT: u32       = 13
+export const BRAWL_ALCH_GP: u32     = 30000
+
+// Q2 XP multipliers (divide by 4): 4 = 1.0x, 6 = 1.5x, 16 = 4.0x
+export const BRAWL_MULT_NORMAL_Q2: u32     = 4
+export const BRAWL_MULT_PVP_OUTSIDE_Q2: u32 = 6
+export const BRAWL_MULT_PVP_WILDY_Q2: u32   = 16
+
+region text
+
+	// 2009 PvP World combat bracket delta: floor(0.10 * CL) + 5 + wildy_lvl
+	export function pvp_bracket_delta(combat_lvl: u32, wildy_lvl: u32): u32
+		return (combat_lvl / 10) + 5 + wildy_lvl
+	end
+
+	// Returns true if attacker (cl_a) can attack target (cl_b) at wildy_lvl.
+	export function pvp_can_attack(cl_a: u32, cl_b: u32, wildy_lvl: u32): bool
+		local delta: u32 = pvp_bracket_delta(cl_a, wildy_lvl)
+		local diff: u32 = 0
+		if cl_a >= cl_b then
+			diff = cl_a - cl_b
+		else
+			diff = cl_b - cl_a
+		end
+		return diff <= delta
+	end
+
+	// Accrues Earning Potential (EP) percentage:
+	// Requires risk >= 75,000 gp (P2P) or >= 25,000 gp (F2P).
+	// Hotzone: +25% per 30 min; Coolzone: +10% per 30 min; clamped to [0, 100].
+	export function pvp_ep_tick_accrue(
+		cur_ep_pct: u32,
+		risk_gp: u32,
+		is_members: bool,
+		in_hotzone: bool,
+		minutes_elapsed: u32
+	): u32
+		local cur: u32 = cur_ep_pct
+		if cur > EP_MAX_PCT then
+			cur = EP_MAX_PCT
+		end
+		local min_risk: u32 = EP_MIN_RISK_F2P
+		if is_members then
+			min_risk = EP_MIN_RISK_P2P
+		end
+		if risk_gp < min_risk then
+			return cur
+		end
+
+		local rate: u64 = EP_COOLZONE_RATE_30M as u64
+		if in_hotzone then
+			rate = EP_HOTZONE_RATE_30M as u64
+		end
+		local gain: u64 = ((minutes_elapsed as u64) * rate) / 30
+		local total: u64 = (cur as u64) + gain
+		if total > (EP_MAX_PCT as u64) then
+			return EP_MAX_PCT
+		end
+		return total as u32
+	end
+
+	// Canonical pre-Feb 2011 Gravestone base durations (seconds):
+	// 0: Plaque/Flag/Small = 180s, 1: Ornate = 240s, 2: Font/God = 300s, 3: Angel of Death = 360s.
+	export function gravestone_base_secs(tier: u32): u32
+		match tier
+		when 0 then return 180
+		when 1 then return 240
+		when 2 then return 300
+		when 3 then return 360
+		else return 180
+		end
+	end
+
+	// Repair sets remaining duration to 300s if currently < 300s.
+	export function gravestone_repair(rem_secs: u32): u32
+		if rem_secs < GRAVE_REPAIR_SECS then
+			return GRAVE_REPAIR_SECS
+		end
+		return rem_secs
+	end
+
+	// Bless requires >= 70 Prayer; extends remaining duration to 3600s (60 min).
+	export function gravestone_bless(rem_secs: u32, blesser_prayer: u32): u32
+		if blesser_prayer < GRAVE_BLESS_PRAYER_REQ then
+			return rem_secs
+		end
+		if rem_secs < GRAVE_BLESS_SECS then
+			return GRAVE_BLESS_SECS
+		end
+		return rem_secs
+	end
+
+	// 2009 Brawling Gloves XP multiplier in Q2 fixed-point (4 = 1.0x, 6 = 1.5x, 16 = 4.0x).
+	// Normal worlds: 1.0x (4); PvP/BH outside Wildy: 1.5x (6); PvP/BH inside Wildy: 4.0x (16).
+	export function brawling_xp_mult_q2(on_pvp_world: bool, in_wildy: bool): u32
+		if not on_pvp_world then
+			return BRAWL_MULT_NORMAL_Q2
+		end
+		if in_wildy then
+			return BRAWL_MULT_PVP_WILDY_Q2
+		end
+		return BRAWL_MULT_PVP_OUTSIDE_Q2
+	end
+
+	// Exact 2009 initial charge caps for all 13 Brawling Gloves.
+	export function brawling_initial_charges(glove_id: u32): u32
+		match glove_id
+		when BRAWL_AGILITY     then return 439
+		when BRAWL_COOKING     then return 1202
+		when BRAWL_FIREMAKING  then return 1277
+		when BRAWL_FISHING     then return 442
+		when BRAWL_HUNTER      then return 336
+		when BRAWL_MINING      then return 700
+		when BRAWL_PRAYER      then return 1274
+		when BRAWL_SMITHING    then return 434
+		when BRAWL_THIEVING    then return 715
+		when BRAWL_WOODCUTTING then return 925
+		when BRAWL_MELEE       then return 3188
+		when BRAWL_RANGED      then return 797
+		when BRAWL_MAGIC       then return 797
+		else return 0
+		end
+	end
+
+end

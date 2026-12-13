@@ -1,0 +1,277 @@
+// audio/mixer.hydro — Spatialized 32-Voice Pure-Integer Q15/Q16 Software PCM Audio Mixer
+// Deterministic fixed-point DSP (zero libc, zero f32/f64 NaN traps).
+// Matches RS2009 Engine Architecture Spec §2.4.2 (32 voices, RS2 Chebyshev <= 15 attenuation,
+// stereo panning, linear interpolation, saturating i16 interleaved PCM output).
+
+export const MIXER_MAX_VOICES: u32 = 32
+export const SFX_MAX_TILE_DIST: u32 = 15
+export const GAIN_UNITY_Q15: u16 = 32768
+export const STEP_UNITY_Q16: u32 = 65536
+
+export struct AudioVoice
+	pcm_i16:       *const i16
+	sample_count:  u32
+	cursor_q16:    u64
+	step_q16:      u32
+	gain_l_q15:    u16
+	gain_r_q15:    u16
+	active:        u8
+	looping:       u8
+	spatial:       u8
+	_pad:          u8
+	src_x:         i32
+	src_y:         i32
+	base_gain_q15: u16
+	_pad2:         u16
+end
+const assert(sizeof(AudioVoice) == 48)
+const assert(alignof(AudioVoice) == 8)
+const assert(offsetof(AudioVoice, pcm_i16) == 0)
+const assert(offsetof(AudioVoice, sample_count) == 8)
+const assert(offsetof(AudioVoice, cursor_q16) == 16)
+const assert(offsetof(AudioVoice, step_q16) == 24)
+const assert(offsetof(AudioVoice, gain_l_q15) == 28)
+const assert(offsetof(AudioVoice, gain_r_q15) == 30)
+const assert(offsetof(AudioVoice, active) == 32)
+const assert(offsetof(AudioVoice, looping) == 33)
+const assert(offsetof(AudioVoice, spatial) == 34)
+const assert(offsetof(AudioVoice, _pad) == 35)
+const assert(offsetof(AudioVoice, src_x) == 36)
+const assert(offsetof(AudioVoice, src_y) == 40)
+const assert(offsetof(AudioVoice, base_gain_q15) == 44)
+const assert(offsetof(AudioVoice, _pad2) == 46)
+
+export struct AudioMixer
+	listener_x: i32
+	listener_y: i32
+	master_q15: u16
+	sfx_q15:    u16
+	music_q15:  u16
+	_pad:       u16
+	voices:     [32]AudioVoice
+end
+const assert(sizeof(AudioMixer) == 1552)
+const assert(alignof(AudioMixer) == 8)
+const assert(offsetof(AudioMixer, listener_x) == 0)
+const assert(offsetof(AudioMixer, listener_y) == 4)
+const assert(offsetof(AudioMixer, master_q15) == 8)
+const assert(offsetof(AudioMixer, sfx_q15) == 10)
+const assert(offsetof(AudioMixer, music_q15) == 12)
+const assert(offsetof(AudioMixer, _pad) == 14)
+const assert(offsetof(AudioMixer, voices) == 16)
+
+region text
+
+	function abs_i32_to_u32(v: i32): u32
+		local x: i64 = v as i64
+		if x < 0 then
+			return (-x) as u32
+		end
+		return x as u32
+	end
+
+	// Computes RS2 Chebyshev tile-distance attenuation (<= 15 tiles) and East/West stereo pan gains.
+	// dx = src_x - listener_x (+dx = East / Right, -dx = West / Left)
+	// dy = src_y - listener_y
+	// out_lr[0] = gain_l_q15, out_lr[1] = gain_r_q15.
+	export function mixer_calc_spatial_gains(dx: i32, dy: i32, base_q15: u32, out_lr: *u32)
+		local adx: u32 = abs_i32_to_u32(dx)
+		local ady: u32 = abs_i32_to_u32(dy)
+		local dist: u32 = adx
+		if ady > dist then
+			dist = ady
+		end
+		if dist > SFX_MAX_TILE_DIST then
+			out_lr[0] = 0
+			out_lr[1] = 0
+			return
+		end
+
+		// Linear distance falloff: (16 - dist) / 16
+		local atten_num: u64 = (16 - dist) as u64
+		local eff: u64 = ((base_q15 as u64) * atten_num) / 16
+
+		// Stereo pan bias from dx in [-15, +15]:
+		//   center (dx == 0): l_w = 16, r_w = 16 -> gain_l == gain_r == eff
+		//   East   (dx >  0): r_w > 16 > l_w     -> gain_r > gain_l
+		//   West   (dx <  0): l_w > 16 > r_w     -> gain_l > gain_r
+		local pan: i64 = dx as i64
+		if pan > 15 then
+			pan = 15
+		elseif pan < -15 then
+			pan = -15
+		end
+		local l_w: u64 = (16 - pan) as u64
+		local r_w: u64 = (16 + pan) as u64
+
+		local gl: u64 = (eff * l_w) / 16
+		local gr: u64 = (eff * r_w) / 16
+		if gl > 65535 then
+			gl = 65535
+		end
+		if gr > 65535 then
+			gr = 65535
+		end
+		out_lr[0] = gl as u32
+		out_lr[1] = gr as u32
+	end
+
+	export function mixer_init(m: *AudioMixer)
+		m.listener_x = 0
+		m.listener_y = 0
+		m.master_q15 = GAIN_UNITY_Q15
+		m.sfx_q15 = GAIN_UNITY_Q15
+		m.music_q15 = GAIN_UNITY_Q15
+		m._pad = 0
+		local i: u32 = 0
+		while i < MIXER_MAX_VOICES do
+			m.voices[i].pcm_i16 = 0 as *const i16
+			m.voices[i].sample_count = 0
+			m.voices[i].cursor_q16 = 0
+			m.voices[i].step_q16 = STEP_UNITY_Q16
+			m.voices[i].gain_l_q15 = 0
+			m.voices[i].gain_r_q15 = 0
+			m.voices[i].active = 0
+			m.voices[i].looping = 0
+			m.voices[i].spatial = 0
+			m.voices[i]._pad = 0
+			m.voices[i].src_x = 0
+			m.voices[i].src_y = 0
+			m.voices[i].base_gain_q15 = 0
+			m.voices[i]._pad2 = 0
+			i += 1
+		end
+	end
+
+	export function mixer_set_listener(m: *AudioMixer, lx: i32, ly: i32)
+		m.listener_x = lx
+		m.listener_y = ly
+		local lr: [2]u32
+		local i: u32 = 0
+		while i < MIXER_MAX_VOICES do
+			if m.voices[i].active ~= 0 and m.voices[i].spatial ~= 0 then
+				local dx: i32 = m.voices[i].src_x - lx
+				local dy: i32 = m.voices[i].src_y - ly
+				mixer_calc_spatial_gains(dx, dy, m.voices[i].base_gain_q15 as u32, &lr[0])
+				m.voices[i].gain_l_q15 = lr[0] as u16
+				m.voices[i].gain_r_q15 = lr[1] as u16
+			end
+			i += 1
+		end
+	end
+
+	export function mixer_play_sfx(m: *AudioMixer, pcm: *const i16, count: u32, sx: i32, sy: i32): i32
+		if count == 0 then
+			return -1
+		end
+		local i: u32 = 0
+		while i < MIXER_MAX_VOICES do
+			if m.voices[i].active == 0 then
+				local lr: [2]u32
+				local dx: i32 = sx - m.listener_x
+				local dy: i32 = sy - m.listener_y
+				mixer_calc_spatial_gains(dx, dy, m.sfx_q15 as u32, &lr[0])
+
+				m.voices[i].pcm_i16 = pcm
+				m.voices[i].sample_count = count
+				m.voices[i].cursor_q16 = 0
+				m.voices[i].step_q16 = STEP_UNITY_Q16
+				m.voices[i].gain_l_q15 = lr[0] as u16
+				m.voices[i].gain_r_q15 = lr[1] as u16
+				m.voices[i].active = 1
+				m.voices[i].looping = 0
+				m.voices[i].spatial = 1
+				m.voices[i]._pad = 0
+				m.voices[i].src_x = sx
+				m.voices[i].src_y = sy
+				m.voices[i].base_gain_q15 = m.sfx_q15
+				m.voices[i]._pad2 = 0
+				return i as i32
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	// Renders `frame_count` stereo frames (L, R interleaved i16) with linear interpolation
+	// and saturating i32/i64 -> [-32768, 32767] clamping.
+	export function mixer_render_stereo_i16(m: *AudioMixer, out_lr_i16: *i16, frame_count: u32)
+		local master: i64 = m.master_q15 as i64
+		local f: u32 = 0
+		while f < frame_count do
+			local acc_l: i64 = 0
+			local acc_r: i64 = 0
+			local v: u32 = 0
+			while v < MIXER_MAX_VOICES do
+				if m.voices[v].active ~= 0 then
+					local cnt: u32 = m.voices[v].sample_count
+					if cnt == 0 then
+						m.voices[v].active = 0
+					else
+						local cur: u64 = m.voices[v].cursor_q16
+						local idx: u32 = (cur >> 16) as u32
+						if idx >= cnt then
+							if m.voices[v].looping ~= 0 then
+								idx = idx % cnt
+								cur = ((idx as u64) << 16) | (cur & 65535)
+							else
+								m.voices[v].active = 0
+							end
+						end
+
+						if m.voices[v].active ~= 0 then
+							local pcm: *const i16 = m.voices[v].pcm_i16
+							local s0: i64 = pcm[idx] as i64
+							local s1: i64 = s0
+							if idx + 1 < cnt then
+								s1 = pcm[idx + 1] as i64
+							elseif m.voices[v].looping ~= 0 then
+								s1 = pcm[0] as i64
+							end
+							local frac: i64 = (cur & 65535) as i64
+							local sample: i64 = s0 + (((s1 - s0) * frac) >> 16)
+
+							acc_l += (sample * (m.voices[v].gain_l_q15 as i64)) >> 15
+							acc_r += (sample * (m.voices[v].gain_r_q15 as i64)) >> 15
+
+							local next_cur: u64 = cur + (m.voices[v].step_q16 as u64)
+							local next_idx: u64 = next_cur >> 16
+							if next_idx >= (cnt as u64) then
+								if m.voices[v].looping ~= 0 then
+									local wrap_idx: u64 = next_idx % (cnt as u64)
+									m.voices[v].cursor_q16 = (wrap_idx << 16) | (next_cur & 65535)
+								else
+									m.voices[v].cursor_q16 = next_cur
+									m.voices[v].active = 0
+								end
+							else
+								m.voices[v].cursor_q16 = next_cur
+							end
+						end
+					end
+				end
+				v += 1
+			end
+
+			acc_l = (acc_l * master) >> 15
+			acc_r = (acc_r * master) >> 15
+
+			if acc_l > 32767 then
+				acc_l = 32767
+			elseif acc_l < -32768 then
+				acc_l = -32768
+			end
+			if acc_r > 32767 then
+				acc_r = 32767
+			elseif acc_r < -32768 then
+				acc_r = -32768
+			end
+
+			local out_idx: u32 = f * 2
+			out_lr_i16[out_idx] = acc_l as i16
+			out_lr_i16[out_idx + 1] = acc_r as i16
+			f += 1
+		end
+	end
+
+end
