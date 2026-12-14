@@ -6,6 +6,7 @@ import "std/os/fs.asm" as osfs
 import "std/mem.asm" as smem
 import "std/compress/gzip.asm" as gzip
 import "std/compress/bzip2.asm" as bzip2
+import "std/crypto/xtea.asm" as xtea
 import "build/gen/render/terrain.hydro.asm" as terr
 
 // Caller-provided 1 MiB scratch buffer layout:
@@ -92,6 +93,60 @@ const assert(offsetof(Rs578Palette, underlay_count) == 2048)
 const assert(offsetof(Rs578Palette, overlay_count) == 2052)
 const assert(offsetof(Rs578Palette, loaded) == 2056)
 const assert(offsetof(Rs578Palette, _pad) == 2057)
+
+export const RS578_SPRITE_MAX_DIM: u32 = 64
+export const RS578_SPRITE_MAX_PX: usize = 4096
+
+export struct Rs578Sprite
+	w:           u16
+	h:           u16
+	off_x:       u16
+	off_y:       u16
+	max_w:       u16
+	max_h:       u16
+	frame_count: u16
+	loaded:      u8
+	_pad:        u8
+	pixels:      [4096]u32
+end
+const assert(sizeof(Rs578Sprite) == 16400)
+const assert(alignof(Rs578Sprite) == 4)
+const assert(offsetof(Rs578Sprite, w) == 0)
+const assert(offsetof(Rs578Sprite, h) == 2)
+const assert(offsetof(Rs578Sprite, off_x) == 4)
+const assert(offsetof(Rs578Sprite, off_y) == 6)
+const assert(offsetof(Rs578Sprite, max_w) == 8)
+const assert(offsetof(Rs578Sprite, max_h) == 10)
+const assert(offsetof(Rs578Sprite, frame_count) == 12)
+const assert(offsetof(Rs578Sprite, loaded) == 14)
+const assert(offsetof(Rs578Sprite, _pad) == 15)
+const assert(offsetof(Rs578Sprite, pixels) == 16)
+
+// Printable ASCII 32..127 (96 glyphs, 16x16 alpha mask per glyph at bits[g * 256 + y * 16 + x])
+export struct Rs578Font
+	loaded:      u8
+	line_height: u8
+	max_ascent:  u8
+	max_descent: u8
+	gw:          [96]u8
+	gh:          [96]u8
+	gx:          [96]i8
+	gy:          [96]i8
+	adv:         [96]u8
+	bits:        [24576]u8
+end
+const assert(sizeof(Rs578Font) == 25060)
+const assert(alignof(Rs578Font) == 1)
+const assert(offsetof(Rs578Font, loaded) == 0)
+const assert(offsetof(Rs578Font, line_height) == 1)
+const assert(offsetof(Rs578Font, max_ascent) == 2)
+const assert(offsetof(Rs578Font, max_descent) == 3)
+const assert(offsetof(Rs578Font, gw) == 4)
+const assert(offsetof(Rs578Font, gh) == 100)
+const assert(offsetof(Rs578Font, gx) == 196)
+const assert(offsetof(Rs578Font, gy) == 292)
+const assert(offsetof(Rs578Font, adv) == 388)
+const assert(offsetof(Rs578Font, bits) == 484)
 
 region text
 
@@ -1343,6 +1398,332 @@ region text
 			return -3
 		end
 		return rs578_decode_model_buf(dec_buf, dlen as usize, model_id, out_model)
+	end
+
+	// ---- JS5 XTEA Decryption ----
+
+	export function rs578_xtea_decrypt_js5(buf: *u8, len: usize, key16: *const u8): bool
+		if buf == (0 as *u8) or key16 == (0 as *const u8) or len < 5 then
+			return false
+		end
+		local ctype: u8 = buf[0]
+		if ctype > 2 then
+			return false
+		end
+		local clen: usize = rd_be32(buf as *const u8, 1) as usize
+		local extra: usize = 4
+		if ctype == 0 then
+			extra = 0
+		end
+		local avail: usize = len - 5
+		if clen > avail or extra > avail - clen then
+			return false
+		end
+		// RS2 JS5 convention: all-zero 128-bit key denotes an unencrypted archive
+		local key_nz: u8 = 0
+		local ki: usize = 0
+		while ki < 16 do
+			key_nz |= key16[ki]
+			ki += 1
+		end
+		local raw_span: usize = clen + extra
+		local enc_len: usize = raw_span - (raw_span & 7)
+		if key_nz == 0 or enc_len == 0 then
+			return true
+		end
+		return xtea.decrypt_be(key16, ptr_add_mut(buf, 5), enc_len, 32)
+	end
+
+	// ---- RS2 Build 578 JS5 Indexed Sprite Decoder (idx 8) ----
+
+	export function rs578_decode_sprite_buf(raw: *const u8, raw_len: usize, frame_idx: u32, out_sp: *Rs578Sprite): i32
+		if raw == (0 as *const u8) or out_sp == (0 as *Rs578Sprite) then
+			return -1
+		end
+		smem.zero(out_sp as *u8, sizeof(Rs578Sprite))
+
+		if raw_len < 7 then
+			return -1
+		end
+		local n: usize = rd_be16(raw, raw_len - 2) as usize
+		if n == 0 or (frame_idx as usize) >= n then
+			return -2
+		end
+		if raw_len < 7 + n * 8 then
+			return -1
+		end
+
+		local pos: usize = raw_len - 7 - n * 8
+		local max_w: u16 = rd_be16(raw, pos)
+		local max_h: u16 = rd_be16(raw, pos + 2)
+		local pal_sz: usize = (raw[pos + 4] as usize) + 1
+		local pal_bytes: usize = (pal_sz - 1) * 3
+		if pos < pal_bytes then
+			return -3
+		end
+		local pal_off: usize = pos - pal_bytes
+
+		local pal: [256]u32
+		pal[0] = 0
+		local pi: usize = 1
+		while pi < pal_sz do
+			local rgb: u32 = rd_be24(raw, pal_off + (pi - 1) * 3)
+			if rgb == 0 then
+				rgb = 1
+			end
+			pal[pi] = 0xFF000000 | rgb
+			pi += 1
+		end
+		while pi < 256 do
+			pal[pi] = 0
+			pi += 1
+		end
+
+		local meta: usize = pos + 5
+		local target: usize = frame_idx as usize
+		local p: usize = 0
+		local fi: usize = 0
+		while fi <= target do
+			if p >= pal_off then
+				return -3
+			end
+			local fl: u8 = raw[p]
+			p += 1
+			local fw: usize = rd_be16(raw, meta + n * 4 + fi * 2) as usize
+			local fh: usize = rd_be16(raw, meta + n * 6 + fi * 2) as usize
+			local npix: usize = fw * fh
+			local need: usize = npix
+			if (fl & 2) ~= 0 then
+				need = npix + npix
+			end
+			if need > pal_off - p then
+				return -3
+			end
+
+			if fi == target then
+				if fw > (RS578_SPRITE_MAX_DIM as usize) or fh > (RS578_SPRITE_MAX_DIM as usize) then
+					return -4
+				end
+				out_sp.w = fw as u16
+				out_sp.h = fh as u16
+				out_sp.off_x = rd_be16(raw, meta + fi * 2)
+				out_sp.off_y = rd_be16(raw, meta + n * 2 + fi * 2)
+				out_sp.max_w = max_w
+				out_sp.max_h = max_h
+				out_sp.frame_count = n as u16
+				if fw == 0 or fh == 0 then
+					out_sp.loaded = 1
+					return 0
+				end
+
+				local col_major: bool = (fl & 1) ~= 0
+				local has_alpha: bool = (fl & 2) ~= 0
+				local y: usize = 0
+				while y < fh do
+					local x: usize = 0
+					while x < fw do
+						local idx: usize = 0
+						if col_major then
+							idx = x * fh + y
+						else
+							idx = y * fw + x
+						end
+						local cidx: usize = raw[p + idx] as usize
+						local argb: u32 = pal[cidx]
+						if cidx == 0 then
+							argb = 0
+						elseif has_alpha then
+							local a: u32 = raw[p + npix + idx] as u32
+							if a == 0 then
+								argb = 0
+							else
+								argb = (a << 24) | (argb & 0x00FFFFFF)
+							end
+						end
+						out_sp.pixels[y * fw + x] = argb
+						x += 1
+					end
+					y += 1
+				end
+				out_sp.loaded = 1
+				return 0
+			end
+
+			p += need
+			fi += 1
+		end
+		return -3
+	end
+
+	export function rs578_load_sprite(cache_dir: *const u8, sprite_id: u32, frame_idx: u32, out_sp: *Rs578Sprite, scratch: *u8): i32
+		if cache_dir == (0 as *const u8) or out_sp == (0 as *Rs578Sprite) or scratch == (0 as *u8) then
+			return -1
+		end
+		smem.zero(out_sp as *u8, sizeof(Rs578Sprite))
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local path: [512]u8
+
+		if format_cache_path(&path[0], 512, cache_dir, 8, sprite_id) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local dlen: isize = rs578_js5_decompress(raw_buf, rlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if dlen <= 0 then
+			return -3
+		end
+		return rs578_decode_sprite_buf(dec_buf, dlen as usize, frame_idx, out_sp)
+	end
+
+	// ---- RS2 Build 578 Proportional Bitmap Font Loader (idx 8 + idx 13) ----
+
+	export function rs578_load_font(cache_dir: *const u8, font_id: u32, out_font: *Rs578Font, scratch: *u8): i32
+		if cache_dir == (0 as *const u8) or out_font == (0 as *Rs578Font) or scratch == (0 as *u8) then
+			return -1
+		end
+		smem.zero(out_font as *u8, sizeof(Rs578Font))
+
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local path: [512]u8
+
+		// 1. Read & decompress glyph sprite archive 8/<font_id>.dat
+		if format_cache_path(&path[0], 512, cache_dir, 8, font_id) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local dlen: isize = rs578_js5_decompress(raw_buf, rlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if dlen <= 0 then
+			return -3
+		end
+		local raw_len: usize = dlen as usize
+		if raw_len < 7 then
+			return -4
+		end
+
+		local n: usize = rd_be16(dec_buf, raw_len - 2) as usize
+		if n == 0 or raw_len < 7 + n * 8 then
+			return -4
+		end
+		local pos: usize = raw_len - 7 - n * 8
+		local max_h: u16 = rd_be16(dec_buf, pos + 2)
+		local pal_sz: usize = (dec_buf[pos + 4] as usize) + 1
+		local pal_bytes: usize = (pal_sz - 1) * 3
+		if pos < pal_bytes then
+			return -4
+		end
+		local pal_off: usize = pos - pal_bytes
+		local meta: usize = pos + 5
+
+		local lh: u8 = 12
+		if max_h > 0 and max_h <= 255 then
+			lh = max_h as u8
+		end
+		out_font.line_height = lh
+		out_font.max_ascent = lh
+		out_font.max_descent = 0
+
+		local p: usize = 0
+		local fi: usize = 0
+		while fi < n and fi < 128 do
+			if p >= pal_off then
+				return -4
+			end
+			local fl: u8 = dec_buf[p]
+			p += 1
+			local fw: usize = rd_be16(dec_buf, meta + n * 4 + fi * 2) as usize
+			local fh: usize = rd_be16(dec_buf, meta + n * 6 + fi * 2) as usize
+			local npix: usize = fw * fh
+			local need: usize = npix
+			if (fl & 2) ~= 0 then
+				need = npix + npix
+			end
+			if need > pal_off - p then
+				return -4
+			end
+
+			if fi >= 32 then
+				local g: usize = fi - 32
+				local ox: i32 = rd_be16(dec_buf, meta + fi * 2) as i32
+				local oy: i32 = rd_be16(dec_buf, meta + n * 2 + fi * 2) as i32
+				if ox > 127 then ox = 127 end
+				if oy > 127 then oy = 127 end
+				out_font.gx[g] = ox as i8
+				out_font.gy[g] = oy as i8
+
+				local cw: usize = fw
+				local ch: usize = fh
+				if cw > 16 then cw = 16 end
+				if ch > 16 then ch = 16 end
+				out_font.gw[g] = cw as u8
+				out_font.gh[g] = ch as u8
+				if fi == 32 and cw == 0 then
+					out_font.adv[g] = 4
+				else
+					out_font.adv[g] = (cw + 1) as u8
+				end
+
+				local col_major: bool = (fl & 1) ~= 0
+				local has_alpha: bool = (fl & 2) ~= 0
+				local base: usize = g * 256
+				local y: usize = 0
+				while y < ch do
+					local x: usize = 0
+					while x < cw do
+						local idx: usize = 0
+						if col_major then
+							idx = x * fh + y
+						else
+							idx = y * fw + x
+						end
+						local cidx: u8 = dec_buf[p + idx]
+						local cov: u8 = 0
+						if cidx ~= 0 then
+							if has_alpha then
+								cov = dec_buf[p + npix + idx]
+							else
+								cov = 255
+							end
+						end
+						out_font.bits[base + y * 16 + x] = cov
+						x += 1
+					end
+					y += 1
+				end
+			end
+
+			p += need
+			fi += 1
+		end
+
+		// 2. Optionally load proportional font advance metrics from 13/<font_id>.dat
+		// Format (263 bytes): [0]=version(0), [1]=has_kerning(0), [2..257]=adv[0..255],
+		// [258]=line_height, [259]=cap_ascent, [260]=x_height, [261]=max_ascent, [262]=max_descent
+		if format_cache_path(&path[0], 512, cache_dir, 13, font_id) ~= 0 then
+			local mrlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+			if mrlen > 0 then
+				local mdlen: isize = rs578_js5_decompress(raw_buf, mrlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+				if mdlen >= 263 and dec_buf[0] == 0 and dec_buf[1] == 0 then
+					local g: usize = 0
+					while g < 96 do
+						out_font.adv[g] = dec_buf[g + 34]
+						g += 1
+					end
+					out_font.line_height = dec_buf[258]
+					out_font.max_ascent = dec_buf[261]
+					out_font.max_descent = dec_buf[262]
+				end
+			end
+		end
+
+		out_font.loaded = 1
+		return 0
 	end
 
 end

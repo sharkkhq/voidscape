@@ -11,6 +11,7 @@ import "std/enc/bitstream.asm" as bs
 import "std/compress/deflate.asm" as deflate
 import "std/compress/gzip.asm" as gzip
 import "std/compress/bzip2.asm" as bzip2
+import "std/crypto/xtea.asm" as xtea
 import "build/gen/render/terrain.hydro.asm" as terrain
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/tests/test_rs578_m19.hydro.asm" as tmain
@@ -37,6 +38,7 @@ emit bs.text
 emit deflate.text
 emit gzip.text
 emit bzip2.text
+emit xtea.text
 emit terrain.text
 emit rs578.text
 emit tmain.text

@@ -1,0 +1,404 @@
+// tests/test_b1_sprites.hydro — Build 1 (b1-1) JS5 Sprite, Proportional Font & XTEA Test Suite
+// Proves:
+//   1. Standalone unit gates (always run):
+//      - XTEA JS5 ctype=0 encrypt_be -> rs578_xtea_decrypt_js5 roundtrip + null/short-buffer rejection
+//      - rs578_decode_sprite_buf bounds & error checks (null ptrs, truncated < 7, frame_idx OOB)
+//   2. Real Build 1 Gamepack cache gates (when /tmp/opencode/rs578/cache/255/8.dat exists):
+//      - Compass (169), Hitsplats (298 frames 0..1), Overhead Prayer Icons (440 frames 0..2)
+//      - 8 Data Orb sprites, 14 Stone Tab Icons + active tab (1836), 24 Skill Icons
+//      - Proportional Bitmap Fonts (p12_full = 495, b12_full = 496)
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/xtea.asm" as xtea
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+
+region text
+
+	// Keeps Hydro's emitted contracts FP-volatile aware when calling rs578 functions.
+	function _fp_abi_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function count_opaque_pixels(sp: *const rs578.Rs578Sprite): u32
+		local total: usize = (sp.w as usize) * (sp.h as usize)
+		if total > rs578.RS578_SPRITE_MAX_PX then
+			total = rs578.RS578_SPRITE_MAX_PX
+		end
+		local cnt: u32 = 0
+		local i: usize = 0
+		while i < total do
+			if (sp.pixels[i] >> 24) ~= 0 then
+				cnt += 1
+			end
+			i += 1
+		end
+		return cnt
+	end
+
+	function check_sprite_nonempty(cache_dir: *const u8, sprite_id: u32, sp: *rs578.Rs578Sprite, scratch: *u8): bool
+		if rs578.rs578_load_sprite(cache_dir, sprite_id, 0, sp, scratch) ~= 0 then
+			return false
+		end
+		if sp.loaded ~= 1 or sp.w == 0 or sp.h == 0 then
+			return false
+		end
+		if count_opaque_pixels(sp) == 0 then
+			return false
+		end
+		return true
+	end
+
+	function check_font_glyph(font: *const rs578.Rs578Font, g: usize): bool
+		if font.gw[g] == 0 or font.gh[g] == 0 or font.adv[g] == 0 then
+			return false
+		end
+		local base: usize = g * 256
+		local cov_px: u32 = 0
+		local i: usize = 0
+		while i < 256 do
+			if font.bits[base + i] ~= 0 then
+				cov_px += 1
+			end
+			i += 1
+		end
+		return cov_px > 0
+	end
+
+	function check_font_full(cache_dir: *const u8, font_id: u32, font: *rs578.Rs578Font, scratch: *u8): i64
+		if rs578.rs578_load_font(cache_dir, font_id, font, scratch) ~= 0 then
+			return 1
+		end
+		if font.loaded ~= 1 or font.line_height <= 8 then
+			return 2
+		end
+		// 'A' = 65 - 32 = 33, 'V' = 86 - 32 = 54, '0' = 48 - 32 = 16
+		if not check_font_glyph(font, 33) then
+			return 3
+		end
+		if not check_font_glyph(font, 54) then
+			return 4
+		end
+		if not check_font_glyph(font, 16) then
+			return 5
+		end
+		return 0
+	end
+
+	// =========================================================================
+	// Gate 1: Standalone Unit Tests (always run, even without cache on disk)
+	// =========================================================================
+	function test_standalone_unit(): i64
+		// 1a. XTEA JS5 roundtrip: 21-byte JS5 ctype=0 buffer [0, 0,0,0,16, <16B plaintext>]
+		local key16: [16]u8
+		local plain: [16]u8
+		local buf: [21]u8
+
+		local i: usize = 0
+		while i < 16 do
+			key16[i] = ((i * 19 + 0x37) & 0xFF) as u8
+			plain[i] = ((i * 13 + 0x41) & 0xFF) as u8
+			i += 1
+		end
+
+		buf[0] = 0
+		buf[1] = 0
+		buf[2] = 0
+		buf[3] = 0
+		buf[4] = 16
+		smem.copy(&buf[5], &plain[0], 16)
+
+		if not xtea.encrypt_be(&key16[0], &buf[5], 16, 32) then
+			return 10
+		end
+
+		// Verify ciphertext actually changed from plaintext
+		local changed: bool = false
+		i = 0
+		while i < 16 do
+			if buf[5 + i] ~= plain[i] then
+				changed = true
+				break
+			end
+			i += 1
+		end
+		if not changed then
+			return 11
+		end
+
+		// Decrypt via rs578_xtea_decrypt_js5 and verify exact 16B plaintext restored
+		if not rs578.rs578_xtea_decrypt_js5(&buf[0], 21, &key16[0]) then
+			return 12
+		end
+		i = 0
+		while i < 16 do
+			if buf[5 + i] ~= plain[i] then
+				return 13
+			end
+			i += 1
+		end
+
+		// Null and short-buffer rejection
+		if rs578.rs578_xtea_decrypt_js5(0 as *u8, 21, &key16[0]) then
+			return 14
+		end
+		if rs578.rs578_xtea_decrypt_js5(&buf[0], 21, 0 as *const u8) then
+			return 15
+		end
+		if rs578.rs578_xtea_decrypt_js5(&buf[0], 8, &key16[0]) then
+			return 16
+		end
+		if rs578.rs578_xtea_decrypt_js5(&buf[0], 10, &key16[0]) then
+			return 17
+		end
+
+		// 1b. Sprite bounds & error checks
+		local sp_mem: *u8 = vm.alloc_rw(32768)
+		if (sp_mem as u64) == 0 then
+			return 18
+		end
+		local sp: *rs578.Rs578Sprite = (sp_mem as u64) as *rs578.Rs578Sprite
+		local rc: i64 = 0
+
+		local bad_sp: [16]u8
+		smem.zero(&bad_sp[0], 16)
+
+		// Invalid pointers
+		if rs578.rs578_decode_sprite_buf(0 as *const u8, 16, 0, sp) >= 0 then
+			rc = 19
+		elseif rs578.rs578_decode_sprite_buf(&bad_sp[0], 16, 0, 0 as *rs578.Rs578Sprite) >= 0 then
+			rc = 20
+		// Truncated < 7 bytes
+		elseif rs578.rs578_decode_sprite_buf(&bad_sp[0], 6, 0, sp) >= 0 then
+			rc = 21
+		// n == 0 (last 2 bytes are 0) -> frame_idx 0 OOB
+		elseif rs578.rs578_decode_sprite_buf(&bad_sp[0], 15, 0, sp) >= 0 then
+			rc = 22
+		end
+
+		// n == 1 -> frame_idx == 1 OOB
+		if rc == 0 then
+			bad_sp[13] = 0
+			bad_sp[14] = 1
+			if rs578.rs578_decode_sprite_buf(&bad_sp[0], 15, 1, sp) >= 0 then
+				rc = 23
+			end
+		end
+
+		vm.free(sp_mem, 32768)
+		return rc
+	end
+
+	// =========================================================================
+	// Gate 2: Real Build 1 Gamepack Cache Gates
+	// =========================================================================
+	function test_real_cache(cache_dir: *const u8): i64
+		local scratch: *u8  = vm.alloc_rw(rs578.RS578_SCRATCH_BYTES)
+		local sp_mem: *u8   = vm.alloc_rw(32768)
+		local font_mem: *u8 = vm.alloc_rw(32768)
+
+		if (scratch as u64) == 0 or (sp_mem as u64) == 0 or (font_mem as u64) == 0 then
+			if (scratch as u64) ~= 0 then vm.free(scratch, rs578.RS578_SCRATCH_BYTES) end
+			if (sp_mem as u64) ~= 0 then vm.free(sp_mem, 32768) end
+			if (font_mem as u64) ~= 0 then vm.free(font_mem, 32768) end
+			return 30
+		end
+
+		local sp: *rs578.Rs578Sprite = (sp_mem as u64) as *rs578.Rs578Sprite
+		local font: *rs578.Rs578Font = (font_mem as u64) as *rs578.Rs578Font
+		local rc: i64 = 0
+
+		// 2a. Compass (169): w == 51, h == 51, > 500 opaque pixels
+		if rs578.rs578_load_sprite(cache_dir, 169, 0, sp, scratch) ~= 0 then
+			rc = 31
+		elseif sp.loaded ~= 1 or sp.w ~= 51 or sp.h ~= 51 then
+			rc = 32
+		elseif count_opaque_pixels(sp) <= 500 then
+			rc = 33
+		end
+
+		// 2b. Hitsplats (298, frames 0 blue & 1 red): w == 25, h == 25, frame_count == 5, > 100 opaque px, distinct CRC32Cs
+		local hs0_crc: u32 = 0
+		local hs1_crc: u32 = 0
+		if rc == 0 then
+			if rs578.rs578_load_sprite(cache_dir, 298, 0, sp, scratch) ~= 0 then
+				rc = 34
+			elseif sp.w ~= 25 or sp.h ~= 25 or sp.frame_count ~= 5 then
+				rc = 35
+			elseif count_opaque_pixels(sp) <= 100 then
+				rc = 36
+			else
+				hs0_crc = crc32c.hash((&sp.pixels[0]) as *const u8, 25 * 25 * 4)
+			end
+		end
+		if rc == 0 then
+			if rs578.rs578_load_sprite(cache_dir, 298, 1, sp, scratch) ~= 0 then
+				rc = 37
+			elseif sp.w ~= 25 or sp.h ~= 25 or sp.frame_count ~= 5 then
+				rc = 38
+			elseif count_opaque_pixels(sp) <= 100 then
+				rc = 39
+			else
+				hs1_crc = crc32c.hash((&sp.pixels[0]) as *const u8, 25 * 25 * 4)
+				if hs0_crc == 0 or hs1_crc == 0 or hs0_crc == hs1_crc then
+					rc = 40
+				end
+			end
+		end
+
+		// 2c. Overhead Prayer Icons (440, frames 0, 1, 2): w == 25, h == 25, frame_count == 21, > 100 opaque px, distinct CRC32Cs
+		local pr0_crc: u32 = 0
+		local pr1_crc: u32 = 0
+		local pr2_crc: u32 = 0
+		if rc == 0 then
+			if rs578.rs578_load_sprite(cache_dir, 440, 0, sp, scratch) ~= 0 then
+				rc = 41
+			elseif sp.w ~= 25 or sp.h ~= 25 or sp.frame_count ~= 21 or count_opaque_pixels(sp) <= 100 then
+				rc = 42
+			else
+				pr0_crc = crc32c.hash((&sp.pixels[0]) as *const u8, 25 * 25 * 4)
+			end
+		end
+		if rc == 0 then
+			if rs578.rs578_load_sprite(cache_dir, 440, 1, sp, scratch) ~= 0 then
+				rc = 43
+			elseif sp.w ~= 25 or sp.h ~= 25 or sp.frame_count ~= 21 or count_opaque_pixels(sp) <= 100 then
+				rc = 44
+			else
+				pr1_crc = crc32c.hash((&sp.pixels[0]) as *const u8, 25 * 25 * 4)
+			end
+		end
+		if rc == 0 then
+			if rs578.rs578_load_sprite(cache_dir, 440, 2, sp, scratch) ~= 0 then
+				rc = 45
+			elseif sp.w ~= 25 or sp.h ~= 25 or sp.frame_count ~= 21 or count_opaque_pixels(sp) <= 100 then
+				rc = 46
+			else
+				pr2_crc = crc32c.hash((&sp.pixels[0]) as *const u8, 25 * 25 * 4)
+				if pr0_crc == 0 or pr1_crc == 0 or pr2_crc == 0 or pr0_crc == pr1_crc or pr0_crc == pr2_crc or pr1_crc == pr2_crc then
+					rc = 47
+				end
+			end
+		end
+
+		// 2d. Data Orb Sprites (8 sprites: 1206, 1208, 1209, 1210, 1197, 1198, 1199, 1245)
+		if rc == 0 then
+			local orbs: [8]u32
+			orbs[0] = 1206
+			orbs[1] = 1208
+			orbs[2] = 1209
+			orbs[3] = 1210
+			orbs[4] = 1197
+			orbs[5] = 1198
+			orbs[6] = 1199
+			orbs[7] = 1245
+			local oi: usize = 0
+			while oi < 8 do
+				if not check_sprite_nonempty(cache_dir, orbs[oi], sp, scratch) then
+					rc = 50 + (oi as i64)
+					break
+				end
+				oi += 1
+			end
+		end
+
+		// 2e. All 14 Stone Tab Icons (1825..1831, 1817..1823) + active tab (1836)
+		if rc == 0 then
+			local sid: u32 = 1825
+			while sid <= 1831 do
+				if not check_sprite_nonempty(cache_dir, sid, sp, scratch) then
+					rc = 60
+					break
+				end
+				sid += 1
+			end
+		end
+		if rc == 0 then
+			local sid: u32 = 1817
+			while sid <= 1823 do
+				if not check_sprite_nonempty(cache_dir, sid, sp, scratch) then
+					rc = 61
+					break
+				end
+				sid += 1
+			end
+		end
+		if rc == 0 then
+			if not check_sprite_nonempty(cache_dir, 1836, sp, scratch) then
+				rc = 62
+			end
+		end
+
+		// 2f. All 24 Skill Icons (197..217, 220..222)
+		if rc == 0 then
+			local sid: u32 = 197
+			while sid <= 217 do
+				if not check_sprite_nonempty(cache_dir, sid, sp, scratch) then
+					rc = 70
+					break
+				end
+				sid += 1
+			end
+		end
+		if rc == 0 then
+			local sid: u32 = 220
+			while sid <= 222 do
+				if not check_sprite_nonempty(cache_dir, sid, sp, scratch) then
+					rc = 71
+					break
+				end
+				sid += 1
+			end
+		end
+
+		// 2g. Proportional Bitmap Fonts (p12_full = 495, b12_full = 496)
+		if rc == 0 then
+			local frc: i64 = check_font_full(cache_dir, 495, font, scratch)
+			if frc ~= 0 then
+				rc = 80 + frc
+			end
+		end
+		if rc == 0 then
+			local frc: i64 = check_font_full(cache_dir, 496, font, scratch)
+			if frc ~= 0 then
+				rc = 90 + frc
+			end
+		end
+
+		vm.free(font_mem, 32768)
+		vm.free(sp_mem, 32768)
+		vm.free(scratch, rs578.RS578_SCRATCH_BYTES)
+		return rc
+	end
+
+	export function run_test(): i64
+		local rc: i64 = test_standalone_unit()
+		if rc ~= 0 then
+			return rc
+		end
+
+		local probe_fd: i64 = osfs.open_ro("/tmp/opencode/rs578/cache/255/8.dat")
+		if probe_fd >= 0 then
+			local _ = osfs.close(probe_fd)
+			rc = test_real_cache("/tmp/opencode/rs578/cache")
+			if rc ~= 0 then
+				return rc
+			end
+			local msg_full: *const u8 = "[PASS] test_b1_sprites (XTEA roundtrip, compass/orbs/hitsplats/prayers, 14 tab icons, 24 skill icons, p12/b12 fonts)\n"
+			osfs.write(1, msg_full, sstr.len(msg_full))
+			return 0
+		end
+
+		local msg_unit: *const u8 = "[PASS] test_b1_sprites (XTEA/sprite unit standalone; /tmp/opencode/rs578/cache absent)\n"
+		osfs.write(1, msg_unit, sstr.len(msg_unit))
+		return 0
+	end
+
+end

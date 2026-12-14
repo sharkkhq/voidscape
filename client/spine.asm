@@ -24,6 +24,7 @@ import "std/crypto/x25519.asm" as x25519
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/crypto/sha256.asm" as sha
 import "std/crypto/noise.asm" as noise
+import "std/crypto/xtea.asm" as xtea
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
 import "render/rhi.asm" as rhi
@@ -111,6 +112,7 @@ _client_entry:
 	emit cc.text
 	emit sha.text
 	emit noise.text
+	emit xtea.text
 	emit rng.text
 	emit bs.text
 	emit sstr.text
@@ -226,6 +228,7 @@ _start:
 	emit cc.text
 	emit sha.text
 	emit noise.text
+	emit xtea.text
 	emit rng.text
 	emit bs.text
 	emit sstr.text
@@ -307,6 +310,7 @@ _start:
 	emit cc.text
 	emit sha.text
 	emit noise.text
+	emit xtea.text
 	emit rng.text
 	emit bs.text
 	emit crc32.text

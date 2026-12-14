@@ -18,6 +18,7 @@ import "std/compress/lz4.asm" as lz4
 import "std/compress/deflate.asm" as deflate
 import "std/compress/gzip.asm" as gzip
 import "std/compress/bzip2.asm" as bzip2
+import "std/crypto/xtea.asm" as xtea
 import "std/storage/wal.asm" as wal
 import "std/storage/kkv.asm" as kkv
 import "std/crypto/fe25519.asm" as fe
@@ -103,6 +104,7 @@ emit lz4.text
 emit deflate.text
 emit gzip.text
 emit bzip2.text
+emit xtea.text
 emit wal.text
 emit kkv.text
 emit fe.text

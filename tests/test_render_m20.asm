@@ -11,6 +11,7 @@ import "std/enc/bitstream.asm" as bs
 import "std/compress/deflate.asm" as deflate
 import "std/compress/gzip.asm" as gzip
 import "std/compress/bzip2.asm" as bzip2
+import "std/crypto/xtea.asm" as xtea
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terrain
 import "build/gen/render/sw_fb.hydro.asm" as swfb
@@ -41,6 +42,7 @@ emit bs.text
 emit deflate.text
 emit gzip.text
 emit bzip2.text
+emit xtea.text
 emit cam_mod.text
 emit terrain.text
 emit swfb.text
