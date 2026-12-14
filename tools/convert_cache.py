@@ -14,6 +14,7 @@ import argparse
 import bz2
 import gzip
 import json
+import math
 import os
 import struct
 import sys
@@ -36,6 +37,15 @@ RPAK_TYPE_MODEL = 24
 RPAK_TYPE_SPRITE = 25
 RPAK_TYPE_FONT = 26
 RPAK_TYPE_LOC_DEFS = 27
+RPAK_TYPE_ANIM = 28
+
+RS578_MAX_VERTS = 4096
+RS578_MAX_FACES = 4096
+
+PLAYER_PART_IDS = (230, 249, 292, 151, 176, 40250, 181)
+GOBLIN_PART_IDS = (24458, 24482, 24431, 24472, 24441, 24448)
+MERGED_PLAYER_MODEL_ID = 900001
+MERGED_GOBLIN_MODEL_ID = 900002
 
 # ---- Collision Bitmasks (common/types.hydro & engine/world/collision.hydro) ----
 
@@ -893,21 +903,22 @@ def decode_landscape_locs(buf: bytes) -> List[Tuple[int, int, int, int, int, int
 
 # ---- Material Table Decoder (idx 26, 26/0.dat) ----
 
-def load_materials(cache_dir: str) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    """Parse Build 578 26/0.dat -> (mat_hsl, mat_alpha) tuples indexed by material ID."""
+def load_materials(cache_dir: str) -> Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]:
+    """Parse Build 578 26/0.dat -> (mat_hsl, mat_alpha, mat_low_detail) tuples indexed by material ID."""
     path = os.path.join(cache_dir, "26", "0.dat")
     if not os.path.exists(path):
-        return (), ()
+        return (), (), ()
     mat = js5_decompress(open(path, "rb").read())
     if len(mat) < 2:
-        return (), ()
+        return (), (), ()
     cnt = struct.unpack_from(">H", mat, 0)[0]
     off = 2 + cnt
     if off + 10 * cnt > len(mat):
-        return (), ()
+        return (), (), ()
+    mat_low_detail = tuple(mat[off : off + cnt])
     mat_alpha = tuple(mat[off + 5 * cnt : off + 6 * cnt])
     mat_hsl = struct.unpack_from(f">{cnt}H", mat, off + 8 * cnt)
-    return mat_hsl, mat_alpha
+    return mat_hsl, mat_alpha, mat_low_detail
 
 
 # ---- LocType Config Parser (idx 16) ----
@@ -927,7 +938,7 @@ class LocDef:
         self.size_y = 1
         self.clip_type = 2
         self.blocks_proj = True
-        self.models_by_type: Dict[int, int] = {}
+        self.models_by_type: Dict[int, List[int]] = {}
         self.models_default: List[int] = []
         self.actions: List[str] = ["", "", "", "", ""]
         self.recol: List[Tuple[int, int]] = []
@@ -961,8 +972,7 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
                 pos += 2
                 shape = buf[pos]
                 pos += 1
-                if shape not in d.models_by_type:
-                    d.models_by_type[shape] = mid
+                d.models_by_type.setdefault(shape, []).append(mid)
         elif op == 2:
             end = buf.index(0, pos)
             d.name = buf[pos:end].decode("latin1")
@@ -1128,17 +1138,24 @@ class LocCache:
                 return child
         return d
 
-    def resolve_model_id(self, d: LocDef, ltype: int) -> int:
-        if ltype in d.models_by_type and d.models_by_type[ltype] > 0:
-            return d.models_by_type[ltype]
+    def resolve_model_ids(self, d: LocDef, ltype: int) -> List[int]:
+        if ltype in d.models_by_type:
+            mids = [m for m in d.models_by_type[ltype] if m > 0]
+            if mids:
+                return mids
         if d.models_default:
-            for mid in d.models_default:
-                if mid > 0:
-                    return mid
-        for mid in d.models_by_type.values():
-            if mid > 0:
-                return mid
-        return 0
+            mids = [m for m in d.models_default if m > 0]
+            if mids:
+                return mids
+        for ml in d.models_by_type.values():
+            mids = [m for m in ml if m > 0]
+            if mids:
+                return mids
+        return []
+
+    def resolve_model_id(self, d: LocDef, ltype: int) -> int:
+        mids = self.resolve_model_ids(d, ltype)
+        return mids[0] if mids else 0
 
 
 # ---- Collision Grid Baker (matching engine/world/collision.hydro) ----
@@ -1278,19 +1295,19 @@ def _get_smart_signed(buf: bytes, pos: int) -> Tuple[int, int]:
     return v - 49152, pos + 2
 
 
-def decode_model_raw(
+def decode_model_parts(
     raw: bytes,
-    model_id: int,
     recolors: Sequence[Tuple[int, int]] = (),
     retex: Sequence[Tuple[int, int]] = (),
     mat_hsl: Sequence[int] = (),
+    mat_low_detail: Sequence[int] = (),
     mirror: bool = False,
     scale: Tuple[int, int, int] = (128, 128, 128),
     offset: Tuple[int, int, int] = (0, 0, 0),
     z_mirror: bool = False,
     stats: Optional[Dict[str, int]] = None,
-) -> Optional[bytes]:
-    """Decode RS2 NEW23/OLD18 model into compact little-endian RPAK_TYPE_MODEL payload."""
+) -> Optional[Tuple[List[int], List[int], List[int], List[int], List[int], List[int], List[int], List[int]]]:
+    """Decode RS2 NEW23/OLD18 model into (vx, vy, vz, fa, fb, fc, face_argb, vgroups)."""
     raw_len = len(raw)
     if raw_len < 18:
         return None
@@ -1302,6 +1319,7 @@ def decode_model_raw(
     f_mat_off = 0
     has_alpha = False
     f_alpha_off = 0
+    vskin_off = -1
 
     if is_new23:
         ft = raw_len - 23
@@ -1331,6 +1349,7 @@ def decode_model_raw(
         if tskin == 1:
             off += fc
         if vskin == 1:
+            vskin_off = off
             off += vc
         if alpha == 1:
             has_alpha = True
@@ -1379,6 +1398,7 @@ def decode_model_raw(
             f_type_off = off
             off += fc
         if vskin == 1:
+            vskin_off = off
             off += vc
         if alpha == 1:
             has_alpha = True
@@ -1418,6 +1438,8 @@ def decode_model_raw(
         vx[vi] = max(-32768, min(32767, cx))
         vy[vi] = max(-32768, min(32767, cy))
         vz[vi] = max(-32768, min(32767, cz))
+
+    vgroups = list(raw[vskin_off : vskin_off + vc]) if vskin_off >= 0 else [-1] * vc
 
     # Apply LocType geometry modifiers: mirror (op 62), scale (op 65/66/67), offset (op 70/71/72)
     flip_winding = False
@@ -1463,6 +1485,7 @@ def decode_model_raw(
     recol_list = list(recolors) if recolors else []
     retex_list = list(retex) if retex else []
     mat_hsl_len = len(mat_hsl)
+    mat_low_detail_len = len(mat_low_detail)
 
     # Decode triangles & face colors
     idx_pos = f_idx_off
@@ -1525,13 +1548,12 @@ def decode_model_raw(
             raw_mat = (raw[f_mat_off + fi * 2] << 8) | raw[f_mat_off + fi * 2 + 1]
             mat_id = (raw_mat - 1) if (0 < raw_mat < 65535) else -1
             if mat_id >= 0:
-                retexed = False
                 if retex_list:
                     for src_m, dst_m in retex_list:
                         if mat_id == src_m:
                             mat_id = dst_m
-                            retexed = True
-                if (hsl == 0 or retexed) and 0 <= mat_id < mat_hsl_len and mat_hsl[mat_id] != 0:
+                is_diffuse = (mat_low_detail[mat_id] != 0) if (0 <= mat_id < mat_low_detail_len) else True
+                if (is_diffuse or hsl == 0) and 0 <= mat_id < mat_hsl_len and mat_hsl[mat_id] != 0:
                     argb = rs578_hsl_to_argb(mat_hsl[mat_id])
                     is_tex_face = True
                     if stats is not None and hsl == 0:
@@ -1560,6 +1582,52 @@ def decode_model_raw(
                     argb = rs578_hsl_to_argb(dst_h)
         face_argb[fi] = argb
 
+    return vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups
+
+
+def merge_model_parts(
+    parts_list: Sequence[Tuple[List[int], List[int], List[int], List[int], List[int], List[int], List[int], List[int]]],
+) -> Tuple[List[int], List[int], List[int], List[int], List[int], List[int], List[int], List[int]]:
+    """Merge multiple decoded model parts into one combined mesh."""
+    mvx: List[int] = []
+    mvy: List[int] = []
+    mvz: List[int] = []
+    mfa: List[int] = []
+    mfb: List[int] = []
+    mfc: List[int] = []
+    margb: List[int] = []
+    mvg: List[int] = []
+    v_off = 0
+    for vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups in parts_list:
+        mvx.extend(vx)
+        mvy.extend(vy)
+        mvz.extend(vz)
+        mvg.extend(vgroups)
+        if v_off == 0:
+            mfa.extend(fa)
+            mfb.extend(fb)
+            mfc.extend(fc_arr)
+        else:
+            mfa.extend(a + v_off for a in fa)
+            mfb.extend(b + v_off for b in fb)
+            mfc.extend(c + v_off for c in fc_arr)
+        margb.extend(face_argb)
+        v_off += len(vx)
+    return mvx, mvy, mvz, mfa, mfb, mfc, margb, mvg
+
+
+def pack_model_parts(
+    model_id: int,
+    vx: Sequence[int],
+    vy: Sequence[int],
+    vz: Sequence[int],
+    fa: Sequence[int],
+    fb: Sequence[int],
+    fc_arr: Sequence[int],
+    face_argb: Sequence[int],
+) -> bytes:
+    vc = len(vx)
+    fc = len(fa)
     return b"".join((
         struct.pack("<HHI", vc, fc, model_id),
         struct.pack(f"<{vc}h", *vx),
@@ -1570,6 +1638,298 @@ def decode_model_raw(
         struct.pack(f"<{fc}H", *fc_arr),
         struct.pack(f"<{fc}I", *face_argb),
     ))
+
+
+def decode_model_raw(
+    raw: bytes,
+    model_id: int,
+    recolors: Sequence[Tuple[int, int]] = (),
+    retex: Sequence[Tuple[int, int]] = (),
+    mat_hsl: Sequence[int] = (),
+    mat_low_detail: Sequence[int] = (),
+    mirror: bool = False,
+    scale: Tuple[int, int, int] = (128, 128, 128),
+    offset: Tuple[int, int, int] = (0, 0, 0),
+    z_mirror: bool = False,
+    stats: Optional[Dict[str, int]] = None,
+) -> Optional[bytes]:
+    """Decode RS2 NEW23/OLD18 model into compact little-endian RPAK_TYPE_MODEL payload."""
+    parts = decode_model_parts(
+        raw,
+        recolors=recolors,
+        retex=retex,
+        mat_hsl=mat_hsl,
+        mat_low_detail=mat_low_detail,
+        mirror=mirror,
+        scale=scale,
+        offset=offset,
+        z_mirror=z_mirror,
+        stats=stats,
+    )
+    if parts is None:
+        return None
+    vx, vy, vz, fa, fb, fc_arr, face_argb, _ = parts
+    return pack_model_parts(model_id, vx, vy, vz, fa, fb, fc_arr, face_argb)
+
+
+# ---- Skeletal Animation Decoder (idx 20 SeqType, idx 0 AnimFrame, idx 1 AnimBase) ----
+
+def parse_seq_type(cache_dir: str, fids20: Dict[int, List[int]], seq_id: int) -> Tuple[List[int], List[int]]:
+    """Parse Build 578 idx 20 SeqType -> (frame_ids, delays)."""
+    aid = seq_id >> 7
+    fid = seq_id & 0x7F
+    dec = js5_decompress(open(os.path.join(cache_dir, "20", f"{aid}.dat"), "rb").read())
+    files = unpack_js5_archive(dec, fids20[aid])
+    buf = files[fid]
+    pos = 0
+    n = len(buf)
+    frames: List[int] = []
+    delays: List[int] = []
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            cnt = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            delays = list(struct.unpack_from(f">{cnt}H", buf, pos))
+            pos += cnt * 2
+            f_lo = struct.unpack_from(f">{cnt}H", buf, pos)
+            pos += cnt * 2
+            f_hi = struct.unpack_from(f">{cnt}H", buf, pos)
+            pos += cnt * 2
+            frames = [(f_hi[i] << 16) | f_lo[i] for i in range(cnt)]
+        elif op in (2, 6, 7, 17, 19):
+            pos += 2
+        elif op in (5, 8, 9, 10, 11):
+            pos += 1
+        elif op in (4, 14, 15, 16, 18):
+            pass
+        elif op == 3:
+            c = buf[pos]
+            pos += 1 + c
+        elif op == 12:
+            c = buf[pos]
+            pos += 1 + c * 4
+        elif op == 13:
+            c = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            for _ in range(c):
+                sc = buf[pos]
+                pos += 1
+                if sc > 0:
+                    pos += 3 + (sc - 1) * 2
+        elif op == 20:
+            pos += 4
+        else:
+            raise ValueError(f"unknown Build 578 SeqType op {op} in seq {seq_id}")
+    return frames, delays
+
+
+def parse_anim_base(cache_dir: str, base_id: int) -> Tuple[List[int], List[List[int]]]:
+    """Parse Build 578 idx 1 AnimBase -> (types, groups)."""
+    raw = js5_decompress(open(os.path.join(cache_dir, "1", f"{base_id}.dat"), "rb").read())
+    cnt = raw[0]
+    btypes = list(raw[1 : 1 + cnt])
+    # Skip 3*cnt (shadow u8 + part u16)
+    lens = list(raw[1 + 4 * cnt : 1 + 5 * cnt])
+    pos = 1 + 5 * cnt
+    groups: List[List[int]] = []
+    for l in lens:
+        groups.append(list(raw[pos : pos + l]))
+        pos += l
+    if pos != len(raw):
+        raise ValueError(f"AnimBase {base_id} trailing bytes: {len(raw) - pos}")
+    return btypes, groups
+
+
+def parse_anim_frame(fraw: bytes, btypes: Sequence[int]) -> List[Tuple[int, int, int, int, int]]:
+    """Parse Build 578 idx 0 AnimFrame -> list of (bone_idx, ttype, dx, dy, dz)."""
+    cnt = fraw[2]
+    fpos = 3
+    vpos = 3 + cnt
+    ops: List[Tuple[int, int, int, int, int]] = []
+    last_bone = -1
+    for i in range(cnt):
+        fl = fraw[fpos + i]
+        if fl == 0:
+            continue
+        ttype = btypes[i]
+        if ttype != 0:
+            for k in range(i - 1, last_bone, -1):
+                if btypes[k] == 0:
+                    ops.append((k, 0, 0, 0, 0))
+                    break
+        default = 128 if ttype == 3 else 0
+        dx = default
+        dy = default
+        dz = default
+        if fl & 1:
+            dx, vpos = _get_smart_signed(fraw, vpos)
+        if fl & 2:
+            dy, vpos = _get_smart_signed(fraw, vpos)
+        if fl & 4:
+            dz, vpos = _get_smart_signed(fraw, vpos)
+        ops.append((i, ttype, dx, dy, dz))
+        last_bone = i
+    if vpos != len(fraw):
+        raise ValueError(f"AnimFrame trailing bytes: {len(fraw) - vpos}")
+    return ops
+
+
+def apply_rs2_frame(
+    vx0: Sequence[int],
+    vy0: Sequence[int],
+    vz0: Sequence[int],
+    vgroups: Sequence[int],
+    bgroups: Sequence[Sequence[int]],
+    ops: Sequence[Tuple[int, int, int, int, int]],
+) -> Tuple[List[int], List[int], List[int]]:
+    """Apply RS2 Model.transform() skeletal ops to base vertices -> (vx, vy, vz) clamped to i16."""
+    vx = [float(x) for x in vx0]
+    vy = [float(y) for y in vy0]
+    vz = [float(z) for z in vz0]
+
+    # Map vertex group ID -> vertex indices
+    gmap: Dict[int, List[int]] = {}
+    for vi, g in enumerate(vgroups):
+        if g >= 0:
+            gmap.setdefault(g, []).append(vi)
+
+    ox = oy = oz = 0.0
+    two_pi_256 = (2.0 * math.pi) / 256.0
+
+    for bone_idx, ttype, dx, dy, dz in ops:
+        glist = bgroups[bone_idx]
+        if ttype == 0:
+            sx = sy = sz = 0.0
+            cnt = 0
+            for g in glist:
+                vis = gmap.get(g)
+                if vis:
+                    for vi in vis:
+                        sx += vx[vi]
+                        sy += vy[vi]
+                        sz += vz[vi]
+                        cnt += 1
+            if cnt > 0:
+                ox = (sx / cnt) + dx
+                oy = (sy / cnt) + dy
+                oz = (sz / cnt) + dz
+            else:
+                ox = float(dx)
+                oy = float(dy)
+                oz = float(dz)
+        elif ttype == 1:
+            for g in glist:
+                vis = gmap.get(g)
+                if vis:
+                    for vi in vis:
+                        vx[vi] += dx
+                        vy[vi] += dy
+                        vz[vi] += dz
+        elif ttype == 2:
+            az = (dz & 255) * two_pi_256
+            ax = (dx & 255) * two_pi_256
+            ay = (dy & 255) * two_pi_256
+            sz_s, cz_c = (math.sin(az), math.cos(az)) if az != 0.0 else (0.0, 1.0)
+            sx_s, cx_c = (math.sin(ax), math.cos(ax)) if ax != 0.0 else (0.0, 1.0)
+            sy_s, cy_c = (math.sin(ay), math.cos(ay)) if ay != 0.0 else (0.0, 1.0)
+            for g in glist:
+                vis = gmap.get(g)
+                if vis:
+                    for vi in vis:
+                        x = vx[vi] - ox
+                        y = vy[vi] - oy
+                        z = vz[vi] - oz
+                        if az != 0.0:
+                            nx = y * sz_s + x * cz_c
+                            ny = y * cz_c - x * sz_s
+                            x, y = nx, ny
+                        if ax != 0.0:
+                            ny = y * cx_c - z * sx_s
+                            nz = y * sx_s + z * cx_c
+                            y, z = ny, nz
+                        if ay != 0.0:
+                            nx = z * sy_s + x * cy_c
+                            nz = z * cy_c - x * sy_s
+                            x, z = nx, nz
+                        vx[vi] = x + ox
+                        vy[vi] = y + oy
+                        vz[vi] = z + oz
+        elif ttype == 3:
+            fx = dx / 128.0
+            fy = dy / 128.0
+            fz = dz / 128.0
+            for g in glist:
+                vis = gmap.get(g)
+                if vis:
+                    for vi in vis:
+                        vx[vi] = (vx[vi] - ox) * fx + ox
+                        vy[vi] = (vy[vi] - oy) * fy + oy
+                        vz[vi] = (vz[vi] - oz) * fz + oz
+
+    out_x = [max(-32768, min(32767, int(round(v)))) for v in vx]
+    out_y = [max(-32768, min(32767, int(round(v)))) for v in vy]
+    out_z = [max(-32768, min(32767, int(round(v)))) for v in vz]
+    return out_x, out_y, out_z
+
+
+def pack_anim_chunk(
+    cache_dir: str,
+    fids20: Dict[int, List[int]],
+    fids0: Dict[int, List[int]],
+    anim_id: int,
+    vx0: Sequence[int],
+    vy0: Sequence[int],
+    vz0: Sequence[int],
+    vgroups: Sequence[int],
+    body_verts: int,
+    frame_arch_cache: Dict[int, Dict[int, bytes]],
+    base_cache: Dict[int, Tuple[List[int], List[List[int]]]],
+) -> Tuple[bytes, int, int, int, int]:
+    """Bake an RS2 Build 578 sequence into an RPAK_TYPE_ANIM (28) binary payload."""
+    frames, delays = parse_seq_type(cache_dir, fids20, anim_id)
+    frame_count = len(frames)
+    vert_count = len(vx0)
+    delay_ms = [max(20, d * 20) for d in delays]
+    total_ms = sum(delay_ms)
+
+    parts = [
+        struct.pack("<HHHHII", anim_id, frame_count, vert_count, body_verts, total_ms, 0),
+        struct.pack(f"<{frame_count}H", *delay_ms),
+    ]
+    pack_v = struct.Struct(f"<{vert_count}h").pack
+    max_abs_v = 0
+
+    for fid_full in frames:
+        aid = fid_full >> 16
+        fid = fid_full & 0xFFFF
+        arch = frame_arch_cache.get(aid)
+        if arch is None:
+            dec = js5_decompress(open(os.path.join(cache_dir, "0", f"{aid}.dat"), "rb").read())
+            arch = unpack_js5_archive(dec, fids0[aid])
+            frame_arch_cache[aid] = arch
+        fraw = arch[fid]
+        base_id = struct.unpack_from(">H", fraw, 0)[0]
+        base = base_cache.get(base_id)
+        if base is None:
+            base = parse_anim_base(cache_dir, base_id)
+            base_cache[base_id] = base
+        btypes, bgroups = base
+        ops = parse_anim_frame(fraw, btypes)
+        fvx, fvy, fvz = apply_rs2_frame(vx0, vy0, vz0, vgroups, bgroups, ops)
+        for arr in (fvx, fvy, fvz):
+            for v in arr:
+                av = -v if v < 0 else v
+                if av > max_abs_v:
+                    max_abs_v = av
+        parts.append(pack_v(*fvx))
+        parts.append(pack_v(*fvy))
+        parts.append(pack_v(*fvz))
+
+    return b"".join(parts), frame_count, vert_count, total_ms, max_abs_v
 
 
 # ---- Sprite Decoder (idx 8) ----
@@ -1891,7 +2251,7 @@ def convert_cache(
     ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
     _, names5, _ = parse_ref_table(ref5)
     loc_cache = LocCache(cache_dir)
-    mat_hsl, mat_alpha = load_materials(cache_dir)
+    mat_hsl, mat_alpha, mat_low_detail = load_materials(cache_dir)
     print(f"[ok] loaded {len(mat_hsl)} RS2 materials from 26/0.dat")
 
     pak = RpakBuilder()
@@ -1901,9 +2261,9 @@ def convert_cache(
     pak.add_chunk(RPAK_TYPE_PALETTE, 0, pal_blob, "palette")
 
     # Track models to pack:
-    # vmodel_id -> (base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
+    # vmodel_id -> (base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
     ModelSpec = Tuple[
-        int,
+        Tuple[int, ...],
         Tuple[Tuple[int, int], ...],
         Tuple[Tuple[int, int], ...],
         bool,
@@ -1912,11 +2272,11 @@ def convert_cache(
         bool,
     ]
     models_to_pack: Dict[int, ModelSpec] = {}
-    # Deduplication map for modified models -> 0x100000 + unique_idx (zero collisions)
+    # Deduplication map for modified or multi-part models -> 0x100000 + unique_idx (zero collisions)
     synth_key_to_vid: Dict[ModelSpec, int] = {}
 
     def get_or_register_model(
-        base_mid: int,
+        base_mids: Tuple[int, ...],
         recol_t: Tuple[Tuple[int, int], ...] = (),
         retex_t: Tuple[Tuple[int, int], ...] = (),
         mirror: bool = False,
@@ -1925,18 +2285,20 @@ def convert_cache(
         z_mirror: bool = False,
     ) -> int:
         has_mod = (
-            bool(recol_t)
+            len(base_mids) > 1
+            or bool(recol_t)
             or bool(retex_t)
             or mirror
             or scale_t != (128, 128, 128)
             or offset_t != (0, 0, 0)
             or z_mirror
         )
-        spec: ModelSpec = (base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
+        spec: ModelSpec = (base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
         if not has_mod:
-            if base_mid not in models_to_pack:
-                models_to_pack[base_mid] = spec
-            return base_mid
+            mid0 = base_mids[0]
+            if mid0 not in models_to_pack:
+                models_to_pack[mid0] = spec
+            return mid0
         vid = synth_key_to_vid.get(spec)
         if vid is None:
             vid = 0x100000 + len(synth_key_to_vid)
@@ -1947,7 +2309,11 @@ def convert_cache(
     # Seed core Build 1 models
     for mid in CORE_MODEL_IDS:
         recol = tuple(CORE_MODEL_RECOLORS.get(mid, ()))
-        models_to_pack[mid] = (mid, recol, (), False, (128, 128, 128), (0, 0, 0), False)
+        models_to_pack[mid] = ((mid,), recol, (), False, (128, 128, 128), (0, 0, 0), False)
+
+    # Seed merged skeletal base models (900001 = 7-part Player, 900002 = 6-part Goblin)
+    models_to_pack[MERGED_PLAYER_MODEL_ID] = (PLAYER_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
+    models_to_pack[MERGED_GOBLIN_MODEL_ID] = (GOBLIN_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
 
     used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
     kahlua_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]] = {}
@@ -1973,7 +2339,10 @@ def convert_cache(
         if v is not None:
             return v
         raw_m = get_raw_model(mid)
-        ok = (raw_m is not None and decode_model_raw(raw_m, mid, mat_hsl=mat_hsl) is not None)
+        ok = (
+            raw_m is not None
+            and decode_model_parts(raw_m, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail) is not None
+        )
         valid_base_model[mid] = ok
         return ok
 
@@ -2047,8 +2416,8 @@ def convert_cache(
                 d = loc_cache.resolve_effective(obj_id)
                 if d is None:
                     continue
-                base_mid = loc_cache.resolve_model_id(d, ltype)
-                if base_mid <= 0 or not is_valid_base_model(base_mid):
+                valid_mids = tuple(m for m in loc_cache.resolve_model_ids(d, ltype) if is_valid_base_model(m))
+                if not valid_mids:
                     continue
 
                 recol_t = tuple(d.recol)
@@ -2064,7 +2433,7 @@ def convert_cache(
                 offset_t = (off_x, off_y, off_z)
 
                 vmodel_id = get_or_register_model(
-                    base_mid, recol_t, retex_t, d.mirror, scale_t, offset_t, False
+                    valid_mids, recol_t, retex_t, d.mirror, scale_t, offset_t, False
                 )
 
                 flags_byte = (rot & 3) | ((ltype & 31) << 2)
@@ -2075,7 +2444,7 @@ def convert_cache(
                     # RS2 WALL_CORNER (ltype == 2): idx 7 stores a single mitered wall half along X=-64.
                     # Emit the second half (Z-mirrored at (rot + 1) & 3) so both walls meet seamlessly on the 45 deg miter.
                     vmodel_id_2 = get_or_register_model(
-                        base_mid, recol_t, retex_t, d.mirror, scale_t, offset_t, True
+                        valid_mids, recol_t, retex_t, d.mirror, scale_t, offset_t, True
                     )
                     flags_byte_2 = ((rot + 1) & 3) | ((ltype & 31) << 2)
                     loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id_2, lx, ly, plane, flags_byte_2))
@@ -2110,28 +2479,42 @@ def convert_cache(
     packed_models = 0
     skipped_models = 0
     model_stats: Dict[str, int] = {}
-    mod_counts = {"mirror": 0, "scale": 0, "offset": 0, "retex": 0, "recol": 0, "z_mirror": 0}
+    mod_counts = {"mirror": 0, "scale": 0, "offset": 0, "retex": 0, "recol": 0, "z_mirror": 0, "merged": 0}
     for vmodel_id in sorted(models_to_pack.keys()):
-        base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = models_to_pack[vmodel_id]
-        raw_m = get_raw_model(base_mid)
-        if raw_m is None:
+        base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = models_to_pack[vmodel_id]
+        decoded_parts = []
+        for mid in base_mids:
+            raw_m = get_raw_model(mid)
+            if raw_m is None:
+                continue
+            part = decode_model_parts(
+                raw_m,
+                recolors=recol_t,
+                retex=retex_t,
+                mat_hsl=mat_hsl,
+                mat_low_detail=mat_low_detail,
+                mirror=mirror,
+                scale=scale_t,
+                offset=offset_t,
+                z_mirror=z_mirror,
+                stats=model_stats,
+            )
+            if part is not None:
+                decoded_parts.append(part)
+        if not decoded_parts:
             skipped_models += 1
             continue
-        mesh_blob = decode_model_raw(
-            raw_m,
-            vmodel_id,
-            recolors=recol_t,
-            retex=retex_t,
-            mat_hsl=mat_hsl,
-            mirror=mirror,
-            scale=scale_t,
-            offset=offset_t,
-            z_mirror=z_mirror,
-            stats=model_stats,
-        )
-        if mesh_blob is None:
-            skipped_models += 1
-            continue
+        if len(decoded_parts) > 1:
+            total_vc = sum(len(p[0]) for p in decoded_parts)
+            total_fc = sum(len(p[3]) for p in decoded_parts)
+            if total_vc > RS578_MAX_VERTS or total_fc > RS578_MAX_FACES:
+                vx, vy, vz, fa, fb, fc_arr, face_argb, _ = decoded_parts[0]
+            else:
+                vx, vy, vz, fa, fb, fc_arr, face_argb, _ = merge_model_parts(decoded_parts)
+                mod_counts["merged"] += 1
+        else:
+            vx, vy, vz, fa, fb, fc_arr, face_argb, _ = decoded_parts[0]
+        mesh_blob = pack_model_parts(vmodel_id, vx, vy, vz, fa, fb, fc_arr, face_argb)
         if mirror:
             mod_counts["mirror"] += 1
         if scale_t != (128, 128, 128):
@@ -2154,6 +2537,7 @@ def convert_cache(
         f"alpha255_skipped={model_stats.get('alpha_skipped', 0)} | "
         f"baked mirror={mod_counts['mirror']} scale={mod_counts['scale']} "
         f"offset={mod_counts['offset']} retex={mod_counts['retex']} recol={mod_counts['recol']} "
+        f"merged={mod_counts['merged']} "
         f"l2_zmirror={mod_counts['z_mirror']} (l2_expanded={l2_corners_expanded}, l5_shifted={l5_decor_shifted})"
     )
 
@@ -2172,7 +2556,61 @@ def convert_cache(
         fblob = decode_font_chunk(cache_dir, fid)
         pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
 
-    # 7. Finalize & write .rpak
+    # 7. Skeletal Animations (RPAK_TYPE_ANIM = 28, id = anim_id)
+    ref20 = js5_decompress(open(os.path.join(cache_dir, "255", "20.dat"), "rb").read())
+    _, _, fids20 = parse_ref_table(ref20)
+    ref0 = js5_decompress(open(os.path.join(cache_dir, "255", "0.dat"), "rb").read())
+    _, _, fids0 = parse_ref_table(ref0)
+    frame_arch_cache: Dict[int, Dict[int, bytes]] = {}
+    base_cache: Dict[int, Tuple[List[int], List[List[int]]]] = {}
+
+    def load_merged_rig(mids: Sequence[int]) -> Tuple[List[int], List[int], List[int], List[int]]:
+        parts = []
+        for mid in mids:
+            raw_m = get_raw_model(mid)
+            if raw_m is None:
+                raise ValueError(f"missing animation rig model {mid}")
+            p = decode_model_parts(raw_m, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail)
+            if p is None:
+                raise ValueError(f"failed to decode animation rig model {mid}")
+            parts.append(p)
+        mvx, mvy, mvz, _, _, _, _, mvg = merge_model_parts(parts)
+        return mvx, mvy, mvz, mvg
+
+    p_vx, p_vy, p_vz, p_vg = load_merged_rig(PLAYER_PART_IDS)
+    w_vx, w_vy, w_vz, w_vg = load_merged_rig((490,))
+    player_body_verts = len(p_vx)
+    pw_vx = p_vx + w_vx
+    pw_vy = p_vy + w_vy
+    pw_vz = p_vz + w_vz
+    pw_vg = p_vg + w_vg
+
+    cook_vx, cook_vy, cook_vz, cook_vg = load_merged_rig((49838,))
+    gob_vx, gob_vy, gob_vz, gob_vg = load_merged_rig(GOBLIN_PART_IDS)
+
+    anim_specs = (
+        (808, "player_stand", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
+        (819, "player_walk", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
+        (824, "player_run", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
+        (451, "player_slash", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
+        (9870, "cook_stand", cook_vx, cook_vy, cook_vz, cook_vg, len(cook_vx)),
+        (6181, "goblin_stand", gob_vx, gob_vy, gob_vz, gob_vg, len(gob_vx)),
+        (6180, "goblin_walk", gob_vx, gob_vy, gob_vz, gob_vg, len(gob_vx)),
+    )
+    for anim_id, label, avx, avy, avz, avg, bverts in anim_specs:
+        ablob, fcnt, vcnt, tot_ms, max_v = pack_anim_chunk(
+            cache_dir, fids20, fids0, anim_id, avx, avy, avz, avg, bverts,
+            frame_arch_cache, base_cache,
+        )
+        if max_v >= 2000:
+            raise ValueError(f"animation {anim_id} ({label}) vertex bound exploded: max|v|={max_v}")
+        pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_{label}")
+        print(
+            f"[anim] {anim_id:4d} ({label:12s}): frames={fcnt:2d}, verts={vcnt} (body={bverts}), "
+            f"total_ms={tot_ms}, max|v|={max_v}, bytes={len(ablob)}"
+        )
+
+    # 8. Finalize & write .rpak
     archive = pak.build()
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
@@ -2196,6 +2634,7 @@ def convert_cache(
         RPAK_TYPE_SPRITE: "SPRITE(25)",
         RPAK_TYPE_FONT: "FONT(26)",
         RPAK_TYPE_LOC_DEFS: "LOC_DEFS(27)",
+        RPAK_TYPE_ANIM: "ANIM(28)",
     }
     for t in sorted(counts.keys()):
         print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")

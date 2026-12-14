@@ -35,6 +35,7 @@ import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/client/ui_views.hydro.asm" as uiviews
+import "build/gen/client/examine.hydro.asm" as examine_mod
 import "build/gen/client/vfx.hydro.asm" as vfx
 
 const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
@@ -43,6 +44,7 @@ const CHUNK_ALLOC_BYTES:      usize = 65536   // 64 KiB (>= sizeof(TerrainChunk)
 const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 3760)
 const AUDIO_HOST_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
+const CHAT_LOG_ALLOC_BYTES:   usize = 4096    // 4 KiB (>= sizeof(ChatLog) == 1672)
 const VFX_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(VfxState) == 1128)
 const VPAK_SCENE_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(VpakScene) == 160)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
@@ -163,8 +165,10 @@ struct WorldState
     region_stream:     *const terr_mod.RegionStreamState
     assets:            *const assets.Rs578AssetBank
     vsc:               *const vpak_scene.VpakScene
+    chat_log:          *const examine_mod.ChatLog
     chunk_is_rs578:    u8
     player_plane:      u8
+    player_anim_slot:  u8
 end
 
 region text
@@ -696,7 +700,7 @@ region text
             end
             if mw > 64 and row_avail_h >= 11 then
                 if act == inp.ACT_ATTACK then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "ATTACK", 0xFFFFE040)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "Attack", 0xFFFFE040)
                 elseif act == inp.ACT_INTERACT then
                     if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
                         local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
@@ -722,19 +726,19 @@ region text
                             lbl[pos] = 0
                             hud_text(&sfb, bank, mx + 16, ry + 3, &lbl[0] as *const u8, 0xFF60F080)
                         else
-                            hud_text(&sfb, bank, mx + 16, ry + 3, "USE", 0xFF60F080)
+                            hud_text(&sfb, bank, mx + 16, ry + 3, "Use", 0xFF60F080)
                         end
                     else
-                        hud_text(&sfb, bank, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
+                        hud_text(&sfb, bank, mx + 16, ry + 3, "Talk-to", 0xFF60F080)
                     end
                 elseif act == inp.ACT_WALK_HERE then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "WALK HERE", 0xFFFFFFFF)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "Walk here", 0xFFFFFFFF)
                 elseif act == inp.ACT_EXAMINE then
                     if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
                         local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
                         if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
                             local elbl: [48]u8
-                            elbl[0] = 69; elbl[1] = 88; elbl[2] = 65; elbl[3] = 77; elbl[4] = 73; elbl[5] = 78; elbl[6] = 69; elbl[7] = 32
+                            elbl[0] = 69; elbl[1] = 120; elbl[2] = 97; elbl[3] = 109; elbl[4] = 105; elbl[5] = 110; elbl[6] = 101; elbl[7] = 32
                             local pos: usize = 8
                             local ni: usize = 0
                             while ni < 32 and def.name[ni] ~= 0 and pos < 47 do
@@ -745,13 +749,13 @@ region text
                             elbl[pos] = 0
                             hud_text(&sfb, bank, mx + 16, ry + 3, &elbl[0] as *const u8, 0xFF80E0FF)
                         else
-                            hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                            hud_text(&sfb, bank, mx + 16, ry + 3, "Examine", 0xFF80E0FF)
                         end
                     else
-                        hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                        hud_text(&sfb, bank, mx + 16, ry + 3, "Examine", 0xFF80E0FF)
                     end
                 else
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "CANCEL", 0xFFD0C8B8)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "Cancel", 0xFFD0C8B8)
                 end
             elseif mw > 24 and row_avail_h >= 8 then
                 fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
@@ -771,13 +775,18 @@ region text
         end
     end
 
-    function draw_chat_chrome(sfb: *fb.SwFb, hud: *const fb.HudLayout, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, online_ready: bool, cook_stage: u32)
+    function draw_chat_chrome(sfb: *fb.SwFb, hud: *const fb.HudLayout, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, ws: *const WorldState, nc: *const netc.NetClient)
         local cx: i32 = hud.chat_x as i32
         local cy: i32 = hud.chat_y as i32
         local cw: i32 = hud.chat_w as i32
         local ch: i32 = hud.chat_h as i32
         if cw <= 120 or ch <= 48 then
             return
+        end
+        local online_ready: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
+        local cook_stage: u32 = 0
+        if online_ready then
+            cook_stage = nc.cook_stage as u32
         end
 
         local bg_h: i32 = ch - 22
@@ -807,19 +816,46 @@ region text
 
         // Authentic mixed-case RS2 text using crisp shadowless dark ink on parchment
         local tx: i32 = cx + 12
-        assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 12, "Welcome to Voidscape.", 0xFF000000)
-        if online_ready then
-            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
-        else
-            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
+        local clog: *const examine_mod.ChatLog = 0 as *const examine_mod.ChatLog
+        if ws ~= (0 as *const WorldState) then
+            clog = ws.chat_log
         end
-        if ch > 64 then
-            if cook_stage == 0 then
-                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Not started", 0xFF800000)
-            elseif cook_stage == 1 then
-                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: In progress", 0xFF800000)
+        if clog ~= (0 as *const examine_mod.ChatLog) and clog.count > 0 then
+            local max_rows: u32 = ((bg_h - 14) / 15) as u32
+            if max_rows > 6 then
+                max_rows = 6
+            end
+            if max_rows < 1 then
+                max_rows = 1
+            end
+            local show_n: u32 = clog.count
+            if show_n > max_rows then
+                show_n = max_rows
+            end
+            local row: u32 = 0
+            while row < show_n do
+                local age: u32 = (show_n - 1) - row
+                local ent: *const examine_mod.ChatLogEntry = examine_mod.chat_log_get_recent(clog, age)
+                if ent ~= (0 as *const examine_mod.ChatLogEntry) and ent.len > 0 then
+                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 10 + ((row as i32) * 15), &ent.text[0] as *const u8, ent.color)
+                end
+                row = row + 1
+            end
+        else
+            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 12, "Welcome to Voidscape.", 0xFF000000)
+            if online_ready then
+                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
             else
-                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Complete!", 0xFF005000)
+                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
+            end
+            if ch > 64 then
+                if cook_stage == 0 then
+                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Not started", 0xFF800000)
+                elseif cook_stage == 1 then
+                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: In progress", 0xFF800000)
+                else
+                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Complete!", 0xFF005000)
+                end
             end
         end
 
@@ -1033,7 +1069,7 @@ region text
         // 1. Chatbox live status & quest progress
         if hud.chat_w > 120 and hud.chat_h > 48 then
             if has_chrome then
-                draw_chat_chrome(&sfb, &hud, bank, vsc, online_ready, cook_stage)
+                draw_chat_chrome(&sfb, &hud, bank, vsc, ws, nc)
             else
                 local cx: i32 = (hud.chat_x as i32) + 8
                 local cy: i32 = (hud.chat_y as i32) + 8
@@ -1875,6 +1911,12 @@ region text
         rhi.rhi_cmd_push(ring, &cmd as *const u8)
     end
 
+    // Fast continuous atan2(dx, dz) matching RS2 player yaw convention (+Z = 0, +X = +pi/2, -Z = pi, -X = -pi/2)
+    function atan_unit_f32(u: f32): f32
+        local u2: f32 = u * u
+        return u * (0.9998660 + u2 * (-0.3302995 + u2 * (0.1801410 - u2 * 0.0851330)))
+    end
+
     function yaw_from_delta(dx: f32, dz: f32): f32
         if not (dx >= -1e9 and 1e9 >= dx and dz >= -1e9 and 1e9 >= dz) then
             return 0.0
@@ -1887,51 +1929,104 @@ region text
         if az < 0.0 then
             az = -az
         end
-        if az >= ax * 2.4142135 then
-            if dz >= 0.0 then
-                return 0.0
-            end
-            return 3.1415927
-        elseif ax >= az * 2.4142135 then
-            if dx >= 0.0 then
-                return 1.5707963
-            end
-            return -1.5707963
-        else
-            if dx >= 0.0 and dz >= 0.0 then
-                return 0.7853982
-            elseif dx >= 0.0 and dz < 0.0 then
-                return 2.3561945
-            elseif dx < 0.0 and dz >= 0.0 then
-                return -0.7853982
-            end
-            return -2.3561945
+        if ax < 1e-6 and az < 1e-6 then
+            return 0.0
         end
+        local ang: f32 = 0.0
+        if az >= ax then
+            ang = atan_unit_f32(ax / az)
+        else
+            ang = 1.5707963 - atan_unit_f32(az / ax)
+        end
+        if dz < 0.0 then
+            ang = 3.1415927 - ang
+        end
+        if dx < 0.0 then
+            ang = -ang
+        end
+        return ang
     end
 
-    function draw_rs578_goblin(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, bank: *const assets.Rs578AssetBank, xf: *const rast.RsModelXform)
+    // Shortest-arc frame-rate-independent smooth angular interpolation for character turning
+    function step_yaw_smooth(cur: f32, target: f32, dt_s: f32): f32
+        if not (cur >= -1e6 and 1e6 >= cur and target >= -1e6 and 1e6 >= target) then
+            return 0.0
+        end
+        local diff: f32 = target - cur
+        while diff > 3.1415927 do
+            diff = diff - 6.2831853
+        end
+        while diff < -3.1415927 do
+            diff = diff + 6.2831853
+        end
+        local adiff: f32 = diff
+        if adiff < 0.0 then
+            adiff = -adiff
+        end
+        if adiff <= 0.008 then
+            return target
+        end
+        local dt: f32 = dt_s
+        if not (dt >= 0.001 and 0.25 >= dt) then
+            dt = 0.016
+        end
+        // Smooth ease-out with crisp minimum turn rate (~10.5 rad/s max, finishes cleanly)
+        local step: f32 = adiff * (dt * 12.0)
+        local min_step: f32 = dt * 4.5
+        if step < min_step then
+            step = min_step
+        end
+        if step >= adiff then
+            return target
+        end
+        local out: f32 = cur + step
+        if diff < 0.0 then
+            out = cur - step
+        end
+        if out > 3.1415927 then
+            out = out - 6.2831853
+        elseif out < -3.1415927 then
+            out = out + 6.2831853
+        end
+        return out
+    end
+
+    function draw_rs578_goblin(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, ws: *const WorldState, xf: *const rast.RsModelXform, moving: bool)
+        if ws == (0 as *const WorldState) or ws.assets == (0 as *const assets.Rs578AssetBank) then
+            return
+        end
+        local vsc: *const vpak_scene.VpakScene = ws.vsc
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.goblin_merged ~= nil then
+            local slot: u32 = vpak_scene.VPAK_ANIM_GOBLIN_STAND
+            if moving then
+                slot = vpak_scene.VPAK_ANIM_GOBLIN_WALK
+            end
+            if vsc.anims[slot as usize].loaded ~= 0 then
+                local t_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
+                local akey: u64 = vpak_scene.vpak_pack_anim_key(slot, 0, t_ms)
+                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.goblin_merged, akey, xf)
+                return
+            end
+        end
         local pi: usize = 0
         while pi < 6 do
-            rast.render_rs578_model(rt, cam, &bank.goblin_parts[pi], xf)
+            rast.render_rs578_model(rt, cam, &ws.assets.goblin_parts[pi], xf)
             pi = pi + 1
         end
     end
 
-    function draw_rs578_player(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, bank: *const assets.Rs578AssetBank, ad: *const ActorDesc, moving: bool, now_ns: u64)
-        if bank == (0 as *const assets.Rs578AssetBank) or bank.loaded == 0 or bank.has_player == 0 then
+    function draw_rs578_player(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, ws: *const WorldState, ad: *const ActorDesc, anim_slot: u32)
+        if ws == (0 as *const WorldState) or ws.assets == (0 as *const assets.Rs578AssetBank) then
             return
         end
-        local bob: f32 = 0.0
-        if moving then
-            local step: u32 = ((now_ns / 30000000) % 16) as u32
-            if step > 8 then
-                step = 16 - step
-            end
-            bob = (step as f32) * 0.005
+        local bank: *const assets.Rs578AssetBank = ws.assets
+        if bank.loaded == 0 or bank.has_player == 0 then
+            return
         end
+        local vsc: *const vpak_scene.VpakScene = ws.vsc
         local xf: rast.RsModelXform
         xf.wx        = ad.wx
-        xf.wy        = ad.wy + bob
+        xf.wy        = ad.wy
         xf.wz        = ad.wz
         xf.yaw_rad   = ad.yaw_rad + 3.14159265
         xf.scale     = 1.0
@@ -1941,6 +2036,25 @@ region text
         xf._pad[0]   = 0
         xf._pad[1]   = 0
         xf._pad[2]   = 0
+
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_anims ~= 0 and vsc.player_merged ~= nil then
+            local slot: u32 = anim_slot
+            if slot > vpak_scene.VPAK_ANIM_PLAYER_SLASH or vsc.anims[slot as usize].loaded == 0 then
+                slot = vpak_scene.VPAK_ANIM_PLAYER_STAND
+            end
+            local t_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
+            local body_key: u64 = vpak_scene.vpak_pack_anim_key(slot, 0, t_ms)
+            vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
+            local wep_start: u32 = vsc.anims[slot as usize].body_verts as u32
+            local wep_key: u64 = vpak_scene.vpak_pack_anim_key(slot, wep_start, t_ms)
+            if ad.weapon_id == 1321 and bank.has_bronze_scim ~= 0 then
+                vpak_scene.vpak_render_anim(rt, cam, vsc, &bank.scim_bronze, wep_key, &xf)
+            elseif ad.weapon_id == 1333 and bank.has_rune_scim ~= 0 then
+                vpak_scene.vpak_render_anim(rt, cam, vsc, &bank.scim_rune, wep_key, &xf)
+            end
+            return
+        end
+
         local pi: usize = 0
         while pi < 7 do
             rast.render_rs578_model(rt, cam, &bank.player_parts[pi], &xf)
@@ -2054,7 +2168,13 @@ region text
             ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
             rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
             if has_assets and ws.assets.has_player ~= 0 then
-                draw_rs578_player(rt, cam, ws.assets, &ad, p_moving, ws.now_ns)
+                local p_slot_anim: u32 = ws.player_anim_slot as u32
+                if p_attacking then
+                    p_slot_anim = vpak_scene.VPAK_ANIM_PLAYER_SLASH
+                elseif p_slot_anim == vpak_scene.VPAK_ANIM_PLAYER_STAND and p_moving then
+                    p_slot_anim = vpak_scene.VPAK_ANIM_PLAYER_WALK
+                end
+                draw_rs578_player(rt, cam, ws, &ad, p_slot_anim)
             else
                 local use_real_bronze: bool = has_assets and wep_id == 1321 and ws.assets.has_bronze_scim ~= 0
                 local use_real_rune: bool = has_assets and wep_id == 1333 and ws.assets.has_rune_scim ~= 0
@@ -2111,7 +2231,11 @@ region text
                     ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
                     rhi_push_actor(ws.rhi_ring, &ad, 128 + ri, 240, 1)
                     if has_assets and ws.assets.has_player ~= 0 then
-                        draw_rs578_player(rt, cam, ws.assets, &ad, r_moving, ws.now_ns)
+                        local r_slot: u32 = vpak_scene.VPAK_ANIM_PLAYER_STAND
+                        if r_moving then
+                            r_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK
+                        end
+                        draw_rs578_player(rt, cam, ws, &ad, r_slot)
                     else
                         compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
                         draw_skeletal_actor(rt, cam, &pose, &ad)
@@ -2153,7 +2277,13 @@ region text
                             cxf._pad[0]   = 0
                             cxf._pad[1]   = 0
                             cxf._pad[2]   = 0
-                            rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
+                            if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.anims[vpak_scene.VPAK_ANIM_COOK_STAND as usize].loaded ~= 0 then
+                                local c_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
+                                local c_key: u64 = vpak_scene.vpak_pack_anim_key(vpak_scene.VPAK_ANIM_COOK_STAND, 0, c_ms)
+                                vpak_scene.vpak_render_anim(rt, cam, ws.vsc, &ws.assets.cook_model, c_key, &cxf)
+                            else
+                                rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
+                            end
                         else
                             compute_actor_pose(&pose, 0, n_moving, false, ws.now_ns)
                             draw_skeletal_actor(rt, cam, &pose, &ad)
@@ -2176,7 +2306,7 @@ region text
                             gxf._pad[0]   = 0
                             gxf._pad[1]   = 0
                             gxf._pad[2]   = 0
-                            draw_rs578_goblin(rt, cam, ws.assets, &gxf)
+                            draw_rs578_goblin(rt, cam, ws, &gxf, n_moving)
                         else
                             compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
                             draw_skeletal_actor(rt, cam, &pose, &ad)
@@ -2205,7 +2335,7 @@ region text
                 gxf._pad[0]   = 0
                 gxf._pad[1]   = 0
                 gxf._pad[2]   = 0
-                draw_rs578_goblin(rt, cam, ws.assets, &gxf)
+                draw_rs578_goblin(rt, cam, ws, &gxf, false)
             else
                 compute_actor_pose(&pose, 1, false, false, ws.now_ns)
                 draw_skeletal_actor(rt, cam, &pose, &ad)
@@ -2432,8 +2562,10 @@ region text
         ws.region_stream     = &rstream
         ws.assets            = 0 as *const assets.Rs578AssetBank
         ws.vsc               = 0 as *const vpak_scene.VpakScene
+        ws.chat_log          = 0 as *const examine_mod.ChatLog
         ws.chunk_is_rs578    = 0
         ws.player_plane      = 0
+        ws.player_anim_slot  = 0
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -2646,8 +2778,10 @@ region text
         ws.region_stream     = &rstream
         ws.assets            = bank as *const assets.Rs578AssetBank
         ws.vsc               = vsc as *const vpak_scene.VpakScene
+        ws.chat_log          = 0 as *const examine_mod.ChatLog
         ws.chunk_is_rs578    = 1
         ws.player_plane      = 0
+        ws.player_anim_slot  = 0
 
         local router: inp.InputRouter
         inp.input_init(&router)
@@ -2838,6 +2972,154 @@ region text
         out_pos.x = lx
         out_pos.y = rast.terrain_surface_height(chunk, lx, lz) + 0.9
         out_pos.z = lz
+    end
+
+    function loc_has_primary_action(vsc: *const vpak_scene.VpakScene, loc_id: u32): bool
+        if vsc == (0 as *const vpak_scene.VpakScene) or vsc.loaded == 0 then
+            return true
+        end
+        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, loc_id)
+        if def == (0 as *const vpak.VpakLocDef) then
+            return false
+        end
+        return def.action0[0] ~= 0
+    end
+
+    function pick_inventory_item_at(hud: *const fb.HudLayout, mx: i32, my: i32, hud_state: *const hud_mod.HudState, nc: *const netc.NetClient): u32
+        if hud_state == (0 as *const hud_mod.HudState) or hud_state.active_tab ~= (hud_mod.TAB_INVENTORY as u8) then
+            return 0
+        end
+        if nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return 0
+        end
+        local px_i: i32 = hud.panel_x as i32
+        local py_i: i32 = hud.panel_y as i32
+        local pw_i: i32 = hud.panel_w as i32
+        local ph_i: i32 = hud.panel_h as i32
+        local th_i: i32 = ph_i / 10
+        if th_i < 14 then
+            th_i = 14
+        end
+        local cx_i: i32 = px_i + 6
+        local cy_i: i32 = py_i + th_i + 6
+        local cw_i: i32 = pw_i - 12
+        local ch_i: i32 = ph_i - (th_i * 2) - 12
+        if cw_i <= 24 or ch_i <= 28 or mx < cx_i + 2 or mx >= cx_i + cw_i - 2 or my < cy_i + 2 or my >= cy_i + ch_i - 2 then
+            return 0
+        end
+        local cell_w: i32 = (cw_i - 4) / 4
+        local cell_h: i32 = (ch_i - 4) / 7
+        if cell_w < 8 or cell_h < 8 then
+            return 0
+        end
+        local ic: i32 = (mx - (cx_i + 2)) / cell_w
+        local ir: i32 = (my - (cy_i + 2)) / cell_h
+        if ic < 0 or ic >= 4 or ir < 0 or ir >= 7 then
+            return 0
+        end
+        local islot: usize = (ir * 4 + ic) as usize
+        if nc.inv_amt[islot] > 0 and nc.inv_id[islot] > 0 then
+            return nc.inv_id[islot]
+        end
+        return 0
+    end
+
+    function handle_examine_action(ex_kind: u8, ex_id: u32, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, chat_log: *examine_mod.ChatLog)
+        local ex_buf: [96]u8
+        local ex_len: usize = 0
+        if ex_kind == inp.TARGET_LOC then
+            local nm_ptr: *const u8 = 0 as *const u8
+            if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, ex_id)
+                if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                    nm_ptr = &def.name[0] as *const u8
+                end
+            end
+            ex_len = examine_mod.examine_loc(ex_id, nm_ptr, &ex_buf[0], 96)
+        elseif ex_kind == inp.TARGET_NPC then
+            local ntype: u16 = NPC_TYPE_GOBLIN
+            if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                ntype = find_online_npc_type(nc, ex_id)
+            end
+            ex_len = examine_mod.examine_npc(ntype, &ex_buf[0], 96)
+        elseif ex_kind == inp.TARGET_ITEM then
+            ex_len = examine_mod.examine_item(ex_id as u16, &ex_buf[0], 96)
+        end
+        if ex_len > 0 then
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                examine_mod.chat_log_push(chat_log, &ex_buf[0] as *const u8, 0xFF000000)
+            end
+            write_stdout("[EXAMINE] ")
+            write_stdout(&ex_buf[0] as *const u8)
+            write_stdout("\n")
+        end
+    end
+
+    struct PlayerMotionState
+        x:          f32
+        z:          f32
+        yaw:        f32
+        target_yaw: f32
+        tx:         f32
+        tz:         f32
+        moving:     u32
+        anim_slot:  u8
+    end
+
+    function update_player_motion(pm: *PlayerMotionState, nc: *const netc.NetClient, now_ns: u64, dt_s: f32)
+        local prev_px: f32 = pm.x
+        local prev_pz: f32 = pm.z
+        pm.moving = 0
+        pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_STAND as u8
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 then
+            if nc.local_player.active ~= 0 then
+                pm.x = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
+                pm.z = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
+                local sdx: i32 = (nc.local_player.curr_x as i32) - (nc.local_player.prev_x as i32)
+                local sdz: i32 = (nc.local_player.curr_y as i32) - (nc.local_player.prev_y as i32)
+                local step_age: u64 = 0
+                if now_ns >= nc.local_player.step_tick_ns then
+                    step_age = now_ns - nc.local_player.step_tick_ns
+                end
+                if (sdx ~= 0 or sdz ~= 0) and step_age < 620000000 then
+                    pm.moving = 1
+                    if sdx >= 2 or sdx <= -2 or sdz >= 2 or sdz <= -2 then
+                        pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
+                    else
+                        pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
+                    end
+                end
+            end
+        else
+            local wx_d: f32 = pm.tx - pm.x
+            local wz_d: f32 = pm.tz - pm.z
+            local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
+            if dist_sq > 0.0025 then
+                pm.moving = 1
+                if dist_sq > 16.0 then
+                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
+                else
+                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
+                end
+                local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+                local step: f32 = 0.08
+                if dist <= step then
+                    pm.x = pm.tx
+                    pm.z = pm.tz
+                else
+                    local inv: f32 = step / dist
+                    pm.x = pm.x + wx_d * inv
+                    pm.z = pm.z + wz_d * inv
+                end
+            end
+        end
+        local move_dx: f32 = pm.x - prev_px
+        local move_dz: f32 = pm.z - prev_pz
+        local move_sq: f32 = move_dx * move_dx + move_dz * move_dz
+        if move_sq > 0.000001 and move_sq <= 16.0 then
+            pm.target_yaw = yaw_from_delta(move_dx, move_dz)
+        end
+        pm.yaw = step_yaw_smooth(pm.yaw, pm.target_yaw, dt_s)
     end
 
     function run_interactive(platform_ctx: u64, cfg: *const ClientLaunchCfg): i64
@@ -3046,6 +3328,7 @@ region text
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
         local player_yaw: f32 = 0.0
+        local player_target_yaw: f32 = 0.0
         local target_x: f32 = 32.5
         local target_z: f32 = 32.5
         if vpak_active then
@@ -3054,7 +3337,21 @@ region text
             target_x = 22.5
             target_z = 18.5
             player_yaw = -1.5708
+            player_target_yaw = -1.5708
         end
+        local chat_log_mem: *u8 = vm.alloc_rw(CHAT_LOG_ALLOC_BYTES)
+        local chat_log: *examine_mod.ChatLog = 0 as *examine_mod.ChatLog
+        if (chat_log_mem as u64) ~= 0 then
+            chat_log = chat_log_mem as *examine_mod.ChatLog
+            examine_mod.chat_log_init(chat_log)
+            examine_mod.chat_log_push(chat_log, "Welcome to Voidscape.", 0xFF000000)
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                examine_mod.chat_log_push(chat_log, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
+            else
+                examine_mod.chat_log_push(chat_log, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
+            end
+        end
+        local prev_frame_ns: u64 = ostime.clock_monotonic_ns()
         local hp0: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
 
         local cam: cam_mod.OrbitCamera
@@ -3411,8 +3708,10 @@ region text
                             local npc_id: u32 = 42
                             local picked_loc: bool = false
                             local loc_id: u32 = 0
+                            local item_id: u32 = pick_inventory_item_at(&hud, ev.a, ev.b, hud_state as *const hud_mod.HudState, nc as *const netc.NetClient)
+                            local picked_item: bool = item_id > 0
                             local have_walk: bool = false
-                            if has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                            if not picked_item and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                 local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                 local rkind: u32 = rpid >> 29
                                 local reid: u32 = (rpid >> 12) & 0x1FFFF
@@ -3442,7 +3741,7 @@ region text
                                     end
                                 end
                             end
-                            if picked_loc then
+                            if picked_loc and loc_has_primary_action(vsc as *const vpak_scene.VpakScene, loc_id) then
                                 local e_loc: inp.ContextMenuEntry
                                 e_loc.action_code = inp.ACT_INTERACT
                                 e_loc.priority = inp.PRIO_INTERACT
@@ -3479,6 +3778,17 @@ region text
                                 e_walk.target_id = walk_tid
                                 e_walk.label_id = 0
                                 inp.ctx_menu_push(&router, &e_walk)
+                            end
+                            if picked_item then
+                                local e_exam_it: inp.ContextMenuEntry
+                                e_exam_it.action_code = inp.ACT_EXAMINE
+                                e_exam_it.priority = inp.PRIO_EXAMINE
+                                e_exam_it.target_kind = inp.TARGET_ITEM
+                                e_exam_it.target_sub = 0
+                                e_exam_it._pad = 0
+                                e_exam_it.target_id = item_id
+                                e_exam_it.label_id = 0
+                                inp.ctx_menu_push(&router, &e_exam_it)
                             end
                             if picked_loc then
                                 local e_exam_loc: inp.ContextMenuEntry
@@ -3571,6 +3881,8 @@ region text
                                             netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
                                         end
                                     end
+                                elseif act == inp.ACT_EXAMINE then
+                                    handle_examine_action(router.menu[ridx].target_kind, router.menu[ridx].target_id, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, chat_log)
                                 end
                             end
                             inp.ctx_menu_clear(&router)
@@ -3852,42 +4164,24 @@ region text
                 cam_mod.camera_orbit(&cam, 0.0, -0.03)
             end
 
-            // Update player avatar position: 600ms server-tick interpolation when online, else offline glide
-            local prev_px: f32 = player_x
-            local prev_pz: f32 = player_z
-            local player_moving: u32 = 0
-            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                if nc.local_player.active ~= 0 then
-                    player_x = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
-                    player_z = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
-                    if nc.local_player.prev_x ~= nc.local_player.curr_x or nc.local_player.prev_y ~= nc.local_player.curr_y then
-                        player_moving = 1
-                    end
-                end
-            else
-                local wx_d: f32 = target_x - player_x
-                local wz_d: f32 = target_z - player_z
-                local dist_sq: f32 = wx_d * wx_d + wz_d * wz_d
-                if dist_sq > 0.0025 then
-                    player_moving = 1
-                    local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-                    local step: f32 = 0.08
-                    if dist <= step then
-                        player_x = target_x
-                        player_z = target_z
-                    else
-                        local inv: f32 = step / dist
-                        player_x = player_x + wx_d * inv
-                        player_z = player_z + wz_d * inv
-                    end
+            // Frame-rate-independent dt + smooth character turning & animation state
+            local dt_s: f32 = 0.016
+            if now_ns > prev_frame_ns then
+                local dt_ns: u64 = now_ns - prev_frame_ns
+                if dt_ns < 250000000 then
+                    dt_s = (dt_ns as f32) * 0.000000001
+                else
+                    dt_s = 0.25
                 end
             end
-            local move_dx: f32 = player_x - prev_px
-            local move_dz: f32 = player_z - prev_pz
-            local move_sq: f32 = move_dx * move_dx + move_dz * move_dz
-            if move_sq > 0.000001 and move_sq <= 16.0 then
-                player_yaw = yaw_from_delta(move_dx, move_dz)
-            end
+            prev_frame_ns = now_ns
+            local pm: PlayerMotionState
+            pm.x = player_x; pm.z = player_z; pm.yaw = player_yaw; pm.target_yaw = player_target_yaw
+            pm.tx = target_x; pm.tz = target_z; pm.moving = 0; pm.anim_slot = 0
+            update_player_motion(&pm, nc as *const netc.NetClient, now_ns, dt_s)
+            player_x = pm.x; player_z = pm.z; player_yaw = pm.yaw; player_target_yaw = pm.target_yaw
+            local player_moving: u32 = pm.moving
+            local player_anim_slot: u8 = pm.anim_slot
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
                 local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
@@ -3924,6 +4218,7 @@ region text
                 ws.region_stream     = &rstream
                 ws.assets            = bank as *const assets.Rs578AssetBank
                 ws.vsc               = vsc as *const vpak_scene.VpakScene
+                ws.chat_log          = chat_log as *const examine_mod.ChatLog
                 ws.chunk_is_rs578    = chunk_is_rs578
                 local p_plane_cur: u8 = 0
                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
@@ -3933,6 +4228,7 @@ region text
                     end
                 end
                 ws.player_plane      = p_plane_cur
+                ws.player_anim_slot  = player_anim_slot
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
@@ -3990,6 +4286,9 @@ region text
         end
         if hud_state ~= (0 as *hud_mod.HudState) then
             vm.free(hud_state_mem, HUD_STATE_ALLOC_BYTES)
+        end
+        if chat_log ~= (0 as *examine_mod.ChatLog) then
+            vm.free(chat_log_mem, CHAT_LOG_ALLOC_BYTES)
         end
         win.close(&window)
         vm.free(evq_mem, 4096)

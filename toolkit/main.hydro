@@ -249,12 +249,45 @@ function cmd_smoke(): i64
 	return 0
 end
 
+function chunk_type_name(t: u16): *const u8
+	match t
+		when rpak.RPAK_TYPE_MANIFEST then return "MANIFEST"
+		when rpak.RPAK_TYPE_ITEMS then return "ITEMS"
+		when rpak.RPAK_TYPE_NPCS then return "NPCS"
+		when rpak.RPAK_TYPE_QUEST_META then return "QUEST_META"
+		when rpak.RPAK_TYPE_REGIONS then return "REGIONS"
+		when rpak.RPAK_TYPE_SPELLBOOKS then return "SPELLBOOKS"
+		when rpak.RPAK_TYPE_FAMILIARS then return "FAMILIARS"
+		when rpak.RPAK_TYPE_DIARIES then return "DIARIES"
+		when rpak.RPAK_TYPE_KAHLUA_SRC then return "KAHLUA_SRC"
+		when rpak.RPAK_TYPE_REGION_SCRIPT then return "REGION_SCRIPT"
+		when rpak.RPAK_TYPE_PALETTE then return "PALETTE"
+		when rpak.RPAK_TYPE_REGION_MAP then return "REGION_MAP"
+		when rpak.RPAK_TYPE_REGION_COLL then return "REGION_COLL"
+		when rpak.RPAK_TYPE_REGION_LOCS then return "REGION_LOCS"
+		when rpak.RPAK_TYPE_MODEL then return "MODEL"
+		when rpak.RPAK_TYPE_SPRITE then return "SPRITE"
+		when rpak.RPAK_TYPE_FONT then return "FONT"
+		when rpak.RPAK_TYPE_LOC_DEFS then return "LOC_DEFS"
+		when rpak.RPAK_TYPE_ANIM then return "ANIM"
+		else return 0 as *const u8
+	end
+end
+
 function print_chunk_line(base: u64, toc_off: u64, i: u64)
 	local entry: *const rpak.RpakTocEntry = (base + toc_off + (i * 48)) as *const rpak.RpakTocEntry
 	print_cstr(STDOUT_FD, "  chunk[")
 	print_u64(STDOUT_FD, i)
 	print_cstr(STDOUT_FD, "] type=")
-	print_u64(STDOUT_FD, entry.chunk_type as u64)
+	local tname: *const u8 = chunk_type_name(entry.chunk_type)
+	if tname ~= (0 as *const u8) then
+		print_cstr(STDOUT_FD, tname)
+		print_cstr(STDOUT_FD, "(")
+		print_u64(STDOUT_FD, entry.chunk_type as u64)
+		print_cstr(STDOUT_FD, ")")
+	else
+		print_u64(STDOUT_FD, entry.chunk_type as u64)
+	end
 	print_cstr(STDOUT_FD, " id=")
 	print_u64(STDOUT_FD, entry.chunk_id as u64)
 	print_cstr(STDOUT_FD, " comp=")

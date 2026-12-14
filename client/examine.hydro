@@ -1,0 +1,345 @@
+// client/examine.hydro — Zero-Heap ChatLog Ring Buffer & Authentic RS2 Build 578 Examine Resolvers
+// Provides parchment chatbox message storage and Lumbridge loc/NPC/item examine text.
+
+// ---- Constants ----
+
+export const CHAT_LOG_CAP:  usize = 16
+export const CHAT_LINE_MAX: usize = 96
+
+// ---- Structs ----
+
+export struct ChatLogEntry
+	color: u32
+	len:   u16
+	_pad:  u16
+	text:  [96]u8
+end
+const assert(sizeof(ChatLogEntry) == 104)
+const assert(alignof(ChatLogEntry) == 4)
+const assert(offsetof(ChatLogEntry, color) == 0)
+const assert(offsetof(ChatLogEntry, len) == 4)
+const assert(offsetof(ChatLogEntry, _pad) == 6)
+const assert(offsetof(ChatLogEntry, text) == 8)
+
+export struct ChatLog
+	count: u32
+	head:  u32
+	lines: [16]ChatLogEntry
+end
+const assert(sizeof(ChatLog) == 1672)
+const assert(alignof(ChatLog) == 4)
+const assert(offsetof(ChatLog, count) == 0)
+const assert(offsetof(ChatLog, head) == 4)
+const assert(offsetof(ChatLog, lines) == 8)
+
+region text
+
+	// ---- Internal String Helpers ----
+
+	function to_lower_ascii(c: u8): u8
+		if c >= 65 and c <= 90 then
+			return c + 32
+		end
+		return c
+	end
+
+	function is_ascii_vowel(c: u8): bool
+		local lc: u8 = to_lower_ascii(c)
+		return lc == 97 or lc == 101 or lc == 105 or lc == 111 or lc == 117
+	end
+
+	function eq_ci(a: *const u8, b: *const u8): bool
+		if a == (0 as *const u8) or b == (0 as *const u8) then
+			return false
+		end
+		local i: usize = 0
+		while true do
+			local ca: u8 = to_lower_ascii(a[i])
+			local cb: u8 = to_lower_ascii(b[i])
+			if ca ~= cb then
+				return false
+			end
+			if ca == 0 then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function copy_cstr(dst: *u8, cap: usize, src: *const u8): usize
+		if dst == (0 as *u8) or cap == 0 then
+			return 0
+		end
+		if src == (0 as *const u8) then
+			dst[0] = 0
+			return 0
+		end
+		local limit: usize = cap - 1
+		local n: usize = 0
+		while n < limit and src[n] ~= 0 do
+			dst[n] = src[n]
+			n += 1
+		end
+		dst[n] = 0
+		return n
+	end
+
+	function append_cstr(dst: *u8, cap: usize, pos: usize, src: *const u8): usize
+		if dst == (0 as *u8) or cap == 0 then
+			return 0
+		end
+		local limit: usize = cap - 1
+		local n: usize = pos
+		if n > limit then
+			n = limit
+		end
+		if src ~= (0 as *const u8) then
+			local i: usize = 0
+			while n < limit and src[i] ~= 0 do
+				dst[n] = src[i]
+				n += 1
+				i += 1
+			end
+		end
+		dst[n] = 0
+		return n
+	end
+
+	// ---- ChatLog Ring Buffer ----
+
+	export function chat_log_init(log: *ChatLog)
+		if log == (0 as *ChatLog) then
+			return
+		end
+		log.count = 0
+		log.head = 0
+		local i: usize = 0
+		while i < CHAT_LOG_CAP do
+			log.lines[i].color = 0
+			log.lines[i].len = 0
+			log.lines[i]._pad = 0
+			log.lines[i].text[0] = 0
+			i += 1
+		end
+	end
+
+	export function chat_log_push(log: *ChatLog, text: *const u8, color: u32)
+		if log == (0 as *ChatLog) or text == (0 as *const u8) then
+			return
+		end
+		local cap_u32: u32 = CHAT_LOG_CAP as u32
+		local slot: usize = (log.head % cap_u32) as usize
+		local n: usize = copy_cstr(&log.lines[slot].text[0], CHAT_LINE_MAX, text)
+		log.lines[slot].color = color
+		log.lines[slot].len = n as u16
+		log.lines[slot]._pad = 0
+		log.head = ((slot + 1) % CHAT_LOG_CAP) as u32
+		if log.count < cap_u32 then
+			log.count += 1
+		end
+	end
+
+	export function chat_log_get_recent(log: *const ChatLog, age: u32): *const ChatLogEntry
+		if log == (0 as *const ChatLog) then
+			return 0 as *const ChatLogEntry
+		end
+		local cap_u32: u32 = CHAT_LOG_CAP as u32
+		local cnt: u32 = log.count
+		if cnt > cap_u32 then
+			cnt = cap_u32
+		end
+		if age >= cnt then
+			return 0 as *const ChatLogEntry
+		end
+		local h: u32 = log.head % cap_u32
+		local idx: usize = ((h + cap_u32 - 1 - age) % cap_u32) as usize
+		return &log.lines[idx]
+	end
+
+	// ---- Examine Resolvers ----
+
+	function examine_loc_by_id(obj_id: u32): *const u8
+		match obj_id
+		when 114 then return "A hot range, ideal for cooking food."
+		when 1276 then return "One of the most common trees in the land."
+		when 1278 then return "One of the most common trees in the land."
+		when 1281 then return "A beautiful old oak."
+		when 1282 then return "Not much life left in this tree."
+		when 1283 then return "Not much life left in this tree."
+		when 1286 then return "Not much life left in this tree."
+		when 1289 then return "Not much life left in this tree."
+		when 1308 then return "A willow tree."
+		when 5551 then return "A willow tree."
+		when 5552 then return "A willow tree."
+		when 5553 then return "A willow tree."
+		when 1309 then return "A sturdy yew tree."
+		when 2783 then return "Used for smithing metal items."
+		when 18493 then return "Directions to nearby landmarks."
+		when 29668 then return "Very hot!"
+		when 29670 then return "Very hot!"
+		when 36687 then return "Leads down into the cellar."
+		when 36773 then return "Leads to another floor of the castle."
+		when 36774 then return "Leads to another floor of the castle."
+		when 36775 then return "Leads to another floor of the castle."
+		when 36776 then return "Leads to another floor of the castle."
+		when 36777 then return "Leads to another floor of the castle."
+		when 36778 then return "Leads to another floor of the castle."
+		when 36786 then return "A safe place to store your valuables."
+		when 36970 then return "Used to spin wool and flax."
+		when 36971 then return "Cool water sparkles in the stone fountain."
+		when 36972 then return "An altar dedicated to Saradomin."
+		else return 0 as *const u8
+		end
+	end
+
+	function examine_loc_by_name(name: *const u8): *const u8
+		if name == (0 as *const u8) or name[0] == 0 then
+			return 0 as *const u8
+		end
+		if eq_ci(name, "Tree") then
+			return "One of the most common trees in the land."
+		elseif eq_ci(name, "Oak") then
+			return "A beautiful old oak."
+		elseif eq_ci(name, "Willow") then
+			return "A willow tree."
+		elseif eq_ci(name, "Yew") then
+			return "A sturdy yew tree."
+		elseif eq_ci(name, "Dead tree") then
+			return "Not much life left in this tree."
+		elseif eq_ci(name, "Bush") then
+			return "A leafy green bush."
+		elseif eq_ci(name, "Fountain") then
+			return "Cool water sparkles in the stone fountain."
+		elseif eq_ci(name, "Signpost") then
+			return "Directions to nearby landmarks."
+		elseif eq_ci(name, "Door") or eq_ci(name, "Large door") then
+			return "A sturdy wooden door."
+		elseif eq_ci(name, "Gate") then
+			return "A hinged wooden gate."
+		elseif eq_ci(name, "Staircase") then
+			return "Leads to another floor of the castle."
+		elseif eq_ci(name, "Ladder") then
+			return "I can climb this."
+		elseif eq_ci(name, "Trapdoor") then
+			return "Leads down into the cellar."
+		elseif eq_ci(name, "Cooking range") or eq_ci(name, "Range") then
+			return "A hot range, ideal for cooking food."
+		elseif eq_ci(name, "Bank booth") or eq_ci(name, "Bank table") then
+			return "A safe place to store your valuables."
+		elseif eq_ci(name, "Altar") then
+			return "An altar dedicated to Saradomin."
+		elseif eq_ci(name, "Statue") then
+			return "A weathered stone statue."
+		elseif eq_ci(name, "Barrel") then
+			return "A wooden barrel."
+		elseif eq_ci(name, "Crate") then
+			return "A sturdy wooden crate."
+		elseif eq_ci(name, "Bookcase") then
+			return "Shelves packed with dusty tomes."
+		elseif eq_ci(name, "Furnace") then
+			return "Very hot!"
+		elseif eq_ci(name, "Anvil") then
+			return "Used for smithing metal items."
+		elseif eq_ci(name, "Spinning wheel") then
+			return "Used to spin wool and flax."
+		elseif eq_ci(name, "Sink") then
+			return "Useful for filling containers with water."
+		elseif eq_ci(name, "Desk with book") then
+			return "A wooden desk with an open ledger."
+		elseif eq_ci(name, "Scroll desk") then
+			return "A desk covered in parchment scrolls."
+		elseif eq_ci(name, "Workbench") then
+			return "A craftsman's workbench."
+		elseif eq_ci(name, "Table") then
+			return "A solid wooden table."
+		elseif eq_ci(name, "Chair") or eq_ci(name, "Stool") or eq_ci(name, "Bench") then
+			return "Somewhere to rest your feet."
+		elseif eq_ci(name, "Bed") then
+			return "Looks comfortable."
+		elseif eq_ci(name, "Bust") then
+			return "A carved stone bust."
+		elseif eq_ci(name, "Grave") or eq_ci(name, "Gravestone") or eq_ci(name, "Memorial") then
+			return "In memory of a fallen adventurer."
+		elseif eq_ci(name, "Rocks") or eq_ci(name, "Tin rocks") or eq_ci(name, "Copper rocks") then
+			return "A rocky outcrop rich in ore."
+		elseif eq_ci(name, "Mill") or eq_ci(name, "Hopper") then
+			return "Used for grinding grain into flour."
+		elseif eq_ci(name, "Wheat") then
+			return "Golden stalks of wheat."
+		elseif eq_ci(name, "Flag") or eq_ci(name, "Banner") then
+			return "Bears the crest of Lumbridge."
+		elseif eq_ci(name, "Well") then
+			return "A deep stone well."
+		elseif eq_ci(name, "Bridge") then
+			return "Crosses the River Lum."
+		end
+		return 0 as *const u8
+	end
+
+	export function examine_loc(obj_id: u32, name: *const u8, out: *u8, out_cap: usize): usize
+		if out == (0 as *u8) or out_cap == 0 then
+			return 0
+		end
+		local matched: *const u8 = examine_loc_by_id(obj_id)
+		if matched == (0 as *const u8) then
+			matched = examine_loc_by_name(name)
+		end
+		if matched ~= (0 as *const u8) then
+			return copy_cstr(out, out_cap, matched)
+		end
+		if name ~= (0 as *const u8) and name[0] ~= 0 then
+			local pos: usize = 0
+			if is_ascii_vowel(name[0]) then
+				pos = copy_cstr(out, out_cap, "It's an ")
+			else
+				pos = copy_cstr(out, out_cap, "It's a ")
+			end
+			pos = append_cstr(out, out_cap, pos, name)
+			pos = append_cstr(out, out_cap, pos, ".")
+			return pos
+		end
+		return copy_cstr(out, out_cap, "Nothing interesting happens.")
+	end
+
+	export function examine_npc(npc_type: u16, out: *u8, out_cap: usize): usize
+		if out == (0 as *u8) or out_cap == 0 then
+			return 0
+		end
+		local msg: *const u8 = "An inhabitant of Lumbridge."
+		match npc_type
+		when 278 then msg = "The Duke's royal cook. He looks rather flustered."
+		when 100 then msg = "An ugly green creature."
+		when 101 then msg = "An ugly green creature."
+		when 4261 then msg = "An ugly green creature."
+		when 4262 then msg = "An ugly green creature."
+		when 4263 then msg = "An ugly green creature."
+		when 0 then msg = "A resident of Lumbridge."
+		else msg = "An inhabitant of Lumbridge."
+		end
+		return copy_cstr(out, out_cap, msg)
+	end
+
+	export function examine_item(item_id: u16, out: *u8, out_cap: usize): usize
+		if out == (0 as *u8) or out_cap == 0 then
+			return 0
+		end
+		local msg: *const u8 = "An interesting item."
+		match item_id
+		when 1321 then msg = "A vicious, curved bronze sword."
+		when 1333 then msg = "A vicious, curved rune sword."
+		when 995 then msg = "Lovely money!"
+		when 1944 then msg = "A fresh chicken egg."
+		when 1927 then msg = "A bucket full of creamy milk."
+		when 1933 then msg = "There is flour in this pot."
+		when 2309 then msg = "Nice crispy bread."
+		when 1511 then msg = "A number of wooden logs."
+		when 438 then msg = "This tin ore needs refining."
+		when 436 then msg = "This copper ore needs refining."
+		when 1891 then msg = "A freshly baked cake."
+		else msg = "An interesting item."
+		end
+		return copy_cstr(out, out_cap, msg)
+	end
+
+end
