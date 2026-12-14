@@ -1354,6 +1354,42 @@ region text
         end
     end
 
+    function draw_rs578_player(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, bank: *const assets.Rs578AssetBank, ad: *const ActorDesc, moving: bool, now_ns: u64)
+        if bank == (0 as *const assets.Rs578AssetBank) or bank.loaded == 0 or bank.has_player == 0 then
+            return
+        end
+        local bob: f32 = 0.0
+        if moving then
+            local step: u32 = ((now_ns / 30000000) % 16) as u32
+            if step > 8 then
+                step = 16 - step
+            end
+            bob = (step as f32) * 0.005
+        end
+        local xf: rast.RsModelXform
+        xf.wx        = ad.wx
+        xf.wy        = ad.wy + bob
+        xf.wz        = ad.wz
+        xf.yaw_rad   = ad.yaw_rad + 3.14159265
+        xf.scale     = 1.0
+        xf.pick_id   = ad.pick_id
+        xf.tint_rgb  = 0
+        xf.two_sided = 1
+        xf._pad[0]   = 0
+        xf._pad[1]   = 0
+        xf._pad[2]   = 0
+        local pi: usize = 0
+        while pi < 7 do
+            rast.render_rs578_model(rt, cam, &bank.player_parts[pi], &xf)
+            pi = pi + 1
+        end
+        if ad.weapon_id == 1321 and bank.has_bronze_scim ~= 0 then
+            rast.render_rs578_model(rt, cam, &bank.scim_bronze, &xf)
+        elseif ad.weapon_id == 1333 and bank.has_rune_scim ~= 0 then
+            rast.render_rs578_model(rt, cam, &bank.scim_rune, &xf)
+        end
+    end
+
     function pack_scenery(wx: f32, wz: f32, loc_id: u32, kind: u32): u64
         local x_q4: u32 = (wx * 16.0) as u32
         local z_q4: u32 = (wz * 16.0) as u32
@@ -1361,6 +1397,9 @@ region text
     end
 
     function draw_rs578_scenery(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, packed: u64)
+        if bank == (0 as *const assets.Rs578AssetBank) or bank.loaded == 0 then
+            return
+        end
         local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
         local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
         local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
@@ -1385,6 +1424,12 @@ region text
             rast.render_rs578_model(rt, cam, &bank.bank_booth_model, &xf)
         elseif kind == 3 then
             rast.render_rs578_model(rt, cam, &bank.range_model, &xf)
+        elseif kind == 4 then
+            rast.render_rs578_model(rt, cam, &bank.pillar_model, &xf)
+        elseif kind == 5 then
+            rast.render_rs578_model(rt, cam, &bank.willow_model, &xf)
+        elseif kind == 6 then
+            rast.render_rs578_model(rt, cam, &bank.fountain_model, &xf)
         else
             rast.render_rs578_model(rt, cam, &bank.tree_model, &xf)
         end
@@ -1433,7 +1478,6 @@ region text
                     p_attacking = true
                 end
             end
-            compute_actor_pose(&pose, 0, p_moving, p_attacking, ws.now_ns)
             local p_slot: u32 = ws.player_mesh_slot
             if p_slot >= kit_mod.MESH_CACHE_SLOTS then
                 p_slot = 0
@@ -1442,33 +1486,38 @@ region text
             if p_verts == 0 then
                 p_verts = 240
             end
-            local use_real_bronze: bool = has_assets and wep_id == 1321 and ws.assets.has_bronze_scim ~= 0
-            local use_real_rune: bool = has_assets and wep_id == 1333 and ws.assets.has_rune_scim ~= 0
             ad.wx = ws.player_x; ad.wy = hp; ad.wz = ws.player_z; ad.yaw_rad = ws.player_yaw
             ad.tunic_col = PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
             ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
             rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
-            if use_real_bronze or use_real_rune then
-                ad.weapon_id = 0
-            end
-            draw_skeletal_actor(rt, cam, &pose, &ad)
-            if use_real_bronze or use_real_rune then
-                local wxf: rast.RsModelXform
-                wxf.wx        = ws.player_x
-                wxf.wy        = hp
-                wxf.wz        = ws.player_z
-                wxf.yaw_rad   = ws.player_yaw + 3.14159265
-                wxf.scale     = 1.0
-                wxf.pick_id   = player_pid
-                wxf.tint_rgb  = 0
-                wxf.two_sided = 1
-                wxf._pad[0]   = 0
-                wxf._pad[1]   = 0
-                wxf._pad[2]   = 0
-                if use_real_bronze then
-                    rast.render_rs578_model(rt, cam, &ws.assets.scim_bronze, &wxf)
-                else
-                    rast.render_rs578_model(rt, cam, &ws.assets.scim_rune, &wxf)
+            if has_assets and ws.assets.has_player ~= 0 then
+                draw_rs578_player(rt, cam, ws.assets, &ad, p_moving, ws.now_ns)
+            else
+                local use_real_bronze: bool = has_assets and wep_id == 1321 and ws.assets.has_bronze_scim ~= 0
+                local use_real_rune: bool = has_assets and wep_id == 1333 and ws.assets.has_rune_scim ~= 0
+                if use_real_bronze or use_real_rune then
+                    ad.weapon_id = 0
+                end
+                compute_actor_pose(&pose, 0, p_moving, p_attacking, ws.now_ns)
+                draw_skeletal_actor(rt, cam, &pose, &ad)
+                if use_real_bronze or use_real_rune then
+                    local wxf: rast.RsModelXform
+                    wxf.wx        = ws.player_x
+                    wxf.wy        = hp
+                    wxf.wz        = ws.player_z
+                    wxf.yaw_rad   = ws.player_yaw + 3.14159265
+                    wxf.scale     = 1.0
+                    wxf.pick_id   = player_pid
+                    wxf.tint_rgb  = 0
+                    wxf.two_sided = 1
+                    wxf._pad[0]   = 0
+                    wxf._pad[1]   = 0
+                    wxf._pad[2]   = 0
+                    if use_real_bronze then
+                        rast.render_rs578_model(rt, cam, &ws.assets.scim_bronze, &wxf)
+                    else
+                        rast.render_rs578_model(rt, cam, &ws.assets.scim_rune, &wxf)
+                    end
                 end
             end
         end
@@ -1494,12 +1543,16 @@ region text
                         local rdz: f32 = (nc.remote_players[ri as usize].curr_y as i32 - nc.remote_players[ri as usize].prev_y as i32) as f32
                         ryaw = yaw_from_delta(rdx, rdz)
                     end
-                    compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
                     ad.wx = rx; ad.wy = rh; ad.wz = rz; ad.yaw_rad = ryaw
                     ad.tunic_col = REMOTE_PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                     ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
                     rhi_push_actor(ws.rhi_ring, &ad, 128 + ri, 240, 1)
-                    draw_skeletal_actor(rt, cam, &pose, &ad)
+                    if has_assets and ws.assets.has_player ~= 0 then
+                        draw_rs578_player(rt, cam, ws.assets, &ad, r_moving, ws.now_ns)
+                    else
+                        compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
+                        draw_skeletal_actor(rt, cam, &pose, &ad)
+                    end
                 end
                 ri = ri + 1
             end
@@ -1599,10 +1652,17 @@ region text
         // 5. Render region-specific decorative landmarks (PICK_LOC)
         if rkind == 0 then
             // Lumbridge Castle pillars, meadow trees & mining rocks
-            draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
-            draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
-            draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
-            draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
+            if has_assets and ws.assets.has_pillar ~= 0 then
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(25.5, 29.5, 100, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(25.5, 34.5, 101, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(24.5, 27.5, 102, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(24.5, 36.5, 103, 4))
+            else
+                draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
+                draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
+                draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
+                draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
+            end
 
             if has_assets and ws.assets.has_tree ~= 0 then
                 if ws.chunk_is_rs578 ~= 0 then
@@ -1645,33 +1705,51 @@ region text
             end
         elseif rkind == 1 then
             // Draynor: 2 dark willow trees north of the marsh
-            draw_willow_tree(rt, cam, chunk, 27.5, 42.5, 210)
-            draw_willow_tree(rt, cam, chunk, 37.5, 42.5, 211)
+            if has_assets and ws.assets.has_willow ~= 0 then
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(27.5, 42.5, 210, 5))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 42.5, 211, 5))
+            else
+                draw_willow_tree(rt, cam, chunk, 27.5, 42.5, 210)
+                draw_willow_tree(rt, cam, chunk, 37.5, 42.5, 211)
+            end
         elseif rkind == 2 then
             // Al Kharid: 2 sandstone palace pillars
             draw_sandstone_pillar(rt, cam, chunk, 34.5, 29.5, 110)
             draw_sandstone_pillar(rt, cam, chunk, 34.5, 34.5, 111)
         elseif rkind == 3 then
             // Varrock: 4 grand plaza stone pillars around the fountain
-            draw_pillar(rt, cam, chunk, 28.5, 28.5, 120)
-            draw_pillar(rt, cam, chunk, 36.5, 28.5, 121)
-            draw_pillar(rt, cam, chunk, 28.5, 36.5, 122)
-            draw_pillar(rt, cam, chunk, 36.5, 36.5, 123)
+            if has_assets and ws.assets.has_pillar ~= 0 then
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 28.5, 120, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 28.5, 121, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 36.5, 122, 4))
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 36.5, 123, 4))
+            else
+                draw_pillar(rt, cam, chunk, 28.5, 28.5, 120)
+                draw_pillar(rt, cam, chunk, 36.5, 28.5, 121)
+                draw_pillar(rt, cam, chunk, 28.5, 36.5, 122)
+                draw_pillar(rt, cam, chunk, 36.5, 36.5, 123)
+            end
+            if has_assets and ws.assets.has_fountain ~= 0 then
+                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(32.5, 32.5, 124, 6))
+            end
         end
 
-        // 5a. M22 3D VFX (spell projectiles, Ice Barrage frost cube, skilling & combat bursts)
+        // 5a. M22 3D VFX (real Build 578 spell GFX models, Ice Barrage frost cube, skilling & combat bursts)
         if ws.vfx_state ~= nil then
-            vfx.vfx_render_3d(ws.vfx_state, rt, cam, chunk, ws.now_ns)
+            vfx.vfx_render_3d_models(ws.vfx_state, rt, cam, chunk, ws.assets, ws.now_ns)
         end
 
-        // 5b. M22 Overhead Prayer & Vengeance skull badges (underneath 2D HUD)
+        // 5b. M22 3D Vengeance skull & Overhead Prayer / Vengeance badges (underneath 2D HUD)
         if not online or online_ready then
-            local ov_fb: fb.SwFb
-            rt_to_swfb(rt, &ov_fb)
             local p_pos: vfx.VfxPos3
             p_pos.x = ws.player_x
             p_pos.y = hp
             p_pos.z = ws.player_z
+            if ws.vfx_state ~= nil then
+                vfx.vfx_render_vengeance_3d(ws.vfx_state, rt, cam, &p_pos, ws.assets, ws.now_ns)
+            end
+            local ov_fb: fb.SwFb
+            rt_to_swfb(rt, &ov_fb)
             local pray_mask: u32 = 0
             if online_ready then
                 pray_mask = nc.pray_active_mask

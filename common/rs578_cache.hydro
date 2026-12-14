@@ -1400,6 +1400,26 @@ region text
 		return rs578_decode_model_buf(dec_buf, dlen as usize, model_id, out_model)
 	end
 
+	// Apply an RS2 ObjType/SpotAnimType op 40 HSL recolor (src_hsl -> dst_hsl) across faces.
+	export function rs578_recolor_model(m: *Rs578Model, src_hsl: u16, dst_hsl: u16)
+		if m == (0 as *Rs578Model) then
+			return
+		end
+		local dst_argb: u32 = rs578_hsl_to_argb(dst_hsl)
+		local fc: usize = m.face_count as usize
+		if fc > 2048 then
+			fc = 2048
+		end
+		local fi: usize = 0
+		while fi < fc do
+			if m.face_hsl[fi] == src_hsl and m.face_rgb[fi] ~= 0 then
+				m.face_hsl[fi] = dst_hsl
+				m.face_rgb[fi] = dst_argb
+			end
+			fi += 1
+		end
+	end
+
 	// ---- JS5 XTEA Decryption ----
 
 	export function rs578_xtea_decrypt_js5(buf: *u8, len: usize, key16: *const u8): bool

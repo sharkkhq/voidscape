@@ -12,7 +12,7 @@ import "build/gen/render/terrain.hydro.asm" as terr
 export const ASSET_ICON_W: u32 = 32
 export const ASSET_ICON_H: u32 = 28
 export const ASSET_ICON_PIXELS: usize = 896
-export const ASSET_BANK_ALLOC_BYTES: usize = 524288
+export const ASSET_BANK_ALLOC_BYTES: usize = 1048576
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
@@ -27,7 +27,12 @@ export struct Rs578AssetBank
 	has_rune_scim:    u8
 	has_bank_booth:   u8
 	has_range:        u8
-	_pad0:            [3]u8
+	has_player:       u8
+	has_vfx_models:   u8
+	has_pillar:       u8
+	has_willow:       u8
+	has_fountain:     u8
+	_pad0:            [2]u8
 	cache_dir:        [256]u8
 	palette:          rs578.Rs578Palette
 	cook_model:       rs578.Rs578Model
@@ -38,6 +43,14 @@ export struct Rs578AssetBank
 	rock_model:       rs578.Rs578Model
 	bank_booth_model: rs578.Rs578Model
 	range_model:      rs578.Rs578Model
+	player_parts:     [7]rs578.Rs578Model
+	vfx_wind_strike:  rs578.Rs578Model
+	vfx_fire_surge:   rs578.Rs578Model
+	vfx_ice_barrage:  rs578.Rs578Model
+	vfx_vengeance:    rs578.Rs578Model
+	pillar_model:     rs578.Rs578Model
+	willow_model:     rs578.Rs578Model
+	fountain_model:   rs578.Rs578Model
 	icon_flags:       u32
 	icon_coins:       [896]u32
 	icon_bronze_scim: [896]u32
@@ -46,7 +59,7 @@ export struct Rs578AssetBank
 	icon_milk:        [896]u32
 	icon_flour:       [896]u32
 end
-const assert(sizeof(Rs578AssetBank) == 423300)
+const assert(sizeof(Rs578AssetBank) == 853496)
 const assert(sizeof(Rs578AssetBank) <= ASSET_BANK_ALLOC_BYTES)
 const assert(alignof(Rs578AssetBank) == 4)
 
@@ -62,9 +75,22 @@ region text
 		return 0
 	end
 
+	function recolor_bronze_scim(m: *rs578.Rs578Model)
+		// Exact idx 19 Item 1321 (Bronze scimitar) op 40 recolor table
+		rs578.rs578_recolor_model(m, 127, 4580)
+		rs578.rs578_recolor_model(m, 82, 4535)
+		rs578.rs578_recolor_model(m, 75, 4528)
+		rs578.rs578_recolor_model(m, 41, 4494)
+		rs578.rs578_recolor_model(m, 48, 4501)
+		rs578.rs578_recolor_model(m, 57, 4510)
+	end
+
 	function load_icon_into(cache_dir: *const u8, model_id: u32, tmp_m: *rs578.Rs578Model, scratch: *u8, dst_icon: *u32): bool
 		if rs578.rs578_load_model(cache_dir, model_id, tmp_m, scratch) ~= 0 then
 			return false
+		end
+		if model_id == 2373 then
+			recolor_bronze_scim(tmp_m)
 		end
 		return rast.render_rs578_icon(tmp_m, dst_icon, ASSET_ICON_W, ASSET_ICON_H, 0.55, 0.35)
 	end
@@ -126,6 +152,7 @@ region text
 		end
 
 		if rs578.rs578_load_model(&bank.cache_dir[0], 490, &bank.scim_bronze, scratch) == 0 then
+			recolor_bronze_scim(&bank.scim_bronze)
 			bank.has_bronze_scim = 1
 		end
 		if rs578.rs578_load_model(&bank.cache_dir[0], 48112, &bank.scim_rune, scratch) == 0 then
@@ -142,6 +169,44 @@ region text
 		end
 		if rs578.rs578_load_model(&bank.cache_dir[0], 12616, &bank.range_model, scratch) == 0 then
 			bank.has_range = 1
+		end
+
+		// 2b. Load 7-part male player character models (Head, Jaw, Torso, Arms, Hands, Legs, Feet)
+		local p0: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 230, &bank.player_parts[0], scratch)
+		local p1: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 249, &bank.player_parts[1], scratch)
+		local p2: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 292, &bank.player_parts[2], scratch)
+		local p3: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 151, &bank.player_parts[3], scratch)
+		local p4: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 176, &bank.player_parts[4], scratch)
+		local p5: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 40250, &bank.player_parts[5], scratch)
+		local p6: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 181, &bank.player_parts[6], scratch)
+		if p0 == 0 and p1 == 0 and p2 == 0 and p3 == 0 and p4 == 0 and p5 == 0 and p6 == 0 then
+			bank.has_player = 1
+		end
+
+		// 2c. Load 3D spell GFX models (Wind Strike 3081+recol, Fire Bolt 3087, Ice Burst/Barrage block 6387, Vengeance Skull 16828)
+		local v0: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 3081, &bank.vfx_wind_strike, scratch)
+		if v0 == 0 then
+			// Exact idx 21 SpotAnim 91 (Wind Strike) op 40 recolor: red/yellow -> white/silver air
+			rs578.rs578_recolor_model(&bank.vfx_wind_strike, 947, 127)
+			rs578.rs578_recolor_model(&bank.vfx_wind_strike, 926, 43119)
+			rs578.rs578_recolor_model(&bank.vfx_wind_strike, 11200, 127)
+		end
+		local v1: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 3087, &bank.vfx_fire_surge, scratch)
+		local v2: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 6387, &bank.vfx_ice_barrage, scratch)
+		local v3: i32 = rs578.rs578_load_model(&bank.cache_dir[0], 16828, &bank.vfx_vengeance, scratch)
+		if v0 == 0 and v1 == 0 and v2 == 0 and v3 == 0 then
+			bank.has_vfx_models = 1
+		end
+
+		// 2d. Load architecture & scenery models (Castle Pillar, Draynor Willow, Varrock Fountain)
+		if rs578.rs578_load_model(&bank.cache_dir[0], 37408, &bank.pillar_model, scratch) == 0 then
+			bank.has_pillar = 1
+		end
+		if rs578.rs578_load_model(&bank.cache_dir[0], 5528, &bank.willow_model, scratch) == 0 then
+			bank.has_willow = 1
+		end
+		if rs578.rs578_load_model(&bank.cache_dir[0], 50136, &bank.fountain_model, scratch) == 0 then
+			bank.has_fountain = 1
 		end
 
 		// 3. Pre-render 32x28 3D item icons (bitmask: 1=coins, 2=bronze_scim, 4=rune_scim, 8=egg, 16=milk, 32=flour)

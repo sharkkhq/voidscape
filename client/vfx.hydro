@@ -10,6 +10,7 @@ import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/client/cache_assets.hydro.asm" as assets
 
 export const VFX_MAX_PROJ: usize = 8
 export const VFX_MAX_PARTS: usize = 16
@@ -381,6 +382,41 @@ region text
 		recount_active(v)
 	end
 
+	function render_burst_particles(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, now_ns: u64)
+		local box: [6]f32
+		local active_parts: u32 = 0
+		local i: usize = 0
+		while i < VFX_MAX_PARTS do
+			if v.parts[i].active ~= 0 then
+				if v.parts[i].dur_ns == 0 or now_ns < v.parts[i].start_ns or (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
+					v.parts[i].active = 0
+				else
+					local dt_ns: u64 = now_ns - v.parts[i].start_ns
+					local dt: f32 = (dt_ns as f32) * 0.000000001
+					local px: f32 = v.parts[i].wx + v.parts[i].vx * dt
+					local py: f32 = v.parts[i].wy + v.parts[i].vy * dt - 1.8 * dt * dt
+					local pz: f32 = v.parts[i].wz + v.parts[i].vz * dt
+					local min_py: f32 = rast.terrain_surface_height(chunk, px, pz) + 0.15
+					if py < min_py then
+						py = min_py
+					end
+					local life_t: f32 = (dt_ns as f32) / (v.parts[i].dur_ns as f32)
+					local sz: f32 = 0.14 * (1.0 - 0.5 * life_t)
+					if sz < 0.06 then
+						sz = 0.06
+					end
+
+					box[0] = px; box[1] = py; box[2] = pz
+					box[3] = sz; box[4] = sz; box[5] = sz
+					rast.render_box_entity(rt, cam, &box[0], v.parts[i].col, 0)
+					active_parts += 1
+				end
+			end
+			i += 1
+		end
+		v.active_part_count = active_parts
+	end
+
 	export function vfx_render_3d(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, now_ns: u64)
 		if v == nil or rt == nil or cam == nil then
 			return
@@ -471,37 +507,115 @@ region text
 		end
 
 		// 3. Active rising 3D burst particles (gravity -1.8 * dt^2)
-		local active_parts: u32 = 0
-		i = 0
-		while i < VFX_MAX_PARTS do
-			if v.parts[i].active ~= 0 then
-				if v.parts[i].dur_ns == 0 or now_ns < v.parts[i].start_ns or (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
-					v.parts[i].active = 0
-				else
-					local dt_ns: u64 = now_ns - v.parts[i].start_ns
-					local dt: f32 = (dt_ns as f32) * 0.000000001
-					local px: f32 = v.parts[i].wx + v.parts[i].vx * dt
-					local py: f32 = v.parts[i].wy + v.parts[i].vy * dt - 1.8 * dt * dt
-					local pz: f32 = v.parts[i].wz + v.parts[i].vz * dt
-					local min_py: f32 = rast.terrain_surface_height(chunk, px, pz) + 0.15
-					if py < min_py then
-						py = min_py
-					end
-					local life_t: f32 = (dt_ns as f32) / (v.parts[i].dur_ns as f32)
-					local sz: f32 = 0.14 * (1.0 - 0.5 * life_t)
-					if sz < 0.06 then
-						sz = 0.06
-					end
+		render_burst_particles(v, rt, cam, chunk, now_ns)
+	end
 
-					box[0] = px; box[1] = py; box[2] = pz
-					box[3] = sz; box[4] = sz; box[5] = sz
-					rast.render_box_entity(rt, cam, &box[0], v.parts[i].col, 0)
-					active_parts += 1
+	export function vfx_render_3d_models(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, now_ns: u64)
+		if v == nil or rt == nil or cam == nil then
+			return
+		end
+		if bank == nil or bank.loaded == 0 or bank.has_vfx_models == 0 then
+			vfx_render_3d(v, rt, cam, chunk, now_ns)
+			return
+		end
+
+		local xf: rast.RsModelXform
+		xf.yaw_rad = 0.0
+		xf.pick_id = 0
+		xf.tint_rgb = 0
+		xf.two_sided = 1
+		xf._pad[0] = 0
+		xf._pad[1] = 0
+		xf._pad[2] = 0
+
+		// 1. Active spell projectiles using real Build 578 GFX models
+		local active_projs: u32 = 0
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			if v.projs[i].active ~= 0 then
+				if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+					v.projs[i].active = 0
+				else
+					local elapsed_ns: u64 = now_ns - v.projs[i].start_ns
+					local t: f32 = (elapsed_ns as f32) / (v.projs[i].dur_ns as f32)
+					if t < 0.0 then t = 0.0 end
+					if t > 1.0 then t = 1.0 end
+
+					local wx: f32 = v.projs[i].sx + (v.projs[i].tx - v.projs[i].sx) * t
+					local wz: f32 = v.projs[i].sz + (v.projs[i].tz - v.projs[i].sz) * t
+					local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
+					local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+					local gy: f32 = sy_g + t * (ty_g - sy_g)
+					local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
+
+					xf.wx = wx
+					xf.wy = wy
+					xf.wz = wz
+					xf.yaw_rad = 0.0
+
+					local sid: u16 = v.projs[i].spell_id
+					if sid == 2 then
+						xf.scale = 0.85
+						rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
+					elseif sid == 3 then
+						xf.scale = 0.35
+						rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+					else
+						xf.scale = 0.75
+						rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+					end
+					active_projs += 1
 				end
 			end
 			i += 1
 		end
-		v.active_part_count = active_parts
+		v.active_proj_count = active_projs
+
+		// 2. 3D Ice Barrage freeze block model grounded at target (model 6387, Y: [-248..24])
+		if v.ice_active ~= 0 then
+			if now_ns >= v.ice_until_ns then
+				v.ice_active = 0
+			else
+				local ice_gy: f32 = rast.terrain_surface_height(chunk, v.ice_x, v.ice_z)
+				xf.wx = v.ice_x
+				xf.wy = ice_gy
+				xf.wz = v.ice_z
+				xf.yaw_rad = 0.0
+				xf.scale = 0.85
+				rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+			end
+		end
+
+		// 3. Active rising 3D burst particles (gravity -1.8 * dt^2)
+		render_burst_particles(v, rt, cam, chunk, now_ns)
+	end
+
+	export function vfx_render_vengeance_3d(v: *const VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, bank: *const assets.Rs578AssetBank, now_ns: u64)
+		if v == nil or rt == nil or cam == nil or pos == nil or bank == nil then
+			return
+		end
+		if bank.loaded == 0 or bank.has_vfx_models == 0 or now_ns >= v.veng_until_ns then
+			return
+		end
+
+		local phase: u64 = (now_ns / 16000000) % 628
+		local yaw: f32 = (phase as f32) * 0.01
+
+		// Model 16828 (SpotAnim 726 Vengeance Skull) spans Y: [-223..-117] (+0.91..+1.74 tiles),
+		// so wy = pos.y + 0.40 places the rotating skull right over the player's head.
+		local xf: rast.RsModelXform
+		xf.wx = pos.x
+		xf.wy = pos.y + 0.40
+		xf.wz = pos.z
+		xf.yaw_rad = yaw
+		xf.scale = 0.85
+		xf.pick_id = 0
+		xf.tint_rgb = 0
+		xf.two_sided = 1
+		xf._pad[0] = 0
+		xf._pad[1] = 0
+		xf._pad[2] = 0
+		rast.render_rs578_model(rt, cam, &bank.vfx_vengeance, &xf)
 	end
 
 	export function vfx_render_overheads(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, pray_mask: u32, now_ns: u64)

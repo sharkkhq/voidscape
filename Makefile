@@ -56,7 +56,7 @@ $(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm
 $(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/client/cache_assets.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
 $(GEN_DIR)/client/ui_views.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
-$(GEN_DIR)/client/vfx.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm
+$(GEN_DIR)/client/vfx.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
 $(GEN_DIR)/client/main.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/render/kit_mesh.hydro.asm $(GEN_DIR)/client/input.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/audio_host.hydro.asm $(GEN_DIR)/client/hud_panel.hydro.asm $(GEN_DIR)/client/ui_views.hydro.asm $(GEN_DIR)/client/vfx.hydro.asm
 $(GEN_DIR)/server/world.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/engine/sim/skilling.hydro.asm: $(GEN_DIR)/engine/sim/era2009.hydro.asm
