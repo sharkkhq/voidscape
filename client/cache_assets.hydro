@@ -689,19 +689,8 @@ region text
 		end
 	end
 
-	// Bounds-checked proportional bitmap text blitter with 1px black drop-shadow (falls back to 5x7 font).
-	export function assets_draw_text(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
-		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
-			return
-		end
-		if font == nil or font.loaded == 0 then
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
-			return
-		end
-		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
-			return
-		end
-
+	// Internal single-pass proportional bitmap text rasterizer (caller validates fb and font).
+	function draw_text_pass(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
 		local fbw: i64 = fb.w as i64
 		local fbh: i64 = fb.h as i64
 		local pixels: *u32 = fb.pixels
@@ -724,26 +713,24 @@ region text
 				end
 				local ox: i64 = pen_x + ((font.gx[g] as i32) as i64)
 				local oy: i64 = base_y + ((font.gy[g] as i32) as i64)
-				if gw > 0 and gh > 0 and ox < fbw and ox + (gw as i64) + 1 > 0 and oy < fbh and oy + (gh as i64) + 1 > 0 then
+				if gw > 0 and gh > 0 and ox < fbw and ox + (gw as i64) > 0 and oy < fbh and oy + (gh as i64) > 0 then
 					local gbase: usize = g * 256
 					local py: u32 = 0
 					while py < gh do
 						local dpy: i64 = oy + (py as i64)
-						local spy: i64 = dpy + 1
-						local row_off: usize = gbase + ((py as usize) * 16)
-						local px: u32 = 0
-						while px < gw do
-							if font.bits[row_off + (px as usize)] >= 128 then
-								local dpx: i64 = ox + (px as i64)
-								local spx: i64 = dpx + 1
-								if spx >= 0 and spx < fbw and spy >= 0 and spy < fbh then
-									pixels[(spy as usize) * stride + (spx as usize)] = 0xFF000000
+						if dpy >= 0 and dpy < fbh then
+							local dst_row: usize = (dpy as usize) * stride
+							local row_off: usize = gbase + ((py as usize) * 16)
+							local px: u32 = 0
+							while px < gw do
+								if font.bits[row_off + (px as usize)] >= 128 then
+									local dpx: i64 = ox + (px as i64)
+									if dpx >= 0 and dpx < fbw then
+										pixels[dst_row + (dpx as usize)] = rgba
+									end
 								end
-								if dpx >= 0 and dpx < fbw and dpy >= 0 and dpy < fbh then
-									pixels[(dpy as usize) * stride + (dpx as usize)] = rgba
-								end
+								px += 1
 							end
-							px += 1
 						end
 						py += 1
 					end
@@ -764,12 +751,41 @@ region text
 		end
 	end
 
-	export function assets_draw_u32(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)
-		if fb == nil then
+	// Bounds-checked proportional bitmap text blitter with clean 2-pass 1px black drop-shadow (falls back to 5x7 font).
+	export function assets_draw_text(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
 			return
 		end
+		if font == nil or font.loaded == 0 then
+			swfb.draw_text_5x7(fb, x, y, s, rgba)
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		// Pass 1: 1px black drop-shadow across whole string
+		draw_text_pass(fb, font, x + 1, y + 1, s, 0xFF000000)
+		// Pass 2: foreground ink across whole string (never clobbered by subsequent shadow pixels)
+		draw_text_pass(fb, font, x, y, s, rgba)
+	end
+
+	// Bounds-checked proportional bitmap text blitter without drop-shadow (for parchment chatbox; falls back to 5x7 font).
+	export function assets_draw_text_plain(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		if font == nil or font.loaded == 0 then
+			swfb.draw_text_5x7(fb, x, y, s, rgba)
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		draw_text_pass(fb, font, x, y, s, rgba)
+	end
+
+	function format_u32_decimal(val: u32, buf: *u8)
 		local rev: [16]u8
-		local buf: [16]u8
 		local n: usize = 0
 		if val == 0 then
 			buf[0] = 48
@@ -788,7 +804,24 @@ region text
 			end
 			buf[n] = 0
 		end
+	end
+
+	export function assets_draw_u32(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)
+		if fb == nil then
+			return
+		end
+		local buf: [16]u8
+		format_u32_decimal(val, &buf[0])
 		assets_draw_text(fb, font, x, y, &buf[0], rgba)
+	end
+
+	export function assets_draw_u32_plain(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)
+		if fb == nil then
+			return
+		end
+		local buf: [16]u8
+		format_u32_decimal(val, &buf[0])
+		assets_draw_text_plain(fb, font, x, y, &buf[0], rgba)
 	end
 
 	// Reads OpenRS2 xteas.json, resolves key for region_id, and decodes l<rx>_<ry> placements.

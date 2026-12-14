@@ -201,6 +201,30 @@ region text
         end
     end
 
+    function write_stdout_u64(val: u64)
+        local rev: [24]u8
+        local buf: [24]u8
+        local n: usize = 0
+        if val == 0 then
+            buf[0] = 48
+            buf[1] = 0
+        else
+            local v: u64 = val
+            while v > 0 and n < 23 do
+                rev[n] = (48 + (v % 10)) as u8
+                v = v / 10
+                n = n + 1
+            end
+            local i: usize = 0
+            while i < n do
+                buf[i] = rev[n - 1 - i]
+                i = i + 1
+            end
+            buf[n] = 0
+        end
+        write_stdout(&buf[0])
+    end
+
     function parse_u64_dec(s: *const u8, out: *u64): bool
         if s == (0 as *const u8) or out == (0 as *u64) or s[0] == 0 then
             return false
@@ -462,17 +486,16 @@ region text
         if orb_r < 6 then
             orb_r = 6
         end
-        local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
-        if orb_x < orb_r + 2 then
-            orb_x = orb_r + 2
-        end
-        local step_y: i32 = (hud.minimap_size as i32) / 4
-        local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
-        local cx: i64 = (orb_x + 2) as i64
-        local cy: i64 = (base_oy + step_y * 3) as i64
+        local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+        local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+        local cx: i64 = (mm_cx + mm_r - 10) as i64
+        local cy: i64 = (mm_cy + mm_r - 10) as i64
         local dx: i64 = (px as i64) - cx
         local dy: i64 = (py as i64) - cy
-        local hit_r: i64 = (orb_r + 2) as i64
+        local hit_r: i64 = (orb_r + 6) as i64
+        if hit_r < 16 then
+            hit_r = 16
+        end
         return (dx * dx + dy * dy) <= (hit_r * hit_r)
     end
 
@@ -737,11 +760,245 @@ region text
         end
     end
 
-    function draw_live_hud_details(rt: *rast.RenderTarget3D, nc: *const netc.NetClient, hud_state: *const hud_mod.HudState, bank: *const assets.Rs578AssetBank, ui_state: *const uiviews.UiState)
+    function chat_tab_label(idx: i32): *const u8
+        match idx
+        when 0 then return "All"
+        when 1 then return "Game"
+        when 2 then return "Public"
+        when 3 then return "Private"
+        when 4 then return "Clan"
+        else return "Trade"
+        end
+    end
+
+    function draw_chat_chrome(sfb: *fb.SwFb, hud: *const fb.HudLayout, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, online_ready: bool, cook_stage: u32)
+        local cx: i32 = hud.chat_x as i32
+        local cy: i32 = hud.chat_y as i32
+        local cw: i32 = hud.chat_w as i32
+        local ch: i32 = hud.chat_h as i32
+        if cw <= 120 or ch <= 48 then
+            return
+        end
+
+        local bg_h: i32 = ch - 22
+        local bg_xy: u64 = ((cx as u32) as u64) | (((cy as u32) as u64) << 32)
+        local bg_wh: u64 = ((cw as u32) as u64) | (((bg_h as u32) as u64) << 32)
+        vpak_scene.vpak_blit_big_scaled(sfb, bg_xy, bg_wh, &vsc.sp_chatbox_bg)
+
+        // Authentic mixed-case RS2 text using crisp shadowless dark ink on parchment
+        local tx: i32 = cx + 12
+        assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 12, "Welcome to Voidscape.", 0xFF000000)
+        if online_ready then
+            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
+        else
+            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
+        end
+        if ch > 64 then
+            if cook_stage == 0 then
+                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Not started", 0xFF800000)
+            elseif cook_stage == 1 then
+                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: In progress", 0xFF800000)
+            else
+                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Complete!", 0xFF005000)
+            end
+        end
+
+        // Bottom bar: 6 real chat tab buttons (1019) + 1 Report Abuse button (1024)
+        local bar_y: i32 = cy + ch - 22
+        local rep_w: i32 = (cw * 22) / 100
+        if rep_w < 72 then
+            rep_w = 72
+        end
+        local ct_w: i32 = (cw - rep_w) / 6
+        if ct_w < 16 then
+            ct_w = 16
+        end
+        local bi: i32 = 0
+        while bi < 6 do
+            local bx: i32 = cx + bi * ct_w
+            local b_xy: u64 = ((bx as u32) as u64) | (((bar_y as u32) as u64) << 32)
+            local b_wh: u64 = ((ct_w as u32) as u64) | ((22 as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, b_xy, b_wh, &vsc.sp_chat_tab)
+            local lbl: *const u8 = chat_tab_label(bi)
+            local llen: i32 = cstr_len(lbl) as i32
+            local lx: i32 = bx + ((ct_w - (llen * 6)) / 2)
+            if lx < bx + 3 then
+                lx = bx + 3
+            end
+            local col: u32 = 0xFFFFE8A0
+            if bi == 0 then
+                col = 0xFFFFFFFF
+            end
+            assets.assets_draw_text(sfb, &bank.font_p12, lx, bar_y + 5, lbl, col)
+            bi = bi + 1
+        end
+
+        local rx: i32 = cx + 6 * ct_w
+        local rw: i32 = cw - 6 * ct_w
+        if rw > 8 then
+            local r_xy: u64 = ((rx as u32) as u64) | (((bar_y as u32) as u64) << 32)
+            local r_wh: u64 = ((rw as u32) as u64) | ((22 as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, r_xy, r_wh, &vsc.sp_report_btn)
+            local rlx: i32 = rx + ((rw - 72) / 2)
+            if rlx < rx + 4 then
+                rlx = rx + 4
+            end
+            assets.assets_draw_text(sfb, &bank.font_p12, rlx, bar_y + 5, "Report Abuse", 0xFFFFFFFF)
+        end
+    end
+
+    function draw_real_minimap(sfb: *fb.SwFb, hud: *const fb.HudLayout, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
+        if sfb == (0 as *fb.SwFb) or hud == (0 as *const fb.HudLayout) or cam == (0 as *const cam_mod.OrbitCamera) or chunk == (0 as *const terr_mod.TerrainChunk) or ws == (0 as *const WorldState) then
+            return
+        end
+        if (sfb.pixels as u64) == 0 or ws.assets == (0 as *const assets.Rs578AssetBank) or ws.vsc == (0 as *const vpak_scene.VpakScene) then
+            return
+        end
+        if sfb.w == 0 or sfb.h == 0 or sfb.w > 32768 or sfb.h > 32768 or sfb.stride_px < sfb.w or sfb.stride_px > 32768 then
+            return
+        end
+        if hud.minimap_size < 16 then
+            return
+        end
+
+        local bank: *const assets.Rs578AssetBank = ws.assets
+        local vsc: *const vpak_scene.VpakScene = ws.vsc
+        local mm_r: i32 = (hud.minimap_size as i32) / 2
+        local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+        local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+
+        local fbw: i64 = sfb.w as i64
+        local fbh: i64 = sfb.h as i64
+        local cx64: i64 = mm_cx as i64
+        local cy64: i64 = mm_cy as i64
+        local r64: i64 = mm_r as i64
+        local r2: i64 = r64 * r64
+
+        local py0: i64 = cy64 - r64
+        local py1: i64 = cy64 + r64 + 1
+        local px0: i64 = cx64 - r64
+        local px1: i64 = cx64 + r64 + 1
+        if py0 < 0 then py0 = 0 end
+        if py1 > fbh then py1 = fbh end
+        if px0 < 0 then px0 = 0 end
+        if px1 > fbw then px1 = fbw end
+
+        local cos_y: f32 = cam_mod.cos_f32(cam.yaw_rad)
+        local sin_y: f32 = cam_mod.sin_f32(cam.yaw_rad)
+        local scale: f32 = 0.28
+        local px_pl: f32 = ws.player_x
+        local pz_pl: f32 = ws.player_z
+        local dst_px: *u32 = sfb.pixels
+        local stride: usize = sfb.stride_px as usize
+
+        if px0 < px1 and py0 < py1 then
+            local py: i64 = py0
+            while py < py1 do
+                local dy_i: i64 = py - cy64
+                local dy2: i64 = dy_i * dy_i
+                if dy2 <= r2 then
+                    local dy_f: f32 = dy_i as f32
+                    local row_dst: usize = (py as usize) * stride
+                    local px: i64 = px0
+                    while px < px1 do
+                        local dx_i: i64 = px - cx64
+                        if dx_i * dx_i + dy2 <= r2 then
+                            local dx_f: f32 = dx_i as f32
+                            local wx: f32 = px_pl + (dx_f * cos_y + dy_f * sin_y) * scale
+                            local wz: f32 = pz_pl + (-dx_f * sin_y + dy_f * cos_y) * scale
+                            local col: u32 = 0xFF141210
+                            if wx >= 0.0 and wx < 64.0 and wz >= 0.0 and wz < 64.0 then
+                                local tx: u32 = wx as u32
+                                local tz: u32 = wz as u32
+                                if tx < 64 and tz < 64 then
+                                    local tidx: usize = ((tz << 6) | tx) as usize
+                                    local flags: u8 = chunk.tiles[tidx].flags
+                                    local ov: u8 = chunk.tiles[tidx].overlay_id
+                                    local ul: u8 = chunk.tiles[tidx].underlay_id
+                                    if (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
+                                        col = 0xFF285898
+                                    elseif (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+                                        col = 0xFF7A7265
+                                    elseif ov > 0 then
+                                        local orgb: u32 = bank.palette.overlay_rgb[ov as usize]
+                                        if orgb ~= 0 then
+                                            col = 0xFF000000 | orgb
+                                        else
+                                            col = 0xFF7A7265
+                                        end
+                                    elseif ul > 0 then
+                                        local urgb: u32 = bank.palette.underlay_rgb[ul as usize]
+                                        if urgb ~= 0 then
+                                            col = 0xFF000000 | urgb
+                                        else
+                                            col = 0xFF3E6E28
+                                        end
+                                    else
+                                        col = 0xFF3E6E28
+                                    end
+                                end
+                            end
+                            dst_px[row_dst + (px as usize)] = col
+                        end
+                        px += 1
+                    end
+                end
+                py += 1
+            end
+        end
+
+        // Visible online NPC yellow mapdots (sp_mapdots[1])
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            local max_dot_r: f32 = (mm_r - 6) as f32
+            if max_dot_r > 4.0 then
+                local max_dot_r2: f32 = max_dot_r * max_dot_r
+                local inv_scale: f32 = 3.5714285
+                local dw_half: i32 = (vsc.sp_mapdots[1].w as i32) / 2
+                local dh_half: i32 = (vsc.sp_mapdots[1].h as i32) / 2
+                local ni: u32 = 0
+                while ni < netc.MAX_NET_NPCS do
+                    if nc.npcs[ni as usize].active ~= 0 then
+                        local nx: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                        local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                        local dwx: f32 = nx - px_pl
+                        local dwz: f32 = nz - pz_pl
+                        local mdx_f: f32 = (dwx * cos_y - dwz * sin_y) * inv_scale
+                        local mdy_f: f32 = (dwx * sin_y + dwz * cos_y) * inv_scale
+                        if mdx_f >= -512.0 and mdx_f <= 512.0 and mdy_f >= -512.0 and mdy_f <= 512.0 then
+                            if mdx_f * mdx_f + mdy_f * mdy_f <= max_dot_r2 then
+                                vpak_scene.vpak_blit_big(sfb, mm_cx + (mdx_f as i32) - dw_half, mm_cy + (mdy_f as i32) - dh_half, &vsc.sp_mapdots[1])
+                            end
+                        end
+                    end
+                    ni += 1
+                end
+            end
+        end
+
+        // White player dot (sp_mapdots[0]) centered at (mm_cx, mm_cy)
+        local p_dx: i32 = mm_cx - ((vsc.sp_mapdots[0].w as i32) / 2)
+        local p_dy: i32 = mm_cy - ((vsc.sp_mapdots[0].h as i32) / 2)
+        vpak_scene.vpak_blit_big(sfb, p_dx, p_dy, &vsc.sp_mapdots[0])
+
+        // Minimap brass/stone bezel (1130, 164x164) stretch-blitted centered over disc
+        local bz_sz: i32 = mm_r * 2 + 12
+        local bz_x: i32 = mm_cx - (bz_sz / 2)
+        local bz_y: i32 = mm_cy - (bz_sz / 2)
+        local bz_xy: u64 = ((bz_x as u32) as u64) | (((bz_y as u32) as u64) << 32)
+        local bz_wh: u64 = ((bz_sz as u32) as u64) | (((bz_sz as u32) as u64) << 32)
+        vpak_scene.vpak_blit_big_scaled(sfb, bz_xy, bz_wh, &vsc.sp_minimap_bezel)
+    end
+
+    function draw_live_hud_details(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
         local sfb: fb.SwFb
         rt_to_swfb(rt, &sfb)
         local hud: fb.HudLayout
         fb.compute_hud_layout(rt.width, rt.height, 256, &hud)
+
+        local hud_state: *const hud_mod.HudState = ws.hud_state
+        local bank: *const assets.Rs578AssetBank = ws.assets
+        local ui_state: *const uiviews.UiState = ws.ui_state
+        local vsc: *const vpak_scene.VpakScene = ws.vsc
 
         local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
         local online_ready: bool = online and nc.logged_in ~= 0
@@ -750,32 +1007,38 @@ region text
             cook_stage = nc.cook_stage
         end
 
-        local has_hud_sprites: bool = bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
+        local has_assets: bool = bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0
+        local has_hud_sprites: bool = has_assets and bank.has_hud_sprites ~= 0
+        local has_chrome: bool = vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_chrome ~= 0 and has_assets
 
         // 1. Chatbox live status & quest progress
         if hud.chat_w > 120 and hud.chat_h > 48 then
-            local cx: i32 = (hud.chat_x as i32) + 8
-            local cy: i32 = (hud.chat_y as i32) + 8
-            hud_text_bold(&sfb, bank, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
-            if online_ready then
-                hud_text(&sfb, bank, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
-            elseif online then
-                hud_text(&sfb, bank, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
+            if has_chrome then
+                draw_chat_chrome(&sfb, &hud, bank, vsc, online_ready, cook_stage)
             else
-                hud_text(&sfb, bank, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
-            end
-            if hud.chat_h > 64 then
-                if cook_stage == 0 then
-                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
-                elseif cook_stage == 1 then
-                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
+                local cx: i32 = (hud.chat_x as i32) + 8
+                local cy: i32 = (hud.chat_y as i32) + 8
+                hud_text_bold(&sfb, bank, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
+                if online_ready then
+                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
+                elseif online then
+                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
                 else
-                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
+                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
+                end
+                if hud.chat_h > 64 then
+                    if cook_stage == 0 then
+                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
+                    elseif cook_stage == 1 then
+                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
+                    else
+                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
+                    end
                 end
             end
         end
 
-        // 2. Minimap Compass & 4 Data Orbs (HP, Prayer, Run, Summoning)
+        // 2. Minimap, Rotating Compass, 4 Data Orbs & World Map Orb
         if hud.minimap_size >= 48 then
             local mm_r: i32 = (hud.minimap_size as i32) / 2
             local orb_r: i32 = mm_r / 6
@@ -799,7 +1062,33 @@ region text
                 run_val = nc.run_energy as u32
             end
 
-            if has_hud_sprites then
+            if has_chrome then
+                draw_real_minimap(&sfb, &hud, cam, chunk, ws, nc)
+
+                local comp_r: i32 = mm_r / 5
+                if comp_r < 6 then
+                    comp_r = 6
+                end
+                local comp_cx: i32 = (hud.minimap_x as i32) + comp_r
+                local comp_cy: i32 = (hud.minimap_y as i32) + comp_r
+                vpak_scene.vpak_blit_compass_rot(&sfb, comp_cx, comp_cy, &bank.sp_compass, cam.yaw_rad, comp_r + 2)
+                vpak_scene.vpak_blit_big(&sfb, comp_cx - 21, comp_cy - 21, &vsc.sp_compass_bezel)
+
+                if has_hud_sprites then
+                    draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_val)
+                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_val)
+                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_val)
+                    draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, sum_val)
+                end
+
+                local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+                local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+                local wm_cx: i32 = mm_cx + mm_r - 10
+                local wm_cy: i32 = mm_cy + mm_r - 10
+                local wm_x: i32 = wm_cx - ((vsc.sp_worldmap_orb.w as i32) / 2)
+                local wm_y: i32 = wm_cy - ((vsc.sp_worldmap_orb.h as i32) / 2)
+                vpak_scene.vpak_blit_big(&sfb, wm_x, wm_y, &vsc.sp_worldmap_orb)
+            elseif has_hud_sprites then
                 local comp_r: i32 = mm_r / 5
                 if comp_r < 6 then
                     comp_r = 6
@@ -845,6 +1134,16 @@ region text
             end
             if tab_h * 2 + 10 > ph then
                 tab_h = (ph - 10) / 2
+            end
+            if has_chrome then
+                local sp_y: i32 = py + tab_h + 2
+                local sp_h: i32 = ph - (tab_h * 2) - 4
+                if sp_h > 0 then
+                    fb.draw_rect_filled(&sfb, px, sp_y, pw, sp_h, 0xFF2B241B)
+                    local sp_xy: u64 = ((px as u32) as u64) | (((sp_y as u32) as u64) << 32)
+                    local sp_wh: u64 = ((pw as u32) as u64) | (((sp_h as u32) as u64) << 32)
+                    vpak_scene.vpak_blit_big_scaled(&sfb, sp_xy, sp_wh, &vsc.sp_sidepanel_bg)
+                end
             end
             local tab_w: i32 = (pw - 8) / 7
             if tab_w > 4 and tab_h >= 4 then
@@ -1981,11 +2280,14 @@ region text
         // 5c. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
         draw_hitsplat_overlay(rt, cam, chunk, ws, nc)
 
-        // 6. Composite RS2 HD HUD directly over the 3D scene
-        fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
+        // 6. Composite RS2 HD HUD directly over the 3D scene (skip procedural overlay when Build 578 chrome is active)
+        local has_chrome: bool = ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_chrome ~= 0 and has_assets
+        if not has_chrome then
+            fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
+        end
 
-        // 6b. Live M15/M20/M21 HUD details (14-tab highlight/labels, active tab content, 3D item icons, orbs, chatbox)
-        draw_live_hud_details(rt, nc, ws.hud_state, ws.assets, ws.ui_state)
+        // 6b. Live M15/M20/M21 HUD details (14-tab highlight/labels, active tab content, 3D item icons, orbs, chatbox, Build 578 chrome)
+        draw_live_hud_details(rt, cam, chunk, ws, nc)
 
         // 6c. World Map 755 overlay when toggled open
         if ws.hud_state ~= (0 as *const hud_mod.HudState) and ws.hud_state.world_map.open ~= 0 then
@@ -2165,6 +2467,169 @@ region text
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
         write_stdout("[PASS] voidscape-client headless-smoke: 3D+HUD+pick ok (640x480, 1920x1080, 3440x1440)\n")
+        return 0
+    end
+
+    function run_bench_lumbridge(assets_path: *const u8): i64
+        local fbs: FrameBuffers
+        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
+            write_stderr("[ERR] --bench-lumbridge: fb_alloc failed\n")
+            return 1
+        end
+        if not fb_ensure(&fbs, 1280, 720) then
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: fb_ensure failed\n")
+            return 1
+        end
+
+        local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+        if (chunk_mem as u64) == 0 then
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: terrain alloc failed\n")
+            return 1
+        end
+        local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
+
+        local vsc_mem: *u8 = vm.alloc_rw(VPAK_SCENE_ALLOC_BYTES)
+        if (vsc_mem as u64) == 0 then
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: vpak scene alloc failed\n")
+            return 1
+        end
+        local vsc: *vpak_scene.VpakScene = vsc_mem as *vpak_scene.VpakScene
+        if not vpak_scene.vpak_scene_open(vsc, assets_path) then
+            vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: vpak_scene_open failed\n")
+            return 1
+        end
+
+        local bank_mem: *u8 = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
+        if (bank_mem as u64) == 0 then
+            vpak_scene.vpak_scene_close(vsc)
+            vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: asset bank alloc failed\n")
+            return 1
+        end
+        local bank: *assets.Rs578AssetBank = bank_mem as *assets.Rs578AssetBank
+        if not vpak_scene.vpak_load_asset_bank(vsc as *const vpak_scene.VpakScene, bank) then
+            vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+            vpak_scene.vpak_scene_close(vsc)
+            vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: vpak_load_asset_bank failed\n")
+            return 1
+        end
+
+        local rstream: terr_mod.RegionStreamState
+        terr_mod.region_stream_init(&rstream, chunk, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y)
+
+        if not vpak_scene.vpak_scene_load_region(vsc, 12850, chunk, bank as *const assets.Rs578AssetBank) then
+            vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+            vpak_scene.vpak_scene_close(vsc)
+            vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            write_stderr("[ERR] --bench-lumbridge: vpak_scene_load_region(12850) failed\n")
+            return 1
+        end
+
+        local player_x: f32 = 22.5
+        local player_z: f32 = 18.5
+        local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
+        local cam: cam_mod.OrbitCamera
+        cam_mod.camera_init(&cam, player_x, hp + 0.9, player_z)
+
+        local rt: rast.RenderTarget3D
+        rt.color     = fbs.color as *u32
+        rt.depth     = fbs.depth as *f32
+        rt.pick      = fbs.pick as *u32
+        rt.width     = 1280
+        rt.height    = 720
+        rt.stride_px = 1280
+        rt._pad      = 0
+
+        local ws: WorldState
+        ws.player_x          = player_x
+        ws.player_z          = player_z
+        ws.player_yaw        = 0.0
+        ws.tick              = 1
+        ws.player_moving     = 0
+        ws.cursor_xy         = fb.pack_cursor(640, 360)
+        ws.now_ns            = 0
+        ws.hud_state         = 0 as *const hud_mod.HudState
+        ws.ui_state          = 0 as *const uiviews.UiState
+        ws.vfx_state         = nil
+        ws.rhi_ring          = nil
+        ws.player_mesh_slot  = 0
+        ws.player_vert_count = 240
+        ws.region_stream     = &rstream
+        ws.assets            = bank as *const assets.Rs578AssetBank
+        ws.vsc               = vsc as *const vpak_scene.VpakScene
+        ws.chunk_is_rs578    = 1
+        ws.player_plane      = 0
+
+        local router: inp.InputRouter
+        inp.input_init(&router)
+
+        local clear_ns: u64 = 0
+        local terr_ns: u64 = 0
+        local vpak_ns: u64 = 0
+        local hud_ns: u64 = 0
+        local t0_ns: u64 = ostime.clock_monotonic_ns()
+        local fi: u32 = 0
+        while fi < 30 do
+            cam_mod.camera_update(&cam, 1280, 720)
+            ws.tick = fi + 1
+            local s0: u64 = ostime.clock_monotonic_ns()
+            rast.rt3d_clear(&rt, SKY_RGBA)
+            local s1: u64 = ostime.clock_monotonic_ns()
+            rast.render_terrain_visible_pal(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &bank.palette, ws.tick)
+            local s2: u64 = ostime.clock_monotonic_ns()
+            local cpk: u64 = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
+            vpak_scene.vpak_scene_render(vsc as *const vpak_scene.VpakScene, &rt, &cam, chunk as *const terr_mod.TerrainChunk, cpk, 0)
+            local s3: u64 = ostime.clock_monotonic_ns()
+            draw_live_hud_details(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, 0 as *const netc.NetClient)
+            local s4: u64 = ostime.clock_monotonic_ns()
+            clear_ns += s1 - s0
+            terr_ns  += s2 - s1
+            vpak_ns  += s3 - s2
+            hud_ns   += s4 - s3
+            cam.yaw_rad = cam.yaw_rad + 0.10
+            fi = fi + 1
+        end
+        local t1_ns: u64 = ostime.clock_monotonic_ns()
+        local elapsed_ns: u64 = 0
+        if t1_ns > t0_ns then
+            elapsed_ns = t1_ns - t0_ns
+        end
+        local total_ms: u64 = elapsed_ns / 1000000
+        local avg_ms: u64 = total_ms / 30
+
+        write_stdout("[BENCH] lumbridge 1280x720 30-frame orbit: total_ms=")
+        write_stdout_u64(total_ms)
+        write_stdout(" avg_ms=")
+        write_stdout_u64(avg_ms)
+        write_stdout(" (clear=")
+        write_stdout_u64(clear_ns / 30000000)
+        write_stdout("ms terr=")
+        write_stdout_u64(terr_ns / 30000000)
+        write_stdout("ms vpak=")
+        write_stdout_u64(vpak_ns / 30000000)
+        write_stdout("ms hud=")
+        write_stdout_u64(hud_ns / 30000000)
+        write_stdout("ms)\n")
+
+        vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+        vpak_scene.vpak_scene_close(vsc)
+        vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+        vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+        fb_free(&fbs)
         return 0
     end
 
@@ -3468,6 +3933,13 @@ region text
         end
         if cli.has_flag(argc, argv, "--selftest-audio-soak") ~= 0 then
             return run_selftest_audio_soak()
+        end
+        if cli.has_flag(argc, argv, "--bench-lumbridge") ~= 0 then
+            local bench_assets: *const u8 = cli.find_flag(argc, argv, "--assets")
+            if bench_assets == (0 as *const u8) or bench_assets[0] == 0 then
+                bench_assets = "build/voidscape-assets.rpak"
+            end
+            return run_bench_lumbridge(bench_assets)
         end
         local connect_arg: *const u8 = cli.find_flag(argc, argv, "--connect")
         local account_arg: *const u8 = cli.find_flag(argc, argv, "--account")

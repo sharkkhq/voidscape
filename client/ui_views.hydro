@@ -239,18 +239,18 @@ region text
 
 	function equip_slot_name(idx: u32): *const u8
 		match idx
-		when 0  then return "HEAD"
-		when 1  then return "CAPE"
-		when 2  then return "AMMY"
-		when 3  then return "WEP"
-		when 4  then return "BODY"
-		when 5  then return "SHLD"
-		when 6  then return "LEGS"
-		when 7  then return "GLVS"
-		when 8  then return "BOOT"
-		when 9  then return "RING"
-		when 10 then return "AMMO"
-		else return "SLOT"
+		when 0  then return "Head"
+		when 1  then return "Cape"
+		when 2  then return "Ammy"
+		when 3  then return "Wep"
+		when 4  then return "Body"
+		when 5  then return "Shld"
+		when 6  then return "Legs"
+		when 7  then return "Glvs"
+		when 8  then return "Boot"
+		when 9  then return "Ring"
+		when 10 then return "Ammo"
+		else return "Slot"
 		end
 	end
 
@@ -289,13 +289,13 @@ region text
 
 	function draw_tab_combat(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		local th: i32 = text_line_h(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "COMBAT STYLES", COL_TEXT_ORANGE)
-		ui_text(fb, bank, r.x + 4, r.y + 17, "WEP:", COL_TEXT_GOLD)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Combat Options", COL_TEXT_ORANGE)
+		ui_text(fb, bank, r.x + 4, r.y + 17, "Weapon:", COL_TEXT_GOLD)
 		local wep_id: u32 = 0
 		if nc ~= nil then
 			wep_id = nc.equip_id[3]
 		end
-		ui_u32(fb, bank, r.x + 36, r.y + 17, wep_id, COL_TEXT_WHITE)
+		ui_u32(fb, bank, r.x + 52, r.y + 17, wep_id, COL_TEXT_WHITE)
 
 		local by0: i32 = r.y + 30
 		local bh: i32 = clamp_i32((r.h - 46) / 4, 16, 28)
@@ -319,13 +319,13 @@ region text
 		end
 		local ty_off: i32 = (bh - th) / 2
 		draw_btn(fb, r.x + 4, by0, bw, bh, c0)
-		ui_text(fb, bank, r.x + 10, by0 + ty_off, "ACCURATE", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + 10, by0 + ty_off, "Accurate", COL_TEXT_WHITE)
 
 		draw_btn(fb, r.x + 4, by0 + (bh + 4), bw, bh, c1)
-		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) + ty_off, "AGGRESSIVE", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) + ty_off, "Aggressive", COL_TEXT_WHITE)
 
 		draw_btn(fb, r.x + 4, by0 + (bh + 4) * 2, bw, bh, c2)
-		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) * 2 + ty_off, "DEFENSIVE", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) * 2 + ty_off, "Defensive", COL_TEXT_WHITE)
 
 		local ret_bg: u32 = COL_BTN_BG
 		if autoret ~= 0 then
@@ -334,9 +334,9 @@ region text
 		local ry3: i32 = by0 + (bh + 4) * 3
 		draw_btn(fb, r.x + 4, ry3, bw, bh, ret_bg)
 		if autoret ~= 0 then
-			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "AUTO RETALIATE: ON", COL_TEXT_GREEN)
+			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "Auto Retaliate: On", COL_TEXT_GREEN)
 		else
-			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "AUTO RETALIATE: OFF", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "Auto Retaliate: Off", COL_TEXT_MUTED)
 		end
 	end
 
@@ -399,12 +399,12 @@ region text
 			idx += 1
 		end
 		local foot_y: i32 = r.y + r.h - 14
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "TOTAL:", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 48, foot_y, total_lvl, COL_TEXT_GOLD)
+		ui_text_bold(fb, bank, r.x + 4, foot_y, "Total level: ", COL_TEXT_ORANGE)
+		ui_u32(fb, bank, r.x + 76, foot_y, total_lvl, COL_TEXT_GOLD)
 	end
 
 	function draw_tab_quests(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "QUEST LIST", COL_TEXT_ORANGE)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Quest List", COL_TEXT_ORANGE)
 		swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
 
 		local stage: u32 = 0
@@ -419,18 +419,18 @@ region text
 			qcol = COL_TEXT_GREEN
 			qp = 1
 		end
-		ui_text(fb, bank, r.x + 4, r.y + 24, "COOKS ASSISTANT", qcol)
+		ui_text(fb, bank, r.x + 4, r.y + 24, "Cook's Assistant", qcol)
 		if stage == 0 then
-			ui_text(fb, bank, r.x + 4, r.y + 39, "NOT STARTED", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 4, r.y + 39, "Not started", COL_TEXT_MUTED)
 		elseif stage == 1 then
-			ui_text(fb, bank, r.x + 4, r.y + 39, "IN PROGRESS", COL_TEXT_YELLOW)
+			ui_text(fb, bank, r.x + 4, r.y + 39, "In progress", COL_TEXT_YELLOW)
 		else
-			ui_text(fb, bank, r.x + 4, r.y + 39, "COMPLETE", COL_TEXT_GREEN)
+			ui_text(fb, bank, r.x + 4, r.y + 39, "Complete", COL_TEXT_GREEN)
 		end
 
 		local foot_y: i32 = r.y + r.h - 14
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "QP:", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 30, foot_y, qp, COL_TEXT_GOLD)
+		ui_text_bold(fb, bank, r.x + 4, foot_y, "Quest Points:", COL_TEXT_ORANGE)
+		ui_u32(fb, bank, r.x + 84, foot_y, qp, COL_TEXT_GOLD)
 	end
 
 	function draw_tab_inventory(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
@@ -439,6 +439,7 @@ region text
 		if cell_w < 8 or cell_h < 8 then
 			return
 		end
+		local has_sprites: bool = bank ~= nil and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
 		local slot: u32 = 0
 		while slot < 28 do
 			local col: i32 = (slot % 4) as i32
@@ -447,7 +448,9 @@ region text
 			local sy: i32 = r.y + 2 + row * cell_h + 1
 			local sw: i32 = cell_w - 2
 			local sh: i32 = cell_h - 2
-			swfb.draw_rect_filled(fb, sx, sy, sw, sh, COL_SLOT_BG)
+			if not has_sprites then
+				swfb.draw_rect_filled(fb, sx, sy, sw, sh, COL_SLOT_BG)
+			end
 			swfb.draw_rect_outline(fb, sx, sy, sw, sh, COL_BORDER)
 			if nc ~= nil and nc.inv_amt[slot as usize] > 0 and nc.inv_id[slot as usize] > 0 then
 				local iid: u32 = nc.inv_id[slot as usize]
@@ -463,7 +466,7 @@ region text
 
 	function draw_tab_equipment(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
 		local th: i32 = text_line_h(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "WORN EQUIPMENT", COL_TEXT_ORANGE)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Worn Equipment", COL_TEXT_ORANGE)
 		local ey0: i32 = r.y + 18
 		local eh: i32 = r.h - 52
 		if eh < 36 then
@@ -508,14 +511,14 @@ region text
 			swfb.draw_rect_outline(fb, r.x + 4, wy, r.w - 8, 30, COL_BORDER_HI)
 			draw_item_in_slot(fb, bank, nc.equip_id[3], r.x + 6, wy + 1, assets.assets_pack_wh(36, 28))
 			local wty: i32 = wy + (30 - th) / 2
-			ui_text(fb, bank, r.x + 48, wty, "WEP:", COL_TEXT_GOLD)
-			ui_u32(fb, bank, r.x + 80, wty, nc.equip_id[3], COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 48, wty, "Weapon:", COL_TEXT_GOLD)
+			ui_u32(fb, bank, r.x + 96, wty, nc.equip_id[3], COL_TEXT_WHITE)
 		end
 	end
 
 	function draw_tab_prayer(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
 		local th: i32 = text_line_h(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "PRAYER", COL_TEXT_ORANGE)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Prayer", COL_TEXT_ORANGE)
 		local mask: u32 = 0
 		local pts: u32 = 1
 		if nc ~= nil then
@@ -534,7 +537,7 @@ region text
 			tc0 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0, bw, rh, bg0)
-		ui_text(fb, bank, r.x + 10, py0 + ty_off, "PROTECT MELEE", tc0)
+		ui_text(fb, bank, r.x + 10, py0 + ty_off, "Protect from Melee", tc0)
 
 		local bg1: u32 = COL_BTN_BG
 		local tc1: u32 = COL_TEXT_WHITE
@@ -543,7 +546,7 @@ region text
 			tc1 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0 + (rh + 6), bw, rh, bg1)
-		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) + ty_off, "PROTECT MAGIC", tc1)
+		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) + ty_off, "Protect from Magic", tc1)
 
 		local bg2: u32 = COL_BTN_BG
 		local tc2: u32 = COL_TEXT_WHITE
@@ -552,16 +555,16 @@ region text
 			tc2 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0 + (rh + 6) * 2, bw, rh, bg2)
-		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) * 2 + ty_off, "PROTECT RANGE", tc2)
+		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) * 2 + ty_off, "Protect from Missiles", tc2)
 
 		local foot_y: i32 = r.y + r.h - 14
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "PTS:", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 36, foot_y, pts, COL_TEXT_CYAN)
+		ui_text_bold(fb, bank, r.x + 4, foot_y, "Prayer:", COL_TEXT_ORANGE)
+		ui_u32(fb, bank, r.x + 52, foot_y, pts, COL_TEXT_CYAN)
 	end
 
 	function draw_tab_magic(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		local th: i32 = text_line_h(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "SPELLBOOK", COL_TEXT_ORANGE)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Magic", COL_TEXT_ORANGE)
 		local sy0: i32 = r.y + 20
 		local rh: i32 = clamp_i32((r.h - 36) / 4, 18, 34)
 		local bw: i32 = r.w - 8
@@ -574,22 +577,22 @@ region text
 		local bg0: u32 = COL_BTN_BG
 		if last_sp == 1 then bg0 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0, bw, rh, bg0)
-		ui_text(fb, bank, r.x + 8, sy0 + ty_off, "WIND STRIKE (1)", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + 8, sy0 + ty_off, "Wind Strike (1)", COL_TEXT_WHITE)
 
 		local bg1: u32 = COL_BTN_BG
 		if last_sp == 2 then bg1 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4), bw, rh, bg1)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) + ty_off, "FIRE SURGE (95)", COL_TEXT_ORANGE)
+		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) + ty_off, "Fire Surge (95)", COL_TEXT_ORANGE)
 
 		local bg2: u32 = COL_BTN_BG
 		if last_sp == 3 then bg2 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 2, bw, rh, bg2)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 2 + ty_off, "ICE BARRAGE (94)", COL_TEXT_CYAN)
+		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 2 + ty_off, "Ice Barrage (94)", COL_TEXT_CYAN)
 
 		local bg3: u32 = COL_BTN_BG
 		if last_sp == 4 then bg3 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 3, bw, rh, bg3)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 3 + ty_off, "VENGEANCE (94)", COL_TEXT_GOLD)
+		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 3 + ty_off, "Vengeance (94)", COL_TEXT_GOLD)
 	end
 
 	// ---- Public 14-Tab Stone HUD Renderer ----
@@ -603,8 +606,11 @@ region text
 			return
 		end
 
-		// Clear panel interior so switching tabs leaves zero artifacts
-		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
+		// Preserve real Build 578 stone panel texture (1131) when HUD sprites are loaded;
+		// flat-fill only as the non-sprite fallback so switching tabs leaves zero artifacts.
+		if bank == nil or bank.loaded == 0 or bank.has_hud_sprites == 0 then
+			swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
+		end
 		local th: i32 = text_line_h(bank)
 
 		match active_tab
@@ -623,39 +629,39 @@ region text
 		when 6 then
 			draw_tab_magic(fb, &r, bank, ui)
 		when 7 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "CLAN CHAT", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Clan Chat", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 24, "VOIDSCAPE CLAN", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 24, "Voidscape Clan", COL_TEXT_GOLD)
 			if is_online(nc) then
-				ui_text(fb, bank, r.x + 4, r.y + 40, "STATUS: ONLINE", COL_TEXT_GREEN)
+				ui_text(fb, bank, r.x + 4, r.y + 40, "Status: Online", COL_TEXT_GREEN)
 			else
-				ui_text(fb, bank, r.x + 4, r.y + 40, "STATUS: OFFLINE", COL_TEXT_MUTED)
+				ui_text(fb, bank, r.x + 4, r.y + 40, "Status: Offline", COL_TEXT_MUTED)
 			end
-			ui_text(fb, bank, r.x + 4, r.y + 56, "RANK: CORP+", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 4, r.y + 56, "Rank: Corp+", COL_TEXT_WHITE)
 		when 8 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "FRIENDS", COL_TEXT_ORANGE)
-			ui_text(fb, bank, r.x + 4, r.y + 18, "F2P 100/P2P 200", COL_TEXT_MUTED)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Friends List", COL_TEXT_ORANGE)
+			ui_text(fb, bank, r.x + 4, r.y + 18, "F2P 100 / P2P 200", COL_TEXT_MUTED)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 32, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 38, "COOK", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 60, r.y + 38, "ONLINE", COL_TEXT_GREEN)
+			ui_text(fb, bank, r.x + 4, r.y + 38, "Cook", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 60, r.y + 38, "Online", COL_TEXT_GREEN)
 		when 9 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "IGNORE", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Ignore List", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 26, "IGNORE LIST 0/100", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 4, r.y + 26, "Ignore list: 0/100", COL_TEXT_MUTED)
 		when 10 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "LOGOUT", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Logout", COL_TEXT_ORANGE)
 			local bw: i32 = r.w - 16
 			local bh: i32 = 30
 			local bx: i32 = r.x + 8
 			local by: i32 = r.y + (r.h - bh) / 2
 			draw_btn(fb, bx, by, bw, bh, COL_BTN_CRIMSON)
-			local tx: i32 = bx + (bw - 96) / 2
+			local tx: i32 = bx + (bw - 108) / 2
 			if tx < bx + 4 then
 				tx = bx + 4
 			end
-			ui_text_bold(fb, bank, tx, by + (bh - th) / 2, "CLICK TO LOGOUT", COL_TEXT_WHITE)
+			ui_text_bold(fb, bank, tx, by + (bh - th) / 2, "Click here to logout", COL_TEXT_WHITE)
 		when 11 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "OPTIONS", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Options", COL_TEXT_ORANGE)
 			local muted: u8 = 0
 			if ui ~= nil then
 				muted = ui.music_muted
@@ -667,15 +673,15 @@ region text
 			draw_btn(fb, r.x + 4, r.y + 20, r.w - 8, 24, abg)
 			local aty: i32 = r.y + 20 + (24 - th) / 2
 			if muted ~= 0 then
-				ui_text(fb, bank, r.x + 10, aty, "AUDIO: MUTED", COL_TEXT_RED)
+				ui_text(fb, bank, r.x + 10, aty, "Audio: Muted", COL_TEXT_RED)
 			else
-				ui_text(fb, bank, r.x + 10, aty, "AUDIO: ON", COL_TEXT_GREEN)
+				ui_text(fb, bank, r.x + 10, aty, "Audio: On", COL_TEXT_GREEN)
 			end
-			ui_text(fb, bank, r.x + 4, r.y + 52, "F6-F9: REGION", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 68, "B: BANK", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 4, r.y + 84, "G: GE", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 4, r.y + 52, "F6-F9: Region", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 68, "B: Bank", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 4, r.y + 84, "G: Grand Exchange", COL_TEXT_WHITE)
 		when 12 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "EMOTES", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Emotes", COL_TEXT_ORANGE)
 			local last_em: u8 = 0
 			if ui ~= nil then
 				last_em = ui.last_emote_id
@@ -688,25 +694,25 @@ region text
 			local ebg0: u32 = COL_BTN_BG
 			if last_em == 1 then ebg0 = COL_BTN_ACTIVE end
 			draw_btn(fb, r.x + 4, ey0, bw, bh, ebg0)
-			ui_text(fb, bank, r.x + 10, ey0 + ty_off, "WAVE", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 10, ey0 + ty_off, "Wave", COL_TEXT_WHITE)
 
 			local ebg1: u32 = COL_BTN_BG
 			if last_em == 2 then ebg1 = COL_BTN_ACTIVE end
 			draw_btn(fb, r.x + 4, ey0 + (bh + 6), bw, bh, ebg1)
-			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) + ty_off, "DANCE", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) + ty_off, "Dance", COL_TEXT_WHITE)
 
 			local ebg2: u32 = COL_BTN_BG
 			if last_em == 3 then ebg2 = COL_BTN_ACTIVE end
 			draw_btn(fb, r.x + 4, ey0 + (bh + 6) * 2, bw, bh, ebg2)
-			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) * 2 + ty_off, "AIR GUITAR", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) * 2 + ty_off, "Air Guitar", COL_TEXT_GOLD)
 		when 13 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "MUSIC PLAYER", COL_TEXT_ORANGE)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Music Player", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 24, "TRACK: HARMONY", COL_TEXT_GREEN)
-			ui_text(fb, bank, r.x + 4, r.y + 40, "UNLOCKED: 500/640", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 56, "AIR GUITAR: OK", COL_TEXT_CYAN)
+			ui_text(fb, bank, r.x + 4, r.y + 24, "Track: Harmony", COL_TEXT_GREEN)
+			ui_text(fb, bank, r.x + 4, r.y + 40, "Unlocked: 500/640", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 56, "Air Guitar: Unlocked", COL_TEXT_CYAN)
 		else
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "VOIDSCAPE", COL_TEXT_GOLD)
+			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Voidscape", COL_TEXT_GOLD)
 		end
 	end
 
