@@ -578,7 +578,15 @@ region text
 			end
 		end
 
-		local added: i32 = world.world_add_player(r.world, 32, 32)
+		local spawn_x: u16 = 32
+		local spawn_y: u16 = 32
+		// When real Lumbridge (12850) collision is loaded from --assets (River Lum water at (36,35) blocked),
+		// spawn new players in authentic Lumbridge Castle Courtyard (3222, 3218 = local 22, 18).
+		if r.world.grid.region_x == 50 and r.world.grid.region_y == 50 and r.world.grid.flags[(36 << 6) | 35] ~= 0 then
+			spawn_x = 22
+			spawn_y = 18
+		end
+		local added: i32 = world.world_add_player(r.world, spawn_x, spawn_y)
 		if added < 0 then
 			return -1
 		end

@@ -15,15 +15,17 @@ fi
 ACCOUNT="${VOIDSCAPE_ACCOUNT:-1}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
+ASSETS_RPAK="${VOIDSCAPE_ASSETS:-build/voidscape-assets.rpak}"
 CACHE_DIR="${VOIDSCAPE_CACHE:-}"
 XTEAS_JSON="${XTEAS_JSON:-}"
 TARBALL_DEFAULT="$HOME/Downloads/cache-runescape-live-en-b578-2009-12-21-17-57-35-openrs2#259.tar.gz"
 
 usage() {
 	cat <<EOF
-Usage: $0 [--port <port>] [--account <u64>] [--cache <dir>] [--xteas <path>] [--save-db <path>]
+Usage: $0 [--port <port>] [--account <u64>] [--assets <file.rpak>] [--cache <dir>] [--xteas <path>] [--save-db <path>]
 
-Builds Voidscape Build 1 (if needed), packs $RPAK_PATH, starts voidscape-server on
+Builds Voidscape Build 1 (if needed), packs $RPAK_PATH (10-chunk TOML + Kahlua),
+converts cache + XTEAs into $ASSETS_RPAK (if available), starts voidscape-server on
 127.0.0.1:<port> (defaults to 43594, falling back to an OS-assigned free port
 if 43594 is already in use), and opens voidscape-client connected to it.
 EOF
@@ -37,6 +39,9 @@ while [ "$#" -gt 0 ]; do
 		--account)
 			[ "$#" -ge 2 ] || { echo "[ERR] --account requires a value" >&2; usage >&2; exit 1; }
 			ACCOUNT="$2"; shift 2 ;;
+		--assets)
+			[ "$#" -ge 2 ] || { echo "[ERR] --assets requires a value" >&2; usage >&2; exit 1; }
+			ASSETS_RPAK="$2"; shift 2 ;;
 		--cache)
 			[ "$#" -ge 2 ] || { echo "[ERR] --cache requires a value" >&2; usage >&2; exit 1; }
 			CACHE_DIR="$2"; shift 2 ;;
@@ -101,7 +106,17 @@ if [ -z "$XTEAS_JSON" ]; then
 	fi
 fi
 
-# 3. Pack .rpak archive
+# 2c. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
+if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
+	echo "[play] Converting cache into $ASSETS_RPAK..."
+	CONV_ARGS=(--cache "$CACHE_DIR" --out "$ASSETS_RPAK")
+	if [ -n "$XTEAS_JSON" ]; then
+		CONV_ARGS+=(--xteas "$XTEAS_JSON")
+	fi
+	python3 tools/convert_cache.py "${CONV_ARGS[@]}"
+fi
+
+# 3. Pack 10-chunk content .rpak archive (TOML + Kahlua Cook & Lumbridge scripts)
 echo "[play] Packing $RPAK_PATH..."
 "$TOOLKIT_BIN" pack "$RPAK_PATH"
 
@@ -120,7 +135,11 @@ trap cleanup EXIT INT TERM
 start_server_on() {
 	local req_port="$1"
 	: > "$SRV_LOG"
-	"$SERVER_BIN" --listen "$req_port" --rpak "$RPAK_PATH" --save-db "$SAVE_DB" >"$SRV_LOG" 2>&1 &
+	local srv_args=(--listen "$req_port" --rpak "$RPAK_PATH" --save-db "$SAVE_DB")
+	if [ -f "$ASSETS_RPAK" ]; then
+		srv_args+=(--assets "$ASSETS_RPAK")
+	fi
+	"$SERVER_BIN" "${srv_args[@]}" >"$SRV_LOG" 2>&1 &
 	SRV_PID="$!"
 	local bound=""
 	for _ in $(seq 1 40); do
@@ -163,19 +182,19 @@ cat "$SRV_LOG"
 
 # 5. Launch client connected to the local server
 CLIENT_ARGS=(--connect "127.0.0.1:$PORT" --account "$ACCOUNT")
-if [ -n "$CACHE_DIR" ]; then
-	CLIENT_ARGS+=(--cache "$CACHE_DIR")
-fi
-if [ -n "$XTEAS_JSON" ]; then
-	CLIENT_ARGS+=(--xteas "$XTEAS_JSON")
-fi
-
-if [ -n "$CACHE_DIR" ] && [ -n "$XTEAS_JSON" ]; then
-	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR, xteas: $XTEAS_JSON)"
+if [ -f "$ASSETS_RPAK" ]; then
+	CLIENT_ARGS+=(--assets "$ASSETS_RPAK")
+	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (assets: $ASSETS_RPAK)"
 elif [ -n "$CACHE_DIR" ]; then
-	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR)"
+	CLIENT_ARGS+=(--cache "$CACHE_DIR")
+	if [ -n "$XTEAS_JSON" ]; then
+		CLIENT_ARGS+=(--xteas "$XTEAS_JSON")
+		echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR, xteas: $XTEAS_JSON)"
+	else
+		echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR)"
+	fi
 else
-	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (procedural mode; pass --cache <dir> for Build 578 assets)"
+	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (procedural mode; pass --assets <file.rpak> or --cache <dir>)"
 fi
 
 "$CLIENT_BIN" "${CLIENT_ARGS[@]}"

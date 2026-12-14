@@ -8,52 +8,56 @@ An end-to-end December 2009 RuneScape (RS2 HD Build 578) custom game engine, arb
 ./scripts/play.sh          # Build (if needed), pack .rpak, start server, and launch client
 ```
 
-`scripts/play.sh` automatically selects a free loopback port (default `43594`), detects a local RS2 Build 578 cache (`build/rs578/cache`, `/tmp/opencode/rs578/cache`, or OpenRS2 tarball auto-extract), and detects optional XTEA region keys (`build/rs578/xteas.json`, `/tmp/opencode/rs578/xteas.json`, or `XTEAS_JSON=...`).
+`scripts/play.sh` automatically selects a free loopback port (default `43594`), packs `build/voidscape.rpak` (10 chunks including Kahlua `cook_assistant` and `lumbridge` region scripts), converts a local Build 578 cache + OpenRS2 `xteas.json` into Voidscape's own `build/voidscape-assets.rpak` via `tools/convert_cache.py`, and launches both `voidscape-server --assets` and `voidscape-client --assets` directly into real Lumbridge Castle Courtyard.
 
 ### Build, Check & Test
 
 ```bash
 make all                   # Build voidscape-server, voidscape-client, voidscape-toolkit
 make check                 # Hydro typecheck + Sapphire static contract proofs (5-ABI on all 3 binaries)
-make test                  # Build & execute all 32 live native test suites
+make test                  # Build & execute all 33 live native test suites
+make verify-cross-arch     # 256-bit sysv_x64 == aapcs64 BLAKE3 determinism proof
 make audit-release         # 5-ABI zero-libc release matrix audit
 ```
 
 ### CLI Flags & Binaries
 
 ```bash
-# 3D desktop client (RS2 Build 578 asset pipeline, orbital camera, R32_UINT picking, 2009 HD HUD)
+# Convert raw OpenRS2 cache + XTEA keys into Voidscape's own .rpak asset pipeline
+python3 tools/convert_cache.py --cache build/rs578/cache --xteas build/rs578/xteas.json \
+  --out build/voidscape-assets.rpak --emit-kahlua /tmp/opencode/lumbridge_gen.lua
+
+# 3D desktop client (native .rpak asset pipeline, real Lumbridge Castle 3D scene, R32_UINT picking, 2009 HD HUD)
 ./build/sysv_x64/voidscape-client --version                            # 1.0.0 (Build 1)
 ./build/sysv_x64/voidscape-client --connect 127.0.0.1:43594 \
-  --cache build/rs578/cache --xteas build/rs578/xteas.json             # live Noise_XX multiplayer + Build 578 assets
+  --assets build/voidscape-assets.rpak                                 # live Noise_XX multiplayer + full .rpak Lumbridge
 ./build/sysv_x64/voidscape-client --headless-smoke                     # 640x480, 1920x1080, 3440x1440
 ./build/sysv_x64/voidscape-client --selftest-audio-soak                # 65,536-frame 48 kHz CTX_RING_ONLY soak
 
-# Authoritative 600 ms tick server (multi-client Noise_XX reactor, Smart BFS, GPI/GNI sync, live combat/GE/Kahlua/KKV)
+# Authoritative 600 ms tick server (Noise_XX reactor, real Lumbridge BFS collision, Kahlua region/quest VMs, KKV)
 ./build/sysv_x64/voidscape-server --version                            # 1.0.0 (Build 1)
-./build/sysv_x64/voidscape-server --listen 43594 --rpak build/voidscape.rpak --save-db build/world.kkv
-./build/sysv_x64/voidscape-server --smoke
+./build/sysv_x64/voidscape-server --listen 43594 --rpak build/voidscape.rpak \
+  --assets build/voidscape-assets.rpak --save-db build/world.kkv
+./build/sysv_x64/voidscape-server --smoke --assets build/voidscape-assets.rpak
 
-# Platform-agnostic authoring toolkit (TOML v1.0, .rpak LZ4/CRC32C/BLAKE3, hot-reload watcher)
+# Platform-agnostic authoring toolkit (TOML v1.0, uncapped .rpak LZ4/CRC32C/BLAKE3, hot-reload watcher)
 ./build/sysv_x64/voidscape-toolkit --version                           # 1.0.0 (Build 1)
 ./build/sysv_x64/voidscape-toolkit validate content/manifest.toml
 ./build/sysv_x64/voidscape-toolkit pack build/voidscape.rpak
-./build/sysv_x64/voidscape-toolkit inspect build/voidscape.rpak
+./build/sysv_x64/voidscape-toolkit inspect build/voidscape-assets.rpak
 ```
 
-## Build 1 Gamepack Asset Pipeline (`--cache` / `--xteas`)
+## Voidscape `.rpak` Asset Pipeline & Kahlua Lumbridge Bring-Up
 
-When pointed at an RS2 Build 578 JS5 cache, `voidscape-client` decodes and renders authentic gamepack assets natively with zero external dependencies:
+`tools/convert_cache.py` (zero external pip dependencies — pure Python BLAKE3-256, CRC32C, and LZ4) converts raw cache assets into Voidscape's own `.rpak` binary archive (`build/voidscape-assets.rpak`, 1,520 LZ4 chunks, validated natively by `common/rpak.hydro` & `common/vpak_loader.hydro`):
 
-- **Characters & NPCs**: 7-part articulated player character kit, Cook (`278`) and 6-part Goblin NPCs (`NEW23`/`OLD18` 3D models).
-- **3D Spell GFX**: 3D spot-animation/spell GFX models with per-model HSL recolor palettes, projectiles, and Ice Barrage cubes.
-- **UI Sprites (55 total)**: Rotating compass, 4 HUD data orbs (HP, Prayer, Run, Summoning), 14 stone side-panel tabs, 24 skill icons, damage hitsplats, and overhead prayer icons.
-- **Proportional Fonts**: Native RS2 `p12_full` and `b12_full` proportional bitmap fonts for HUD, tooltips, chat, and modals.
-- **Terrain & Scenery**: XTEA-decrypted Build 578 landscape decoder (`--xteas`), split-quad underlay/overlay terrain, 3D scenery objects, and World Map `755`.
+- **Real Lumbridge (`12850`) + Regions**: Full 4-plane baked collision (`RPAK_TYPE_REGION_COLL`, verified Smart BFS across the River Lum bridge & through Castle doorways), all 5,370 Lumbridge Castle/Church/Bridge/Town placements (`RPAK_TYPE_REGION_LOCS`) across 590 unique pre-recolored models (`RPAK_TYPE_MODEL`), and `RPAK_TYPE_LOC_DEFS` metadata for live R32_UINT hover/right-click context menus.
+- **Typed Kahlua Lua 5.5 Region VM (`content/regions/lumbridge/script.lua` + `server/region_vm.hydro`)**: Packed as chunk 10 (`RPAK_TYPE_REGION_SCRIPT`, `id=12850`) inside `build/voidscape.rpak` with fail-closed hot-reload — drives Castle spiral staircases (`p0↔p1↔p2`), proximity-checked Castle/Church doors, Church Altar Prayer recharge, 2nd-floor Castle Bank, Cooking Range, Signpost, Trees, and Hans/Duke Horacio dialogue.
+- **Characters, 3D Spell GFX, 55 UI Sprites & Proportional Fonts**: 7-part player character, Cook & Goblin NPCs, 3D recolored Spell GFX (`3081`, `3087`, `6387`, `16828`), circular Compass (`169`), 4 right-socket Data Orbs (`1207`), 14 Stone Tabs, 24 Skill icons, Hitsplats, Overhead Prayers, and `p12_full`/`b12_full` proportional fonts.
 
-## Release Matrix (`32` Suites / `5` ABIs / Zero Libc)
+## Release Matrix (`33` Suites / `5` ABIs / Zero Libc)
 
-All 3 binaries (`voidscape-server`, `voidscape-client`, `voidscape-toolkit`) are verified across **32 native test suites** and a **5-ABI zero-libc release matrix**:
+All 3 binaries (`voidscape-server`, `voidscape-client`, `voidscape-toolkit`) are verified across **33 native test suites** and a **5-ABI zero-libc release matrix**:
 
 | Target ABI | Architecture / Platform | Libc / External Linker |
 | :--- | :--- | :--- |
