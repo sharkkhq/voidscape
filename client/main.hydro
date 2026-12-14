@@ -3064,13 +3064,18 @@ region text
         local rhi_ring: *u8 = vm.alloc_rw(RHI_RING_ALLOC_BYTES)
         local last_net_rx: u16 = 0
         local last_net_ry: u16 = 0
+        local last_ping_ns: u64 = 0
 
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                if netc.net_client_poll(nc, now_ns) < 0 then
-                    running = false
-                    break
+                // Periodic C2S_PING keepalive every 10s so idle/orbiting clients are never evicted by the 30s server timeout
+                if nc.logged_in ~= 0 and (last_ping_ns == 0 or (now_ns > last_ping_ns and (now_ns - last_ping_ns) >= 10_000_000_000)) then
+                    last_ping_ns = now_ns
+                    local _ = netc.net_client_send_ping(nc)
+                end
+                if nc.connected ~= 0 and netc.net_client_poll(nc, now_ns) < 0 then
+                    write_stderr("[WARN] disconnected from server; continuing in offline mode\n")
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then

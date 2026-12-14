@@ -27,6 +27,9 @@ const assert(offsetof(OrbitCamera, view_proj) == 56)
 region text
 
 	export function sin_f32(angle: f32): f32
+		if not (angle >= -1048576.0 and 1048576.0 >= angle) then
+			return 0.0
+		end
 		local pi: f32 = 3.14159265
 		local two_pi: f32 = 6.28318530
 		local half_pi: f32 = 1.57079633
@@ -184,11 +187,17 @@ region text
 	end
 
 	export function camera_orbit(cam: *OrbitCamera, dyaw: f32, dpitch: f32)
+		if not (dyaw >= -10000.0 and 10000.0 >= dyaw and dpitch >= -10000.0 and 10000.0 >= dpitch) then
+			return
+		end
 		local pi: f32 = 3.14159265
 		local two_pi: f32 = 6.28318530
 		local inv_two_pi: f32 = 0.15915494
 
 		local yaw: f32 = cam.yaw_rad + dyaw
+		if not (yaw >= -1048576.0 and 1048576.0 >= yaw) then
+			yaw = 0.0
+		end
 		local turns: i32 = (yaw * inv_two_pi) as i32
 		yaw -= (turns as f32) * two_pi
 		if yaw > pi then
@@ -199,7 +208,7 @@ region text
 		cam.yaw_rad = yaw
 
 		local pitch: f32 = cam.pitch_rad + dpitch
-		if pitch < 0.22 then
+		if not (pitch >= 0.22) then
 			pitch = 0.22
 		elseif pitch > 1.15 then
 			pitch = 1.15
@@ -208,8 +217,11 @@ region text
 	end
 
 	export function camera_zoom(cam: *OrbitCamera, ddist: f32)
+		if not (ddist >= -1000.0 and 1000.0 >= ddist) then
+			return
+		end
 		local d: f32 = cam.dist + ddist
-		if d < 6.0 then
+		if not (d >= 6.0) then
 			d = 6.0
 		elseif d > 28.0 then
 			d = 28.0
@@ -243,8 +255,8 @@ region text
 	export function camera_ndc_to_px(ndc: *const f32, vp_w: u32, vp_h: u32): (u32, u32)
 		local sx: f32 = (ndc[0] * 0.5 + 0.5) * (vp_w as f32)
 		local sy: f32 = (0.5 - ndc[1] * 0.5) * (vp_h as f32)
-		if sx < 0.0 then sx = 0.0 end
-		if sy < 0.0 then sy = 0.0 end
+		if not (sx >= 0.0 and 1.0e9 >= sx) then sx = 0.0 end
+		if not (sy >= 0.0 and 1.0e9 >= sy) then sy = 0.0 end
 		local px: u32 = sx as u32
 		local py: u32 = sy as u32
 		if vp_w > 0 and px >= vp_w then px = vp_w - 1 end

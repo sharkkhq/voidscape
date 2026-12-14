@@ -193,6 +193,9 @@ region text
 		if not (neg_area >= 0.0001 and 1.0e15 >= neg_area) then
 			return
 		end
+		if not (clip_finite(sz0) and clip_finite(sz1) and clip_finite(sz2)) then
+			return
+		end
 
 		// Depth plane gradients computed ONCE per triangle (invariant under vertex permutation)
 		local inv_area: f32 = 1.0 / area
@@ -271,7 +274,7 @@ region text
 
 		// Top half: [sy0 .. sy1)
 		local dy01: f32 = sy1 - sy0
-		if py0 < py1 and dy01 > 0.0 then
+		if py0 < py1 and dy01 > 0.0001 then
 			local slope01: f32 = (sx1 - sx0) / dy01
 			local dxl: f32 = slope02
 			local dxr: f32 = slope01
@@ -376,7 +379,7 @@ region text
 
 		// Bottom half: [sy1 .. sy2)
 		local dy12: f32 = sy2 - sy1
-		if py1 < py2 and dy12 > 0.0 then
+		if py1 < py2 and dy12 > 0.0001 then
 			local slope12: f32 = (sx2 - sx1) / dy12
 			local fy1: f32 = (py1 as f32) + 0.5
 			local x_long: f32 = sx0 + (fy1 - sy0) * slope02
