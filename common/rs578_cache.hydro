@@ -1,0 +1,1309 @@
+// common/rs578_cache.hydro — Clean-Room, Zero-Libc, Portable RS2 Build 578 (Dec 21, 2009) Flat Cache Loader
+// Supports OpenRS2 flat cache layout: <dir>/255/<idx>.dat, <dir>/<idx>/<archive>.dat
+// Portable across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_a64.
+
+import "std/os/fs.asm" as osfs
+import "std/mem.asm" as smem
+import "std/compress/gzip.asm" as gzip
+import "std/compress/bzip2.asm" as bzip2
+import "build/gen/render/terrain.hydro.asm" as terr
+
+// Caller-provided 1 MiB scratch buffer layout:
+//   +0      .. +131072 : raw compressed file read buffer (128 KiB)
+//   +131072 .. +262144 : decompressed archive buffer (128 KiB)
+//   +262144 .. +327680 : gzip 32 KiB sliding window (64 KiB)
+//   +327680 .. +917504 : bzip2 level-1 decode scratch (576 KiB >= 565536)
+//   +917504 .. +1048576: reference table buffer (128 KiB)
+export const RS578_SCRATCH_BYTES: usize = 1048576
+
+const SCRATCH_RAW_OFF: usize  = 0
+const SCRATCH_RAW_CAP: usize  = 131072
+const SCRATCH_DEC_OFF: usize  = 131072
+const SCRATCH_DEC_CAP: usize  = 131072
+const SCRATCH_GZIP_OFF: usize = 262144
+const SCRATCH_GZIP_CAP: usize = 65536
+const SCRATCH_BZ2_OFF: usize  = 327680
+const SCRATCH_BZ2_CAP: usize  = 589824
+const SCRATCH_REF_OFF: usize  = 917504
+const SCRATCH_REF_CAP: usize  = 131072
+
+export const RS578_MAX_VERTS: u32 = 1024
+export const RS578_MAX_FACES: u32 = 2048
+
+struct _GzipOpts
+	src:       u64
+	src_len:   usize
+	dst:       u64
+	dst_cap:   usize
+	win32k:    u64
+	max_ratio: u32
+	_pad:      u32
+end
+const assert(sizeof(_GzipOpts) == 48)
+const assert(alignof(_GzipOpts) == 8)
+const assert(offsetof(_GzipOpts, src) == 0)
+const assert(offsetof(_GzipOpts, src_len) == 8)
+const assert(offsetof(_GzipOpts, dst) == 16)
+const assert(offsetof(_GzipOpts, dst_cap) == 24)
+const assert(offsetof(_GzipOpts, win32k) == 32)
+const assert(offsetof(_GzipOpts, max_ratio) == 40)
+
+export struct Rs578Model
+	vert_count: u16
+	face_count: u16
+	model_id:   u32
+	vx:         [1024]i16
+	vy:         [1024]i16
+	vz:         [1024]i16
+	fa:         [2048]u16
+	fb:         [2048]u16
+	fc:         [2048]u16
+	face_hsl:   [2048]u16
+	face_rgb:   [2048]u32
+end
+const assert(sizeof(Rs578Model) == 30728)
+const assert(alignof(Rs578Model) == 4)
+const assert(offsetof(Rs578Model, vert_count) == 0)
+const assert(offsetof(Rs578Model, face_count) == 2)
+const assert(offsetof(Rs578Model, model_id) == 4)
+const assert(offsetof(Rs578Model, vx) == 8)
+const assert(offsetof(Rs578Model, vy) == 2056)
+const assert(offsetof(Rs578Model, vz) == 4104)
+const assert(offsetof(Rs578Model, fa) == 6152)
+const assert(offsetof(Rs578Model, fb) == 10248)
+const assert(offsetof(Rs578Model, fc) == 14344)
+const assert(offsetof(Rs578Model, face_hsl) == 18440)
+const assert(offsetof(Rs578Model, face_rgb) == 22536)
+
+export struct Rs578Palette
+	underlay_rgb:   [256]u32
+	overlay_rgb:    [256]u32
+	underlay_count: u32
+	overlay_count:  u32
+	loaded:         u8
+	_pad:           [3]u8
+end
+const assert(sizeof(Rs578Palette) == 2060)
+const assert(alignof(Rs578Palette) == 4)
+const assert(offsetof(Rs578Palette, underlay_rgb) == 0)
+const assert(offsetof(Rs578Palette, overlay_rgb) == 1024)
+const assert(offsetof(Rs578Palette, underlay_count) == 2048)
+const assert(offsetof(Rs578Palette, overlay_count) == 2052)
+const assert(offsetof(Rs578Palette, loaded) == 2056)
+const assert(offsetof(Rs578Palette, _pad) == 2057)
+
+region text
+
+	// Uncalled helper: osfs clobbers volatile FP/SIMD regs on Win64;
+	// keeps Hydro's emitted contracts ABI-volatile aware across all 5 targets.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	// ---- Big-Endian & Buffer Helpers ----
+
+	function ptr_add_const(p: *const u8, off: usize): *const u8
+		return ((p as u64) + (off as u64)) as *const u8
+	end
+
+	function ptr_add_mut(p: *u8, off: usize): *u8
+		return ((p as u64) + (off as u64)) as *u8
+	end
+
+	function rd_u8(buf: *const u8, off: usize): u8
+		return buf[off]
+	end
+
+	function rd_be16(buf: *const u8, off: usize): u16
+		local b0: u32 = buf[off] as u32
+		local b1: u32 = buf[off + 1] as u32
+		return ((b0 << 8) | b1) as u16
+	end
+
+	function rd_be24(buf: *const u8, off: usize): u32
+		local b0: u32 = buf[off] as u32
+		local b1: u32 = buf[off + 1] as u32
+		local b2: u32 = buf[off + 2] as u32
+		return (b0 << 16) | (b1 << 8) | b2
+	end
+
+	function rd_be32(buf: *const u8, off: usize): u32
+		local b0: u32 = buf[off] as u32
+		local b1: u32 = buf[off + 1] as u32
+		local b2: u32 = buf[off + 2] as u32
+		local b3: u32 = buf[off + 3] as u32
+		return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+	end
+
+	// ---- Path & File Reading Helpers ----
+
+	function append_cstr(dst: *u8, pos: usize, cap: usize, s: *const u8): usize
+		if s == (0 as *const u8) then
+			return pos
+		end
+		local i: usize = 0
+		while pos + 1 < cap do
+			local c: u8 = s[i]
+			if c == 0 then
+				break
+			end
+			dst[pos] = c
+			pos += 1
+			i += 1
+		end
+		return pos
+	end
+
+	function append_u32(dst: *u8, pos: usize, cap: usize, val: u32): usize
+		local tmp: [12]u8
+		local n: usize = 0
+		if val == 0 then
+			tmp[0] = 48
+			n = 1
+		else
+			local v: u32 = val
+			while v > 0 and n < 12 do
+				local d: u32 = v % 10
+				tmp[n] = (48 + d) as u8
+				n += 1
+				v = v / 10
+			end
+		end
+		while n > 0 and pos + 1 < cap do
+			n -= 1
+			dst[pos] = tmp[n]
+			pos += 1
+		end
+		return pos
+	end
+
+	// Formats "<cache_dir>/<idx>/<arch>.dat\0" into dst[0..cap). Returns length or 0 on overflow.
+	function format_cache_path(dst: *u8, cap: usize, cache_dir: *const u8, idx: u32, arch: u32): usize
+		if dst == (0 as *u8) or cache_dir == (0 as *const u8) or cap < 29 then
+			return 0
+		end
+		local pos: usize = append_cstr(dst, 0, cap, cache_dir)
+		if pos == 0 or pos + 28 >= cap then
+			return 0
+		end
+		if dst[pos - 1] ~= 47 then
+			dst[pos] = 47
+			pos += 1
+		end
+		pos = append_u32(dst, pos, cap, idx)
+		if pos + 1 >= cap then
+			return 0
+		end
+		dst[pos] = 47
+		pos += 1
+		pos = append_u32(dst, pos, cap, arch)
+		pos = append_cstr(dst, pos, cap, ".dat")
+		if pos >= cap then
+			return 0
+		end
+		dst[pos] = 0
+		return pos
+	end
+
+	// Reads entire file into dst[0..cap), rejecting empty or oversized files.
+	function read_file_exact(path: *const u8, dst: *u8, cap: usize): isize
+		if path == (0 as *const u8) or dst == (0 as *u8) or cap == 0 then
+			return -1
+		end
+		local fd: i64 = osfs.open_ro(path)
+		if fd < 0 then
+			return -1
+		end
+		local total: usize = 0
+		while total < cap do
+			local chunk_dst: *u8 = ptr_add_mut(dst, total)
+			local n: isize = osfs.read(fd, chunk_dst, cap - total)
+			if n < 0 then
+				local _ = osfs.close(fd)
+				return -1
+			end
+			if n == 0 then
+				break
+			end
+			total += n as usize
+		end
+		if total == cap then
+			local probe: u8 = 0
+			local extra: isize = osfs.read(fd, &probe, 1)
+			local _ = osfs.close(fd)
+			if extra ~= 0 then
+				return -2
+			end
+			return total as isize
+		end
+		local _ = osfs.close(fd)
+		if total == 0 then
+			return -1
+		end
+		return total as isize
+	end
+
+	// ---- RS2 JS5 Name Hash (h = h * 31 + byte) ----
+
+	export function rs578_djb2(s: *const u8, len: usize): u32
+		if s == (0 as *const u8) then
+			return 0
+		end
+		local h: u32 = 0
+		local i: usize = 0
+		while i < len do
+			local c: i32 = (s[i] as i8) as i32
+			h = ((h << 5) - h) + (c as u32)
+			i += 1
+		end
+		return h
+	end
+
+	// ---- RS2 16-bit HSL -> ARGB8888 (0.8 gamma lift, pure IEEE-754 f32) ----
+
+	function sqrt_f32(x: f32): f32
+		if not (x > 0.0) then
+			return 0.0
+		end
+		local v: f32 = x
+		local scale: f32 = 1.0
+		while v < 0.0625 do
+			v = v * 256.0
+			scale = scale * 0.0625
+		end
+		local g: f32 = 0.5 * (v + 1.0)
+		local iter: u32 = 0
+		while iter < 8 do
+			g = 0.5 * (g + v / g)
+			iter += 1
+		end
+		return g * scale
+	end
+
+	function pow_0_8(x: f32): f32
+		if not (x > 0.0) then
+			return 0.0
+		end
+		if x >= 1.0 then
+			return 1.0
+		end
+		// Initial guess y0 = x^0.75 = sqrt(x) * sqrt(sqrt(x)), then 4 Newton steps for y^5 = x^4
+		local s1: f32 = sqrt_f32(x)
+		local s2: f32 = sqrt_f32(s1)
+		local y: f32 = s1 * s2
+		local x2: f32 = x * x
+		local x4: f32 = x2 * x2
+		local iter: u32 = 0
+		while iter < 4 do
+			local y2: f32 = y * y
+			local y4: f32 = y2 * y2
+			if not (y4 > 0.0) then
+				return 0.0
+			end
+			y = 0.2 * (4.0 * y + (x4 / y4))
+			iter += 1
+		end
+		if not (y > 0.0) then
+			return 0.0
+		end
+		if y > 1.0 then
+			return 1.0
+		end
+		return y
+	end
+
+	function hue_to_rgb(p: f32, q: f32, t_in: f32): f32
+		local t: f32 = t_in
+		if t < 0.0 then
+			t = t + 1.0
+		end
+		if t > 1.0 then
+			t = t - 1.0
+		end
+		if t < 0.16666667 then
+			return p + (q - p) * 6.0 * t
+		end
+		if t < 0.5 then
+			return q
+		end
+		if t < 0.66666667 then
+			return p + (q - p) * (0.66666667 - t) * 6.0
+		end
+		return p
+	end
+
+	export function rs578_hsl_to_argb(hsl: u16): u32
+		local h_i: u32 = ((hsl >> 10) & 63) as u32
+		local s_i: u32 = ((hsl >> 7) & 7) as u32
+		local l_i: u32 = (hsl & 127) as u32
+
+		local h: f32 = ((h_i as f32) / 64.0) + 0.0078125
+		local s: f32 = ((s_i as f32) / 8.0) + 0.0625
+		local l: f32 = (l_i as f32) / 128.0
+
+		local q: f32 = 0.0
+		if l < 0.5 then
+			q = l * (1.0 + s)
+		else
+			q = (l + s) - (l * s)
+		end
+		local p: f32 = 2.0 * l - q
+
+		local rf: f32 = pow_0_8(hue_to_rgb(p, q, h + 0.33333334))
+		local gf: f32 = pow_0_8(hue_to_rgb(p, q, h))
+		local bf: f32 = pow_0_8(hue_to_rgb(p, q, h - 0.33333334))
+
+		local ri: i32 = (rf * 255.0 + 0.5) as i32
+		local gi: i32 = (gf * 255.0 + 0.5) as i32
+		local bi: i32 = (bf * 255.0 + 0.5) as i32
+		if ri < 0 then ri = 0 end
+		if ri > 255 then ri = 255 end
+		if gi < 0 then gi = 0 end
+		if gi > 255 then gi = 255 end
+		if bi < 0 then bi = 0 end
+		if bi > 255 then bi = 255 end
+
+		return 0xFF000000 | ((ri as u32) << 16) | ((gi as u32) << 8) | (bi as u32)
+	end
+
+	// ---- JS5 Container Decompression ----
+
+	export function rs578_js5_decompress(src: *const u8, src_len: usize, dst: *u8, dst_cap: usize, scratch: *u8): isize
+		if src == (0 as *const u8) or dst == (0 as *u8) or scratch == (0 as *u8) then
+			return -1
+		end
+		if src_len < 5 then
+			return -1
+		end
+		local ctype: u8 = src[0]
+		local clen: usize = rd_be32(src, 1) as usize
+
+		if ctype == 0 then
+			if clen > src_len - 5 then
+				return -1
+			end
+			if clen > dst_cap then
+				return -2
+			end
+			if clen > 0 then
+				smem.copy(dst, ptr_add_const(src, 5), clen)
+			end
+			return clen as isize
+		end
+
+		if src_len < 9 then
+			return -1
+		end
+		local ulen: usize = rd_be32(src, 5) as usize
+		if clen > src_len - 9 then
+			return -1
+		end
+		if ulen > dst_cap then
+			return -2
+		end
+
+		if ctype == 1 then
+			// RS2 JS5 bzip2 omits the 4-byte "BZh1" header -> use raw block-1 decoder directly
+			local bz_src: *const u8 = ptr_add_const(src, 9)
+			local bz_scratch: *u8 = ptr_add_mut(scratch, SCRATCH_BZ2_OFF)
+			local dec_n: isize = bzip2.decompress_raw_block1(bz_src, clen, dst, ulen, bz_scratch, SCRATCH_BZ2_CAP)
+			if dec_n < 0 then
+				return dec_n
+			end
+			if (dec_n as usize) ~= ulen then
+				return -6
+			end
+			return dec_n
+		end
+
+		if ctype == 2 then
+			local opts: _GzipOpts
+			opts.src = ptr_add_const(src, 9) as u64
+			opts.src_len = clen
+			opts.dst = dst as u64
+			opts.dst_cap = ulen
+			opts.win32k = ptr_add_mut(scratch, SCRATCH_GZIP_OFF) as u64
+			opts.max_ratio = 0
+			opts._pad = 0
+			local dec_n: isize = gzip.decompress_scratch((&opts) as *const gzip.GzipDecompressOpts)
+			if dec_n < 0 then
+				return dec_n
+			end
+			if (dec_n as usize) ~= ulen then
+				return -6
+			end
+			return dec_n
+		end
+
+		return -3
+	end
+
+	// ---- JS5 Protocol-5/6 Reference Table Helpers ----
+
+	// Finds archive ID matching name_hash in a decompressed reference table. Returns >= 0 or -1.
+	export function rs578_ref_find_by_name(ref_buf: *const u8, ref_len: usize, name_hash: u32): i32
+		if ref_buf == (0 as *const u8) or ref_len < 4 then
+			return -1
+		end
+		local proto: u8 = ref_buf[0]
+		if proto < 5 or proto > 6 then
+			return -1
+		end
+		local pos: usize = 1
+		if proto >= 6 then
+			if pos + 4 > ref_len then
+				return -1
+			end
+			pos += 4
+		end
+		if pos + 3 > ref_len then
+			return -1
+		end
+		local flags: u8 = ref_buf[pos]
+		pos += 1
+		if (flags & 1) == 0 then
+			return -1
+		end
+		local count: usize = rd_be16(ref_buf, pos) as usize
+		pos += 2
+
+		local ids_off: usize = pos
+		local names_off: usize = pos + count * 2
+		if names_off + count * 4 > ref_len then
+			return -1
+		end
+
+		local acc_id: u32 = 0
+		local i: usize = 0
+		while i < count do
+			local delta: u32 = rd_be16(ref_buf, ids_off + i * 2) as u32
+			if delta > 0x7FFFFFFF - acc_id then
+				return -1
+			end
+			acc_id += delta
+			local h: u32 = rd_be32(ref_buf, names_off + i * 4)
+			if h == name_hash then
+				return acc_id as i32
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	// Extracts file_count and delta-decoded file_ids[0..max_fids) for target_arch from a reference table.
+	// Returns file_count (> 0) on success, or -1 on error.
+	function ref_get_archive_fids(ref_buf: *const u8, ref_len: usize, target_arch: u32, out_fids: *u16, max_fids: usize): i32
+		if ref_buf == (0 as *const u8) or ref_len < 4 or out_fids == (0 as *u16) then
+			return -1
+		end
+		local proto: u8 = ref_buf[0]
+		if proto < 5 or proto > 6 then
+			return -1
+		end
+		local pos: usize = 1
+		if proto >= 6 then
+			if pos + 4 > ref_len then
+				return -1
+			end
+			pos += 4
+		end
+		if pos + 3 > ref_len then
+			return -1
+		end
+		local flags: u8 = ref_buf[pos]
+		pos += 1
+		local has_names: bool = (flags & 1) ~= 0
+		local has_wp: bool = (flags & 2) ~= 0
+		local count: usize = rd_be16(ref_buf, pos) as usize
+		pos += 2
+
+		if pos + count * 2 > ref_len then
+			return -1
+		end
+		local target_idx: i32 = -1
+		local acc_id: u32 = 0
+		local i: usize = 0
+		while i < count do
+			local delta: u32 = rd_be16(ref_buf, pos) as u32
+			pos += 2
+			if delta > 0x7FFFFFFF - acc_id then
+				return -1
+			end
+			acc_id += delta
+			if acc_id == target_arch then
+				target_idx = i as i32
+			end
+			i += 1
+		end
+		if target_idx < 0 then
+			return -1
+		end
+
+		if has_names then
+			pos += count * 4
+		end
+		// CRC32s
+		pos += count * 4
+		if has_wp then
+			pos += count * 64
+		end
+		// Versions
+		pos += count * 4
+
+		local fcounts_off: usize = pos
+		pos += count * 2
+		if pos > ref_len then
+			return -1
+		end
+
+		// Advance through delta-encoded file IDs for each archive
+		i = 0
+		while i < count do
+			local fc: usize = rd_be16(ref_buf, fcounts_off + i * 2) as usize
+			if pos + fc * 2 > ref_len then
+				return -1
+			end
+			if (i as i32) == target_idx then
+				if fc > max_fids then
+					return -2
+				end
+				local fid_acc: u32 = 0
+				local j: usize = 0
+				while j < fc do
+					fid_acc += rd_be16(ref_buf, pos) as u32
+					pos += 2
+					out_fids[j] = fid_acc as u16
+					j += 1
+				end
+				return fc as i32
+			end
+			pos += fc * 2
+			i += 1
+		end
+		return -1
+	end
+
+	// ---- RS2 Build 578 Underlay & Overlay Opcode Parsers ----
+
+	function parse_underlay_def(buf: *const u8, len: usize): u32
+		local pos: usize = 0
+		local rgb: u32 = 0
+		while pos < len do
+			local op: u8 = buf[pos]
+			pos += 1
+			if op == 0 then
+				break
+			elseif op == 1 then
+				if pos + 3 > len then
+					break
+				end
+				rgb = 0xFF000000 | rd_be24(buf, pos)
+				pos += 3
+			elseif op == 2 or op == 3 then
+				if pos + 2 > len then
+					break
+				end
+				pos += 2
+			elseif op == 4 then
+				// no payload
+			else
+				break
+			end
+		end
+		return rgb
+	end
+
+	function parse_overlay_def(buf: *const u8, len: usize): u32
+		local pos: usize = 0
+		local rgb: u32 = 0
+		local sec_rgb: u32 = 0
+		while pos < len do
+			local op: u8 = buf[pos]
+			pos += 1
+			if op == 0 then
+				break
+			elseif op == 1 then
+				if pos + 3 > len then
+					break
+				end
+				rgb = 0xFF000000 | rd_be24(buf, pos)
+				pos += 3
+			elseif op == 2 or op == 11 or op == 14 or op == 16 then
+				if pos + 1 > len then
+					break
+				end
+				pos += 1
+			elseif op == 3 or op == 9 or op == 15 then
+				if pos + 2 > len then
+					break
+				end
+				pos += 2
+			elseif op == 7 then
+				if pos + 3 > len then
+					break
+				end
+				sec_rgb = 0xFF000000 | rd_be24(buf, pos)
+				pos += 3
+			elseif op == 13 then
+				if pos + 3 > len then
+					break
+				end
+				pos += 3
+			elseif op == 5 or op == 8 or op == 10 or op == 12 then
+				// no payload
+			else
+				break
+			end
+		end
+		if rgb ~= 0 and rgb ~= 0xFFFF00FF then
+			return rgb
+		end
+		if sec_rgb ~= 0 and sec_rgb ~= 0xFFFF00FF then
+			return sec_rgb
+		end
+		return 0
+	end
+
+	// Unpacks a multi-file JS5 archive (2/1 underlays or 2/4 overlays) into 1-based out_rgb[1..256).
+	// Leaves slot 0 as 0 ("none") so RS2 map tile IDs index directly into out_rgb[id].
+	// Returns loaded entry count (>= 0) on success, or -1 on corrupt archive/footer.
+	function unpack_palette_archive(dec_buf: *const u8, dec_len: usize, fids: *const u16, file_count: usize, is_overlay: bool, out_rgb: *u32): i32
+		if dec_buf == (0 as *const u8) or dec_len == 0 or file_count == 0 then
+			return -1
+		end
+		local loaded_count: i32 = 0
+
+		if file_count == 1 then
+			local slot: u32 = (fids[0] as u32) + 1
+			if slot < 256 then
+				local col: u32 = 0
+				if is_overlay then
+					col = parse_overlay_def(dec_buf, dec_len)
+				else
+					col = parse_underlay_def(dec_buf, dec_len)
+				end
+				out_rgb[slot] = col
+				loaded_count = 1
+			end
+			return loaded_count
+		end
+
+		local chunks: usize = dec_buf[dec_len - 1] as usize
+		if chunks == 0 then
+			return -1
+		end
+		local footer_bytes: usize = chunks * file_count * 4
+		if footer_bytes + 1 > dec_len then
+			return -1
+		end
+		local footer_off: usize = dec_len - 1 - footer_bytes
+
+		if chunks == 1 then
+			// Fast path: single chunk, files are contiguous from offset 0
+			local data_pos: usize = 0
+			local acc_sz: i32 = 0
+			local j: usize = 0
+			while j < file_count do
+				local delta: i32 = rd_be32(dec_buf, footer_off + j * 4) as i32
+				acc_sz += delta
+				if acc_sz < 0 then
+					return -1
+				end
+				local fsz: usize = acc_sz as usize
+				if data_pos + fsz > footer_off then
+					return -1
+				end
+				local slot: u32 = (fids[j] as u32) + 1
+				if slot < 256 then
+					local fptr: *const u8 = ptr_add_const(dec_buf, data_pos)
+					local col: u32 = 0
+					if is_overlay then
+						col = parse_overlay_def(fptr, fsz)
+					else
+						col = parse_underlay_def(fptr, fsz)
+					end
+					out_rgb[slot] = col
+					loaded_count += 1
+				end
+				data_pos += fsz
+				j += 1
+			end
+			return loaded_count
+		end
+
+		// General multi-chunk path: reassemble each file j across chunks into stack buffer
+		local file_buf: [512]u8
+		local j: usize = 0
+		while j < file_count do
+			local slot: u32 = (fids[j] as u32) + 1
+			if slot < 256 then
+				local out_len: usize = 0
+				local data_pos: usize = 0
+				local c: usize = 0
+				while c < chunks do
+					local acc_sz: i32 = 0
+					local k: usize = 0
+					while k < file_count do
+						local delta: i32 = rd_be32(dec_buf, footer_off + (c * file_count + k) * 4) as i32
+						acc_sz += delta
+						if acc_sz < 0 then
+							return -1
+						end
+						local fsz: usize = acc_sz as usize
+						if data_pos + fsz > footer_off then
+							return -1
+						end
+						if k == j then
+							if out_len + fsz > 512 then
+								return -1
+							end
+							smem.copy(ptr_add_mut(&file_buf[0], out_len), ptr_add_const(dec_buf, data_pos), fsz)
+							out_len += fsz
+						end
+						data_pos += fsz
+						k += 1
+					end
+					c += 1
+				end
+				local col: u32 = 0
+				if is_overlay then
+					col = parse_overlay_def(&file_buf[0], out_len)
+				else
+					col = parse_underlay_def(&file_buf[0], out_len)
+				end
+				out_rgb[slot] = col
+				loaded_count += 1
+			end
+			j += 1
+		end
+		return loaded_count
+	end
+
+	export function rs578_load_palette(cache_dir: *const u8, out_pal: *Rs578Palette, scratch: *u8): i32
+		if cache_dir == (0 as *const u8) or out_pal == (0 as *Rs578Palette) or scratch == (0 as *u8) then
+			return -1
+		end
+		smem.zero(out_pal as *u8, sizeof(Rs578Palette))
+
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local ref_buf: *u8 = ptr_add_mut(scratch, SCRATCH_REF_OFF)
+		local path: [512]u8
+
+		// 1. Read & decompress 255/2.dat reference table
+		if format_cache_path(&path[0], 512, cache_dir, 255, 2) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local ref_len: isize = rs578_js5_decompress(raw_buf, rlen as usize, ref_buf, SCRATCH_REF_CAP, scratch)
+		if ref_len <= 0 then
+			return -3
+		end
+
+		local fids: [512]u16
+
+		// 2. Load underlays (2/1)
+		local ul_fc: i32 = ref_get_archive_fids(ref_buf, ref_len as usize, 1, &fids[0], 512)
+		if ul_fc <= 0 then
+			return -4
+		end
+		if format_cache_path(&path[0], 512, cache_dir, 2, 1) == 0 then
+			return -4
+		end
+		local ul_rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if ul_rlen <= 0 then
+			return -5
+		end
+		local ul_dlen: isize = rs578_js5_decompress(raw_buf, ul_rlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if ul_dlen <= 0 then
+			return -6
+		end
+		local ul_cnt: i32 = unpack_palette_archive(dec_buf, ul_dlen as usize, &fids[0], ul_fc as usize, false, &out_pal.underlay_rgb[0])
+		if ul_cnt < 0 then
+			return -6
+		end
+		out_pal.underlay_count = ul_cnt as u32
+
+		// 3. Load overlays (2/4)
+		local ov_fc: i32 = ref_get_archive_fids(ref_buf, ref_len as usize, 4, &fids[0], 512)
+		if ov_fc <= 0 then
+			return -7
+		end
+		if format_cache_path(&path[0], 512, cache_dir, 2, 4) == 0 then
+			return -7
+		end
+		local ov_rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if ov_rlen <= 0 then
+			return -8
+		end
+		local ov_dlen: isize = rs578_js5_decompress(raw_buf, ov_rlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if ov_dlen <= 0 then
+			return -9
+		end
+		local ov_cnt: i32 = unpack_palette_archive(dec_buf, ov_dlen as usize, &fids[0], ov_fc as usize, true, &out_pal.overlay_rgb[0])
+		if ov_cnt < 0 then
+			return -9
+		end
+		out_pal.overlay_count = ov_cnt as u32
+
+		out_pal.loaded = 1
+		return 0
+	end
+
+	// ---- RS2 Map Terrain Decoder (idx 5, m<rx>_<ry>) ----
+
+	export function rs578_decode_map_buf(raw: *const u8, raw_len: usize, rx: u16, ry: u16, out_chunk: *terr.TerrainChunk): i32
+		if raw == (0 as *const u8) or raw_len == 0 or out_chunk == (0 as *terr.TerrainChunk) then
+			return -1
+		end
+		smem.zero(out_chunk as *u8, sizeof(terr.TerrainChunk))
+		out_chunk.region_x = rx
+		out_chunk.region_y = ry
+		out_chunk.plane = 0
+
+		local pos: usize = 0
+		local plane: u32 = 0
+		while plane < 4 do
+			local x: u32 = 0
+			while x < 64 do
+				local y: u32 = 0
+				while y < 64 do
+					local idx: usize = ((y as usize) << 6) | (x as usize)
+					local p1_ov: u8 = 0
+					local p1_shape: u8 = 0
+					local p1_rot: u8 = 0
+					local p1_flags: u8 = 0
+					while true do
+						if pos >= raw_len then
+							return -2
+						end
+						local op: u8 = raw[pos]
+						pos += 1
+						if op == 0 then
+							break
+						elseif op == 1 then
+							if pos >= raw_len then
+								return -2
+							end
+							local h: u8 = raw[pos]
+							pos += 1
+							if h == 1 then
+								h = 0
+							end
+							if plane == 0 then
+								out_chunk.tiles[idx].height_q8 = ((h as i32) * 16) as i16
+							end
+							break
+						elseif op <= 49 then
+							if pos >= raw_len then
+								return -2
+							end
+							local ov_id: u8 = raw[pos]
+							pos += 1
+							local m: u8 = op - 2
+							if plane == 0 then
+								out_chunk.tiles[idx].overlay_id = ov_id
+								out_chunk.tiles[idx].shape = m >> 2
+								out_chunk.tiles[idx].rot = m & 3
+							elseif plane == 1 then
+								p1_ov = ov_id
+								p1_shape = m >> 2
+								p1_rot = m & 3
+							end
+						elseif op <= 81 then
+							if plane == 0 then
+								out_chunk.tiles[idx].flags = op - 49
+							elseif plane == 1 then
+								p1_flags = op - 49
+							end
+						else
+							if plane == 0 then
+								out_chunk.tiles[idx].underlay_id = op - 81
+							end
+						end
+					end
+					if plane == 1 and (p1_flags & 2) ~= 0 then
+						out_chunk.tiles[idx].overlay_id = p1_ov
+						out_chunk.tiles[idx].shape = p1_shape
+						out_chunk.tiles[idx].rot = p1_rot
+						out_chunk.tiles[idx].flags = p1_flags | terr.TILE_FLAG_BRIDGE
+					end
+					y += 1
+				end
+				x += 1
+			end
+			plane += 1
+		end
+		return 0
+	end
+
+	export function rs578_load_map_region(cache_dir: *const u8, rx: u16, ry: u16, out_chunk: *terr.TerrainChunk, scratch: *u8): i32
+		if cache_dir == (0 as *const u8) or out_chunk == (0 as *terr.TerrainChunk) or scratch == (0 as *u8) then
+			return -1
+		end
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local ref_buf: *u8 = ptr_add_mut(scratch, SCRATCH_REF_OFF)
+		local path: [512]u8
+
+		// 1. Read & decompress 255/5.dat reference table
+		if format_cache_path(&path[0], 512, cache_dir, 255, 5) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local ref_len: isize = rs578_js5_decompress(raw_buf, rlen as usize, ref_buf, SCRATCH_REF_CAP, scratch)
+		if ref_len <= 0 then
+			return -3
+		end
+
+		// 2. Format "m<rx>_<ry>" and find archive ID by name hash
+		local mname: [32]u8
+		mname[0] = 109 // 'm'
+		local mpos: usize = append_u32(&mname[0], 1, 32, rx as u32)
+		if mpos + 1 >= 32 then
+			return -4
+		end
+		mname[mpos] = 95 // '_'
+		mpos += 1
+		mpos = append_u32(&mname[0], mpos, 32, ry as u32)
+		local nhash: u32 = rs578_djb2(&mname[0], mpos)
+		local arch_id: i32 = rs578_ref_find_by_name(ref_buf, ref_len as usize, nhash)
+		if arch_id < 0 then
+			return -5
+		end
+
+		// 3. Read & decompress 5/<arch_id>.dat
+		if format_cache_path(&path[0], 512, cache_dir, 5, arch_id as u32) == 0 then
+			return -6
+		end
+		local mrlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if mrlen <= 0 then
+			return -7
+		end
+		local mdlen: isize = rs578_js5_decompress(raw_buf, mrlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if mdlen <= 0 then
+			return -8
+		end
+
+		// 4. Decode terrain chunk
+		return rs578_decode_map_buf(dec_buf, mdlen as usize, rx, ry, out_chunk)
+	end
+
+	// ---- RS2 Build 578 3D Model Decoder (idx 7, NEW23 & OLD18) ----
+
+	// Reads signed smart value from buf[pos_ptr^], advancing pos_ptr^ by 1 or 2.
+	// Returns 0 on success, -1 on out-of-bounds.
+	function get_smart_signed(buf: *const u8, limit: usize, pos_ptr: *usize, out_val: *i32): i32
+		local pos: usize = pos_ptr[0]
+		if pos >= limit then
+			return -1
+		end
+		local b0: u32 = buf[pos] as u32
+		if b0 < 128 then
+			pos_ptr[0] = pos + 1
+			out_val[0] = (b0 as i32) - 64
+			return 0
+		end
+		if pos + 2 > limit then
+			return -1
+		end
+		local b1: u32 = buf[pos + 1] as u32
+		local v: u32 = (b0 << 8) | b1
+		pos_ptr[0] = pos + 2
+		out_val[0] = (v as i32) - 49152
+		return 0
+	end
+
+	export function rs578_decode_model_buf(raw: *const u8, raw_len: usize, model_id: u32, out_model: *Rs578Model): i32
+		if raw == (0 as *const u8) or out_model == (0 as *Rs578Model) then
+			return -1
+		end
+		smem.zero(out_model as *u8, sizeof(Rs578Model))
+
+		local is_new23: bool = (raw_len >= 23 and raw[raw_len - 2] == 255 and raw[raw_len - 1] == 255)
+		local vc: u32 = 0
+		local fc: u32 = 0
+		local v_flags_off: usize = 0
+		local f_comp_off: usize = 0
+		local f_idx_off: usize = 0
+		local f_idx_end: usize = 0
+		local f_col_off: usize = 0
+		local vx_off: usize = 0
+		local vx_end: usize = 0
+		local vy_off: usize = 0
+		local vy_end: usize = 0
+		local vz_off: usize = 0
+		local vz_end: usize = 0
+
+		if is_new23 then
+			local ft: usize = raw_len - 23
+			vc = rd_be16(raw, ft + 0) as u32
+			fc = rd_be16(raw, ft + 2) as u32
+			local tc: usize = raw[ft + 4] as usize
+			local flags: u8 = raw[ft + 5]
+			local pri: u8 = raw[ft + 6]
+			local alpha: u8 = raw[ft + 7]
+			local tskin: u8 = raw[ft + 8]
+			local tex: u8 = raw[ft + 9]
+			local vskin: u8 = raw[ft + 10]
+			local xlen: usize = rd_be16(raw, ft + 11) as usize
+			local ylen: usize = rd_be16(raw, ft + 13) as usize
+			local zlen: usize = rd_be16(raw, ft + 15) as usize
+			local ilen: usize = rd_be16(raw, ft + 17) as usize
+			local tlen: usize = rd_be16(raw, ft + 19) as usize
+
+			if vc == 0 or fc == 0 or vc > RS578_MAX_VERTS or fc > RS578_MAX_FACES then
+				return -2
+			end
+
+			local vc_u: usize = vc as usize
+			local fc_u: usize = fc as usize
+			local off: usize = tc
+			v_flags_off = off
+			off += vc_u
+			// CRITICAL: f_type BEFORE f_comp in NEW23
+			if (flags & 1) ~= 0 then
+				off += fc_u
+			end
+			f_comp_off = off
+			off += fc_u
+			if pri == 255 then
+				off += fc_u
+			end
+			if tskin == 1 then
+				off += fc_u
+			end
+			if vskin == 1 then
+				off += vc_u
+			end
+			if alpha == 1 then
+				off += fc_u
+			end
+			f_idx_off = off
+			off += ilen
+			f_idx_end = off
+			if tex == 1 then
+				off += fc_u * 2 + tlen
+			end
+			f_col_off = off
+			off += fc_u * 2
+			vx_off = off
+			off += xlen
+			vx_end = off
+			vy_off = off
+			off += ylen
+			vy_end = off
+			vz_off = off
+			off += zlen
+			vz_end = off
+
+			if off > ft then
+				return -3
+			end
+		else
+			if raw_len < 18 then
+				return -1
+			end
+			local ft: usize = raw_len - 18
+			vc = rd_be16(raw, ft + 0) as u32
+			fc = rd_be16(raw, ft + 2) as u32
+			local tc: usize = raw[ft + 4] as usize
+			local has_types: u8 = raw[ft + 5]
+			local pri: u8 = raw[ft + 6]
+			local alpha: u8 = raw[ft + 7]
+			local tskin: u8 = raw[ft + 8]
+			local vskin: u8 = raw[ft + 9]
+			local xlen: usize = rd_be16(raw, ft + 10) as usize
+			local ylen: usize = rd_be16(raw, ft + 12) as usize
+			local zlen: usize = rd_be16(raw, ft + 14) as usize
+			local ilen: usize = rd_be16(raw, ft + 16) as usize
+
+			if vc == 0 or fc == 0 or vc > RS578_MAX_VERTS or fc > RS578_MAX_FACES then
+				return -2
+			end
+
+			local vc_u: usize = vc as usize
+			local fc_u: usize = fc as usize
+			local off: usize = 0
+			v_flags_off = off
+			off += vc_u
+			f_comp_off = off
+			off += fc_u
+			if pri == 255 then
+				off += fc_u
+			end
+			if tskin == 1 then
+				off += fc_u
+			end
+			if has_types == 1 then
+				off += fc_u
+			end
+			if vskin == 1 then
+				off += vc_u
+			end
+			if alpha == 1 then
+				off += fc_u
+			end
+			f_idx_off = off
+			off += ilen
+			f_idx_end = off
+			f_col_off = off
+			off += fc_u * 2
+			off += tc * 6
+			vx_off = off
+			off += xlen
+			vx_end = off
+			vy_off = off
+			off += ylen
+			vy_end = off
+			vz_off = off
+			off += zlen
+			vz_end = off
+
+			if off > ft then
+				return -3
+			end
+		end
+
+		// Decode vertices
+		local x_pos: usize = vx_off
+		local y_pos: usize = vy_off
+		local z_pos: usize = vz_off
+		local cx: i32 = 0
+		local cy: i32 = 0
+		local cz: i32 = 0
+		local vi: u32 = 0
+		while vi < vc do
+			local vf: u8 = raw[v_flags_off + (vi as usize)]
+			local d: i32 = 0
+			if (vf & 1) ~= 0 then
+				if get_smart_signed(raw, vx_end, &x_pos, &d) ~= 0 then
+					return -4
+				end
+				cx += d
+			end
+			if (vf & 2) ~= 0 then
+				if get_smart_signed(raw, vy_end, &y_pos, &d) ~= 0 then
+					return -4
+				end
+				cy += d
+			end
+			if (vf & 4) ~= 0 then
+				if get_smart_signed(raw, vz_end, &z_pos, &d) ~= 0 then
+					return -4
+				end
+				cz += d
+			end
+			local x_cl: i32 = cx
+			if x_cl < -32768 then x_cl = -32768 elseif x_cl > 32767 then x_cl = 32767 end
+			local y_cl: i32 = cy
+			if y_cl < -32768 then y_cl = -32768 elseif y_cl > 32767 then y_cl = 32767 end
+			local z_cl: i32 = cz
+			if z_cl < -32768 then z_cl = -32768 elseif z_cl > 32767 then z_cl = 32767 end
+			out_model.vx[vi] = x_cl as i16
+			out_model.vy[vi] = y_cl as i16
+			out_model.vz[vi] = z_cl as i16
+			vi += 1
+		end
+
+		// Decode triangles & face colors
+		local idx_pos: usize = f_idx_off
+		local a: i32 = 0
+		local b: i32 = 0
+		local c: i32 = 0
+		local last: i32 = 0
+		local fi: u32 = 0
+		while fi < fc do
+			local t: u8 = raw[f_comp_off + (fi as usize)]
+			local d: i32 = 0
+			if t == 1 then
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				a = d + last
+				last = a
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				b = d + last
+				last = b
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				c = d + last
+				last = c
+			elseif t == 2 then
+				b = c
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				c = d + last
+				last = c
+			elseif t == 3 then
+				a = c
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				c = d + last
+				last = c
+			elseif t == 4 then
+				local tmp: i32 = a
+				a = b
+				b = tmp
+				if get_smart_signed(raw, f_idx_end, &idx_pos, &d) ~= 0 then return -5 end
+				c = d + last
+				last = c
+			else
+				return -5
+			end
+
+			if a < 0 or b < 0 or c < 0 then
+				return -6
+			end
+			if (a as u32) >= vc or (b as u32) >= vc or (c as u32) >= vc then
+				return -6
+			end
+
+			out_model.fa[fi] = a as u16
+			out_model.fb[fi] = b as u16
+			out_model.fc[fi] = c as u16
+
+			local hsl: u16 = rd_be16(raw, f_col_off + (fi as usize) * 2)
+			out_model.face_hsl[fi] = hsl
+			if hsl == 65535 then
+				out_model.face_rgb[fi] = 0
+			else
+				out_model.face_rgb[fi] = rs578_hsl_to_argb(hsl)
+			end
+			fi += 1
+		end
+
+		out_model.vert_count = vc as u16
+		out_model.face_count = fc as u16
+		out_model.model_id = model_id
+		return 0
+	end
+
+	export function rs578_load_model(cache_dir: *const u8, model_id: u32, out_model: *Rs578Model, scratch: *u8): i32
+		if cache_dir == (0 as *const u8) or out_model == (0 as *Rs578Model) or scratch == (0 as *u8) then
+			return -1
+		end
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local path: [512]u8
+
+		if format_cache_path(&path[0], 512, cache_dir, 7, model_id) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local dlen: isize = rs578_js5_decompress(raw_buf, rlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if dlen <= 0 then
+			return -3
+		end
+		return rs578_decode_model_buf(dec_buf, dlen as usize, model_id, out_model)
+	end
+
+end

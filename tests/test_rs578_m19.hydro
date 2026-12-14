@@ -1,0 +1,442 @@
+// tests/test_rs578_m19.hydro — Milestone M19 RS2 Build 578 (Dec 21, 2009) Flat Cache Loader Test Suite
+// Proves:
+//   1. Standalone unit gates (always run): rs578_djb2, rs578_hsl_to_argb, rs578_js5_decompress, rs578_decode_model_buf
+//   2. Real Dec 21, 2009 Build 578 cache gates (when /tmp/opencode/rs578/cache/255/5.dat exists):
+//      - Palette (2/1 underlays: 143, 2/4 overlays: 195, exact ARGB colors)
+//      - Real 2009 Terrain (m50_50 Lumbridge, m48_50 Draynor, m51_50 Al Kharid, m50_53 Varrock) with distinct CRC32C hashes
+//      - Real 2009 Build 578 3D Models (Cook 49838, Goblin 24458, Bronze/Rune Scimitars, Coins, Pot of Flour OLD18, Tree, Rocks)
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "build/gen/render/terrain.hydro.asm" as terrain
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+
+region text
+
+	function check_model_indices(m: *const rs578.Rs578Model): bool
+		local vc: u16 = m.vert_count
+		local fc: u32 = m.face_count as u32
+		local i: u32 = 0
+		while i < fc do
+			if m.fa[i] >= vc or m.fb[i] >= vc or m.fc[i] >= vc then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Gate 1: Standalone Unit Tests (always run, even without cache on disk)
+	// =========================================================================
+	function test_standalone_unit(): i64
+		// Keep Hydro contract FP-aware since rs578_hsl_to_argb / rs578_decode_model_buf use FP regs
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+		// 1a. rs578_djb2 exact hashes for canonical 2009 F2P regions
+		if rs578.rs578_djb2("m50_50", 6) ~= 0xbd025672 then
+			return 10
+		end
+		if rs578.rs578_djb2("m48_50", 6) ~= 0xbcf7e1e9 then
+			return 11
+		end
+		if rs578.rs578_djb2("m51_50", 6) ~= 0xbd02cad1 then
+			return 12
+		end
+		if rs578.rs578_djb2("m50_53", 6) ~= 0xbd025675 then
+			return 13
+		end
+
+		// 1b. rs578_hsl_to_argb: black (l=0), white (l=127), distinct hues
+		local c_black: u32 = rs578.rs578_hsl_to_argb(0)
+		if (c_black >> 24) ~= 0xFF then
+			return 14
+		end
+		local br: u32 = (c_black >> 16) & 0xFF
+		local bg: u32 = (c_black >> 8) & 0xFF
+		local bb: u32 = c_black & 0xFF
+		if br > 16 or bg > 16 or bb > 16 then
+			return 15
+		end
+
+		local c_white: u32 = rs578.rs578_hsl_to_argb(127)
+		if (c_white >> 24) ~= 0xFF then
+			return 16
+		end
+		local wr: u32 = (c_white >> 16) & 0xFF
+		local wg: u32 = (c_white >> 8) & 0xFF
+		local wb: u32 = c_white & 0xFF
+		if wr < 240 or wg < 240 or wb < 240 then
+			return 17
+		end
+
+		local h_red: u16   = ((0 << 10) | (5 << 7) | 64) as u16
+		local h_green: u16 = ((21 << 10) | (5 << 7) | 64) as u16
+		local h_blue: u16  = ((42 << 10) | (5 << 7) | 64) as u16
+		local c_red: u32   = rs578.rs578_hsl_to_argb(h_red)
+		local c_green: u32 = rs578.rs578_hsl_to_argb(h_green)
+		local c_blue: u32  = rs578.rs578_hsl_to_argb(h_blue)
+		if (c_red >> 24) ~= 0xFF or (c_green >> 24) ~= 0xFF or (c_blue >> 24) ~= 0xFF then
+			return 18
+		end
+		if c_red == c_green or c_red == c_blue or c_green == c_blue then
+			return 19
+		end
+
+		// Dark HSL (897) must NOT wash out via under-converged pow_0_8 (R,G,B < 16)
+		local c_dark: u32 = rs578.rs578_hsl_to_argb(897)
+		if (c_dark >> 24) ~= 0xFF then
+			return 190
+		end
+		local dr: u32 = (c_dark >> 16) & 0xFF
+		local dg: u32 = (c_dark >> 8) & 0xFF
+		local db: u32 = c_dark & 0xFF
+		if dr >= 16 or dg >= 16 or db >= 16 then
+			return 191
+		end
+
+		// 1c. rs578_js5_decompress: ctype=0 roundtrip + error paths
+		local dummy_scratch: [16]u8
+		local dst: [16]u8
+		local js5_raw: [10]u8
+		js5_raw[0] = 0 // ctype = 0 (uncompressed)
+		js5_raw[1] = 0
+		js5_raw[2] = 0
+		js5_raw[3] = 0
+		js5_raw[4] = 5 // clen = 5
+		js5_raw[5] = 72  // 'H'
+		js5_raw[6] = 101 // 'e'
+		js5_raw[7] = 108 // 'l'
+		js5_raw[8] = 108 // 'l'
+		js5_raw[9] = 111 // 'o'
+
+		local n_ok: isize = rs578.rs578_js5_decompress(&js5_raw[0], 10, &dst[0], 16, &dummy_scratch[0])
+		if n_ok ~= 5 then
+			return 20
+		end
+		if dst[0] ~= 72 or dst[1] ~= 101 or dst[2] ~= 108 or dst[3] ~= 108 or dst[4] ~= 111 then
+			return 21
+		end
+
+		// Reject truncated header (src_len < 5)
+		if rs578.rs578_js5_decompress(&js5_raw[0], 4, &dst[0], 16, &dummy_scratch[0]) >= 0 then
+			return 22
+		end
+
+		// Reject dst_cap overflow
+		if rs578.rs578_js5_decompress(&js5_raw[0], 10, &dst[0], 3, &dummy_scratch[0]) >= 0 then
+			return 23
+		end
+
+		// Reject unknown ctype = 9
+		local js5_bad: [9]u8
+		smem.zero(&js5_bad[0], 9)
+		js5_bad[0] = 9
+		if rs578.rs578_js5_decompress(&js5_bad[0], 9, &dst[0], 16, &dummy_scratch[0]) >= 0 then
+			return 24
+		end
+
+		// 1d. rs578_decode_model_buf: reject truncated < 18, vc == 0, vc > RS578_MAX_VERTS
+		local model_mem: *u8 = vm.alloc_rw(32768)
+		if (model_mem as u64) == 0 then
+			return 25
+		end
+		local model: *rs578.Rs578Model = (model_mem as u64) as *rs578.Rs578Model
+		local rc: i64 = 0
+
+		local bad_buf: [18]u8
+		smem.zero(&bad_buf[0], 18)
+
+		// Truncated < 18 bytes
+		if rs578.rs578_decode_model_buf(&bad_buf[0], 17, 1, model) >= 0 then
+			rc = 26
+		end
+
+		// vc == 0 (OLD18: ft = 0, vc = 0, fc = 1)
+		if rc == 0 then
+			bad_buf[0] = 0
+			bad_buf[1] = 0
+			bad_buf[2] = 0
+			bad_buf[3] = 1
+			if rs578.rs578_decode_model_buf(&bad_buf[0], 18, 2, model) >= 0 then
+				rc = 27
+			end
+		end
+
+		// vc > RS578_MAX_VERTS (1025 = 0x0401, fc = 1)
+		if rc == 0 then
+			bad_buf[0] = 4
+			bad_buf[1] = 1
+			bad_buf[2] = 0
+			bad_buf[3] = 1
+			if rs578.rs578_decode_model_buf(&bad_buf[0], 18, 3, model) >= 0 then
+				rc = 28
+			end
+		end
+
+		vm.free(model_mem, 32768)
+		return rc
+	end
+
+	// =========================================================================
+	// Gate 2: Real Dec 21, 2009 Build 578 Cache Gates
+	// =========================================================================
+	function test_real_cache(cache_dir: *const u8): i64
+		// Keep Hydro contract FP-aware since rs578_load_model uses FP regs
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+		local scratch: *u8   = vm.alloc_rw(rs578.RS578_SCRATCH_BYTES)
+		local pal_mem: *u8   = vm.alloc_rw(4096)
+		local chunk_mem: *u8 = vm.alloc_rw(65536)
+		local model_mem: *u8 = vm.alloc_rw(32768)
+
+		if (scratch as u64) == 0 or (pal_mem as u64) == 0 or (chunk_mem as u64) == 0 or (model_mem as u64) == 0 then
+			if (scratch as u64) ~= 0 then vm.free(scratch, rs578.RS578_SCRATCH_BYTES) end
+			if (pal_mem as u64) ~= 0 then vm.free(pal_mem, 4096) end
+			if (chunk_mem as u64) ~= 0 then vm.free(chunk_mem, 65536) end
+			if (model_mem as u64) ~= 0 then vm.free(model_mem, 32768) end
+			return 30
+		end
+
+		local pal: *rs578.Rs578Palette    = (pal_mem as u64) as *rs578.Rs578Palette
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+		local model: *rs578.Rs578Model    = (model_mem as u64) as *rs578.Rs578Model
+		local rc: i64 = 0
+
+		// 2a. Palette (2/1 underlays & 2/4 overlays, 1-based IDs matching RS2 map tiles)
+		if rs578.rs578_load_palette(cache_dir, pal, scratch) ~= 0 then
+			rc = 31
+		elseif pal.loaded ~= 1 then
+			rc = 32
+		elseif pal.underlay_count ~= 143 then
+			rc = 33
+		elseif pal.overlay_count ~= 195 then
+			rc = 34
+		elseif pal.underlay_rgb[0] ~= 0 or pal.overlay_rgb[0] ~= 0 then
+			rc = 35
+		elseif pal.underlay_rgb[2] ~= 0xFFB7D49A then
+			rc = 36
+		elseif pal.overlay_rgb[2] ~= 0xFF444444 then
+			rc = 37
+		elseif pal.overlay_rgb[112] ~= 0xFF60769A then
+			rc = 38
+		end
+
+		// 2b. Real 2009 Terrain (m50_50 Lumbridge, m48_50 Draynor, m51_50 Al Kharid, m50_53 Varrock, m40_62 ocean)
+		local tile_bytes: usize = 4096 * 8
+		local h_lum: u32 = 0
+		local h_dra: u32 = 0
+		local h_alk: u32 = 0
+		local h_var: u32 = 0
+
+		if rc == 0 then
+			if rs578.rs578_load_map_region(cache_dir, 50, 50, chunk, scratch) ~= 0 then
+				rc = 40
+			elseif chunk.region_x ~= 50 or chunk.region_y ~= 50 then
+				rc = 41
+			else
+				h_lum = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+				local bridge_cnt: u32 = 0
+				local ti: usize = 0
+				while ti < 4096 do
+					if (chunk.tiles[ti].flags & terrain.TILE_FLAG_BRIDGE) ~= 0 then
+						bridge_cnt += 1
+					end
+					ti += 1
+				end
+				if bridge_cnt == 0 then
+					rc = 410
+				end
+			end
+		end
+
+		if rc == 0 then
+			if rs578.rs578_load_map_region(cache_dir, 48, 50, chunk, scratch) ~= 0 then
+				rc = 42
+			elseif chunk.region_x ~= 48 or chunk.region_y ~= 50 then
+				rc = 43
+			else
+				h_dra = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+			end
+		end
+
+		if rc == 0 then
+			if rs578.rs578_load_map_region(cache_dir, 51, 50, chunk, scratch) ~= 0 then
+				rc = 44
+			elseif chunk.region_x ~= 51 or chunk.region_y ~= 50 then
+				rc = 45
+			else
+				h_alk = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+			end
+		end
+
+		if rc == 0 then
+			if rs578.rs578_load_map_region(cache_dir, 50, 53, chunk, scratch) ~= 0 then
+				rc = 46
+			elseif chunk.region_x ~= 50 or chunk.region_y ~= 53 then
+				rc = 47
+			else
+				h_var = crc32c.hash((&chunk.tiles[0]) as *const u8, tile_bytes)
+			end
+		end
+
+		if rc == 0 then
+			if h_lum == 0 or h_dra == 0 or h_alk == 0 or h_var == 0 then
+				rc = 48
+			elseif h_lum == h_dra or h_lum == h_alk or h_lum == h_var or h_dra == h_alk or h_dra == h_var or h_alk == h_var then
+				rc = 49
+			end
+		end
+
+		// High-compression ocean map m40_62 (415x gzip ratio)
+		if rc == 0 then
+			if rs578.rs578_load_map_region(cache_dir, 40, 62, chunk, scratch) ~= 0 then
+				rc = 490
+			elseif chunk.region_x ~= 40 or chunk.region_y ~= 62 then
+				rc = 491
+			end
+		end
+
+		// 2c. Real 2009 Build 578 3D Models (idx 7)
+		// Cook (49838): vert_count == 487, face_count == 952, every fa/fb/fc < 487
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 49838, model, scratch) ~= 0 then
+				rc = 50
+			elseif model.vert_count ~= 487 or model.face_count ~= 952 or model.model_id ~= 49838 then
+				rc = 51
+			elseif not check_model_indices(model) then
+				rc = 52
+			end
+		end
+
+		// Goblin (24458): vert_count == 111, face_count == 212, every fa/fb/fc < 111
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 24458, model, scratch) ~= 0 then
+				rc = 53
+			elseif model.vert_count ~= 111 or model.face_count ~= 212 or model.model_id ~= 24458 then
+				rc = 54
+			elseif not check_model_indices(model) then
+				rc = 55
+			end
+		end
+
+		// Bronze Scimitar (2373): vert_count == 109, face_count == 214
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 2373, model, scratch) ~= 0 then
+				rc = 56
+			elseif model.vert_count ~= 109 or model.face_count ~= 214 then
+				rc = 57
+			elseif not check_model_indices(model) then
+				rc = 58
+			end
+		end
+
+		// Rune Scimitar (48105): vert_count == 107, face_count == 214
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 48105, model, scratch) ~= 0 then
+				rc = 59
+			elseif model.vert_count ~= 107 or model.face_count ~= 214 then
+				rc = 60
+			elseif not check_model_indices(model) then
+				rc = 61
+			end
+		end
+
+		// Coins (2484): vert_count == 16, face_count == 22
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 2484, model, scratch) ~= 0 then
+				rc = 62
+			elseif model.vert_count ~= 16 or model.face_count ~= 22 then
+				rc = 63
+			elseif not check_model_indices(model) then
+				rc = 64
+			end
+		end
+
+		// Pot of Flour (2406, OLD18): vert_count == 65, face_count == 126
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 2406, model, scratch) ~= 0 then
+				rc = 65
+			elseif model.vert_count ~= 65 or model.face_count ~= 126 then
+				rc = 66
+			elseif not check_model_indices(model) then
+				rc = 67
+			end
+		end
+
+		// Tree (15639): vert_count > 10 and face_count > 10
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 15639, model, scratch) ~= 0 then
+				rc = 68
+			elseif model.vert_count <= 10 or model.face_count <= 10 then
+				rc = 69
+			elseif not check_model_indices(model) then
+				rc = 70
+			end
+		end
+
+		// Rocks (37372): vert_count > 10 and face_count > 10
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 37372, model, scratch) ~= 0 then
+				rc = 71
+			elseif model.vert_count <= 10 or model.face_count <= 10 then
+				rc = 72
+			elseif not check_model_indices(model) then
+				rc = 73
+			end
+		end
+
+		// Textured OLD18 model (843, tc = 31)
+		if rc == 0 then
+			if rs578.rs578_load_model(cache_dir, 843, model, scratch) ~= 0 then
+				rc = 74
+			elseif model.vert_count == 0 or model.face_count == 0 or model.model_id ~= 843 then
+				rc = 75
+			elseif not check_model_indices(model) then
+				rc = 76
+			end
+		end
+
+		vm.free(model_mem, 32768)
+		vm.free(chunk_mem, 65536)
+		vm.free(pal_mem, 4096)
+		vm.free(scratch, rs578.RS578_SCRATCH_BYTES)
+		return rc
+	end
+
+	export function run_test(): i64
+		// Keep Hydro contract FP-aware for callees using FP regs
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+		local rc: i64 = test_standalone_unit()
+		if rc ~= 0 then
+			return rc
+		end
+
+		local probe_fd: i64 = osfs.open_ro("/tmp/opencode/rs578/cache/255/5.dat")
+		if probe_fd >= 0 then
+			local _ = osfs.close(probe_fd)
+			rc = test_real_cache("/tmp/opencode/rs578/cache")
+			if rc ~= 0 then
+				return rc
+			end
+			local msg_full: *const u8 = "[PASS] test_rs578_m19 (djb2/HSL/JS5 unit + Build 578 cache: 143 ul/195 ov, 4 real maps, Cook 952t/Goblin/Scimitars/OLD18)\n"
+			osfs.write(1, msg_full, sstr.len(msg_full))
+			return 0
+		end
+
+		local msg_unit: *const u8 = "[PASS] test_rs578_m19 (djb2/HSL/JS5 unit standalone; /tmp/opencode/rs578/cache absent)\n"
+		osfs.write(1, msg_unit, sstr.len(msg_unit))
+		return 0
+	end
+
+end
