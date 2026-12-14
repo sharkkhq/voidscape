@@ -11,6 +11,7 @@ import "build/gen/common/rpak.hydro.asm" as rpak
 export const CONTENT_MAX_ITEMS: usize        = 64
 export const CONTENT_MAX_NPCS: usize         = 32
 export const CONTENT_LUA_CAP: usize          = 4096
+export const CONTENT_REGION_LUA_CAP: usize   = 8192
 export const CONTENT_TOML_CAP: usize         = 16384
 export const CONTENT_RPAK_DEFAULT_CAP: usize = 262144
 
@@ -27,10 +28,12 @@ export const EQUIP_SLOT_RING: u8   = 9
 export const EQUIP_SLOT_AMMO: u8   = 10
 export const EQUIP_SLOT_NONE: u8   = 255
 
-const SCRATCH_TOTAL_BYTES: usize = 32768
-const SCRATCH_ITEMS_OFF: u64     = 16384
-const SCRATCH_NPCS_OFF: u64      = 17920
-const SCRATCH_LUA_OFF: u64       = 18688
+const SCRATCH_TOTAL_BYTES: usize  = 32768
+const SCRATCH_ITEMS_OFF: u64      = 16384
+const SCRATCH_NPCS_OFF: u64       = 17920
+const SCRATCH_LUA_OFF: u64        = 18688
+const SCRATCH_REGION_LUA_OFF: u64 = 22784
+const assert(SCRATCH_REGION_LUA_OFF + (CONTENT_REGION_LUA_CAP as u64) <= (SCRATCH_TOTAL_BYTES as u64))
 
 // ---- Public Structs ----
 
@@ -97,21 +100,23 @@ const assert(offsetof(NpcDef, wander_radius) == 20)
 const assert(offsetof(NpcDef, _pad) == 21)
 
 export struct ContentStore
-	rpak_buf:     *u8
-	rpak_cap:     usize
-	rpak_len:     usize
-	root_hash:    [32]u8
-	reload_gen:   u32
-	loaded:       u8
-	_pad0:        [3]u8
-	item_count:   u32
-	npc_count:    u32
-	cook_lua_len: usize
-	items:        [64]ItemDef
-	npcs:         [32]NpcDef
-	cook_lua:     [4096]u8
+	rpak_buf:          *u8
+	rpak_cap:          usize
+	rpak_len:          usize
+	root_hash:         [32]u8
+	reload_gen:        u32
+	loaded:            u8
+	_pad0:             [3]u8
+	item_count:        u32
+	npc_count:         u32
+	cook_lua_len:      usize
+	items:             [64]ItemDef
+	npcs:              [32]NpcDef
+	cook_lua:          [4096]u8
+	lumbridge_lua_len: usize
+	lumbridge_lua:     *u8
 end
-const assert(sizeof(ContentStore) == 6480)
+const assert(sizeof(ContentStore) == 6496)
 const assert(alignof(ContentStore) == 8)
 const assert(offsetof(ContentStore, rpak_buf) == 0)
 const assert(offsetof(ContentStore, rpak_cap) == 8)
@@ -126,6 +131,8 @@ const assert(offsetof(ContentStore, cook_lua_len) == 72)
 const assert(offsetof(ContentStore, items) == 80)
 const assert(offsetof(ContentStore, npcs) == 1616)
 const assert(offsetof(ContentStore, cook_lua) == 2384)
+const assert(offsetof(ContentStore, lumbridge_lua_len) == 6480)
+const assert(offsetof(ContentStore, lumbridge_lua) == 6488)
 
 region text
 
@@ -503,11 +510,18 @@ region text
 		if buf == (0 as *u8) then
 			return false
 		end
+		local reg_buf: *u8 = vm.alloc_rw(CONTENT_REGION_LUA_CAP)
+		if reg_buf == (0 as *u8) then
+			local _ = vm.free(buf, cap)
+			return false
+		end
 		cs.rpak_buf = buf
 		cs.rpak_cap = cap
 		cs.rpak_len = 0
 		cs.reload_gen = 0
 		cs.loaded = 0
+		cs.lumbridge_lua_len = 0
+		cs.lumbridge_lua = reg_buf
 		return true
 	end
 
@@ -519,6 +533,9 @@ region text
 		if cs.rpak_buf ~= (0 as *u8) and cs.rpak_cap > 0 then
 			local _ = vm.free(cs.rpak_buf, cs.rpak_cap)
 		end
+		if cs.lumbridge_lua ~= (0 as *u8) then
+			local _ = vm.free(cs.lumbridge_lua, CONTENT_REGION_LUA_CAP)
+		end
 		cs.rpak_buf = 0 as *u8
 		cs.rpak_cap = 0
 		cs.rpak_len = 0
@@ -526,6 +543,8 @@ region text
 		cs.item_count = 0
 		cs.npc_count = 0
 		cs.cook_lua_len = 0
+		cs.lumbridge_lua_len = 0
+		cs.lumbridge_lua = 0 as *u8
 	end
 
 	// Validates an in-memory .rpak archive, extracts & parses all required chunks into a
@@ -549,6 +568,7 @@ region text
 		local staged_items: *ItemDef = (base + SCRATCH_ITEMS_OFF) as *ItemDef
 		local staged_npcs: *NpcDef = (base + SCRATCH_NPCS_OFF) as *NpcDef
 		local staged_lua: *u8 = (base + SCRATCH_LUA_OFF) as *u8
+		local staged_region_lua: *u8 = (base + SCRATCH_REGION_LUA_OFF) as *u8
 
 		local entry: rpak.RpakTocEntry
 
@@ -595,6 +615,16 @@ region text
 			return false
 		end
 
+		// 4. Optional: Extract RPAK_TYPE_REGION_SCRIPT (chunk_id = 12850, Lumbridge region Lua source)
+		local region_lua_raw: i64 = 0
+		if rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_REGION_SCRIPT, 12850, &entry) then
+			region_lua_raw = rpak.rpak_extract_chunk(buf, len, &entry, staged_region_lua, CONTENT_REGION_LUA_CAP)
+			if region_lua_raw <= 0 then
+				local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
+				return false
+			end
+		end
+
 		if cs.rpak_buf ~= (0 as *u8) and len > cs.rpak_cap then
 			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
 			return false
@@ -606,6 +636,16 @@ region text
 		smem.copy((&cs.items[0] as u64) as *u8, staged_items as *const u8, CONTENT_MAX_ITEMS * 24)
 		smem.copy((&cs.npcs[0] as u64) as *u8, staged_npcs as *const u8, CONTENT_MAX_NPCS * 24)
 		smem.copy(&cs.cook_lua[0], staged_lua as *const u8, CONTENT_LUA_CAP)
+		if cs.lumbridge_lua ~= (0 as *u8) then
+			if region_lua_raw > 0 then
+				smem.copy(cs.lumbridge_lua, staged_region_lua as *const u8, region_lua_raw as usize)
+				cs.lumbridge_lua_len = region_lua_raw as usize
+			else
+				cs.lumbridge_lua_len = 0
+			end
+		else
+			cs.lumbridge_lua_len = 0
+		end
 
 		cs.item_count = item_cnt as u32
 		cs.npc_count = npc_cnt as u32

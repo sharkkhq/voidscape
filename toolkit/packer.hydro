@@ -12,13 +12,13 @@ import "std/compress/lz4.asm" as lz4
 import "build/gen/common/rpak.hydro.asm" as rpak
 
 export const PACKER_MIN_WORK_BYTES: usize = 131072
-export const PACKER_CHUNK_COUNT: u32 = 9
+export const PACKER_CHUNK_COUNT: u32 = 10
 
 const RAW_BUF_CAP: usize = 32768
 const LZ4_SCRATCH_OFF: u64 = 32768
 const ARCHIVE_BUF_OFF: u64 = 36864
 const TOC_OFFSET: u64 = 64
-const DATA_START_OFF: u64 = 496
+const DATA_START_OFF: u64 = 544
 
 const assert(DATA_START_OFF == TOC_OFFSET + (PACKER_CHUNK_COUNT as u64) * 48)
 const assert(ARCHIVE_BUF_OFF == (RAW_BUF_CAP as u64) + 4096)
@@ -236,6 +236,15 @@ export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: 
 	local slot8: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 384) as *rpak.RpakTocEntry
 	local meta8: u64 = (1 << 48) | ((1 as u64) << 16) | (rpak.RPAK_TYPE_DIARIES as u64)
 	next_off = pack_one_chunk("content/diaries/diaries_2009.toml", meta8, slot8, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 9: content/regions/lumbridge/script.lua (RPAK_TYPE_REGION_SCRIPT, id=12850, Lua)
+	local slot9: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 432) as *rpak.RpakTocEntry
+	local meta9: u64 = ((12850 as u64) << 16) | (rpak.RPAK_TYPE_REGION_SCRIPT as u64)
+	next_off = pack_one_chunk("content/regions/lumbridge/script.lua", meta9, slot9, work_buf, cur_off, archive_cap)
 	if next_off < 0 then
 		return next_off
 	end

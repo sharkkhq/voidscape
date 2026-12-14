@@ -1,0 +1,305 @@
+// common/vpak_loader.hydro — Native Zero-Libc, Zero-Cap Loader for Voidscape .rpak Asset Archives
+// Loads build/voidscape-assets.rpak produced by tools/convert_cache.py across all 6 Sapphire ABIs.
+// Zero runtime floating-point so server determinism stays 100% integer-only.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "std/compress/lz4.asm" as lz4
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/engine/world/collision.hydro.asm" as col
+
+const VPAK_PAGE_SIZE: usize       = 4096
+const VPAK_PAGE_MASK: usize       = 0xFFFFFFFFFFFFF000
+const VPAK_MAX_FILE_BYTES: u64    = 0x7FFFFFFFFFFFF000
+const VPAK_COLL_CHUNK_BYTES: usize = 65536
+const VPAK_COLL_PLANE_BYTES: usize = 16384
+
+// ---- Public Structs ----
+
+export struct VpakArchive
+	buf:         *u8
+	len:         usize
+	alloc_bytes: usize
+	loaded:      u8
+	_pad:        [7]u8
+end
+const assert(sizeof(VpakArchive) == 32)
+const assert(alignof(VpakArchive) == 8)
+const assert(offsetof(VpakArchive, buf) == 0)
+const assert(offsetof(VpakArchive, len) == 8)
+const assert(offsetof(VpakArchive, alloc_bytes) == 16)
+const assert(offsetof(VpakArchive, loaded) == 24)
+const assert(offsetof(VpakArchive, _pad) == 25)
+
+// Matches tools/convert_cache.py `<IIBBBB` 12-byte RPAK_TYPE_REGION_LOCS record.
+// flags: bits 0..1 = rot, bits 2..6 = ltype.
+export struct VpakLocPlacement
+	obj_id:   u32
+	model_id: u32
+	x:        u8
+	y:        u8
+	plane:    u8
+	flags:    u8
+end
+const assert(sizeof(VpakLocPlacement) == 12)
+const assert(alignof(VpakLocPlacement) == 4)
+const assert(offsetof(VpakLocPlacement, obj_id) == 0)
+const assert(offsetof(VpakLocPlacement, model_id) == 4)
+const assert(offsetof(VpakLocPlacement, x) == 8)
+const assert(offsetof(VpakLocPlacement, y) == 9)
+const assert(offsetof(VpakLocPlacement, plane) == 10)
+const assert(offsetof(VpakLocPlacement, flags) == 11)
+
+// Matches tools/convert_cache.py `<IIBBBB32s20s` 64-byte RPAK_TYPE_LOC_DEFS record.
+export struct VpakLocDef
+	obj_id:    u32
+	model_id:  u32
+	size_x:    u8
+	size_y:    u8
+	clip_type: u8
+	flags:     u8
+	name:      [32]u8
+	action0:   [20]u8
+end
+const assert(sizeof(VpakLocDef) == 64)
+const assert(alignof(VpakLocDef) == 4)
+const assert(offsetof(VpakLocDef, obj_id) == 0)
+const assert(offsetof(VpakLocDef, model_id) == 4)
+const assert(offsetof(VpakLocDef, size_x) == 8)
+const assert(offsetof(VpakLocDef, size_y) == 9)
+const assert(offsetof(VpakLocDef, clip_type) == 10)
+const assert(offsetof(VpakLocDef, flags) == 11)
+const assert(offsetof(VpakLocDef, name) == 12)
+const assert(offsetof(VpakLocDef, action0) == 44)
+
+region text
+
+	// Uncalled helper: osfs and vm invoke OS wrappers that clobber volatile FP/SIMD regs on Win64;
+	// keeps Hydro's emitted contracts ABI-volatile aware without executing runtime FP math.
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	// Rounds n up to a 4096-byte page boundary (returning 4096 for n == 0).
+	// Caller must guarantee n <= VPAK_MAX_FILE_BYTES.
+	function page_round_up(n: usize): usize
+		if n == 0 then
+			return VPAK_PAGE_SIZE
+		end
+		if (n as u64) > VPAK_MAX_FILE_BYTES then
+			return 0
+		end
+		return (n + (VPAK_PAGE_SIZE - 1)) & VPAK_PAGE_MASK
+	end
+
+	// Opens, reads, and cryptographically validates a Voidscape .rpak archive from disk.
+	// Returns 0 on success, or < 0 on I/O, allocation, or validation failure (freeing all memory).
+	export function vpak_open_file(path: *const u8, out: *VpakArchive): i32
+		if path == (0 as *const u8) or out == (0 as *VpakArchive) then
+			return -1
+		end
+		local _ = smem.zero(out as *u8, sizeof(VpakArchive))
+
+		local fsz: i64 = osfs.file_size(path)
+		if fsz <= 0 or (fsz as u64) > VPAK_MAX_FILE_BYTES then
+			return -2
+		end
+
+		local file_len: usize = fsz as usize
+		local alloc_sz: usize = page_round_up(file_len)
+		local buf: *u8 = vm.alloc_rw(alloc_sz)
+		if buf == (0 as *u8) then
+			return -3
+		end
+
+		local nread: isize = osfs.read_file_buf(path, buf, file_len)
+		if nread < 0 or (nread as usize) ~= file_len then
+			local _ = vm.free(buf, alloc_sz)
+			return -4
+		end
+
+		if rpak.rpak_validate_archive(buf as *const u8, file_len) ~= 0 then
+			local _ = vm.free(buf, alloc_sz)
+			return -5
+		end
+
+		out.buf = buf
+		out.len = file_len
+		out.alloc_bytes = alloc_sz
+		out.loaded = 1
+		return 0
+	end
+
+	// Frees the archive backing buffer and zeroes VpakArchive cleanly.
+	export function vpak_close(v: *VpakArchive)
+		if v == (0 as *VpakArchive) then
+			return
+		end
+		if v.buf ~= (0 as *u8) and v.alloc_bytes > 0 then
+			vm.free(v.buf, v.alloc_bytes)
+		end
+		smem.zero(v as *u8, sizeof(VpakArchive))
+	end
+
+	// Looks up (chunk_type, chunk_id) in an open VpakArchive and extracts it into dst[0..dst_cap).
+	// Decompresses via LZ4 if RPAK_FLAG_LZ4 is set, otherwise copies raw bytes.
+	// Returns exact raw byte count (>= 0) on success, or < 0 on error.
+	export function vpak_extract_chunk(v: *const VpakArchive, chunk_type: u16, chunk_id: u32, dst: *u8, dst_cap: usize): isize
+		if v == (0 as *const VpakArchive) or v.loaded == 0 or v.buf == (0 as *u8) then
+			return -1
+		end
+
+		local entry: rpak.RpakTocEntry
+		if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, &entry) ~= 0 then
+			return -2
+		end
+
+		local raw_sz: usize = entry.raw_size as usize
+		if raw_sz > dst_cap then
+			return -3
+		end
+		if raw_sz > 0 and dst == (0 as *u8) then
+			return -1
+		end
+
+		local total: u64 = v.len as u64
+		local data_off: u64 = entry.offset
+		local comp_sz: u64 = entry.comp_size as u64
+		if data_off < (rpak.RPAK_HEADER_SIZE as u64) or data_off > total or comp_sz > (total - data_off) then
+			return -4
+		end
+		if (entry.flags & (rpak.RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+			return -5
+		end
+
+		local src_ptr: *const u8 = ((v.buf as u64) + data_off) as *const u8
+
+		if (entry.flags & rpak.RPAK_FLAG_LZ4) ~= 0 then
+			if (raw_sz == 0 and comp_sz ~= 0) or (raw_sz > 0 and comp_sz == 0) then
+				return -6
+			end
+			if raw_sz == 0 then
+				return 0
+			end
+			local out_len, ok = lz4.decompress(src_ptr, comp_sz as usize, dst, raw_sz)
+			if not ok or out_len ~= raw_sz then
+				return -6
+			end
+			return raw_sz as isize
+		end
+
+		if comp_sz ~= (raw_sz as u64) then
+			return -5
+		end
+		if raw_sz > 0 then
+			local _ = smem.copy(dst, src_ptr, raw_sz)
+		end
+		return raw_sz as isize
+	end
+
+	// Allocates a page-rounded vm.alloc_rw buffer for (chunk_type, chunk_id) and extracts it.
+	// Caller releases the returned buffer with vm.free(ptr, out_alloc).
+	// Returns non-null pointer on success, or nil (0 as *u8) on error.
+	export function vpak_extract_alloc(v: *const VpakArchive, chunk_type: u16, chunk_id: u32, out_len: *usize, out_alloc: *usize): *u8
+		if out_len ~= (0 as *usize) then
+			out_len[0] = 0
+		end
+		if out_alloc ~= (0 as *usize) then
+			out_alloc[0] = 0
+		end
+		if v == (0 as *const VpakArchive) or v.loaded == 0 or v.buf == (0 as *u8) then
+			return 0 as *u8
+		end
+
+		local entry: rpak.RpakTocEntry
+		if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, &entry) ~= 0 then
+			return 0 as *u8
+		end
+
+		local raw_sz: usize = entry.raw_size as usize
+		local alloc_sz: usize = page_round_up(raw_sz)
+		local buf: *u8 = vm.alloc_rw(alloc_sz)
+		if buf == (0 as *u8) then
+			return 0 as *u8
+		end
+
+		local got: isize = vpak_extract_chunk(v, chunk_type, chunk_id, buf, raw_sz)
+		if got < 0 or (got as usize) ~= raw_sz then
+			local _ = vm.free(buf, alloc_sz)
+			return 0 as *u8
+		end
+
+		if out_len ~= (0 as *usize) then
+			out_len[0] = raw_sz
+		end
+		if out_alloc ~= (0 as *usize) then
+			out_alloc[0] = alloc_sz
+		end
+		return buf
+	end
+
+	// Extracts RPAK_TYPE_REGION_COLL (22) for region_id and populates out_grid for the requested plane (0..3).
+	export function vpak_load_collision_plane(v: *const VpakArchive, region_id: u32, plane: u8, out_grid: *col.CollisionPlane): bool
+		if v == (0 as *const VpakArchive) or v.loaded == 0 or out_grid == (0 as *col.CollisionPlane) or plane >= 4 then
+			return false
+		end
+
+		local scratch: *u8 = vm.alloc_rw(VPAK_COLL_CHUNK_BYTES)
+		if scratch == (0 as *u8) then
+			return false
+		end
+
+		local got: isize = vpak_extract_chunk(v, rpak.RPAK_TYPE_REGION_COLL, region_id, scratch, VPAK_COLL_CHUNK_BYTES)
+		if got ~= (VPAK_COLL_CHUNK_BYTES as isize) then
+			local _ = vm.free(scratch, VPAK_COLL_CHUNK_BYTES)
+			return false
+		end
+
+		out_grid.region_x = (region_id >> 8) as u16
+		out_grid.region_y = (region_id & 0xFF) as u16
+		out_grid.plane = plane
+		out_grid._pad[0] = 0
+		out_grid._pad[1] = 0
+		out_grid._pad[2] = 0
+
+		local src_off: u64 = (plane as u64) * (VPAK_COLL_PLANE_BYTES as u64)
+		local src_ptr: *const u8 = ((scratch as u64) + src_off) as *const u8
+		local dst_ptr: *u8 = (&out_grid.flags[0] as u64) as *u8
+		smem.copy(dst_ptr, src_ptr, VPAK_COLL_PLANE_BYTES)
+
+		vm.free(scratch, VPAK_COLL_CHUNK_BYTES)
+		return true
+	end
+
+	// Binary search over sorted defs[0..count) by obj_id.
+	// Returns pointer to matching VpakLocDef, or nil (0 as *const VpakLocDef) if not found.
+	export function vpak_find_loc_def(defs: *const VpakLocDef, count: usize, obj_id: u32): *const VpakLocDef
+		if defs == (0 as *const VpakLocDef) or count == 0 then
+			return 0 as *const VpakLocDef
+		end
+
+		local lo: usize = 0
+		local hi: usize = count
+		local base: u64 = defs as u64
+		while lo < hi do
+			local mid: usize = lo + ((hi - lo) >> 1)
+			local cur: *const VpakLocDef = (base + ((mid as u64) * 64)) as *const VpakLocDef
+			local cid: u32 = cur.obj_id
+			if cid == obj_id then
+				return cur
+			elseif cid < obj_id then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+
+		return 0 as *const VpakLocDef
+	end
+
+end

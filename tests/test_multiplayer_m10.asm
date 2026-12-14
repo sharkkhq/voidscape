@@ -48,6 +48,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/region_vm.hydro.asm" as region_vm
 import "build/gen/server/persist.hydro.asm" as persist
 import "build/gen/server/auth.hydro.asm" as auth
 import "build/gen/server/reactor.hydro.asm" as reactor
@@ -65,6 +66,7 @@ emit ed25519.rodata
 emit script_host.rodata
 emit content.rodata
 emit qvm_mod.rodata
+emit region_vm.rodata
 emit reactor.rodata
 emit netc.rodata
 emit tmain.rodata
@@ -117,6 +119,7 @@ emit sync.text
 emit world.text
 emit gameplay.text
 emit qvm_mod.text
+emit region_vm.text
 emit persist.text
 emit auth.text
 emit reactor.text

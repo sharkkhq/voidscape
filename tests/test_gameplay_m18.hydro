@@ -120,7 +120,7 @@ region text
 		end
 		if rc == 0 then
 			local hdr: *const rpak.RpakHeader = pak_buf as *const rpak.RpakHeader
-			if hdr.chunk_count ~= 9 then
+			if hdr.chunk_count ~= packer.PACKER_CHUNK_COUNT then
 				rc = 5
 			end
 		end

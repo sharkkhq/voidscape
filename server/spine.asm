@@ -49,8 +49,10 @@ import "../build/gen/net/sync.hydro.asm" as sync
 import "../build/gen/server/world.hydro.asm" as world
 import "../build/gen/server/gameplay.hydro.asm" as gameplay
 import "../build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "../build/gen/server/region_vm.hydro.asm" as region_vm
 import "../build/gen/server/persist.hydro.asm" as persist
 import "../build/gen/common/rpak.hydro.asm" as rpak
+import "../build/gen/common/vpak_loader.hydro.asm" as vpak
 import "../build/gen/common/content_loader.hydro.asm" as content
 import "../build/gen/server/auth.hydro.asm" as auth
 import "../build/gen/server/spatial.hydro.asm" as spatial
@@ -135,8 +137,10 @@ _start:
 	emit world.text
 	emit gameplay.text
 	emit qvm_mod.text
+	emit region_vm.text
 	emit persist.text
 	emit rpak.text
+	emit vpak.text
 	emit content.text
 	emit auth.text
 	emit spatial.text
@@ -152,6 +156,7 @@ rdata_start:
 	emit ed25519.rodata
 	emit script_host.rodata
 	emit qvm_mod.rodata
+	emit region_vm.rodata
 	emit content.rodata
 	emit reactor.rodata
 	emit srv.rodata
@@ -200,6 +205,7 @@ else
 	emit ed25519.rodata
 	emit script_host.rodata
 	emit qvm_mod.rodata
+	emit region_vm.rodata
 	emit content.rodata
 	emit reactor.rodata
 	emit srv.rodata
@@ -254,8 +260,10 @@ else
 	emit world.text
 	emit gameplay.text
 	emit qvm_mod.text
+	emit region_vm.text
 	emit persist.text
 	emit rpak.text
+	emit vpak.text
 	emit content.text
 	emit auth.text
 	emit spatial.text

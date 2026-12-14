@@ -9,6 +9,7 @@ import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
+import "build/gen/common/types.hydro.asm" as types
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/engine/sim/container.hydro.asm" as cont
@@ -16,6 +17,7 @@ import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
 import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/region_vm.hydro.asm" as region_vm
 import "build/gen/server/persist.hydro.asm" as persist
 import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/server/auth.hydro.asm" as auth
@@ -88,6 +90,7 @@ export struct Reactor
 	world:              *world.WorldState
 	sim:                *gameplay.SimWorld
 	qvm:                *qvm_mod.QuestVm
+	rvm:                *region_vm.RegionVm
 	persist:            *persist.PersistStore
 	cs:                 *content.ContentStore
 	rpak_path:          *const u8
@@ -103,25 +106,26 @@ export struct Reactor
 	poller_mem:         [256]u64
 	conns:              [15]ConnSlot
 end
-const assert(sizeof(Reactor) == 141376)
+const assert(sizeof(Reactor) == 141384)
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
 const assert(offsetof(Reactor, sim) == 8)
 const assert(offsetof(Reactor, qvm) == 16)
-const assert(offsetof(Reactor, persist) == 24)
-const assert(offsetof(Reactor, cs) == 32)
-const assert(offsetof(Reactor, rpak_path) == 40)
-const assert(offsetof(Reactor, listen_fd) == 48)
-const assert(offsetof(Reactor, tick_ns) == 56)
-const assert(offsetof(Reactor, next_tick_ns) == 64)
-const assert(offsetof(Reactor, poller_open) == 72)
-const assert(offsetof(Reactor, active_conns) == 76)
-const assert(offsetof(Reactor, idle_timeout_ns) == 80)
-const assert(offsetof(Reactor, auth_pub32) == 88)
-const assert(offsetof(Reactor, require_auth_token) == 120)
-const assert(offsetof(Reactor, poller_mem) == 128)
-const assert(offsetof(Reactor, conns) == 2176)
+const assert(offsetof(Reactor, rvm) == 24)
+const assert(offsetof(Reactor, persist) == 32)
+const assert(offsetof(Reactor, cs) == 40)
+const assert(offsetof(Reactor, rpak_path) == 48)
+const assert(offsetof(Reactor, listen_fd) == 56)
+const assert(offsetof(Reactor, tick_ns) == 64)
+const assert(offsetof(Reactor, next_tick_ns) == 72)
+const assert(offsetof(Reactor, poller_open) == 80)
+const assert(offsetof(Reactor, active_conns) == 84)
+const assert(offsetof(Reactor, idle_timeout_ns) == 88)
+const assert(offsetof(Reactor, auth_pub32) == 96)
+const assert(offsetof(Reactor, require_auth_token) == 128)
+const assert(offsetof(Reactor, poller_mem) == 136)
+const assert(offsetof(Reactor, conns) == 2184)
 
 region text
 
@@ -839,7 +843,118 @@ region text
 		return 1
 	end
 
+	function abs_diff_u32(a: u32, b: u32): u32
+		if a >= b then
+			return a - b
+		end
+		return b - a
+	end
+
+	// Toggles one exact reciprocal wall edge pair (tx, ty) <-> neighbor only if player is within 2 tiles.
+	function toggle_door_edge(w: *world.WorldState, px: u32, py: u32, tx: u32, ty: u32, edge_kind: u32)
+		if tx >= 64 or ty >= 64 or abs_diff_u32(px, tx) > 2 or abs_diff_u32(py, ty) > 2 then
+			return
+		end
+		local i0: u32 = ((tx & 63) << 6) | (ty & 63)
+		if edge_kind == 0 and ty + 1 < 64 then
+			// North wall of (tx, ty) <-> South wall of (tx, ty + 1)
+			local i1: u32 = ((tx & 63) << 6) | ((ty + 1) & 63)
+			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_NORTH
+			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_SOUTH
+		elseif edge_kind == 1 and tx > 0 then
+			// West wall of (tx, ty) <-> East wall of (tx - 1, ty)
+			local i1: u32 = (((tx - 1) & 63) << 6) | (ty & 63)
+			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_WEST
+			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_EAST
+		elseif edge_kind == 2 and tx + 1 < 64 then
+			// East wall of (tx, ty) <-> West wall of (tx + 1, ty)
+			local i1: u32 = (((tx + 1) & 63) << 6) | (ty & 63)
+			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_EAST
+			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_WEST
+		end
+	end
+
 	function handle_skill_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, skill_kind: u8, node_tier: u8, aux_flag: u16): i32
+		if skill_kind == 100 then
+			local act_slot: u32 = ((node_tier >> 6) & 3) as u32
+			local obj_id: u32 = (((node_tier & 0x3F) as u32) << 16) | (aux_flag as u32)
+			if r.rvm == (0 as *region_vm.RegionVm) or r.rvm.loaded == 0 or r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+				return 1
+			end
+			local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+			local wx: u32 = (p.x as u32) + 3200
+			local wy: u32 = (p.y as u32) + 3200
+			local ares: region_vm.RegionActionResult
+			if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) or ares.ok == 0 then
+				return 1
+			end
+			if ares.effect == region_vm.REGION_EFFECT_TELEPORT then
+				local nx: u32 = ares.new_x as u32
+				if nx >= 3200 then
+					nx -= 3200
+				end
+				local ny: u32 = ares.new_y as u32
+				if ny >= 3200 then
+					ny -= 3200
+				end
+				if nx < 64 and ny < 64 and (ares.new_plane as u32) < 4 then
+					p.x = nx as u16
+					p.y = ny as u16
+					p.plane = ares.new_plane
+					p.steps.count = 0
+					p.steps.head = 0
+					p.move_kind = 3
+					local clear_mask: u16 = (((1 as u32) << (slot.pid & 15)) as u16) ^ 0xFFFF
+					local ci: u32 = 0
+					while ci < MAX_CONNS do
+						if r.conns[ci as usize].state == CONN_IN_WORLD then
+							r.conns[ci as usize].known_players = r.conns[ci as usize].known_players & clear_mask
+						end
+						ci += 1
+					end
+				end
+				return 1
+			elseif ares.effect == region_vm.REGION_EFFECT_RECHARGE_PRAYER then
+				// Verify proximity to Lumbridge Church Altar (43, 6, p0)
+				if p.plane == 0 and abs_diff_u32(p.x as u32, 43) <= 4 and abs_diff_u32(p.y as u32, 6) <= 4 then
+					p.pray_cur = p.pray_max
+				end
+				return 1
+			elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
+				// Toggle only verified Lumbridge plane-0 door edge pairs when player is adjacent (<= 2 tiles)
+				if p.plane == 0 then
+					local px: u32 = p.x as u32
+					local py: u32 = p.y as u32
+					if obj_id == 12348 then
+						toggle_door_edge(r.world, px, py, 7, 17, 0)
+					elseif obj_id == 12349 then
+						toggle_door_edge(r.world, px, py, 13, 21, 1)
+					elseif obj_id == 12350 then
+						toggle_door_edge(r.world, px, py, 13, 22, 1)
+					elseif obj_id == 36846 then
+						toggle_door_edge(r.world, px, py, 26, 14, 2)
+						toggle_door_edge(r.world, px, py, 26, 23, 2)
+					elseif obj_id == 37000 or obj_id == 37003 then
+						toggle_door_edge(r.world, px, py, 38, 10, 0)
+						toggle_door_edge(r.world, px, py, 38, 9, 0)
+					elseif obj_id == 45206 or obj_id == 45208 then
+						toggle_door_edge(r.world, px, py, 13, 61, 1)
+						toggle_door_edge(r.world, px, py, 13, 62, 1)
+					end
+				end
+				return 1
+			elseif ares.effect == region_vm.REGION_EFFECT_CHOP_TREE then
+				skill_kind = skilling.SKILL_ACT_WOODCUT
+				node_tier = 0
+				aux_flag = 0
+			elseif ares.effect == region_vm.REGION_EFFECT_COOK_RANGE then
+				skill_kind = skilling.SKILL_ACT_COOK
+				node_tier = 0
+				aux_flag = 0
+			else
+				return 1
+			end
+		end
 		if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
 			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 			local prev_inv_rev: u32 = ps.inv.revision
@@ -1163,6 +1278,7 @@ region text
 		r.world = w
 		r.sim = 0 as *gameplay.SimWorld
 		r.qvm = 0 as *qvm_mod.QuestVm
+		r.rvm = 0 as *region_vm.RegionVm
 		r.persist = 0 as *persist.PersistStore
 		r.cs = 0 as *content.ContentStore
 		r.rpak_path = 0 as *const u8
@@ -1215,6 +1331,13 @@ region text
 		end
 		r.sim = sim
 		r.qvm = qvm
+	end
+
+	export function reactor_attach_region_vm(r: *Reactor, rvm: *region_vm.RegionVm)
+		if r == (0 as *Reactor) then
+			return
+		end
+		r.rvm = rvm
 	end
 
 	export function reactor_attach_services(r: *Reactor, ps: *persist.PersistStore, cs: *content.ContentStore, rpak_path: *const u8)
@@ -1293,6 +1416,9 @@ region text
 						qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], prev_len)
 					end
 				end
+			end
+			if r.rvm ~= (0 as *region_vm.RegionVm) and r.cs.lumbridge_lua ~= (0 as *u8) and r.cs.lumbridge_lua_len > 0 then
+				region_vm.region_vm_load_buf(r.rvm, r.cs.lumbridge_lua as *const u8, r.cs.lumbridge_lua_len)
 			end
 		end
 		if prev_lua ~= (0 as *u8) then

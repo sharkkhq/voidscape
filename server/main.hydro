@@ -14,7 +14,9 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/region_vm.hydro.asm" as region_vm
 import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/server/auth.hydro.asm" as auth
 import "build/gen/server/reactor.hydro.asm" as reactor
@@ -29,6 +31,7 @@ const WORLD_ARENA_BYTES: usize = 65536
 const REACTOR_ARENA_BYTES: usize = reactor.REACTOR_ARENA_BYTES
 const SIM_ARENA_BYTES: usize = 262144
 const QVM_ARENA_BYTES: usize = 8192
+const RVM_ARENA_BYTES: usize = 20480
 const CONTENT_ARENA_BYTES: usize = 8192
 const QVM_HEAP_BYTES: u64 = 1048576
 const LOOPBACK_IPV4_NET: u32 = 0x0100007F
@@ -120,9 +123,9 @@ function print_help()
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
-	print_cstr(STDOUT_FD, "  voidscape-server --smoke\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --smoke [--assets <path.rpak>]\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --ticks <N>\n")
-	print_cstr(STDOUT_FD, "  voidscape-server --listen <port> [--rpak <path.rpak>] [--save-db <path.kkv>] [--auth-pubkey <hex64>]\n")
+	print_cstr(STDOUT_FD, "  voidscape-server --listen <port> [--rpak <path.rpak>] [--assets <path.rpak>] [--save-db <path.kkv>] [--auth-pubkey <hex64>]\n")
 end
 
 // Runs N drift-corrected ticks at `tick_ns` nanoseconds per tick using monotonic clock + sleep_ns.
@@ -315,7 +318,7 @@ function run_world_smoke(): i64
 	return 0
 end
 
-function cmd_smoke(envp: **const u8): i64
+function cmd_smoke(envp: **const u8, assets_path: *const u8): i64
 	local elapsed_ns: u64 = run_tick_loop(3, TICK_NS_SMOKE)
 	if elapsed_ns == 0 then
 		print_cstr(STDERR_FD, "[ERR] monotonic clock did not advance\n")
@@ -328,6 +331,28 @@ function cmd_smoke(envp: **const u8): i64
 	local world_rc: i64 = run_world_smoke()
 	if world_rc ~= 0 then
 		return world_rc
+	end
+	if assets_path ~= (0 as *const u8) then
+		local assets_arc: vpak.VpakArchive
+		if vpak.vpak_open_file(assets_path, &assets_arc) ~= 0 then
+			print_cstr(STDERR_FD, "[ERR] vpak_open_file failed for --assets\n")
+			return 28
+		end
+		local amem: *u8 = vm.alloc_rw(WORLD_ARENA_BYTES)
+		if amem == (0 as *u8) then
+			vpak.vpak_close(&assets_arc)
+			print_cstr(STDERR_FD, "[ERR] vm.alloc_rw failed for --assets smoke\n")
+			return 28
+		end
+		local aw: *world.WorldState = (amem as u64) as *world.WorldState
+		world.world_init(aw)
+		local coll_ok: bool = vpak.vpak_load_collision_plane(&assets_arc, 12850, 0, &aw.grid)
+		vpak.vpak_close(&assets_arc)
+		vm.free(amem, WORLD_ARENA_BYTES)
+		if not coll_ok then
+			print_cstr(STDERR_FD, "[ERR] vpak_load_collision_plane(12850, 0) failed\n")
+			return 29
+		end
 	end
 	print_cstr(STDOUT_FD, "[PASS] voidscape-server smoke: 3 ticks, WAL ok, world+BFS+GPI ok\n")
 	return 0
@@ -354,7 +379,7 @@ end
 
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
-function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *const u8, auth_pubkey_hex: *const u8): i64
+function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *const u8, save_db_path: *const u8, auth_pubkey_hex: *const u8): i64
 	local slen: usize = sstr.len(port_str)
 	local port_u64, ok = sfmt.parse_u64(port_str, slen)
 	if not ok or port_u64 > 65535 then
@@ -381,6 +406,39 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 	end
 	local w: *world.WorldState = (mem as u64) as *world.WorldState
 	world.world_init(w)
+
+	if assets_path ~= (0 as *const u8) then
+		local assets_arc: vpak.VpakArchive
+		if vpak.vpak_open_file(assets_path, &assets_arc) ~= 0 then
+			vm.free(mem, WORLD_ARENA_BYTES)
+			print_cstr(STDERR_FD, "[ERR] failed to open --assets archive\n")
+			return 6
+		end
+		local coll_ok: bool = vpak.vpak_load_collision_plane(&assets_arc, 12850, 0, &w.grid)
+		vpak.vpak_close(&assets_arc)
+		if not coll_ok then
+			vm.free(mem, WORLD_ARENA_BYTES)
+			print_cstr(STDERR_FD, "[ERR] failed to load Lumbridge collision plane 12850 from --assets\n")
+			return 6
+		end
+		// Relocate Goblin (slot 0) out of River Lum water to real Lumbridge Goblin territory (3246, 3244)
+		// and Cook (slot 1) into Lumbridge Castle Kitchen (3211, 3215) next to Cooking Range 114
+		if w.npcs[0].active ~= 0 then
+			w.npcs[0].x = 46
+			w.npcs[0].y = 44
+			w.npcs[0].spawn_x = 46
+			w.npcs[0].spawn_y = 44
+		end
+		if w.npcs[1].active ~= 0 then
+			w.npcs[1].x = 11
+			w.npcs[1].y = 15
+			w.npcs[1].spawn_x = 11
+			w.npcs[1].spawn_y = 15
+		end
+		print_cstr(STDOUT_FD, "[OK] loaded Lumbridge collision (12850) from --assets: ")
+		print_cstr(STDOUT_FD, assets_path)
+		print_cstr(STDOUT_FD, "\n")
+	end
 
 	local rmem: *u8 = vm.alloc_rw(REACTOR_ARENA_BYTES)
 	if rmem == (0 as *u8) then
@@ -499,6 +557,26 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
 	end
 
+	local rvm_mem: *u8 = vm.alloc_rw(RVM_ARENA_BYTES)
+	local rvm: *region_vm.RegionVm = 0 as *region_vm.RegionVm
+	local rvm_ok: bool = false
+	if rvm_mem ~= (0 as *u8) then
+		rvm = (rvm_mem as u64) as *region_vm.RegionVm
+		rvm_ok = region_vm.region_vm_init(rvm, QVM_HEAP_BYTES)
+		if rvm_ok then
+			local rloaded: bool = false
+			if cs_loaded and cs.lumbridge_lua ~= (0 as *u8) and cs.lumbridge_lua_len > 0 then
+				rloaded = region_vm.region_vm_load_buf(rvm, cs.lumbridge_lua as *const u8, cs.lumbridge_lua_len)
+			else
+				rloaded = region_vm.region_vm_load_file(rvm, "content/regions/lumbridge/script.lua")
+			end
+			if not rloaded then
+				print_cstr(STDERR_FD, "[WARN] lumbridge Kahlua region script unavailable\n")
+			end
+			reactor.reactor_attach_region_vm(r, rvm)
+		end
+	end
+
 	local ps: persist.PersistStore
 	smem.zero(&ps as *u8, sizeof(persist.PersistStore))
 	local ps_ptr: *persist.PersistStore = 0 as *persist.PersistStore
@@ -512,6 +590,12 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 			print_cstr(STDOUT_FD, "\n")
 		else
 			print_cstr(STDERR_FD, "[ERR] failed to open --save-db database\n")
+			if rvm_ok then
+				region_vm.region_vm_destroy(rvm)
+			end
+			if rvm_mem ~= (0 as *u8) then
+				vm.free(rvm_mem, RVM_ARENA_BYTES)
+			end
 			if qvm_ok then
 				qvm_mod.quest_vm_destroy(qvm)
 			end
@@ -544,6 +628,12 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, save_db_path: *co
 	reactor.reactor_close(r)
 	if ps_opened then
 		persist.persist_close(&ps)
+	end
+	if rvm_ok then
+		region_vm.region_vm_destroy(rvm)
+	end
+	if rvm_mem ~= (0 as *u8) then
+		vm.free(rvm_mem, RVM_ARENA_BYTES)
 	end
 	if qvm_ok then
 		qvm_mod.quest_vm_destroy(qvm)
@@ -582,8 +672,14 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 		return 0
 	end
 
+	local assets_arg: *const u8 = cli.find_flag(argc, argv, "--assets")
+	if cli.has_flag(argc, argv, "--assets") ~= 0 and (assets_arg == (0 as *const u8) or assets_arg[0] == 0) then
+		print_cstr(STDERR_FD, "[ERR] --assets requires an archive path\n")
+		return 1
+	end
+
 	if cli.has_flag(argc, argv, "--smoke") ~= 0 then
-		return cmd_smoke(envp)
+		return cmd_smoke(envp, assets_arg)
 	end
 
 	local ticks_arg: *const u8 = cli.find_flag(argc, argv, "--ticks")
@@ -608,7 +704,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 			print_cstr(STDERR_FD, "[ERR] --auth-pubkey requires a 64-char hex Ed25519 public key\n")
 			return 1
 		end
-		return cmd_listen(listen_arg, rpak_arg, save_db_arg, auth_pubkey_arg)
+		return cmd_listen(listen_arg, rpak_arg, assets_arg, save_db_arg, auth_pubkey_arg)
 	end
 
 	print_help()

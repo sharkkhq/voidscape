@@ -27,6 +27,7 @@ npcs_table = "content/npcs/lumbridge.toml"
 quests_root = "content/quests"
 cook_assistant_meta = "content/quests/cook_assistant/quest.toml"
 cook_assistant_script = "content/quests/cook_assistant/script.lua"
+lumbridge_script = "content/regions/lumbridge/script.lua"
 
 [paths]
 regions = "content/world/regions.toml"

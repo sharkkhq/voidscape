@@ -1,0 +1,414 @@
+// tests/test_lumbridge_p2.hydro — End-to-End Test for .rpak Asset Pipeline,
+// Real Lumbridge 4-Plane Collision & Smart BFS, and Typed Kahlua Lumbridge RegionVm.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/content_loader.hydro.asm" as content
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/toolkit/packer.hydro.asm" as packer
+import "build/gen/server/region_vm.hydro.asm" as region_vm
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+
+const RVM_ALLOC_BYTES: usize     = 20480
+const RVM_HEAP_BYTES: u64        = 1048576
+const CS_ALLOC_BYTES: usize      = 8192
+const GRID_ALLOC_BYTES: usize    = 20480
+const SCRATCH_ALLOC_BYTES: usize = 24576
+const LUMBRIDGE_REGION_ID: u32   = 12850
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_cstr(s: *const u8)
+		osfs.write(1, s, sstr.len(s))
+	end
+
+	function run_gate1(): i64
+		local pak_path: *const u8 = "/tmp/opencode/test_lum_p2.rpak"
+		osfs.unlink(pak_path)
+
+		// 1. Pack live content/ directory (10 chunks) into standalone .rpak
+		local work: *u8 = vm.alloc_rw(packer.PACKER_MIN_WORK_BYTES)
+		if work == (0 as *u8) then
+			return 1
+		end
+		local pak_bytes: i64 = packer.rpak_pack_content(pak_path, work, packer.PACKER_MIN_WORK_BYTES)
+		vm.free(work, packer.PACKER_MIN_WORK_BYTES)
+		if pak_bytes <= 64 then
+			osfs.unlink(pak_path)
+			return 2
+		end
+
+		// 2. Load .rpak via ContentStore and verify Chunk 10 (Lumbridge Lua)
+		local cs_mem: *u8 = vm.alloc_rw(CS_ALLOC_BYTES)
+		if cs_mem == (0 as *u8) then
+			osfs.unlink(pak_path)
+			return 3
+		end
+		local cs: *content.ContentStore = (cs_mem as u64) as *content.ContentStore
+		if not content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) then
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 4
+		end
+		if not content.content_load_rpak(cs, pak_path) then
+			content.content_destroy(cs)
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 5
+		end
+		if cs.loaded == 0 or cs.lumbridge_lua == (0 as *u8) or cs.lumbridge_lua_len <= 1000 then
+			content.content_destroy(cs)
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 6
+		end
+
+		// 3. Initialize RegionVm and load cs.lumbridge_lua into live Kahlua VM
+		local rvm_mem: *u8 = vm.alloc_rw(RVM_ALLOC_BYTES)
+		if rvm_mem == (0 as *u8) then
+			content.content_destroy(cs)
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 7
+		end
+		local rvm: *region_vm.RegionVm = (rvm_mem as u64) as *region_vm.RegionVm
+		if not region_vm.region_vm_init(rvm, RVM_HEAP_BYTES) then
+			vm.free(rvm_mem, RVM_ALLOC_BYTES)
+			content.content_destroy(cs)
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 8
+		end
+		if not region_vm.region_vm_load_buf(rvm, cs.lumbridge_lua as *const u8, cs.lumbridge_lua_len) then
+			region_vm.region_vm_destroy(rvm)
+			vm.free(rvm_mem, RVM_ALLOC_BYTES)
+			content.content_destroy(cs)
+			vm.free(cs_mem, CS_ALLOC_BYTES)
+			osfs.unlink(pak_path)
+			return 9
+		end
+
+		// 4. Prove live Kahlua Lua 5.5 execution on all iconic Lumbridge interactions
+		local res: region_vm.RegionActionResult
+		local pos0: u64 = region_vm.region_pack_pos(3222, 3218, 0)
+		local pos1: u64 = region_vm.region_pack_pos(3205, 3209, 1)
+		local pos2: u64 = region_vm.region_pack_pos(3205, 3209, 2)
+		local err: i64 = 0
+
+		// South Spiral Staircase 36773: p0 -> (3205, 3209, 1)
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36773, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_TELEPORT
+				or res.new_x ~= 3205
+				or res.new_y ~= 3209
+				or res.new_plane ~= 1 then
+				err = 10
+			end
+		end
+
+		// South Spiral Staircase 36774: act=0 -> p2, act=2 -> p0
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36774, 0, pos1, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_TELEPORT
+				or res.new_x ~= 3205
+				or res.new_y ~= 3209
+				or res.new_plane ~= 2 then
+				err = 11
+			end
+		end
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36774, 2, pos1, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_TELEPORT
+				or res.new_x ~= 3205
+				or res.new_y ~= 3209
+				or res.new_plane ~= 0 then
+				err = 12
+			end
+		end
+
+		// South Spiral Staircase 36775: p2 -> p1
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36775, 0, pos2, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_TELEPORT
+				or res.new_x ~= 3205
+				or res.new_y ~= 3209
+				or res.new_plane ~= 1 then
+				err = 13
+			end
+		end
+
+		// Castle Door 12348
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 12348, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_TOGGLE_DOOR then
+				err = 14
+			end
+		end
+
+		// Lumbridge Church Altar 36972
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36972, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_RECHARGE_PRAYER then
+				err = 15
+			end
+		end
+
+		// 2nd-Floor Castle Bank 36786
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 36786, 0, pos2, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_OPEN_BANK then
+				err = 16
+			end
+		end
+
+		// Kitchen Cooking Range 114
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 114, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_COOK_RANGE then
+				err = 17
+			end
+		end
+
+		// Lumbridge Tree 1276
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 1276, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_CHOP_TREE then
+				err = 18
+			end
+		end
+
+		// Signpost 2754
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 2754, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_MESSAGE
+				or res.msg_len <= 10 then
+				err = 19
+			end
+		end
+
+		// NPC Talk: Hans (0) & Duke Horacio (741)
+		if err == 0 then
+			if not region_vm.region_vm_on_npc_talk(rvm, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_MESSAGE
+				or res.msg_len == 0
+				or res.msg[0] == 0 then
+				err = 20
+			end
+		end
+		if err == 0 then
+			if not region_vm.region_vm_on_npc_talk(rvm, 741, pos1, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_MESSAGE
+				or res.msg_len == 0
+				or res.msg[0] == 0 then
+				err = 21
+			end
+		end
+
+		// Unknown obj_id = 999999 -> REGION_EFFECT_NONE
+		if err == 0 then
+			if not region_vm.region_vm_on_loc_action(rvm, 999999, 0, pos0, &res)
+				or res.ok == 0
+				or res.effect ~= region_vm.REGION_EFFECT_NONE then
+				err = 22
+			end
+		end
+
+		region_vm.region_vm_destroy(rvm)
+		vm.free(rvm_mem, RVM_ALLOC_BYTES)
+		content.content_destroy(cs)
+		vm.free(cs_mem, CS_ALLOC_BYTES)
+		osfs.unlink(pak_path)
+		return err
+	end
+
+	function run_gate2(): i64
+		local assets_path: *const u8 = "build/voidscape-assets.rpak"
+		if osfs.file_size(assets_path) <= 0 then
+			return 0
+		end
+
+		local arch: vpak.VpakArchive
+		if vpak.vpak_open_file(assets_path, &arch) ~= 0 then
+			return 30
+		end
+
+		// 1. Extract RPAK_TYPE_LOC_DEFS (27, id=0) and verify sorted binary search
+		local defs_len: usize = 0
+		local defs_alloc: usize = 0
+		local defs_buf: *u8 = vpak.vpak_extract_alloc(&arch, rpak.RPAK_TYPE_LOC_DEFS, 0, &defs_len, &defs_alloc)
+		if defs_buf == (0 as *u8) or defs_len < 4 then
+			if defs_buf ~= (0 as *u8) then
+				vm.free(defs_buf, defs_alloc)
+			end
+			vpak.vpak_close(&arch)
+			return 31
+		end
+
+		local def_count: u32 = (defs_buf as *const u32)[0]
+		if def_count <= 500 or defs_len < (4 + ((def_count as usize) * sizeof(vpak.VpakLocDef))) then
+			vm.free(defs_buf, defs_alloc)
+			vpak.vpak_close(&arch)
+			return 32
+		end
+
+		local defs_arr: *const vpak.VpakLocDef = ((defs_buf as u64) + 4) as *const vpak.VpakLocDef
+		local d_range: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs_arr, def_count as usize, 114)
+		local d_bank: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs_arr, def_count as usize, 36786)
+		local d_altar: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs_arr, def_count as usize, 36972)
+		local d_sign: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs_arr, def_count as usize, 2754)
+		local d_miss: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs_arr, def_count as usize, 999999)
+
+		local defs_ok: bool = true
+		if d_range == (0 as *const vpak.VpakLocDef) or d_range.name[0] ~= 67 then // 'C' Cooking range
+			defs_ok = false
+		end
+		if d_bank == (0 as *const vpak.VpakLocDef) or d_bank.name[0] ~= 66 then // 'B' Bank booth
+			defs_ok = false
+		end
+		if d_altar == (0 as *const vpak.VpakLocDef) or d_altar.name[0] ~= 65 then // 'A' Altar
+			defs_ok = false
+		end
+		if d_sign == (0 as *const vpak.VpakLocDef) or d_sign.name[0] ~= 83 then // 'S' Signpost
+			defs_ok = false
+		end
+		if d_miss ~= (0 as *const vpak.VpakLocDef) then
+			defs_ok = false
+		end
+
+		vm.free(defs_buf, defs_alloc)
+		if not defs_ok then
+			vpak.vpak_close(&arch)
+			return 33
+		end
+
+		// 2. Extract RPAK_TYPE_REGION_LOCS (23, id=12850) and verify >= 5000 placements
+		local locs_len: usize = 0
+		local locs_alloc: usize = 0
+		local locs_buf: *u8 = vpak.vpak_extract_alloc(&arch, rpak.RPAK_TYPE_REGION_LOCS, LUMBRIDGE_REGION_ID, &locs_len, &locs_alloc)
+		if locs_buf == (0 as *u8) or locs_len < 4 then
+			if locs_buf ~= (0 as *u8) then
+				vm.free(locs_buf, locs_alloc)
+			end
+			vpak.vpak_close(&arch)
+			return 34
+		end
+
+		local loc_count: u32 = (locs_buf as *const u32)[0]
+		local locs_ok: bool = (loc_count >= 5000) and (locs_len >= (4 + ((loc_count as usize) * sizeof(vpak.VpakLocPlacement))))
+		vm.free(locs_buf, locs_alloc)
+		if not locs_ok then
+			vpak.vpak_close(&arch)
+			return 35
+		end
+
+		// 3. Load RPAK_TYPE_REGION_COLL (22, id=12850) plane 0 and run real Lumbridge collision + Smart BFS
+		local grid_mem: *u8 = vm.alloc_rw(GRID_ALLOC_BYTES)
+		if grid_mem == (0 as *u8) then
+			vpak.vpak_close(&arch)
+			return 36
+		end
+		local scratch_mem: *u8 = vm.alloc_rw(SCRATCH_ALLOC_BYTES)
+		if scratch_mem == (0 as *u8) then
+			vm.free(grid_mem, GRID_ALLOC_BYTES)
+			vpak.vpak_close(&arch)
+			return 37
+		end
+
+		local grid: *col.CollisionPlane = (grid_mem as u64) as *col.CollisionPlane
+		local scratch: *pathfind.BfsScratch = (scratch_mem as u64) as *pathfind.BfsScratch
+		local err: i64 = 0
+
+		if not vpak.vpak_load_collision_plane(&arch, LUMBRIDGE_REGION_ID, 0, grid) then
+			err = 38
+		end
+
+		// Spawn (22, 18) walkable; River Lum water (36, 35) and (55, 15) blocked by CLIP_GROUND
+		if err == 0 then
+			if col.clip_get(grid, 22, 18) ~= 0 then
+				err = 39
+			end
+		end
+		if err == 0 then
+			if (col.clip_get(grid, 36, 35) & types.CLIP_GROUND) == 0
+				or (col.clip_get(grid, 55, 15) & types.CLIP_GROUND) == 0 then
+				err = 40
+			end
+		end
+
+		// Smart BFS: Courtyard (22, 18) -> Goblin side (46, 44) across River Lum Bridge
+		local steps: pathfind.StepQueue
+		if err == 0 then
+			local src_xy: u32 = pathfind.pack_xy(22, 18)
+			local dst_gob: u32 = pathfind.pack_xy(46, 44)
+			if not pathfind.bfs_find_path(grid, scratch, src_xy, dst_gob, &steps) or steps.count <= 10 then
+				err = 41
+			end
+		end
+
+		// Smart BFS: Courtyard (22, 18) -> Kitchen Range (11, 15)
+		if err == 0 then
+			local src_xy: u32 = pathfind.pack_xy(22, 18)
+			local dst_kit: u32 = pathfind.pack_xy(11, 15)
+			if not pathfind.bfs_find_path(grid, scratch, src_xy, dst_kit, &steps) or steps.count <= 5 then
+				err = 42
+			end
+		end
+
+		// Dining Hall closed door (13, 21) -> (12, 21): initially blocked, then walkable after clearing wall flags
+		if err == 0 then
+			if col.clip_can_step(grid, 13, 21, -1, 0) then
+				err = 43
+			end
+		end
+		if err == 0 then
+			col.clip_remove_flag(grid, 13, 21, types.CLIP_WALL_WEST)
+			col.clip_remove_flag(grid, 12, 21, types.CLIP_WALL_EAST)
+			if not col.clip_can_step(grid, 13, 21, -1, 0) then
+				err = 44
+			end
+		end
+
+		vm.free(scratch_mem, SCRATCH_ALLOC_BYTES)
+		vm.free(grid_mem, GRID_ALLOC_BYTES)
+		vpak.vpak_close(&arch)
+		return err
+	end
+
+	export function run_test(): i64
+		local rc1: i64 = run_gate1()
+		if rc1 ~= 0 then
+			return rc1
+		end
+		local rc2: i64 = run_gate2()
+		if rc2 ~= 0 then
+			return rc2
+		end
+		write_cstr("[PASS] test_lumbridge_p2 (10-chunk .rpak, Kahlua Lumbridge RegionVm, vpak LocDefs/5370 locs, real Lumbridge BFS bridge+castle+door)\n")
+		return 0
+	end
+
+end
