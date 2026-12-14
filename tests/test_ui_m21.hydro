@@ -1,0 +1,467 @@
+// tests/test_ui_m21.hydro — Milestone M21 14-Tab Stone HUD, Modals & Live TCP/Noise_XX UI Click Test Suite
+// Proves:
+//   1. All 14 Stone HUD tabs (0..13) render cleanly into a 1280x720 ARGB framebuffer with non-zero pairwise-distinct CRC32C hashes
+//   2. All 3 interactive modals (MODAL_DIALOGUE, MODAL_BANK, MODAL_GE) render cleanly with non-zero pairwise-distinct CRC32C hashes
+//   3. Interactive tab click routing (Combat, Options, Logout, Magic Wind Strike) and interactive modal clicks
+//      (Bank Deposit/Withdraw 100 coins, GE Buy Bronze Scimitar 32 gp, Dialogue click consumption) execute live over TCP/Noise_XX
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/noise.asm" as noise
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/client/ui_views.hydro.asm" as uiviews
+import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/reactor.hydro.asm" as reactor
+
+const FB_W: u32 = 1280
+const FB_H: u32 = 720
+const FB_BYTES: usize = 3686400
+const FB_COMPACT_W: u32 = 640
+const FB_COMPACT_H: u32 = 480
+const FB_COMPACT_BYTES: usize = 1228800
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64 = 600_000_000
+
+struct UiRect
+	x: i32
+	y: i32
+	w: i32
+	h: i32
+end
+
+region text
+
+	// Uncalled helper: netc/reactor/assets contracts include FP/SIMD volatile clobbers;
+	// keeps Hydro's emitted contracts ABI-volatile aware across all targets.
+	function _abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function write_msg(s: *const u8)
+		osfs.write(1, s, sstr.len(s))
+	end
+
+	function clamp_i32(v: i32, lo: i32, hi: i32): i32
+		if v < lo then
+			return lo
+		elseif v > hi then
+			return hi
+		end
+		return v
+	end
+
+	function compute_panel_rect(hud: *const swfb.HudLayout, out: *UiRect)
+		local px: i32 = hud.panel_x as i32
+		local py: i32 = hud.panel_y as i32
+		local pw: i32 = hud.panel_w as i32
+		local ph: i32 = hud.panel_h as i32
+		local tab_h: i32 = ph / 10
+		if tab_h < 14 then
+			tab_h = 14
+		end
+		if tab_h * 2 + 10 > ph then
+			tab_h = (ph - 10) / 2
+		end
+		out.x = px + 6
+		out.y = py + tab_h + 6
+		out.w = pw - 12
+		out.h = ph - tab_h * 2 - 12
+	end
+
+	function pump_one(c: *netc.NetClient, r: *reactor.Reactor, now_ns: u64)
+		local i: u32 = 0
+		while i < 8 do
+			reactor.reactor_step(r, now_ns, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, now_ns)
+			end
+			i += 1
+		end
+	end
+
+	// ---- Gate 1 & 2: All 14 Stone HUD Tabs + All 3 Interactive Modals Render Cleanly ----
+	function test_gates_render(hud: *const swfb.HudLayout): i64
+		local fb_mem: *u8 = vm.alloc_rw(FB_BYTES)
+		if (fb_mem as u64) == 0 then
+			return 10
+		end
+
+		local fb: swfb.SwFb
+		fb.pixels = (fb_mem as u64) as *u32
+		fb.w = FB_W
+		fb.h = FB_H
+		fb.stride_px = FB_W
+		fb._pad = 0
+
+		local ui: uiviews.UiState
+		uiviews.ui_state_init(&ui)
+
+		local rc: i64 = 0
+
+		// Gate 1: All 14 Stone HUD tabs (0..13) produce non-zero, pairwise-distinct CRC32C hashes
+		local tab_crc: [14]u32
+		local tab: u32 = 0
+		while tab < 14 do
+			smem.zero(fb_mem, FB_BYTES)
+			uiviews.ui_draw_stone_tab(&fb, hud, tab, nil, nil, &ui)
+			local h: u32 = crc32c.hash(fb_mem as *const u8, FB_BYTES)
+			if h == 0 then
+				rc = 11
+				break
+			end
+			tab_crc[tab as usize] = h
+			tab += 1
+		end
+
+		if rc == 0 then
+			local i: usize = 0
+			while i < 14 and rc == 0 do
+				local j: usize = i + 1
+				while j < 14 do
+					if tab_crc[i] == tab_crc[j] then
+						rc = 12
+						break
+					end
+					j += 1
+				end
+				i += 1
+			end
+		end
+
+		// Gate 2: All 3 Interactive Modals (MODAL_DIALOGUE=1, MODAL_BANK=2, MODAL_GE=3)
+		if rc == 0 then
+			local modal_crc: [3]u32
+			local mk: u32 = 1
+			while mk <= 3 do
+				smem.zero(fb_mem, FB_BYTES)
+				ui.modal_kind = mk as u8
+				uiviews.ui_draw_modal(&fb, hud, nil, nil, &ui)
+				local mh: u32 = crc32c.hash(fb_mem as *const u8, FB_BYTES)
+				if mh == 0 then
+					rc = 20 + (mk as i64)
+					break
+				end
+				modal_crc[(mk - 1) as usize] = mh
+				mk += 1
+			end
+
+			if rc == 0 then
+				if modal_crc[0] == modal_crc[1] or modal_crc[0] == modal_crc[2] or modal_crc[1] == modal_crc[2] then
+					rc = 24
+				end
+			end
+		end
+
+		vm.free(fb_mem, FB_BYTES)
+		return rc
+	end
+
+	// ---- Gate 2b: Compact 640x480 Render Pass (All 14 Tabs + All 3 Modals, zero crashes/OOB) + Offline Click Gate ----
+	function test_compact_and_offline(hud_hd: *const swfb.HudLayout): i64
+		local fb_mem: *u8 = vm.alloc_rw(FB_COMPACT_BYTES)
+		if (fb_mem as u64) == 0 then
+			return 60
+		end
+
+		local fb: swfb.SwFb
+		fb.pixels = (fb_mem as u64) as *u32
+		fb.w = FB_COMPACT_W
+		fb.h = FB_COMPACT_H
+		fb.stride_px = FB_COMPACT_W
+		fb._pad = 0
+
+		local hud_sm: swfb.HudLayout
+		swfb.compute_hud_layout(FB_COMPACT_W, FB_COMPACT_H, 256, &hud_sm)
+
+		local ui: uiviews.UiState
+		uiviews.ui_state_init(&ui)
+
+		local rc: i64 = 0
+		local tab: u32 = 0
+		while tab < 14 do
+			smem.zero(fb_mem, FB_COMPACT_BYTES)
+			uiviews.ui_draw_stone_tab(&fb, &hud_sm, tab, nil, nil, &ui)
+			if crc32c.hash(fb_mem as *const u8, FB_COMPACT_BYTES) == 0 then
+				rc = 61
+				break
+			end
+			tab += 1
+		end
+
+		if rc == 0 then
+			local mk: u32 = 1
+			while mk <= 3 do
+				smem.zero(fb_mem, FB_COMPACT_BYTES)
+				ui.modal_kind = mk as u8
+				uiviews.ui_draw_modal(&fb, &hud_sm, nil, nil, &ui)
+				if crc32c.hash(fb_mem as *const u8, FB_COMPACT_BYTES) == 0 then
+					rc = 62
+					break
+				end
+				mk += 1
+			end
+		end
+
+		// Offline click gate (nc == nil): GE click must NOT increment ge_status; Magic click must NOT mutate last_spell_id
+		if rc == 0 then
+			uiviews.ui_state_init(&ui)
+			ui.modal_kind = uiviews.MODAL_GE
+			local gmx: i32 = ((FB_W as i32) - 460) / 2
+			local gmy: i32 = ((FB_H as i32) - 260) / 2
+			if not uiviews.ui_click_modal(hud_hd, swfb.pack_cursor(gmx + 36, gmy + 52), nil, &ui) then
+				rc = 63
+			elseif ui.ge_status ~= 0 then
+				rc = 64
+			end
+		end
+		if rc == 0 then
+			local pr: UiRect
+			compute_panel_rect(hud_hd, &pr)
+			local act_off: u32 = uiviews.ui_click_stone_tab(hud_hd, 6, swfb.pack_cursor(pr.x + 12, pr.y + 24), nil, &ui)
+			if act_off ~= uiviews.UI_ACT_NONE or ui.last_spell_id ~= 0 then
+				rc = 65
+			end
+		end
+
+		vm.free(fb_mem, FB_COMPACT_BYTES)
+		return rc
+	end
+
+	// ---- Gate 3: Interactive Tab Clicks + Modals over Live TCP/Noise_XX ----
+	function test_gate3_live_clicks(hud: *const swfb.HudLayout): i64
+		local w_mem: *u8  = vm.alloc_rw(65536)
+		local r_mem: *u8  = vm.alloc_rw(262144)
+		local s_mem: *u8  = vm.alloc_rw(262144)
+		local c1_mem: *u8 = vm.alloc_rw(8192)
+		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (s_mem as u64) == 0 or (c1_mem as u64) == 0 then
+			if (c1_mem as u64) ~= 0 then vm.free(c1_mem, 8192) end
+			if (s_mem as u64) ~= 0 then vm.free(s_mem, 262144) end
+			if (r_mem as u64) ~= 0 then vm.free(r_mem, 262144) end
+			if (w_mem as u64) ~= 0 then vm.free(w_mem, 65536) end
+			return 30
+		end
+
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor = (r_mem as u64) as *reactor.Reactor
+		local sim: *gameplay.SimWorld = (s_mem as u64) as *gameplay.SimWorld
+		local c1: *netc.NetClient = (c1_mem as u64) as *netc.NetClient
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+
+		local rc: i64 = 0
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 16)
+		if lfd < 0 then
+			vm.free(c1_mem, 8192)
+			vm.free(s_mem, 262144)
+			vm.free(r_mem, 262144)
+			vm.free(w_mem, 65536)
+			return 31
+		end
+		osnet.set_nonblock(lfd, 1)
+		local srv_port: u16 = osnet.local_port(lfd) as u16
+
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, now_ns, TICK_NS) then
+			osnet.close(lfd as i32)
+			vm.free(c1_mem, 8192)
+			vm.free(s_mem, 262144)
+			vm.free(r_mem, 262144)
+			vm.free(w_mem, 65536)
+			return 32
+		end
+		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
+
+		// Connect c1 via Noise_XX guest login
+		local st1: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st1, LOOPBACK_IPV4_NET, srv_port) then
+			rc = 33
+		end
+		if rc == 0 then
+			reactor.reactor_step(r, now_ns + 1_000_000, 5)
+			if not netc.net_client_connect_finish(c1, &st1, now_ns + 2_000_000) then
+				rc = 34
+			end
+		end
+		if rc == 0 then
+			pump_one(c1, r, now_ns + 4_000_000)
+			if c1.logged_in == 0 or c1.local_pid == 0 or (c1.local_pid as u32) >= gameplay.SIM_MAX_PLAYERS then
+				rc = 35
+			end
+		end
+
+		local t_ns: u64 = now_ns + 6_000_000
+		local ui: uiviews.UiState
+		uiviews.ui_state_init(&ui)
+
+		local pr: UiRect
+		compute_panel_rect(hud, &pr)
+
+		// Tab 0 (Combat): Aggressive style -> combat_style == 1; Auto-Retaliate -> auto_retaliate == 0
+		if rc == 0 then
+			local by0: i32 = pr.y + 30
+			local bh: i32 = clamp_i32((pr.h - 46) / 4, 16, 28)
+			local act_aggr: u32 = uiviews.ui_click_stone_tab(hud, 0, swfb.pack_cursor(pr.x + 12, by0 + (bh + 4) + 4), c1, &ui)
+			if act_aggr ~= uiviews.UI_ACT_NONE or ui.combat_style ~= 1 then
+				rc = 40
+			end
+			if rc == 0 then
+				local act_ret: u32 = uiviews.ui_click_stone_tab(hud, 0, swfb.pack_cursor(pr.x + 12, by0 + (bh + 4) * 3 + 4), c1, &ui)
+				if act_ret ~= uiviews.UI_ACT_NONE or ui.auto_retaliate ~= 0 then
+					rc = 41
+				end
+			end
+		end
+
+		// Tab 11 (Options): Audio mute -> music_muted == 1
+		if rc == 0 then
+			local act_opt: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 12, pr.y + 28), c1, &ui)
+			if act_opt ~= uiviews.UI_ACT_NONE or ui.music_muted ~= 1 then
+				rc = 42
+			end
+		end
+
+		// Tab 10 (Logout): Logout button -> returns UI_ACT_LOGOUT
+		if rc == 0 then
+			local lby: i32 = pr.y + (pr.h - 30) / 2
+			local act_lo: u32 = uiviews.ui_click_stone_tab(hud, 10, swfb.pack_cursor(pr.x + 16, lby + 10), c1, &ui)
+			if act_lo ~= uiviews.UI_ACT_LOGOUT then
+				rc = 43
+			end
+		end
+
+		// Tab 6 (Magic): Wind Strike row -> returns UI_ACT_CAST_SPELL_VFX | (1 << 8) + live TCP roundtrip
+		if rc == 0 then
+			local sy0: i32 = pr.y + 20
+			local act_ws: u32 = uiviews.ui_click_stone_tab(hud, 6, swfb.pack_cursor(pr.x + 12, sy0 + 4), c1, &ui)
+			local expect_ws: u32 = uiviews.UI_ACT_CAST_SPELL_VFX | (1 << 8)
+			if act_ws ~= expect_ws or ui.last_spell_id ~= 1 then
+				rc = 44
+			else
+				t_ns += 1_000_000
+				pump_one(c1, r, t_ns)
+				if c1.skill_xp[6] < 6 or c1.hit_count < 1 then
+					rc = 45
+				end
+			end
+		end
+
+		// MODAL_BANK: Deposit 100 coins -> inv_amt[0]==900, bank_id[0]==995, bank_amt[0]==100; Withdraw 100 coins -> inv_amt[0]==1000
+		if rc == 0 then
+			ui.modal_kind = uiviews.MODAL_BANK
+			local bmx: i32 = ((FB_W as i32) - 460) / 2
+			local bmy: i32 = ((FB_H as i32) - 300) / 2
+			local btn_y: i32 = bmy + 300 - 36
+			local btn_w: i32 = (460 - 36) / 2
+
+			if not uiviews.ui_click_modal(hud, swfb.pack_cursor(bmx + 20, btn_y + 10), c1, &ui) then
+				rc = 46
+			else
+				t_ns += 1_000_000
+				pump_one(c1, r, t_ns)
+				if c1.inv_amt[0] ~= 900 or c1.bank_id[0] ~= 995 or c1.bank_amt[0] ~= 100 then
+					rc = 47
+				end
+			end
+
+			if rc == 0 then
+				if not uiviews.ui_click_modal(hud, swfb.pack_cursor(bmx + 32 + btn_w, btn_y + 10), c1, &ui) then
+					rc = 48
+				else
+					t_ns += 1_000_000
+					pump_one(c1, r, t_ns)
+					if c1.inv_amt[0] ~= 1000 then
+						rc = 49
+					end
+				end
+			end
+		end
+
+		// MODAL_GE: Buy Bronze Scimitar (32 gp) -> inv_amt[0] == 968 (32 gp escrowed live on GE)
+		if rc == 0 then
+			ui.modal_kind = uiviews.MODAL_GE
+			local gmx: i32 = ((FB_W as i32) - 460) / 2
+			local gmy: i32 = ((FB_H as i32) - 260) / 2
+			local gbx: i32 = gmx + 16
+			local gby0: i32 = gmy + 42
+
+			if not uiviews.ui_click_modal(hud, swfb.pack_cursor(gbx + 20, gby0 + 10), c1, &ui) then
+				rc = 50
+			else
+				t_ns += 1_000_000
+				pump_one(c1, r, t_ns)
+				if c1.inv_amt[0] ~= 968 then
+					rc = 51
+				end
+			end
+		end
+
+		// MODAL_DIALOGUE: Non-continue click inside chatbox consumes click without advancing; Continue click advances & sends
+		if rc == 0 then
+			ui.modal_kind = uiviews.MODAL_DIALOGUE
+			ui.dialogue_npc_id = 1
+			ui.dialogue_step = 0
+			local dcx: i32 = (hud.chat_x as i32) + 20
+			local dcy: i32 = (hud.chat_y as i32) + 20
+			if not uiviews.ui_click_modal(hud, swfb.pack_cursor(dcx, dcy), c1, &ui) or ui.dialogue_step ~= 0 then
+				rc = 52
+			else
+				local cont_y: i32 = (hud.chat_y as i32) + (hud.chat_h as i32) - 18
+				if not uiviews.ui_click_modal(hud, swfb.pack_cursor(dcx, cont_y), c1, &ui) or ui.dialogue_step ~= 1 then
+					rc = 53
+				else
+					t_ns += 1_000_000
+					pump_one(c1, r, t_ns)
+				end
+			end
+		end
+
+		// Cleanup
+		netc.net_client_disconnect(c1)
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		vm.free(c1_mem, 8192)
+		vm.free(s_mem, 262144)
+		vm.free(r_mem, 262144)
+		vm.free(w_mem, 65536)
+		return rc
+	end
+
+	export function run_test(): i64
+		local hud: swfb.HudLayout
+		swfb.compute_hud_layout(FB_W, FB_H, 256, &hud)
+
+		local rc12: i64 = test_gates_render(&hud)
+		if rc12 ~= 0 then
+			return rc12
+		end
+
+		local rc_sm: i64 = test_compact_and_offline(&hud)
+		if rc_sm ~= 0 then
+			return rc_sm
+		end
+
+		local rc3: i64 = test_gate3_live_clicks(&hud)
+		if rc3 ~= 0 then
+			return rc3
+		end
+
+		write_msg("[PASS] test_ui_m21 (14 distinct HUD tabs + 640x480 compact, Bank/GE/Dialogue modals, offline guard, live TCP Magic/Bank/GE clicks)\n")
+		return 0
+	end
+
+end
