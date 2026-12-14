@@ -111,7 +111,7 @@ CORE_MODEL_RECOLORS: Dict[int, Sequence[Tuple[int, int]]] = {
     3081: WIND_STRIKE_RECOLORS,
 }
 
-# All 55 Build 1 UI sprites: (sprite_id, frame_idx)
+# All 69 Build 1 UI sprites (55 HUD/tab/skill + 14 Build 578 UI chrome): (sprite_id, frame_idx)
 BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (169, 0),
     (1207, 0),
@@ -127,6 +127,16 @@ BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (197, 0), (198, 0), (199, 0), (200, 0), (201, 0), (202, 0), (203, 0), (204, 0),
     (205, 0), (206, 0), (207, 0), (208, 0), (209, 0), (210, 0), (211, 0), (212, 0),
     (213, 0), (214, 0), (215, 0), (216, 0), (217, 0), (220, 0), (221, 0), (222, 0),
+    # 14 Build 578 UI chrome sprites (compass, minimap bezel, stone side panel, chatbox, buttons, map orbs, minimap dots)
+    (1129, 0),
+    (1130, 0),
+    (1131, 0),
+    (1204, 0),
+    (1019, 0),
+    (1024, 0),
+    (1186, 0),
+    (1776, 0),
+    (300, 0), (300, 1), (300, 2), (300, 3), (300, 4), (300, 5),
 )
 
 BUILD1_FONTS = (495, 496)
@@ -867,12 +877,33 @@ def decode_landscape_locs(buf: bytes) -> List[Tuple[int, int, int, int, int, int
     return out
 
 
+# ---- Material Table Decoder (idx 26, 26/0.dat) ----
+
+def load_materials(cache_dir: str) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """Parse Build 578 26/0.dat -> (mat_hsl, mat_alpha) tuples indexed by material ID."""
+    path = os.path.join(cache_dir, "26", "0.dat")
+    if not os.path.exists(path):
+        return (), ()
+    mat = js5_decompress(open(path, "rb").read())
+    if len(mat) < 2:
+        return (), ()
+    cnt = struct.unpack_from(">H", mat, 0)[0]
+    off = 2 + cnt
+    if off + 10 * cnt > len(mat):
+        return (), ()
+    mat_alpha = tuple(mat[off + 5 * cnt : off + 6 * cnt])
+    mat_hsl = struct.unpack_from(f">{cnt}H", mat, off + 8 * cnt)
+    return mat_hsl, mat_alpha
+
+
 # ---- LocType Config Parser (idx 16) ----
 
 class LocDef:
     __slots__ = (
         "obj_id", "name", "size_x", "size_y", "clip_type", "blocks_proj",
-        "models_by_type", "models_default", "actions", "recol", "morph_default",
+        "models_by_type", "models_default", "actions", "recol", "retex",
+        "mirror", "scale_x", "scale_y", "scale_z", "off_x", "off_y", "off_z",
+        "decor_offset", "contour_ground", "morph_default",
     )
 
     def __init__(self, obj_id: int):
@@ -886,6 +917,16 @@ class LocDef:
         self.models_default: List[int] = []
         self.actions: List[str] = ["", "", "", "", ""]
         self.recol: List[Tuple[int, int]] = []
+        self.retex: List[Tuple[int, int]] = []
+        self.mirror: bool = False
+        self.scale_x: int = 128
+        self.scale_y: int = 128
+        self.scale_z: int = 128
+        self.off_x: int = 0
+        self.off_y: int = 0
+        self.off_z: int = 0
+        self.decor_offset: int = 16
+        self.contour_ground: int = 0
         self.morph_default: int = -1
 
 
@@ -930,8 +971,13 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
             d.blocks_proj = False
         elif op == 18:
             d.blocks_proj = False
+        elif op == 21:
+            d.contour_ground = 1
         elif op == 27:
             d.clip_type = 1
+        elif op == 28:
+            d.decor_offset = buf[pos]
+            pos += 1
         elif 30 <= op < 35:
             end = buf.index(0, pos)
             d.actions[op - 30] = buf[pos:end].decode("latin1")
@@ -945,15 +991,42 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
                 d.recol.append((s, t))
         elif op == 41:
             cnt = buf[pos]
-            pos += 1 + cnt * 4
+            pos += 1
+            for _ in range(cnt):
+                s, t = struct.unpack_from(">HH", buf, pos)
+                pos += 4
+                d.retex.append((s, t))
         elif op == 42:
             cnt = buf[pos]
             pos += 1 + cnt
-        elif op in (19, 28, 29, 39, 69, 75, 81, 101, 104, 178):
+        elif op == 62:
+            d.mirror = True
+        elif op == 65:
+            d.scale_x = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 66:
+            d.scale_y = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 67:
+            d.scale_z = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 70:
+            d.off_x = struct.unpack_from(">h", buf, pos)[0]
+            pos += 2
+        elif op == 71:
+            d.off_y = struct.unpack_from(">h", buf, pos)[0]
+            pos += 2
+        elif op == 72:
+            d.off_z = struct.unpack_from(">h", buf, pos)[0]
+            pos += 2
+        elif op == 93:
+            d.contour_ground = 2
+            pos += 2
+        elif op in (19, 29, 39, 69, 75, 81, 101, 104, 178):
             pos += 1
-        elif op in (21, 22, 23, 62, 64, 73, 74, 82, 88, 89, 90, 91, 94, 95, 96, 97, 98, 103, 105, 168, 169, 177):
+        elif op in (22, 23, 64, 73, 74, 82, 88, 89, 90, 91, 94, 95, 96, 97, 98, 103, 105, 168, 169, 177):
             pass
-        elif op in (24, 60, 65, 66, 67, 70, 71, 72, 93, 102, 107, 164, 165, 166, 167, 170, 171):
+        elif op in (24, 60, 102, 107, 164, 165, 166, 167, 170, 171):
             pos += 2
         elif op == 77 or op == 92:
             pos += 4  # varbit, varp
@@ -1191,7 +1264,18 @@ def _get_smart_signed(buf: bytes, pos: int) -> Tuple[int, int]:
     return v - 49152, pos + 2
 
 
-def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, int]] = ()) -> Optional[bytes]:
+def decode_model_raw(
+    raw: bytes,
+    model_id: int,
+    recolors: Sequence[Tuple[int, int]] = (),
+    retex: Sequence[Tuple[int, int]] = (),
+    mat_hsl: Sequence[int] = (),
+    mirror: bool = False,
+    scale: Tuple[int, int, int] = (128, 128, 128),
+    offset: Tuple[int, int, int] = (0, 0, 0),
+    z_mirror: bool = False,
+    stats: Optional[Dict[str, int]] = None,
+) -> Optional[bytes]:
     """Decode RS2 NEW23/OLD18 model into compact little-endian RPAK_TYPE_MODEL payload."""
     raw_len = len(raw)
     if raw_len < 18:
@@ -1202,6 +1286,8 @@ def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, in
     f_type_off = 0
     new23_has_tex = False
     f_mat_off = 0
+    has_alpha = False
+    f_alpha_off = 0
 
     if is_new23:
         ft = raw_len - 23
@@ -1233,6 +1319,8 @@ def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, in
         if vskin == 1:
             off += vc
         if alpha == 1:
+            has_alpha = True
+            f_alpha_off = off
             off += fc
         f_idx_off = off
         off += ilen
@@ -1279,6 +1367,8 @@ def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, in
         if vskin == 1:
             off += vc
         if alpha == 1:
+            has_alpha = True
+            f_alpha_off = off
             off += fc
         f_idx_off = off
         off += ilen
@@ -1315,8 +1405,50 @@ def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, in
         vy[vi] = max(-32768, min(32767, cy))
         vz[vi] = max(-32768, min(32767, cz))
 
-    # Build sequential recolor map matching rs578_recolor_model
+    # Apply LocType geometry modifiers: mirror (op 62), scale (op 65/66/67), offset (op 70/71/72)
+    flip_winding = False
+    if mirror:
+        for vi in range(vc):
+            v = -vx[vi]
+            vx[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        flip_winding = not flip_winding
+
+    sx, sy, sz = scale
+    if sx != 128 or sy != 128 or sz != 128:
+        for vi in range(vc):
+            if sx != 128:
+                v = (vx[vi] * sx) >> 7
+                vx[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            if sy != 128:
+                v = (vy[vi] * sy) >> 7
+                vy[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            if sz != 128:
+                v = (vz[vi] * sz) >> 7
+                vz[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+
+    ox, oy, oz = offset
+    if ox != 0 or oy != 0 or oz != 0:
+        for vi in range(vc):
+            if ox != 0:
+                v = vx[vi] + ox
+                vx[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            if oy != 0:
+                v = vy[vi] + oy
+                vy[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            if oz != 0:
+                v = vz[vi] + oz
+                vz[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+
+    if z_mirror:
+        for vi in range(vc):
+            v = -vz[vi]
+            vz[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        flip_winding = not flip_winding
+
+    # Build sequential recolor / retex maps
     recol_list = list(recolors) if recolors else []
+    retex_list = list(retex) if retex else []
+    mat_hsl_len = len(mat_hsl)
 
     # Decode triangles & face colors
     idx_pos = f_idx_off
@@ -1360,22 +1492,53 @@ def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, in
             return None
 
         fa[fi] = a
-        fb[fi] = b
-        fc_arr[fi] = c
+        if flip_winding:
+            fb[fi] = c
+            fc_arr[fi] = b
+        else:
+            fb[fi] = b
+            fc_arr[fi] = c
 
         hsl = (raw[f_col_off + fi * 2] << 8) | raw[f_col_off + fi * 2 + 1]
-        is_old18_tex = False
-        if hsl == 65535:
+        is_tex_face = False
+        if has_alpha and raw[f_alpha_off + fi] == 255:
             argb = 0
-        elif new23_has_tex and hsl == 0 and ((raw[f_mat_off + fi * 2] << 8) | raw[f_mat_off + fi * 2 + 1]) != 65535:
+            if stats is not None:
+                stats["alpha_skipped"] = stats.get("alpha_skipped", 0) + 1
+        elif hsl == 65535:
             argb = 0
+        elif new23_has_tex:
+            raw_mat = (raw[f_mat_off + fi * 2] << 8) | raw[f_mat_off + fi * 2 + 1]
+            mat_id = (raw_mat - 1) if (0 < raw_mat < 65535) else -1
+            if mat_id >= 0:
+                retexed = False
+                if retex_list:
+                    for src_m, dst_m in retex_list:
+                        if mat_id == src_m:
+                            mat_id = dst_m
+                            retexed = True
+                if (hsl == 0 or retexed) and 0 <= mat_id < mat_hsl_len and mat_hsl[mat_id] != 0:
+                    argb = rs578_hsl_to_argb(mat_hsl[mat_id])
+                    is_tex_face = True
+                    if stats is not None and hsl == 0:
+                        stats["restored_tex_faces"] = stats.get("restored_tex_faces", 0) + 1
+                else:
+                    argb = rs578_hsl_to_argb(hsl)
+            elif raw_mat == 0 and hsl == 0:
+                argb = 0
+                if stats is not None:
+                    stats["skipped_untex_zero_faces"] = stats.get("skipped_untex_zero_faces", 0) + 1
+            else:
+                argb = rs578_hsl_to_argb(hsl)
+                if stats is not None and hsl == 0:
+                    stats["restored_black_faces"] = stats.get("restored_black_faces", 0) + 1
         elif old18_has_types and (raw[f_type_off + fi] & 2) != 0:
             argb = rs578_old18_tex_argb(hsl)
-            is_old18_tex = True
+            is_tex_face = True
         else:
             argb = rs578_hsl_to_argb(hsl)
 
-        if argb != 0 and recol_list and not is_old18_tex:
+        if argb != 0 and recol_list and not is_tex_face:
             cur_hsl = hsl
             for src_h, dst_h in recol_list:
                 if cur_hsl == src_h:
@@ -1714,6 +1877,8 @@ def convert_cache(
     ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
     _, names5, _ = parse_ref_table(ref5)
     loc_cache = LocCache(cache_dir)
+    mat_hsl, mat_alpha = load_materials(cache_dir)
+    print(f"[ok] loaded {len(mat_hsl)} RS2 materials from 26/0.dat")
 
     pak = RpakBuilder()
 
@@ -1721,17 +1886,54 @@ def convert_cache(
     pal_blob = build_palette_chunk(cache_dir)
     pak.add_chunk(RPAK_TYPE_PALETTE, 0, pal_blob, "palette")
 
-    # Track models to pack: vmodel_id -> (base_model_id, recolor_tuple)
-    models_to_pack: Dict[int, Tuple[int, Tuple[Tuple[int, int], ...]]] = {}
-    # Deduplication helper for synthetic recolored models when an obj_id uses multiple shapes
-    synth_key_to_vid: Dict[Tuple[int, Tuple[Tuple[int, int], ...]], int] = {}
-    used_synth_vids: set = set()
-    next_overflow_vid = 0x200000
+    # Track models to pack:
+    # vmodel_id -> (base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
+    ModelSpec = Tuple[
+        int,
+        Tuple[Tuple[int, int], ...],
+        Tuple[Tuple[int, int], ...],
+        bool,
+        Tuple[int, int, int],
+        Tuple[int, int, int],
+        bool,
+    ]
+    models_to_pack: Dict[int, ModelSpec] = {}
+    # Deduplication map for modified models -> 0x100000 + unique_idx (zero collisions)
+    synth_key_to_vid: Dict[ModelSpec, int] = {}
+
+    def get_or_register_model(
+        base_mid: int,
+        recol_t: Tuple[Tuple[int, int], ...] = (),
+        retex_t: Tuple[Tuple[int, int], ...] = (),
+        mirror: bool = False,
+        scale_t: Tuple[int, int, int] = (128, 128, 128),
+        offset_t: Tuple[int, int, int] = (0, 0, 0),
+        z_mirror: bool = False,
+    ) -> int:
+        has_mod = (
+            bool(recol_t)
+            or bool(retex_t)
+            or mirror
+            or scale_t != (128, 128, 128)
+            or offset_t != (0, 0, 0)
+            or z_mirror
+        )
+        spec: ModelSpec = (base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
+        if not has_mod:
+            if base_mid not in models_to_pack:
+                models_to_pack[base_mid] = spec
+            return base_mid
+        vid = synth_key_to_vid.get(spec)
+        if vid is None:
+            vid = 0x100000 + len(synth_key_to_vid)
+            synth_key_to_vid[spec] = vid
+            models_to_pack[vid] = spec
+        return vid
 
     # Seed core Build 1 models
     for mid in CORE_MODEL_IDS:
         recol = tuple(CORE_MODEL_RECOLORS.get(mid, ()))
-        models_to_pack[mid] = (mid, recol)
+        models_to_pack[mid] = (mid, recol, (), False, (128, 128, 128), (0, 0, 0), False)
 
     used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
     kahlua_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]] = {}
@@ -1757,11 +1959,13 @@ def convert_cache(
         if v is not None:
             return v
         raw_m = get_raw_model(mid)
-        ok = (raw_m is not None and decode_model_raw(raw_m, mid) is not None)
+        ok = (raw_m is not None and decode_model_raw(raw_m, mid, mat_hsl=mat_hsl) is not None)
         valid_base_model[mid] = ok
         return ok
 
     # 2. Regions: Terrain Map (21), Collision (22), Landscape Locs (23)
+    l2_corners_expanded = 0
+    l5_decor_shifted = 0
     for region_id in region_ids:
         rx, ry = region_id >> 8, region_id & 255
         m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
@@ -1817,6 +2021,14 @@ def convert_cache(
             plane_counts = [0, 0, 0, 0]
             reg_kahlua: Dict[int, Tuple[str, str, int, Tuple[int, int, int]]] = {}
 
+            # Pre-index wall decor_offset (op 28) per (lx, ly, plane) for ltype == 5 wall decorations
+            wall_decor_by_tile: Dict[Tuple[int, int, int], int] = {}
+            for obj_id, lx, ly, plane, ltype, rot in locs:
+                if ltype in (0, 1, 2, 3):
+                    wd = loc_cache.resolve_effective(obj_id)
+                    if wd is not None:
+                        wall_decor_by_tile[(lx, ly, plane)] = wd.decor_offset
+
             for obj_id, lx, ly, plane, ltype, rot in locs:
                 d = loc_cache.resolve_effective(obj_id)
                 if d is None:
@@ -1825,28 +2037,36 @@ def convert_cache(
                 if base_mid <= 0 or not is_valid_base_model(base_mid):
                     continue
 
-                if d.recol:
-                    recol_t = tuple(d.recol)
-                    skey = (base_mid, recol_t)
-                    vmodel_id = synth_key_to_vid.get(skey)
-                    if vmodel_id is None:
-                        pref = 0x100000 + obj_id
-                        if pref not in used_synth_vids:
-                            vmodel_id = pref
-                        else:
-                            vmodel_id = next_overflow_vid
-                            next_overflow_vid += 1
-                        used_synth_vids.add(vmodel_id)
-                        synth_key_to_vid[skey] = vmodel_id
-                        models_to_pack[vmodel_id] = (base_mid, recol_t)
-                else:
-                    vmodel_id = base_mid
-                    if vmodel_id not in models_to_pack:
-                        models_to_pack[vmodel_id] = (base_mid, ())
+                recol_t = tuple(d.recol)
+                retex_t = tuple(d.retex)
+                scale_t = (d.scale_x, d.scale_y, d.scale_z)
+                off_x, off_y, off_z = d.off_x, d.off_y, d.off_z
+                if ltype == 5:
+                    # Displaced wall decoration: shift inward (+X in local model space) by host wall's decor_offset
+                    w_off = wall_decor_by_tile.get((lx, ly, plane), 16)
+                    if w_off != 0:
+                        off_x += w_off
+                        l5_decor_shifted += 1
+                offset_t = (off_x, off_y, off_z)
+
+                vmodel_id = get_or_register_model(
+                    base_mid, recol_t, retex_t, d.mirror, scale_t, offset_t, False
+                )
 
                 flags_byte = (rot & 3) | ((ltype & 31) << 2)
                 loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id, lx, ly, plane, flags_byte))
                 plane_counts[plane & 3] += 1
+
+                if ltype == 2:
+                    # RS2 WALL_CORNER (ltype == 2): idx 7 stores a single mitered wall half along X=-64.
+                    # Emit the second half (Z-mirrored at (rot + 1) & 3) so both walls meet seamlessly on the 45 deg miter.
+                    vmodel_id_2 = get_or_register_model(
+                        base_mid, recol_t, retex_t, d.mirror, scale_t, offset_t, True
+                    )
+                    flags_byte_2 = ((rot + 1) & 3) | ((ltype & 31) << 2)
+                    loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id_2, lx, ly, plane, flags_byte_2))
+                    plane_counts[plane & 3] += 1
+                    l2_corners_expanded += 1
 
                 if obj_id not in used_loc_defs:
                     used_loc_defs[obj_id] = (d, vmodel_id)
@@ -1875,18 +2095,53 @@ def convert_cache(
     # 4. Models (RPAK_TYPE_MODEL = 24, id = vmodel_id)
     packed_models = 0
     skipped_models = 0
+    model_stats: Dict[str, int] = {}
+    mod_counts = {"mirror": 0, "scale": 0, "offset": 0, "retex": 0, "recol": 0, "z_mirror": 0}
     for vmodel_id in sorted(models_to_pack.keys()):
-        base_mid, recol_t = models_to_pack[vmodel_id]
+        base_mid, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = models_to_pack[vmodel_id]
         raw_m = get_raw_model(base_mid)
         if raw_m is None:
             skipped_models += 1
             continue
-        mesh_blob = decode_model_raw(raw_m, vmodel_id, recol_t)
+        mesh_blob = decode_model_raw(
+            raw_m,
+            vmodel_id,
+            recolors=recol_t,
+            retex=retex_t,
+            mat_hsl=mat_hsl,
+            mirror=mirror,
+            scale=scale_t,
+            offset=offset_t,
+            z_mirror=z_mirror,
+            stats=model_stats,
+        )
         if mesh_blob is None:
             skipped_models += 1
             continue
+        if mirror:
+            mod_counts["mirror"] += 1
+        if scale_t != (128, 128, 128):
+            mod_counts["scale"] += 1
+        if offset_t != (0, 0, 0):
+            mod_counts["offset"] += 1
+        if retex_t:
+            mod_counts["retex"] += 1
+        if recol_t:
+            mod_counts["recol"] += 1
+        if z_mirror:
+            mod_counts["z_mirror"] += 1
         pak.add_chunk(RPAK_TYPE_MODEL, vmodel_id, mesh_blob, f"model_{vmodel_id}")
         packed_models += 1
+
+    print(
+        f"[ok] model fixes: restored_tex_faces={model_stats.get('restored_tex_faces', 0)} "
+        f"skipped_untex_zero_faces={model_stats.get('skipped_untex_zero_faces', 0)} "
+        f"restored_black_faces={model_stats.get('restored_black_faces', 0)} "
+        f"alpha255_skipped={model_stats.get('alpha_skipped', 0)} | "
+        f"baked mirror={mod_counts['mirror']} scale={mod_counts['scale']} "
+        f"offset={mod_counts['offset']} retex={mod_counts['retex']} recol={mod_counts['recol']} "
+        f"l2_zmirror={mod_counts['z_mirror']} (l2_expanded={l2_corners_expanded}, l5_shifted={l5_decor_shifted})"
+    )
 
     # 5. Build 1 UI Sprites (RPAK_TYPE_SPRITE = 25, id = (sprite_id << 8) | frame_idx)
     sprite_raw_cache: Dict[int, bytes] = {}
