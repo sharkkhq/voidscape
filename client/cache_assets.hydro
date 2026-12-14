@@ -12,7 +12,7 @@ import "build/gen/render/terrain.hydro.asm" as terr
 export const ASSET_ICON_W: u32 = 32
 export const ASSET_ICON_H: u32 = 28
 export const ASSET_ICON_PIXELS: usize = 896
-export const ASSET_BANK_ALLOC_BYTES: usize = 1048576
+export const ASSET_BANK_ALLOC_BYTES: usize = 2097152
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
@@ -32,7 +32,9 @@ export struct Rs578AssetBank
 	has_pillar:       u8
 	has_willow:       u8
 	has_fountain:     u8
-	_pad0:            [2]u8
+	has_hud_sprites:  u8
+	has_fonts:        u8
+	_pad0:            [4]u8
 	cache_dir:        [256]u8
 	palette:          rs578.Rs578Palette
 	cook_model:       rs578.Rs578Model
@@ -58,8 +60,21 @@ export struct Rs578AssetBank
 	icon_egg:         [896]u32
 	icon_milk:        [896]u32
 	icon_flour:       [896]u32
+	font_p12:         rs578.Rs578Font
+	font_b12:         rs578.Rs578Font
+	sp_compass:       rs578.Rs578Sprite
+	sp_orb_bg:        rs578.Rs578Sprite
+	sp_orb_fills:     [4]rs578.Rs578Sprite
+	sp_orb_icons:     [4]rs578.Rs578Sprite
+	sp_hitsplat_blue: rs578.Rs578Sprite
+	sp_hitsplat_red:  rs578.Rs578Sprite
+	sp_pray_overheads:[3]rs578.Rs578Sprite
+	sp_tab_inactive:  rs578.Rs578Sprite
+	sp_tab_active:    rs578.Rs578Sprite
+	sp_tab_icons:     [14]rs578.Rs578Sprite
+	sp_skill_icons:   [24]rs578.Rs578Sprite
 end
-const assert(sizeof(Rs578AssetBank) == 853496)
+const assert(sizeof(Rs578AssetBank) == 1805620)
 const assert(sizeof(Rs578AssetBank) <= ASSET_BANK_ALLOC_BYTES)
 const assert(alignof(Rs578AssetBank) == 4)
 
@@ -93,6 +108,56 @@ region text
 			recolor_bronze_scim(tmp_m)
 		end
 		return rast.render_rs578_icon(tmp_m, dst_icon, ASSET_ICON_W, ASSET_ICON_H, 0.55, 0.35)
+	end
+
+	function tab_icon_sprite_id(idx: u32): u32
+		match idx
+		when 0 then return 1817
+		when 1 then return 1818
+		when 2 then return 1819
+		when 3 then return 1821
+		when 4 then return 1822
+		when 5 then return 1823
+		when 6 then return 1824
+		when 7 then return 1828
+		when 8 then return 1826
+		when 9 then return 1827
+		when 10 then return 1825
+		when 11 then return 1829
+		when 12 then return 1830
+		when 13 then return 1832
+		else return 0
+		end
+	end
+
+	function skill_icon_sprite_id(idx: u32): u32
+		match idx
+		when 0 then return 197
+		when 1 then return 199
+		when 2 then return 198
+		when 3 then return 203
+		when 4 then return 200
+		when 5 then return 201
+		when 6 then return 202
+		when 7 then return 212
+		when 8 then return 214
+		when 9 then return 208
+		when 10 then return 211
+		when 11 then return 213
+		when 12 then return 207
+		when 13 then return 210
+		when 14 then return 209
+		when 15 then return 205
+		when 16 then return 204
+		when 17 then return 206
+		when 18 then return 217
+		when 19 then return 216
+		when 20 then return 215
+		when 21 then return 220
+		when 22 then return 221
+		when 23 then return 222
+		else return 0
+		end
 	end
 
 	export function assets_load(bank: *Rs578AssetBank, cache_dir: *const u8): bool
@@ -231,6 +296,83 @@ region text
 		end
 		bank.icon_flags = flags
 
+		// 4. Load Build 1 proportional bitmap fonts (p12_full = 495, b12_full = 496)
+		local f0: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 495, &bank.font_p12, scratch)
+		local f1: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 496, &bank.font_b12, scratch)
+		if f0 == 0 and f1 == 0 then
+			bank.has_fonts = 1
+		end
+
+		// 5. Load Build 1 UI sprites (idx 8)
+		local hud_ok: bool = true
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 169, 0, &bank.sp_compass, scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1207, 0, &bank.sp_orb_bg, scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1208, 0, &bank.sp_orb_fills[0], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1209, 0, &bank.sp_orb_fills[1], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1210, 0, &bank.sp_orb_fills[2], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1244, 0, &bank.sp_orb_fills[3], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1197, 0, &bank.sp_orb_icons[0], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1198, 0, &bank.sp_orb_icons[1], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1199, 0, &bank.sp_orb_icons[2], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1200, 0, &bank.sp_orb_icons[3], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 298, 0, &bank.sp_hitsplat_blue, scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 298, 1, &bank.sp_hitsplat_red, scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 440, 0, &bank.sp_pray_overheads[0], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 440, 1, &bank.sp_pray_overheads[1], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 440, 2, &bank.sp_pray_overheads[2], scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1835, 0, &bank.sp_tab_inactive, scratch) ~= 0 then
+			hud_ok = false
+		end
+		if rs578.rs578_load_sprite(&bank.cache_dir[0], 1836, 0, &bank.sp_tab_active, scratch) ~= 0 then
+			hud_ok = false
+		end
+		local ti: u32 = 0
+		while ti < 14 do
+			if rs578.rs578_load_sprite(&bank.cache_dir[0], tab_icon_sprite_id(ti), 0, &bank.sp_tab_icons[ti], scratch) ~= 0 then
+				hud_ok = false
+			end
+			ti += 1
+		end
+		if hud_ok then
+			bank.has_hud_sprites = 1
+		end
+
+		local si: u32 = 0
+		while si < 24 do
+			local _ = rs578.rs578_load_sprite(&bank.cache_dir[0], skill_icon_sprite_id(si), 0, &bank.sp_skill_icons[si], scratch)
+			si += 1
+		end
+
 		bank.loaded = 1
 		vm.free(tmp_mem, TMP_MODEL_SCRATCH_BYTES)
 		vm.free(scratch, rs578.RS578_SCRATCH_BYTES)
@@ -337,6 +479,315 @@ region text
 			sy += 1
 		end
 		return true
+	end
+
+	// Bounds-checked ARGB8888 (0xAARRGGBB) sprite blitter with full straight alpha blending.
+	export function assets_blit_sprite(fb: *swfb.SwFb, x: i32, y: i32, sp: *const rs578.Rs578Sprite)
+		if fb == nil or sp == nil or sp.loaded == 0 or (fb.pixels as u64) == 0 then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		local sw: i32 = sp.w as i32
+		local sh: i32 = sp.h as i32
+		if sw <= 0 or sh <= 0 or sw > (rs578.RS578_SPRITE_MAX_DIM as i32) or sh > (rs578.RS578_SPRITE_MAX_DIM as i32) then
+			return
+		end
+
+		local fbw: i64 = fb.w as i64
+		local fbh: i64 = fb.h as i64
+		local x64: i64 = x as i64
+		local y64: i64 = y as i64
+		local sx0: i64 = 0
+		local sy0: i64 = 0
+		local sx1: i64 = sw as i64
+		local sy1: i64 = sh as i64
+		if x64 < 0 then
+			sx0 = -x64
+		end
+		if y64 < 0 then
+			sy0 = -y64
+		end
+		if x64 + sx1 > fbw then
+			sx1 = fbw - x64
+		end
+		if y64 + sy1 > fbh then
+			sy1 = fbh - y64
+		end
+		if sx0 >= sx1 or sy0 >= sy1 then
+			return
+		end
+
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local sw_u: usize = sw as usize
+		local sy: i64 = sy0
+		while sy < sy1 do
+			local dst_row: usize = ((y64 + sy) as usize) * stride
+			local src_row: usize = (sy as usize) * sw_u
+			local sx: i64 = sx0
+			while sx < sx1 do
+				local src: u32 = sp.pixels[src_row + (sx as usize)]
+				local a: u32 = src >> 24
+				if a == 255 then
+					pixels[dst_row + ((x64 + sx) as usize)] = src
+				elseif a > 0 then
+					local dst_idx: usize = dst_row + ((x64 + sx) as usize)
+					local dst: u32 = pixels[dst_idx]
+					local inv: u32 = 255 - a
+					local sr: u32 = (src >> 16) & 255
+					local sg: u32 = (src >> 8) & 255
+					local sb: u32 = src & 255
+					local dr: u32 = (dst >> 16) & 255
+					local dg: u32 = (dst >> 8) & 255
+					local db: u32 = dst & 255
+					local rr: u32 = (sr * a + dr * inv + 127) / 255
+					local rg: u32 = (sg * a + dg * inv + 127) / 255
+					local rb: u32 = (sb * a + db * inv + 127) / 255
+					pixels[dst_idx] = 0xFF000000 | (rr << 16) | (rg << 8) | rb
+				end
+				sx += 1
+			end
+			sy += 1
+		end
+	end
+
+	export function assets_blit_sprite_centered(fb: *swfb.SwFb, cx: i32, cy: i32, sp: *const rs578.Rs578Sprite)
+		if fb == nil or sp == nil or sp.loaded == 0 then
+			return
+		end
+		local dx: i32 = cx - ((sp.w as i32) / 2)
+		local dy: i32 = cy - ((sp.h as i32) / 2)
+		assets_blit_sprite(fb, dx, dy, sp)
+	end
+
+	// Clipped centered sprite blitter: clip_xy = (cx_u32 | (cy_u32 << 32)), clip_wh = (cw_u32 | (ch_u32 << 32))
+	export function assets_blit_sprite_clipped(fb: *swfb.SwFb, cx: i32, cy: i32, sp: *const rs578.Rs578Sprite, clip_xy: u64, clip_wh: u64)
+		if fb == nil or sp == nil or sp.loaded == 0 or (fb.pixels as u64) == 0 then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		local sw: u32 = sp.w as u32
+		local sh: u32 = sp.h as u32
+		if sw == 0 or sh == 0 or sw > rs578.RS578_SPRITE_MAX_DIM or sh > rs578.RS578_SPRITE_MAX_DIM then
+			return
+		end
+		local cl_x0: i64 = ((clip_xy & 0xFFFFFFFF) as i32) as i64
+		local cl_y0: i64 = (((clip_xy >> 32) & 0xFFFFFFFF) as i32) as i64
+		local cl_w: i64 = ((clip_wh & 0xFFFFFFFF) as i32) as i64
+		local cl_h: i64 = (((clip_wh >> 32) & 0xFFFFFFFF) as i32) as i64
+		if cl_w <= 0 or cl_h <= 0 then
+			return
+		end
+		local cl_x1: i64 = cl_x0 + cl_w
+		local cl_y1: i64 = cl_y0 + cl_h
+		if cl_x0 < 0 then
+			cl_x0 = 0
+		end
+		if cl_y0 < 0 then
+			cl_y0 = 0
+		end
+		if cl_x1 > (fb.w as i64) then
+			cl_x1 = fb.w as i64
+		end
+		if cl_y1 > (fb.h as i64) then
+			cl_y1 = fb.h as i64
+		end
+		if cl_x0 >= cl_x1 or cl_y0 >= cl_y1 then
+			return
+		end
+
+		local bx: i64 = (cx as i64) - ((sw as i64) / 2)
+		local by: i64 = (cy as i64) - ((sh as i64) / 2)
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local sy: u32 = 0
+		while sy < sh do
+			local dy: i64 = by + (sy as i64)
+			if dy >= cl_y0 and dy < cl_y1 then
+				local row_dst: usize = (dy as usize) * stride
+				local row_src: usize = (sy as usize) * (sw as usize)
+				local sx: u32 = 0
+				while sx < sw do
+					local dx: i64 = bx + (sx as i64)
+					if dx >= cl_x0 and dx < cl_x1 then
+						local argb: u32 = sp.pixels[row_src + (sx as usize)]
+						local a: u32 = (argb >> 24) & 0xFF
+						if a == 255 then
+							pixels[row_dst + (dx as usize)] = argb
+						elseif a > 0 then
+							local dst_idx: usize = row_dst + (dx as usize)
+							local dst: u32 = pixels[dst_idx]
+							local inv: u32 = 255 - a
+							local rr: u32 = (((argb >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 127) / 255
+							local rg: u32 = (((argb >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 127) / 255
+							local rb: u32 = ((argb & 0xFF) * a + (dst & 0xFF) * inv + 127) / 255
+							pixels[dst_idx] = 0xFF000000 | (rr << 16) | (rg << 8) | rb
+						end
+					end
+					sx += 1
+				end
+			end
+			sy += 1
+		end
+	end
+
+	// Circularly masked centered sprite blitter (used for RS2 Compass 169 inside circular bezel).
+	export function assets_blit_sprite_circle(fb: *swfb.SwFb, cx: i32, cy: i32, sp: *const rs578.Rs578Sprite, radius: i32)
+		if fb == nil or sp == nil or sp.loaded == 0 or radius <= 0 or (fb.pixels as u64) == 0 then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		local sw: u32 = sp.w as u32
+		local sh: u32 = sp.h as u32
+		if sw == 0 or sh == 0 or sw > rs578.RS578_SPRITE_MAX_DIM or sh > rs578.RS578_SPRITE_MAX_DIM then
+			return
+		end
+		local bx: i64 = (cx as i64) - ((sw as i64) / 2)
+		local by: i64 = (cy as i64) - ((sh as i64) / 2)
+		local fbw: i64 = fb.w as i64
+		local fbh: i64 = fb.h as i64
+		local r2: i64 = (radius as i64) * (radius as i64)
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local sy: u32 = 0
+		while sy < sh do
+			local dy: i64 = by + (sy as i64)
+			local ody: i64 = dy - (cy as i64)
+			if dy >= 0 and dy < fbh and ody * ody <= r2 then
+				local row_dst: usize = (dy as usize) * stride
+				local row_src: usize = (sy as usize) * (sw as usize)
+				local sx: u32 = 0
+				while sx < sw do
+					local dx: i64 = bx + (sx as i64)
+					local odx: i64 = dx - (cx as i64)
+					if dx >= 0 and dx < fbw and odx * odx + ody * ody <= r2 then
+						local argb: u32 = sp.pixels[row_src + (sx as usize)]
+						local a: u32 = (argb >> 24) & 0xFF
+						if a == 255 then
+							pixels[row_dst + (dx as usize)] = argb
+						elseif a > 0 then
+							local dst_idx: usize = row_dst + (dx as usize)
+							local dst: u32 = pixels[dst_idx]
+							local inv: u32 = 255 - a
+							local rr: u32 = (((argb >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 127) / 255
+							local rg: u32 = (((argb >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 127) / 255
+							local rb: u32 = ((argb & 0xFF) * a + (dst & 0xFF) * inv + 127) / 255
+							pixels[dst_idx] = 0xFF000000 | (rr << 16) | (rg << 8) | rb
+						end
+					end
+					sx += 1
+				end
+			end
+			sy += 1
+		end
+	end
+
+	// Bounds-checked proportional bitmap text blitter with 1px black drop-shadow (falls back to 5x7 font).
+	export function assets_draw_text(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		if font == nil or font.loaded == 0 then
+			swfb.draw_text_5x7(fb, x, y, s, rgba)
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+
+		local fbw: i64 = fb.w as i64
+		local fbh: i64 = fb.h as i64
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local pen_x: i64 = x as i64
+		local base_y: i64 = y as i64
+
+		local i: usize = 0
+		while s[i] ~= 0 do
+			local ch: u8 = s[i]
+			if ch >= 32 and ch <= 127 then
+				local g: usize = (ch - 32) as usize
+				local gw: u32 = font.gw[g] as u32
+				local gh: u32 = font.gh[g] as u32
+				if gw > 16 then
+					gw = 16
+				end
+				if gh > 16 then
+					gh = 16
+				end
+				local ox: i64 = pen_x + ((font.gx[g] as i32) as i64)
+				local oy: i64 = base_y + ((font.gy[g] as i32) as i64)
+				if gw > 0 and gh > 0 and ox < fbw and ox + (gw as i64) + 1 > 0 and oy < fbh and oy + (gh as i64) + 1 > 0 then
+					local gbase: usize = g * 256
+					local py: u32 = 0
+					while py < gh do
+						local dpy: i64 = oy + (py as i64)
+						local spy: i64 = dpy + 1
+						local row_off: usize = gbase + ((py as usize) * 16)
+						local px: u32 = 0
+						while px < gw do
+							if font.bits[row_off + (px as usize)] >= 128 then
+								local dpx: i64 = ox + (px as i64)
+								local spx: i64 = dpx + 1
+								if spx >= 0 and spx < fbw and spy >= 0 and spy < fbh then
+									pixels[(spy as usize) * stride + (spx as usize)] = 0xFF000000
+								end
+								if dpx >= 0 and dpx < fbw and dpy >= 0 and dpy < fbh then
+									pixels[(dpy as usize) * stride + (dpx as usize)] = rgba
+								end
+							end
+							px += 1
+						end
+						py += 1
+					end
+				end
+				local step: u32 = font.adv[g] as u32
+				if step == 0 then
+					step = gw + 1
+					if step < 3 then
+						step = 3
+					end
+				end
+				pen_x += step as i64
+				if pen_x > fbw + 128 then
+					break
+				end
+			end
+			i += 1
+		end
+	end
+
+	export function assets_draw_u32(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)
+		if fb == nil then
+			return
+		end
+		local rev: [16]u8
+		local buf: [16]u8
+		local n: usize = 0
+		if val == 0 then
+			buf[0] = 48
+			buf[1] = 0
+		else
+			local v: u32 = val
+			while v > 0 and n < 15 do
+				rev[n] = (48 + (v % 10)) as u8
+				v = v / 10
+				n += 1
+			end
+			local i: usize = 0
+			while i < n do
+				buf[i] = rev[n - 1 - i]
+				i += 1
+			end
+			buf[n] = 0
+		end
+		assets_draw_text(fb, font, x, y, &buf[0], rgba)
 	end
 
 end

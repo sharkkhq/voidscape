@@ -499,7 +499,63 @@ region text
         end
     end
 
-    function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter)
+    function hud_text(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+            assets.assets_draw_text(sfb, &bank.font_p12, x, y, s, rgba)
+        else
+            fb.draw_text_5x7(sfb, x, y, s, rgba)
+        end
+    end
+
+    function hud_text_bold(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+            assets.assets_draw_text(sfb, &bank.font_b12, x, y, s, rgba)
+        else
+            fb.draw_text_5x7(sfb, x, y, s, rgba)
+        end
+    end
+
+    function hud_u32(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+            assets.assets_draw_u32(sfb, &bank.font_p12, x, y, val, rgba)
+        else
+            fb.draw_u32_5x7(sfb, x, y, val, rgba)
+        end
+    end
+
+    function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ox: i32, oy: i32, oi: u32, val: u32)
+        if oi >= 4 then
+            return
+        end
+        // Sprite 1207 (57x34): right 27x27 socket center at local (40, 16), left number plaque at x=[3..26]
+        local bg_x: i32 = ox - 40
+        if bg_x < 2 then
+            bg_x = 2
+        end
+        local bg_y: i32 = oy - 16
+        local cx: i32 = bg_x + 40
+        local cy: i32 = bg_y + 16
+        assets.assets_blit_sprite(sfb, bg_x, bg_y, &bank.sp_orb_bg)
+        assets.assets_blit_sprite_centered(sfb, cx, cy, &bank.sp_orb_fills[oi as usize])
+        assets.assets_blit_sprite_centered(sfb, cx, cy, &bank.sp_orb_icons[oi as usize])
+        local col: u32 = 0xFF60E8D8
+        if oi == 0 then
+            col = 0xFFFF8080
+        elseif oi == 1 then
+            col = 0xFF70F0FF
+        elseif oi == 2 then
+            col = 0xFFFFE060
+        end
+        local tx: i32 = bg_x + 7
+        if val >= 100 then
+            tx = bg_x + 4
+        elseif val < 10 then
+            tx = bg_x + 11
+        end
+        hud_u32(sfb, bank, tx, bg_y + 12, val, col)
+    end
+
+    function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank)
         if rt == (0 as *rast.RenderTarget3D) or router == (0 as *const inp.InputRouter) then
             return
         end
@@ -562,7 +618,7 @@ region text
             fill_rect_rt(rt, mx + 1, my + 1, mw - 2, hdr_h, 0xFF1E1913)
         end
         if mw > 80 and (my + 14) <= inner_bottom then
-            fb.draw_text_5x7(&sfb, mx + 5, my + 5, "CHOOSE OPTION", 0xFFD9A638)
+            hud_text_bold(&sfb, bank, mx + 5, my + 5, "CHOOSE OPTION", 0xFFD9A638)
         elseif mw > 8 and (my + 10) <= inner_bottom then
             fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
         end
@@ -602,15 +658,15 @@ region text
             end
             if mw > 64 and row_avail_h >= 11 then
                 if act == inp.ACT_ATTACK then
-                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "ATTACK", 0xFFFFE040)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "ATTACK", 0xFFFFE040)
                 elseif act == inp.ACT_INTERACT then
-                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
                 elseif act == inp.ACT_WALK_HERE then
-                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "WALK HERE", 0xFFFFFFFF)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "WALK HERE", 0xFFFFFFFF)
                 elseif act == inp.ACT_EXAMINE then
-                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
                 else
-                    fb.draw_text_5x7(&sfb, mx + 16, ry + 3, "CANCEL", 0xFFD0C8B8)
+                    hud_text(&sfb, bank, mx + 16, ry + 3, "CANCEL", 0xFFD0C8B8)
                 end
             elseif mw > 24 and row_avail_h >= 8 then
                 fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
@@ -632,30 +688,32 @@ region text
             cook_stage = nc.cook_stage
         end
 
+        local has_hud_sprites: bool = bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
+
         // 1. Chatbox live status & quest progress
         if hud.chat_w > 120 and hud.chat_h > 48 then
             local cx: i32 = (hud.chat_x as i32) + 8
             local cy: i32 = (hud.chat_y as i32) + 8
-            fb.draw_text_5x7(&sfb, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
+            hud_text_bold(&sfb, bank, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
             if online_ready then
-                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
+                hud_text(&sfb, bank, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
             elseif online then
-                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
+                hud_text(&sfb, bank, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
             else
-                fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
+                hud_text(&sfb, bank, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
             end
             if hud.chat_h > 64 then
                 if cook_stage == 0 then
-                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
+                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
                 elseif cook_stage == 1 then
-                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
+                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
                 else
-                    fb.draw_text_5x7(&sfb, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
+                    hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
                 end
             end
         end
 
-        // 2. Minimap Data Orb Numbers (HP, PRY, RUN)
+        // 2. Minimap Compass & 4 Data Orbs (HP, Prayer, Run, Summoning)
         if hud.minimap_size >= 48 then
             local mm_r: i32 = (hud.minimap_size as i32) / 2
             local orb_r: i32 = mm_r / 6
@@ -672,18 +730,39 @@ region text
             local hp_val: u32 = 10
             local pry_val: u32 = 1
             local run_val: u32 = 100
+            local sum_val: u32 = 1
             if online_ready then
                 hp_val = nc.hp_cur as u32
                 pry_val = nc.pray_cur as u32
                 run_val = nc.run_energy as u32
             end
-            local tx_orb: i32 = orb_x - orb_r - 22
-            if tx_orb < 2 then
-                tx_orb = 2
+
+            if has_hud_sprites then
+                local comp_r: i32 = mm_r / 5
+                if comp_r < 6 then
+                    comp_r = 6
+                end
+                local comp_cx: i32 = (hud.minimap_x as i32) + comp_r
+                local comp_cy: i32 = (hud.minimap_y as i32) + comp_r
+                local comp_clip: i32 = comp_r + 3
+                if comp_clip > 20 then
+                    comp_clip = 20
+                end
+                assets.assets_blit_sprite_circle(&sfb, comp_cx, comp_cy, &bank.sp_compass, comp_clip)
+
+                draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_val)
+                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_val)
+                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_val)
+                draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, sum_val)
+            else
+                local tx_orb: i32 = orb_x - orb_r - 22
+                if tx_orb < 2 then
+                    tx_orb = 2
+                end
+                hud_u32(&sfb, bank, tx_orb, base_oy - 3, hp_val, 0xFFFF8080)
+                hud_u32(&sfb, bank, tx_orb - 4, base_oy + step_y - 3, pry_val, 0xFF70F0FF)
+                hud_u32(&sfb, bank, tx_orb - 4, base_oy + step_y * 2 - 3, run_val, 0xFFFFE060)
             end
-            fb.draw_u32_5x7(&sfb, tx_orb, base_oy - 3, hp_val, 0xFFFF8080)
-            fb.draw_u32_5x7(&sfb, tx_orb - 4, base_oy + step_y - 3, pry_val, 0xFF70F0FF)
-            fb.draw_u32_5x7(&sfb, tx_orb - 4, base_oy + step_y * 2 - 3, run_val, 0xFFFFE060)
         end
 
         // 3. 14-Tab Stone Control Panel highlights, labels & live tab content
@@ -710,30 +789,57 @@ region text
                 local ti: i32 = 0
                 while ti < 7 do
                     local tx: i32 = px + 4 + ti * tab_w
-                    // Top 7 tabs (0..6)
-                    local top_col: u32 = 0xFF4A3F31
-                    if (ti as u32) == active_tab then
-                        top_col = 0xFF8E3B2E
-                    end
-                    fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, top_col)
-                    fb.draw_rect_outline(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF6B5D4A)
-                    local lx: i32 = tx + ((tab_w - 7) / 2)
-                    local ly_top: i32 = py + 4 + ((tab_h - 7) / 2)
-                    fb.draw_char_5x7(&sfb, lx + 1, ly_top + 1, tab_glyph_char(ti as u32), 0xFF000000)
-                    fb.draw_char_5x7(&sfb, lx, ly_top, tab_glyph_char(ti as u32), 0xFFF0E0C0)
-
-                    // Bottom 7 tabs (7..13)
-                    local bot_idx: u32 = (ti + 7) as u32
-                    local bot_col: u32 = 0xFF4A3F31
-                    if bot_idx == active_tab then
-                        bot_col = 0xFF8E3B2E
-                    end
                     local by: i32 = py + ph - tab_h - 4
-                    fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, bot_col)
-                    fb.draw_rect_outline(&sfb, tx, by, tab_w - 2, tab_h, 0xFF6B5D4A)
-                    local ly_bot: i32 = by + ((tab_h - 7) / 2)
-                    fb.draw_char_5x7(&sfb, lx + 1, ly_bot + 1, tab_glyph_char(bot_idx), 0xFF000000)
-                    fb.draw_char_5x7(&sfb, lx, ly_bot, tab_glyph_char(bot_idx), 0xFFF0E0C0)
+                    local bot_idx: u32 = (ti + 7) as u32
+                    if has_hud_sprites then
+                        local tcx: i32 = tx + ((tab_w - 2) / 2)
+                        local tcy_top: i32 = py + 4 + (tab_h / 2)
+                        local tcy_bot: i32 = by + (tab_h / 2)
+                        local top_xy: u64 = ((tx as u32) as u64) | ((((py + 4) as u32) as u64) << 32)
+                        local bot_xy: u64 = ((tx as u32) as u64) | (((by as u32) as u64) << 32)
+                        local tab_wh: u64 = (((tab_w - 2) as u32) as u64) | (((tab_h as u32) as u64) << 32)
+
+                        // Top 7 stone tabs (0..6), strictly clipped to tab slot
+                        fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF2B241C)
+                        if (ti as u32) == active_tab then
+                            assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_top, &bank.sp_tab_active, top_xy, tab_wh)
+                        else
+                            assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_top, &bank.sp_tab_inactive, top_xy, tab_wh)
+                        end
+                        assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_top, &bank.sp_tab_icons[ti as usize], top_xy, tab_wh)
+
+                        // Bottom 7 stone tabs (7..13), strictly clipped to tab slot
+                        fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, 0xFF2B241C)
+                        if bot_idx == active_tab then
+                            assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_bot, &bank.sp_tab_active, bot_xy, tab_wh)
+                        else
+                            assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_bot, &bank.sp_tab_inactive, bot_xy, tab_wh)
+                        end
+                        assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_bot, &bank.sp_tab_icons[bot_idx as usize], bot_xy, tab_wh)
+                    else
+                        // Top 7 tabs (0..6)
+                        local top_col: u32 = 0xFF4A3F31
+                        if (ti as u32) == active_tab then
+                            top_col = 0xFF8E3B2E
+                        end
+                        fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, top_col)
+                        fb.draw_rect_outline(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF6B5D4A)
+                        local lx: i32 = tx + ((tab_w - 7) / 2)
+                        local ly_top: i32 = py + 4 + ((tab_h - 7) / 2)
+                        fb.draw_char_5x7(&sfb, lx + 1, ly_top + 1, tab_glyph_char(ti as u32), 0xFF000000)
+                        fb.draw_char_5x7(&sfb, lx, ly_top, tab_glyph_char(ti as u32), 0xFFF0E0C0)
+
+                        // Bottom 7 tabs (7..13)
+                        local bot_col: u32 = 0xFF4A3F31
+                        if bot_idx == active_tab then
+                            bot_col = 0xFF8E3B2E
+                        end
+                        fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, bot_col)
+                        fb.draw_rect_outline(&sfb, tx, by, tab_w - 2, tab_h, 0xFF6B5D4A)
+                        local ly_bot: i32 = by + ((tab_h - 7) / 2)
+                        fb.draw_char_5x7(&sfb, lx + 1, ly_bot + 1, tab_glyph_char(bot_idx), 0xFF000000)
+                        fb.draw_char_5x7(&sfb, lx, ly_bot, tab_glyph_char(bot_idx), 0xFFF0E0C0)
+                    end
                     ti = ti + 1
                 end
             end
@@ -807,13 +913,34 @@ region text
         fb.draw_rect_outline(&sfb, bar_x - 1, bar_y - 1, bar_w + 2, 7, 0xFF101010)
 
         // Floating Hitsplat badge (red if dmg > 0, blue if dmg == 0)
-        local splat_col: u32 = 0xFF2060C8
-        if nc.hitsplat_dmg > 0 then
-            splat_col = 0xFFC82020
+        local has_sprites: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0 and ws.assets.has_hud_sprites ~= 0
+        if has_sprites then
+            if nc.hitsplat_dmg > 0 then
+                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_red)
+            else
+                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_blue)
+            end
+            local dmg_val: u32 = nc.hitsplat_dmg as u32
+            local dmg_x: i32 = sx - 4
+            if dmg_val >= 100 then
+                dmg_x = sx - 11
+            elseif dmg_val >= 10 then
+                dmg_x = sx - 8
+            end
+            if ws.assets.has_fonts ~= 0 then
+                assets.assets_draw_u32(&sfb, &ws.assets.font_b12, dmg_x, sy - 7, dmg_val, 0xFFFFFFFF)
+            else
+                fb.draw_u32_5x7(&sfb, dmg_x, sy - 4, dmg_val, 0xFFFFFFFF)
+            end
+        else
+            local splat_col: u32 = 0xFF2060C8
+            if nc.hitsplat_dmg > 0 then
+                splat_col = 0xFFC82020
+            end
+            fb.draw_rect_filled(&sfb, sx - 10, sy - 8, 20, 14, splat_col)
+            fb.draw_rect_outline(&sfb, sx - 10, sy - 8, 20, 14, 0xFF101010)
+            fb.draw_u32_5x7(&sfb, sx - 4, sy - 4, nc.hitsplat_dmg as u32, 0xFFFFFFFF)
         end
-        fb.draw_rect_filled(&sfb, sx - 10, sy - 8, 20, 14, splat_col)
-        fb.draw_rect_outline(&sfb, sx - 10, sy - 8, 20, 14, 0xFF101010)
-        fb.draw_u32_5x7(&sfb, sx - 4, sy - 4, nc.hitsplat_dmg as u32, 0xFFFFFFFF)
     end
 
     function draw_world_map_overlay(rt: *rast.RenderTarget3D, ws: *const WorldState, wm: *const hud_mod.WorldMap755, chunk: *const terr_mod.TerrainChunk)
@@ -841,16 +968,16 @@ region text
         // Title bar with active Dec 2009 region name
         fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 20, 0xFF1E1913)
         if rkind == 1 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - DRAYNOR", 0xFFFFD700)
+            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - DRAYNOR", 0xFFFFD700)
         elseif rkind == 2 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - AL KHARID", 0xFFFFD700)
+            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - AL KHARID", 0xFFFFD700)
         elseif rkind == 3 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - VARROCK", 0xFFFFD700)
+            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - VARROCK", 0xFFFFD700)
         else
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - LUMBRIDGE", 0xFFFFD700)
+            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - LUMBRIDGE", 0xFFFFD700)
         end
         if mw > 360 then
-            fb.draw_text_5x7(&sfb, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
+            hud_text(&sfb, ws.assets, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
         end
 
         // 4-Region Parchment Map Canvas
@@ -877,7 +1004,7 @@ region text
             local v_bdr: u32 = 0xFF5A5246
             if rkind == 3 then v_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, vx, vy, vw, vh, v_bdr)
-            fb.draw_text_5x7(&sfb, vx + 4, vy + 4, "VARROCK", 0xFFFFFFFF)
+            hud_text_bold(&sfb, ws.assets, vx + 4, vy + 4, "VARROCK", 0xFFFFFFFF)
 
             // 2. DRAYNOR (west marsh, left column)
             local dx: i32 = cx0 + 4
@@ -889,7 +1016,7 @@ region text
             local d_bdr: u32 = 0xFF264024
             if rkind == 1 then d_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, dx, dy, dw, dh, d_bdr)
-            fb.draw_text_5x7(&sfb, dx + 4, dy + 4, "DRAYNOR", 0xFFE8F0D8)
+            hud_text_bold(&sfb, ws.assets, dx + 4, dy + 4, "DRAYNOR", 0xFFE8F0D8)
 
             // 3. LUMBRIDGE (center castle + River Lum, middle column)
             local lx: i32 = cx0 + 6 + col_w
@@ -908,7 +1035,7 @@ region text
             local l_bdr: u32 = 0xFF2E5424
             if rkind == 0 then l_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, lx, ly, lw, lh, l_bdr)
-            fb.draw_text_5x7(&sfb, lx + 4, ly + 4, "LUMBRIDGE", 0xFFFFFFFF)
+            hud_text_bold(&sfb, ws.assets, lx + 4, ly + 4, "LUMBRIDGE", 0xFFFFFFFF)
 
             // 4. AL KHARID (east golden desert, right column)
             local ax: i32 = cx0 + 6 + col_w * 2
@@ -923,7 +1050,7 @@ region text
             local a_bdr: u32 = 0xFF8C7A52
             if rkind == 2 then a_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, ax, ay, aw, ah, a_bdr)
-            fb.draw_text_5x7(&sfb, ax + 4, ay + 4, "AL KHARID", 0xFF2B241C)
+            hud_text_bold(&sfb, ws.assets, ax + 4, ay + 4, "AL KHARID", 0xFF2B241C)
 
             // Player dot inside active region box
             local bx: i32 = lx
@@ -971,13 +1098,13 @@ region text
                 end
                 fb.draw_rect_outline(&sfb, bx, by, bw, bh, 0xFFFFD700)
                 if rkind == 1 then
-                    fb.draw_text_5x7(&sfb, bx + 4, by + 4, "DRAYNOR", 0xFFE8F0D8)
+                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "DRAYNOR", 0xFFE8F0D8)
                 elseif rkind == 2 then
-                    fb.draw_text_5x7(&sfb, bx + 4, by + 4, "AL KHARID", 0xFF2B241C)
+                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "AL KHARID", 0xFF2B241C)
                 elseif rkind == 3 then
-                    fb.draw_text_5x7(&sfb, bx + 4, by + 4, "VARROCK", 0xFFFFFFFF)
+                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "VARROCK", 0xFFFFFFFF)
                 else
-                    fb.draw_text_5x7(&sfb, bx + 4, by + 4, "LUMBRIDGE", 0xFFFFFFFF)
+                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "LUMBRIDGE", 0xFFFFFFFF)
                 end
             end
             local px_i: i32 = (ws.player_x as i32) & 63
@@ -1000,13 +1127,13 @@ region text
             if dot_x + 26 > bx + bw - 2 then
                 lbl_x = dot_x - 24
             end
-            fb.draw_text_5x7(&sfb, lbl_x, dot_y - 3, "YOU", 0xFFFFFFFF)
+            hud_text_bold(&sfb, ws.assets, lbl_x, dot_y - 3, "YOU", 0xFFFFFFFF)
         end
 
         // Footer coordinates, zoom percentage & region streaming hint
         local fy: i32 = my + mh - 18
-        fb.draw_text_5x7(&sfb, mx + 10, fy, "ZOOM:", 0xFFB8ADA0)
-        fb.draw_u32_5x7(&sfb, mx + 44, fy, (wm.zoom_q8 * 100) / 256, 0xFFFFE040)
+        hud_text(&sfb, ws.assets, mx + 10, fy, "ZOOM:", 0xFFB8ADA0)
+        hud_u32(&sfb, ws.assets, mx + 44, fy, (wm.zoom_q8 * 100) / 256, 0xFFFFE040)
         local px_clamped: f32 = ws.player_x
         if px_clamped < 0.0 then
             px_clamped = 0.0
@@ -1015,12 +1142,12 @@ region text
         if pz_clamped < 0.0 then
             pz_clamped = 0.0
         end
-        fb.draw_text_5x7(&sfb, mx + 72, fy, "%  TILE:", 0xFFB8ADA0)
-        fb.draw_u32_5x7(&sfb, mx + 124, fy, (px_clamped as u32), 0xFF80F080)
-        fb.draw_text_5x7(&sfb, mx + 144, fy, "/", 0xFFB8ADA0)
-        fb.draw_u32_5x7(&sfb, mx + 152, fy, (pz_clamped as u32), 0xFF80F080)
+        hud_text(&sfb, ws.assets, mx + 72, fy, "%  TILE:", 0xFFB8ADA0)
+        hud_u32(&sfb, ws.assets, mx + 124, fy, (px_clamped as u32), 0xFF80F080)
+        hud_text(&sfb, ws.assets, mx + 144, fy, "/", 0xFFB8ADA0)
+        hud_u32(&sfb, ws.assets, mx + 152, fy, (pz_clamped as u32), 0xFF80F080)
         if mw > 320 then
-            fb.draw_text_5x7(&sfb, mx + mw - 110, fy, "F6-F9:REGION", 0xFFD9A638)
+            hud_text(&sfb, ws.assets, mx + mw - 110, fy, "F6-F9:REGION", 0xFFD9A638)
         end
     end
 
@@ -1754,7 +1881,27 @@ region text
             if online_ready then
                 pray_mask = nc.pray_active_mask
             end
-            vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
+            local prot_mask: u32 = pray_mask & ((1 << 17) | (1 << 18) | (1 << 19))
+            if has_assets and ws.assets.has_hud_sprites ~= 0 and prot_mask ~= 0 then
+                local ov_ndc: [4]f32
+                if cam_mod.camera_project(cam, p_pos.x, p_pos.y + 2.05, p_pos.z, &ov_ndc[0]) then
+                    if ov_ndc[0] >= -1.0 and 1.0 >= ov_ndc[0] and ov_ndc[1] >= -1.0 and 1.0 >= ov_ndc[1] then
+                        local osx_u: u32, osy_u: u32 = cam_mod.camera_ndc_to_px(&ov_ndc[0], rt.width, rt.height)
+                        local pf: usize = 0
+                        if (pray_mask & (1 << 19)) ~= 0 then
+                            pf = 0
+                        elseif (pray_mask & (1 << 18)) ~= 0 then
+                            pf = 1
+                        else
+                            pf = 2
+                        end
+                        assets.assets_blit_sprite_centered(&ov_fb, osx_u as i32, osy_u as i32, &ws.assets.sp_pray_overheads[pf])
+                    end
+                end
+                vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, 0, ws.now_ns)
+            else
+                vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
+            end
         end
 
         // 5c. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
@@ -1782,7 +1929,7 @@ region text
 
         // 7. Composite live 2009 priority context menu overlay on top of HUD if open
         if router ~= (0 as *const inp.InputRouter) and router.menu_open ~= 0 then
-            draw_context_menu(rt, router)
+            draw_context_menu(rt, router, ws.assets)
         end
     end
 
