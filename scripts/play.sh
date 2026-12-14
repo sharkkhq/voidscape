@@ -7,7 +7,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PORT="${VOIDSCAPE_PORT:-43594}"
+PORT="${VOIDSCAPE_PORT:-}"
+PORT_EXPLICIT=0
+if [ -n "$PORT" ]; then
+	PORT_EXPLICIT=1
+fi
 ACCOUNT="${VOIDSCAPE_ACCOUNT:-1}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
@@ -19,14 +23,15 @@ usage() {
 Usage: $0 [--port <port>] [--account <u64>] [--cache <dir>] [--save-db <path>]
 
 Builds Voidscape (if needed), packs $RPAK_PATH, starts voidscape-server on
-127.0.0.1:<port>, and opens voidscape-client connected to it.
+127.0.0.1:<port> (defaults to 43594, falling back to an OS-assigned free port
+if 43594 is already in use), and opens voidscape-client connected to it.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--port)
-			PORT="${2:-}"; shift 2 ;;
+			PORT="${2:-}"; PORT_EXPLICIT=1; shift 2 ;;
 		--account)
 			ACCOUNT="${2:-}"; shift 2 ;;
 		--cache)
@@ -83,34 +88,67 @@ echo "[play] Packing $RPAK_PATH..."
 
 # 4. Launch server with automatic cleanup on exit
 SRV_PID=""
+SRV_LOG="$(mktemp "${TMPDIR:-/tmp}/voidscape-srv.XXXXXX")"
 cleanup() {
 	if [ -n "$SRV_PID" ] && kill -0 "$SRV_PID" 2>/dev/null; then
 		kill "$SRV_PID" 2>/dev/null || true
 		wait "$SRV_PID" 2>/dev/null || true
 	fi
+	rm -f "$SRV_LOG"
 }
 trap cleanup EXIT INT TERM
 
-echo "[play] Starting voidscape-server on 127.0.0.1:$PORT (save-db: $SAVE_DB)..."
-"$SERVER_BIN" --listen "$PORT" --rpak "$RPAK_PATH" --save-db "$SAVE_DB" &
-SRV_PID="$!"
+start_server_on() {
+	local req_port="$1"
+	: > "$SRV_LOG"
+	"$SERVER_BIN" --listen "$req_port" --rpak "$RPAK_PATH" --save-db "$SAVE_DB" >"$SRV_LOG" 2>&1 &
+	SRV_PID="$!"
+	local bound=""
+	for _ in $(seq 1 40); do
+		if grep -q "listening on 127.0.0.1:" "$SRV_LOG" 2>/dev/null; then
+			bound="$(sed -n 's/.*listening on 127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' "$SRV_LOG" | head -n 1)"
+			if [ -n "$bound" ]; then
+				PORT="$bound"
+				return 0
+			fi
+		fi
+		if ! kill -0 "$SRV_PID" 2>/dev/null; then
+			wait "$SRV_PID" 2>/dev/null || true
+			SRV_PID=""
+			return 1
+		fi
+		sleep 0.05
+	done
+	return 1
+}
 
-# Wait briefly for server startup & verify it stayed alive
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-	if ! kill -0 "$SRV_PID" 2>/dev/null; then
-		echo "[ERR] voidscape-server exited early (is port $PORT already in use?)" >&2
+if [ "$PORT_EXPLICIT" -eq 1 ]; then
+	echo "[play] Starting voidscape-server on 127.0.0.1:$PORT (save-db: $SAVE_DB)..."
+	if ! start_server_on "$PORT"; then
+		cat "$SRV_LOG" >&2
+		echo "[ERR] voidscape-server failed to listen on port $PORT" >&2
 		exit 1
 	fi
-	sleep 0.05
-done
+else
+	if ! start_server_on 43594; then
+		echo "[play] Port 43594 is busy; selecting a free loopback port..."
+		if ! start_server_on 0; then
+			cat "$SRV_LOG" >&2
+			echo "[ERR] voidscape-server failed to start" >&2
+			exit 1
+		fi
+	fi
+fi
+
+cat "$SRV_LOG"
 
 # 5. Launch client connected to the local server
 CLIENT_ARGS=(--connect "127.0.0.1:$PORT" --account "$ACCOUNT")
 if [ -n "$CACHE_DIR" ]; then
-	echo "[play] Opening voidscape-client with Build 578 cache: $CACHE_DIR"
+	echo "[play] Opening voidscape-client on 127.0.0.1:$PORT with Build 578 cache: $CACHE_DIR"
 	CLIENT_ARGS+=(--cache "$CACHE_DIR")
 else
-	echo "[play] Opening voidscape-client (procedural mode; pass --cache <dir> for Build 578 assets)"
+	echo "[play] Opening voidscape-client on 127.0.0.1:$PORT (procedural mode; pass --cache <dir> for Build 578 assets)"
 fi
 
 "$CLIENT_BIN" "${CLIENT_ARGS[@]}"
