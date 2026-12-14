@@ -1,0 +1,409 @@
+// tests/test_vfx_m22.hydro — Milestone M22 3D VFX, Overheads & Live AudioHost Test Suite
+// Proves:
+//   1. Spell projectiles (Wind Strike, Fire Surge, Ice Barrage) + 3D Ice Barrage freeze block:
+//      mid-flight color delta with zero pick hijacking, post-flight projectile expiry with active
+//      crystal cube, and clean post-freeze expiry.
+//   2. Overhead Prayer badges (Protect Melee / Magic / Range) + Vengeance skull badge:
+//      non-zero pairwise-distinct CRC32C hashes and distinct Vengeance pixel additions.
+//   3. All 5 burst particle kinds (WOOD, ORE, FIRE, HIT, ICE):
+//      active mid-life rendering with zero pick hijacking and clean post-life expiry.
+//   4. Live AudioHost in headless CTX_RING_ONLY mode:
+//      all 4 region tracks (76, 33, 5, 125) unlocked, SFX voices triggered, 16 mix blocks pumped
+//      with zero underruns and non-zero frames mixed, and clean close.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terrain
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/vfx.hydro.asm" as vfx
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/client/audio_host.hydro.asm" as audio_host
+
+const RT_W: u32 = 320
+const RT_H: u32 = 240
+const RT_PIXELS: usize = 76800
+const RT_COLOR_BYTES: usize = 307200
+const RT_PLANE_STRIDE: usize = 327680
+const RT_ALLOC_BYTES: usize = 1310720 // 4 planes: color, depth, pick, empty_color
+
+const CHUNK_ALLOC_BYTES: usize = 65536
+const VFX_ALLOC_BYTES: usize = 4096
+const FB_ALLOC_BYTES: usize = 327680
+const AH_ALLOC_BYTES: usize = 4096
+
+const SKY_COL: u32 = 0xFF102030
+const T0_NS: u64 = 1000000000
+
+const PRAY_PROT_MAGIC: u32 = 1 << 17
+const PRAY_PROT_RANGE: u32 = 1 << 18
+const PRAY_PROT_MELEE: u32 = 1 << 19
+
+region text
+
+	function init_rt(rt: *rast.RenderTarget3D, arena: *u8)
+		local base: u64 = arena as u64
+		rt.color = base as *u32
+		rt.depth = (base + (RT_PLANE_STRIDE as u64)) as *f32
+		rt.pick = (base + ((RT_PLANE_STRIDE * 2) as u64)) as *u32
+		rt.width = RT_W
+		rt.height = RT_H
+		rt.stride_px = RT_W
+		rt._pad = 0
+	end
+
+	function count_changed_pixels(a: *const u32, b: *const u32, count: usize): u32
+		local changed: u32 = 0
+		local i: usize = 0
+		while i < count do
+			if a[i] ~= b[i] then
+				changed += 1
+			end
+			i += 1
+		end
+		return changed
+	end
+
+	function count_nonzero_u32(buf: *const u32, count: usize): u32
+		local nz: u32 = 0
+		local i: usize = 0
+		while i < count do
+			if buf[i] ~= 0 then
+				nz += 1
+			end
+			i += 1
+		end
+		return nz
+	end
+
+	// =========================================================================
+	// Gate 1, 2 & 3: 3D VFX Projectiles, Ice Barrage, Overheads & 5x Bursts
+	// =========================================================================
+	function test_vfx_3d_and_overheads(): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local rt_mem: *u8    = vm.alloc_rw(RT_ALLOC_BYTES)
+		local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+		local vfx_mem: *u8   = vm.alloc_rw(VFX_ALLOC_BYTES)
+		local fb_mem: *u8    = vm.alloc_rw(FB_ALLOC_BYTES)
+		if (rt_mem as u64) == 0 or (chunk_mem as u64) == 0 or (vfx_mem as u64) == 0 or (fb_mem as u64) == 0 then
+			if (rt_mem as u64) ~= 0 then vm.free(rt_mem, RT_ALLOC_BYTES) end
+			if (chunk_mem as u64) ~= 0 then vm.free(chunk_mem, CHUNK_ALLOC_BYTES) end
+			if (vfx_mem as u64) ~= 0 then vm.free(vfx_mem, VFX_ALLOC_BYTES) end
+			if (fb_mem as u64) ~= 0 then vm.free(fb_mem, FB_ALLOC_BYTES) end
+			return 10
+		end
+
+		local rc: i64 = 0
+		local rt: rast.RenderTarget3D
+		init_rt(&rt, rt_mem)
+		local empty_color: *u32 = ((rt_mem as u64) + ((RT_PLANE_STRIDE * 3) as u64)) as *u32
+
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+		terrain.terrain_generate_lumbridge(chunk)
+
+		local cam: cam_mod.OrbitCamera
+		cam_mod.camera_init(&cam, 32.5, 0.0, 32.5)
+		cam_mod.camera_update(&cam, RT_W, RT_H)
+
+		local v: *vfx.VfxState = (vfx_mem as u64) as *vfx.VfxState
+		vfx.vfx_init(v)
+
+		// Capture baseline empty sky frame
+		rast.rt3d_clear(&rt, SKY_COL)
+		smem.copy(empty_color as *u8, rt.color as *const u8, RT_COLOR_BYTES)
+
+		// ---- Gate 1: Spell Projectiles & Ice Barrage Freeze Block ----
+		local src_xz: u64 = vfx.vfx_pack_xz(32.5, 32.5)
+		local dst_xz: u64 = vfx.vfx_pack_xz(34.5, 32.5)
+		vfx.vfx_spawn_spell(v, 1, src_xz, dst_xz, T0_NS) // Wind Strike
+		vfx.vfx_spawn_spell(v, 2, src_xz, dst_xz, T0_NS) // Fire Surge
+		vfx.vfx_spawn_spell(v, 3, src_xz, dst_xz, T0_NS) // Ice Barrage
+
+		// 1a. Mid-flight (t0 + 200ms) with non-zero PICK_NPC sentinel pre-fill:
+		//     verify Ice Barrage freeze block, projectiles & burst particles do NOT clobber rt.pick
+		rast.rt3d_clear(&rt, SKY_COL)
+		local sentinel_pick: u32 = 0x60001000
+		local pi: usize = 0
+		while pi < RT_PIXELS do
+			rt.pick[pi] = sentinel_pick
+			pi += 1
+		end
+		vfx.vfx_render_3d(v, &rt, &cam, chunk, T0_NS + 200000000)
+		local pick_clobbered: u32 = 0
+		pi = 0
+		while pi < RT_PIXELS do
+			if rt.pick[pi] ~= sentinel_pick then
+				pick_clobbered += 1
+			end
+			pi += 1
+		end
+		if count_changed_pixels(rt.color, empty_color, RT_PIXELS) == 0 then
+			rc = 11
+		elseif pick_clobbered ~= 0 then
+			rc = 12
+		elseif v.ice_active ~= 1 or v.active_proj_count ~= 3 or v.active_part_count == 0 then
+			rc = 13
+		end
+
+		// 1b. Post-flight (t0 + 600ms): projectiles expired, Ice Barrage cube still active
+		if rc == 0 then
+			rast.rt3d_clear(&rt, SKY_COL)
+			vfx.vfx_render_3d(v, &rt, &cam, chunk, T0_NS + 600000000)
+			if v.active_proj_count ~= 0 then
+				rc = 14
+			elseif v.ice_active ~= 1 then
+				rc = 15
+			elseif count_changed_pixels(rt.color, empty_color, RT_PIXELS) == 0 then
+				rc = 16
+			elseif count_nonzero_u32(rt.pick, RT_PIXELS) ~= 0 then
+				rc = 17
+			end
+		end
+
+		// 1c. Post-freeze (t0 + 4000ms): Ice Barrage expired cleanly
+		if rc == 0 then
+			rast.rt3d_clear(&rt, SKY_COL)
+			vfx.vfx_render_3d(v, &rt, &cam, chunk, T0_NS + 4000000000)
+			if v.ice_active ~= 0 or v.active_proj_count ~= 0 or v.active_part_count ~= 0 then
+				rc = 18
+			elseif count_changed_pixels(rt.color, empty_color, RT_PIXELS) ~= 0 then
+				rc = 19
+			end
+		end
+
+		// ---- Gate 2: Overhead Prayer Badges & Vengeance Skull ----
+		if rc == 0 then
+			vfx.vfx_init(v)
+			vfx.vfx_spawn_spell(v, 4, src_xz, src_xz, T0_NS) // Vengeance
+			if v.veng_until_ns <= T0_NS then
+				rc = 20
+			end
+		end
+
+		if rc == 0 then
+			local fb: swfb.SwFb
+			fb.pixels = (fb_mem as u64) as *u32
+			fb.w = RT_W
+			fb.h = RT_H
+			fb.stride_px = RT_W
+			fb._pad = 0
+
+			local pos: vfx.VfxPos3
+			pos.x = 32.5
+			pos.y = rast.terrain_surface_height(chunk, 32.5, 32.5)
+			pos.z = 32.5
+
+			smem.zero(fb_mem, RT_COLOR_BYTES)
+			local crc_empty: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+
+			// Prayer badges alone (Vengeance expired timestamp)
+			local post_veng_ns: u64 = v.veng_until_ns + 1
+
+			smem.zero(fb_mem, RT_COLOR_BYTES)
+			vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_MELEE, post_veng_ns)
+			local crc_melee: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+			local px_melee: u32 = count_nonzero_u32(fb.pixels, RT_PIXELS)
+
+			smem.zero(fb_mem, RT_COLOR_BYTES)
+			vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_MAGIC, post_veng_ns)
+			local crc_magic: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+
+			smem.zero(fb_mem, RT_COLOR_BYTES)
+			vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_RANGE, post_veng_ns)
+			local crc_range: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+
+			if crc_melee == 0 or crc_magic == 0 or crc_range == 0 then
+				rc = 21
+			elseif crc_melee == crc_empty or crc_magic == crc_empty or crc_range == crc_empty then
+				rc = 22
+			elseif crc_melee == crc_magic or crc_melee == crc_range or crc_magic == crc_range then
+				rc = 23
+			end
+
+			// Prayer badges + Vengeance active
+			if rc == 0 then
+				local active_veng_ns: u64 = T0_NS + 100000000
+
+				smem.zero(fb_mem, RT_COLOR_BYTES)
+				vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_MELEE, active_veng_ns)
+				local crc_melee_v: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+				local px_melee_v: u32 = count_nonzero_u32(fb.pixels, RT_PIXELS)
+
+				smem.zero(fb_mem, RT_COLOR_BYTES)
+				vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_MAGIC, active_veng_ns)
+				local crc_magic_v: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+
+				smem.zero(fb_mem, RT_COLOR_BYTES)
+				vfx.vfx_render_overheads(v, &fb, &cam, &pos, PRAY_PROT_RANGE, active_veng_ns)
+				local crc_range_v: u32 = crc32c.hash(fb_mem as *const u8, RT_COLOR_BYTES)
+
+				if crc_melee_v == 0 or crc_magic_v == 0 or crc_range_v == 0 then
+					rc = 24
+				elseif crc_melee_v == crc_magic_v or crc_melee_v == crc_range_v or crc_magic_v == crc_range_v then
+					rc = 25
+				elseif crc_melee_v == crc_melee or crc_magic_v == crc_magic or crc_range_v == crc_range then
+					rc = 26
+				elseif px_melee_v <= px_melee then
+					rc = 27
+				end
+			end
+		end
+
+		// ---- Gate 3: All 5 Burst Particle Kinds (WOOD, ORE, FIRE, HIT, ICE) ----
+		if rc == 0 then
+			local bpos: vfx.VfxPos3
+			bpos.x = 32.5
+			bpos.y = rast.terrain_surface_height(chunk, 32.5, 32.5) + 0.5
+			bpos.z = 32.5
+
+			local kind: u8 = vfx.VFX_BURST_WOOD
+			while kind <= vfx.VFX_BURST_ICE do
+				vfx.vfx_init(v)
+				vfx.vfx_spawn_burst(v, kind, &bpos, T0_NS)
+
+				// Mid-burst (t0 + 150ms)
+				rast.rt3d_clear(&rt, SKY_COL)
+				vfx.vfx_render_3d(v, &rt, &cam, chunk, T0_NS + 150000000)
+				if v.active_part_count == 0 then
+					rc = 30
+					break
+				end
+				if count_changed_pixels(rt.color, empty_color, RT_PIXELS) == 0 then
+					rc = 31
+					break
+				end
+				if count_nonzero_u32(rt.pick, RT_PIXELS) ~= 0 then
+					rc = 32
+					break
+				end
+
+				// Post-burst expiry (t0 + 1000ms)
+				rast.rt3d_clear(&rt, SKY_COL)
+				vfx.vfx_render_3d(v, &rt, &cam, chunk, T0_NS + 1000000000)
+				if v.active_part_count ~= 0 then
+					rc = 33
+					break
+				end
+				if count_changed_pixels(rt.color, empty_color, RT_PIXELS) ~= 0 then
+					rc = 34
+					break
+				end
+
+				kind += 1
+			end
+		end
+
+		vm.free(fb_mem, FB_ALLOC_BYTES)
+		vm.free(vfx_mem, VFX_ALLOC_BYTES)
+		vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+		vm.free(rt_mem, RT_ALLOC_BYTES)
+		return rc
+	end
+
+	// =========================================================================
+	// Gate 4: Live AudioHost Region Music & SFX Pump
+	// =========================================================================
+	function test_audio_host(): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local ah_mem: *u8 = vm.alloc_rw(AH_ALLOC_BYTES)
+		if (ah_mem as u64) == 0 then
+			return 40
+		end
+
+		local rc: i64 = 0
+		local ah: *audio_host.AudioHost = (ah_mem as u64) as *audio_host.AudioHost
+		if not audio_host.audio_host_open(ah, true) then
+			vm.free(ah_mem, AH_ALLOC_BYTES)
+			return 41
+		end
+
+		// Unlock all 4 region tracks: Lumbridge (76), Draynor (33), Al Kharid (5), Varrock (125)
+		if not audio_host.audio_host_unlock_track(ah, 76) then
+			rc = 42
+		elseif not audio_host.audio_host_unlock_track(ah, 33) then
+			rc = 43
+		elseif not audio_host.audio_host_unlock_track(ah, 5) then
+			rc = 44
+		elseif not audio_host.audio_host_unlock_track(ah, 125) then
+			rc = 45
+		elseif ah.tracks_unlocked ~= 4 then
+			rc = 46
+		elseif not audio_host.audio_host_has_track(ah, 76) or not audio_host.audio_host_has_track(ah, 33) or not audio_host.audio_host_has_track(ah, 5) or not audio_host.audio_host_has_track(ah, 125) then
+			rc = 47
+		elseif audio_host.audio_host_unlock_track(ah, 76) then
+			rc = 48
+		end
+
+		// Trigger SFX voices and pump 16 mix blocks
+		if rc == 0 then
+			local pcm_sample: [64]i16
+			local si: u32 = 0
+			while si < 64 do
+				pcm_sample[si as usize] = ((si as i32) * 200 - 6400) as i16
+				si += 1
+			end
+
+			mixer_mod.mixer_set_listener(&ah.mixer, 32, 32)
+			mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 32, 32)
+			mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 34, 32)
+			mixer_mod.mixer_play_sfx(&ah.mixer, &pcm_sample[0], 64, 30, 32)
+
+			local blk: u32 = 0
+			while blk < 16 do
+				local wr: i32 = audio_host.audio_host_pump_block(ah, audio_host.AUDIO_BLOCK_FRAMES)
+				if wr ~= (audio_host.AUDIO_BLOCK_FRAMES as i32) then
+					rc = 49
+					break
+				end
+				blk += 1
+			end
+
+			if rc == 0 then
+				if ah.underruns ~= 0 or ah.frames_mixed == 0 then
+					rc = 50
+				end
+			end
+		end
+
+		audio_host.audio_host_close(ah)
+		if rc == 0 and ah.opened ~= 0 then
+			rc = 51
+		end
+		vm.free(ah_mem, AH_ALLOC_BYTES)
+		return rc
+	end
+
+	export function run_test(): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local rc: i64 = test_vfx_3d_and_overheads()
+		if rc ~= 0 then
+			return rc
+		end
+
+		rc = test_audio_host()
+		if rc ~= 0 then
+			return rc
+		end
+
+		local msg: *const u8 = "[PASS] test_vfx_m22 (spell projectiles, Ice Barrage cube, Vengeance/Prayer overheads, 5x burst particles, live AudioHost)\n"
+		osfs.write(1, msg, sstr.len(msg))
+		return 0
+	end
+
+end
