@@ -1,4 +1,4 @@
-// client/cache_assets.hydro — Milestone M20 Zero-Global RS2 Build 578 (Dec 21, 2009) Asset Bank
+// client/cache_assets.hydro — Build 578 Asset Bank (Zero-Global RS2 Dec 21, 2009)
 // Loads real Build 578 models, palette, regions, and pre-rendered 32x28 3D item icons from --cache <dir>.
 // Portable across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_a64.
 
@@ -12,7 +12,7 @@ import "build/gen/render/terrain.hydro.asm" as terr
 export const ASSET_ICON_W: u32 = 32
 export const ASSET_ICON_H: u32 = 28
 export const ASSET_ICON_PIXELS: usize = 896
-export const ASSET_BANK_ALLOC_BYTES: usize = 458752
+export const ASSET_BANK_ALLOC_BYTES: usize = 524288
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
@@ -25,7 +25,9 @@ export struct Rs578AssetBank
 	has_rock:         u8
 	has_bronze_scim:  u8
 	has_rune_scim:    u8
-	_pad0:            u8
+	has_bank_booth:   u8
+	has_range:        u8
+	_pad0:            [3]u8
 	cache_dir:        [256]u8
 	palette:          rs578.Rs578Palette
 	cook_model:       rs578.Rs578Model
@@ -34,6 +36,8 @@ export struct Rs578AssetBank
 	scim_rune:        rs578.Rs578Model
 	tree_model:       rs578.Rs578Model
 	rock_model:       rs578.Rs578Model
+	bank_booth_model: rs578.Rs578Model
+	range_model:      rs578.Rs578Model
 	icon_flags:       u32
 	icon_coins:       [896]u32
 	icon_bronze_scim: [896]u32
@@ -42,7 +46,7 @@ export struct Rs578AssetBank
 	icon_milk:        [896]u32
 	icon_flour:       [896]u32
 end
-const assert(sizeof(Rs578AssetBank) == 361840)
+const assert(sizeof(Rs578AssetBank) == 423300)
 const assert(sizeof(Rs578AssetBank) <= ASSET_BANK_ALLOC_BYTES)
 const assert(alignof(Rs578AssetBank) == 4)
 
@@ -133,6 +137,12 @@ region text
 		if rs578.rs578_load_model(&bank.cache_dir[0], 37372, &bank.rock_model, scratch) == 0 then
 			bank.has_rock = 1
 		end
+		if rs578.rs578_load_model(&bank.cache_dir[0], 1270, &bank.bank_booth_model, scratch) == 0 then
+			bank.has_bank_booth = 1
+		end
+		if rs578.rs578_load_model(&bank.cache_dir[0], 12616, &bank.range_model, scratch) == 0 then
+			bank.has_range = 1
+		end
 
 		// 3. Pre-render 32x28 3D item icons (bitmask: 1=coins, 2=bronze_scim, 4=rune_scim, 8=egg, 16=milk, 32=flour)
 		local flags: u32 = 0
@@ -214,17 +224,37 @@ region text
 			return false
 		end
 
-		local ox: i64 = (dst_x as i64) + (((slot_w as i64) - (ASSET_ICON_W as i64)) / 2)
-		local oy: i64 = (dst_y as i64) + (((slot_h as i64) - (ASSET_ICON_H as i64)) / 2)
+		local clip_x0: i64 = dst_x as i64
+		local clip_y0: i64 = dst_y as i64
+		local clip_x1: i64 = clip_x0 + (slot_w as i64)
+		local clip_y1: i64 = clip_y0 + (slot_h as i64)
 		local fbw: i64 = fb.w as i64
 		local fbh: i64 = fb.h as i64
+		if clip_x0 < 0 then
+			clip_x0 = 0
+		end
+		if clip_y0 < 0 then
+			clip_y0 = 0
+		end
+		if clip_x1 > fbw then
+			clip_x1 = fbw
+		end
+		if clip_y1 > fbh then
+			clip_y1 = fbh
+		end
+		if clip_x0 >= clip_x1 or clip_y0 >= clip_y1 then
+			return true
+		end
+
+		local ox: i64 = (dst_x as i64) + (((slot_w as i64) - (ASSET_ICON_W as i64)) / 2)
+		local oy: i64 = (dst_y as i64) + (((slot_h as i64) - (ASSET_ICON_H as i64)) / 2)
 		local pixels: *u32 = fb.pixels
 		local stride: usize = fb.stride_px as usize
 
 		local sy: u32 = 0
 		while sy < ASSET_ICON_H do
 			local py: i64 = oy + (sy as i64)
-			if py >= 0 and py < fbh then
+			if py >= clip_y0 and py < clip_y1 then
 				local dst_row: usize = (py as usize) * stride
 				local src_row: usize = (sy as usize) * (ASSET_ICON_W as usize)
 				local sx: u32 = 0
@@ -232,7 +262,7 @@ region text
 					local px_col: u32 = icon[src_row + (sx as usize)]
 					if (px_col >> 24) ~= 0 then
 						local px: i64 = ox + (sx as i64)
-						if px >= 0 and px < fbw then
+						if px >= clip_x0 and px < clip_x1 then
 							pixels[dst_row + (px as usize)] = px_col
 						end
 					end

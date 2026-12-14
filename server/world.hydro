@@ -8,6 +8,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 
 export const MAX_PLAYERS: u32 = 16
 export const MAX_NPCS: u32 = 16
+export const NPC_TYPE_COOK: u16 = 278
 
 // Canonical RS2 3-bit movement direction codes (0..7)
 export const DIR_NW: u8 = 0
@@ -233,7 +234,19 @@ region text
 		w.npcs[0].target_player = 0
 		w.npcs[0].move_kind = sync.MOVE_NONE
 		w.npcs[0].dir1 = 0
-		w.npc_count = 1
+
+		// Spawn stationary Lumbridge Cook NPC in slot 1 at (30, 33)
+		w.npcs[1].active = 1
+		w.npcs[1].size = 1
+		w.npcs[1].plane = 0
+		w.npcs[1].x = 30
+		w.npcs[1].y = 33
+		w.npcs[1].spawn_x = 30
+		w.npcs[1].spawn_y = 33
+		w.npcs[1].target_player = 0
+		w.npcs[1].move_kind = sync.MOVE_NONE
+		w.npcs[1].dir1 = 0
+		w.npc_count = 2
 	end
 
 	// Adds a player at (sx, sy), returning player index 1..15 or -1 if full / out of bounds.
@@ -321,26 +334,28 @@ region text
 		if w == (0 as *WorldState) then
 			return
 		end
-		// 1. Step active NPCs using RS2 greedy dumb pathfinder
+		// 1. Step active NPCs using RS2 greedy dumb pathfinder (slot 1 Cook remains stationary)
 		local ni: u32 = 0
 		while ni < MAX_NPCS do
 			if w.npcs[ni].active ~= 0 then
 				w.npcs[ni].move_kind = sync.MOVE_NONE
 				w.npcs[ni].dir1 = 0
-				local tpid: u32 = w.npcs[ni].target_player as u32
-				if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 then
-					local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
-					local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
-					local out_xy: u32 = 0
-					if pathfind.npc_dumb_step(&w.grid, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
-						local nx: u32 = pathfind.unpack_x(out_xy)
-						local ny: u32 = pathfind.unpack_y(out_xy)
-						local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
-						local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
-						w.npcs[ni].dir1 = dir_from_delta(dx, dy)
-						w.npcs[ni].move_kind = sync.MOVE_WALK
-						w.npcs[ni].x = nx as u16
-						w.npcs[ni].y = ny as u16
+				if ni ~= 1 then
+					local tpid: u32 = w.npcs[ni].target_player as u32
+					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 then
+						local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
+						local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
+						local out_xy: u32 = 0
+						if pathfind.npc_dumb_step(&w.grid, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
+							local nx: u32 = pathfind.unpack_x(out_xy)
+							local ny: u32 = pathfind.unpack_y(out_xy)
+							local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
+							local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
+							w.npcs[ni].dir1 = dir_from_delta(dx, dy)
+							w.npcs[ni].move_kind = sync.MOVE_WALK
+							w.npcs[ni].x = nx as u16
+							w.npcs[ni].y = ny as u16
+						end
 					end
 				end
 			end
@@ -556,7 +571,11 @@ region text
 				local nbit: u16 = ((1 as u32) << ni) as u16
 				new_mask = new_mask | nbit
 				deltas[count].npc_idx = ni as u16
-				deltas[count].npc_type = (100 + ni) as u16
+				if ni == 1 then
+					deltas[count].npc_type = NPC_TYPE_COOK
+				else
+					deltas[count].npc_type = (100 + ni) as u16
+				end
 				if (known_mask & nbit) == 0 then
 					deltas[count].move_kind = sync.MOVE_TELE
 					deltas[count].dir1 = 0

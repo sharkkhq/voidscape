@@ -1039,6 +1039,18 @@ region text
 		return 0
 	end
 
+	// Maps OLD18 textured face IDs (0..50) to authentic RS2 texture albedos instead of dark HSL.
+	function rs578_old18_tex_argb(tex_id: u16): u32
+		if tex_id == 1 or tex_id == 24 then
+			return 0xFF4C7298
+		elseif tex_id == 2 or tex_id == 3 or tex_id == 6 or tex_id == 7 or tex_id == 11 then
+			return 0xFF7C7972
+		elseif tex_id == 4 or tex_id == 5 or tex_id == 22 or tex_id == 35 then
+			return 0xFF7B5B38
+		end
+		return 0xFF3E7828
+	end
+
 	export function rs578_decode_model_buf(raw: *const u8, raw_len: usize, model_id: u32, out_model: *Rs578Model): i32
 		if raw == (0 as *const u8) or out_model == (0 as *Rs578Model) then
 			return -1
@@ -1046,6 +1058,8 @@ region text
 		smem.zero(out_model as *u8, sizeof(Rs578Model))
 
 		local is_new23: bool = (raw_len >= 23 and raw[raw_len - 2] == 255 and raw[raw_len - 1] == 255)
+		local old18_has_types: bool = false
+		local f_type_off: usize = 0
 		local vc: u32 = 0
 		local fc: u32 = 0
 		local v_flags_off: usize = 0
@@ -1161,6 +1175,8 @@ region text
 				off += fc_u
 			end
 			if has_types == 1 then
+				old18_has_types = true
+				f_type_off = off
 				off += fc_u
 			end
 			if vskin == 1 then
@@ -1287,6 +1303,8 @@ region text
 			out_model.face_hsl[fi] = hsl
 			if hsl == 65535 then
 				out_model.face_rgb[fi] = 0
+			elseif old18_has_types and (raw[f_type_off + (fi as usize)] & 2) ~= 0 then
+				out_model.face_rgb[fi] = rs578_old18_tex_argb(hsl)
 			else
 				out_model.face_rgb[fi] = rs578_hsl_to_argb(hsl)
 			end
