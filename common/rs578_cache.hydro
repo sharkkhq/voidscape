@@ -26,6 +26,7 @@ const SCRATCH_BZ2_OFF: usize  = 327680
 const SCRATCH_BZ2_CAP: usize  = 589824
 const SCRATCH_REF_OFF: usize  = 917504
 const SCRATCH_REF_CAP: usize  = 131072
+const assert(sizeof(terr.TerrainChunk) <= SCRATCH_RAW_CAP)
 
 export const RS578_MAX_VERTS: u32 = 1024
 export const RS578_MAX_FACES: u32 = 2048
@@ -880,6 +881,7 @@ region text
 					local p1_shape: u8 = 0
 					local p1_rot: u8 = 0
 					local p1_flags: u8 = 0
+					local p1_h_q8: i32 = 0
 					while true do
 						if pos >= raw_len then
 							return -2
@@ -887,6 +889,9 @@ region text
 						local op: u8 = raw[pos]
 						pos += 1
 						if op == 0 then
+							if plane == 1 then
+								p1_h_q8 = (out_chunk.tiles[idx].height_q8 as i32) + 480
+							end
 							break
 						elseif op == 1 then
 							if pos >= raw_len then
@@ -899,6 +904,8 @@ region text
 							end
 							if plane == 0 then
 								out_chunk.tiles[idx].height_q8 = ((h as i32) * 16) as i16
+							elseif plane == 1 then
+								p1_h_q8 = (out_chunk.tiles[idx].height_q8 as i32) + ((h as i32) * 16)
 							end
 							break
 						elseif op <= 49 then
@@ -930,6 +937,8 @@ region text
 						end
 					end
 					if plane == 1 and (p1_flags & 2) ~= 0 then
+						if p1_h_q8 < -32768 then p1_h_q8 = -32768 elseif p1_h_q8 > 32767 then p1_h_q8 = 32767 end
+						out_chunk.tiles[idx].height_q8 = p1_h_q8 as i16
 						out_chunk.tiles[idx].overlay_id = p1_ov
 						out_chunk.tiles[idx].shape = p1_shape
 						out_chunk.tiles[idx].rot = p1_rot
@@ -995,8 +1004,14 @@ region text
 			return -8
 		end
 
-		// 4. Decode terrain chunk
-		return rs578_decode_map_buf(dec_buf, mdlen as usize, rx, ry, out_chunk)
+		// 4. Decode terrain chunk into scratch first so out_chunk stays intact on error
+		local tmp_chunk: *terr.TerrainChunk = (raw_buf as u64) as *terr.TerrainChunk
+		local rc: i32 = rs578_decode_map_buf(dec_buf, mdlen as usize, rx, ry, tmp_chunk)
+		if rc ~= 0 then
+			return rc
+		end
+		smem.copy(out_chunk as *u8, raw_buf, sizeof(terr.TerrainChunk))
+		return 0
 	end
 
 	// ---- RS2 Build 578 3D Model Decoder (idx 7, NEW23 & OLD18) ----

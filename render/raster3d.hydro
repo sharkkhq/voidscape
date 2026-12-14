@@ -3,6 +3,7 @@
 
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
 
 export struct RenderTarget3D
 	color: *u32
@@ -14,6 +15,29 @@ export struct RenderTarget3D
 	_pad: u32
 end
 const assert(sizeof(RenderTarget3D) == 40)
+
+export struct RsModelXform
+	wx: f32
+	wy: f32
+	wz: f32
+	yaw_rad: f32
+	scale: f32
+	pick_id: u32
+	tint_rgb: u32
+	two_sided: u8
+	_pad: [3]u8
+end
+const assert(sizeof(RsModelXform) == 32)
+const assert(alignof(RsModelXform) == 4)
+const assert(offsetof(RsModelXform, wx) == 0)
+const assert(offsetof(RsModelXform, wy) == 4)
+const assert(offsetof(RsModelXform, wz) == 8)
+const assert(offsetof(RsModelXform, yaw_rad) == 12)
+const assert(offsetof(RsModelXform, scale) == 16)
+const assert(offsetof(RsModelXform, pick_id) == 20)
+const assert(offsetof(RsModelXform, tint_rgb) == 24)
+const assert(offsetof(RsModelXform, two_sided) == 28)
+const assert(offsetof(RsModelXform, _pad) == 29)
 
 const FOG_HORIZON_RGBA: u32 = 0xFFB8CFE0
 const TERRAIN_VIEW_RADIUS: i32 = 24
@@ -66,6 +90,31 @@ region text
 		end
 		local intensity: f32 = 0.42 + 0.58 * ndotl
 		return (intensity * 256.0) as u32
+	end
+
+	function sun_light_twosided_q8(nx: f32, ny: f32, nz: f32): u32
+		local ndotl: f32 = nx * 0.45 + ny * 0.80 + nz * 0.395
+		if ndotl < 0.0 then
+			ndotl = -ndotl
+		end
+		local intensity: f32 = 0.42 + 0.58 * ndotl
+		return (intensity * 256.0) as u32
+	end
+
+	function apply_tint_rgba(base: u32, tint_rgb: u32): u32
+		if (tint_rgb & 0x00FFFFFF) == 0 then
+			return base
+		end
+		local br: u32 = (base >> 16) & 0xFF
+		local bg: u32 = (base >> 8) & 0xFF
+		local bb: u32 = base & 0xFF
+		local tr: u32 = (tint_rgb >> 16) & 0xFF
+		local tg: u32 = (tint_rgb >> 8) & 0xFF
+		local tb: u32 = tint_rgb & 0xFF
+		local r: u32 = (br + ((br * tr) >> 8)) >> 1
+		local g: u32 = (bg + ((bg * tg) >> 8)) >> 1
+		local b: u32 = (bb + ((bb * tb) >> 8)) >> 1
+		return 0xFF000000 | (r << 16) | (g << 8) | b
 	end
 
 	export function pick_pack(kind: u32, index: u32, sub_id: u32): u32
@@ -229,34 +278,7 @@ region text
 		end
 	end
 
-	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
-		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
-			return
-		end
-		if (cam as u64) == 0 or (verts_xyz as u64) == 0 then
-			return
-		end
-		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
-			return
-		end
-
-		// RS2 distance fog from triangle centroid to camera eye
-		local fcx: f32 = (verts_xyz[0] + verts_xyz[3] + verts_xyz[6]) * 0.33333334 - cam.eye_x
-		local fcy: f32 = (verts_xyz[1] + verts_xyz[4] + verts_xyz[7]) * 0.33333334 - cam.eye_y
-		local fcz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
-		local dist_sq: f32 = fcx * fcx + fcy * fcy + fcz * fcz
-		local final_col: u32 = rgba
-		if dist_sq > 324.0 and 1.0e15 >= dist_sq then
-			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
-			if fog_f > 1.0 then
-				fog_f = 1.0
-			end
-			if fog_f > 0.0 then
-				final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
-			end
-		end
-
+	function project_clip_raster_tri(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, final_col: u32, pick_id: u32)
 		local ndc0: [4]f32
 		local ndc1: [4]f32
 		local ndc2: [4]f32
@@ -367,8 +389,77 @@ region text
 		end
 	end
 
+	function render_tri_world(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, fog_q8: u32, pick_id: u32)
+		local final_col: u32 = rgba
+		if fog_q8 > 0 then
+			final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, fog_q8)
+		end
+		project_clip_raster_tri(rt, cam, verts_xyz, final_col, pick_id)
+	end
+
+	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
+		if (cam as u64) == 0 or (verts_xyz as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
+			return
+		end
+
+		// RS2 distance fog from triangle centroid to camera eye
+		local fcx: f32 = (verts_xyz[0] + verts_xyz[3] + verts_xyz[6]) * 0.33333334 - cam.eye_x
+		local fcy: f32 = (verts_xyz[1] + verts_xyz[4] + verts_xyz[7]) * 0.33333334 - cam.eye_y
+		local fcz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
+		local dist_sq: f32 = fcx * fcx + fcy * fcy + fcz * fcz
+		local final_col: u32 = rgba
+		if dist_sq > 324.0 and 1.0e15 >= dist_sq then
+			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
+			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
+			if fog_f > 1.0 then
+				fog_f = 1.0
+			end
+			if fog_f > 0.0 then
+				final_col = lerp_rgba(rgba, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
+			end
+		end
+
+		project_clip_raster_tri(rt, cam, verts_xyz, final_col, pick_id)
+	end
+
+	export function terrain_surface_height(chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32): f32
+		if (chunk as u64) == 0 then
+			return 0.0
+		end
+		local cx: f32 = wx
+		local cz: f32 = wz
+		if not (cx >= 0.0) then cx = 0.0 end
+		if cx > 62.999 then cx = 62.999 end
+		if not (cz >= 0.0) then cz = 0.0 end
+		if cz > 62.999 then cz = 62.999 end
+
+		local tx: u32 = cx as u32
+		local tz: u32 = cz as u32
+		local u: f32 = cx - (tx as f32)
+		local v: f32 = cz - (tz as f32)
+
+		local h00: f32 = terr_mod.terrain_height_at(chunk, tx, tz)
+		local h10: f32 = terr_mod.terrain_height_at(chunk, tx + 1, tz)
+		local h01: f32 = terr_mod.terrain_height_at(chunk, tx, tz + 1)
+		local h11: f32 = terr_mod.terrain_height_at(chunk, tx + 1, tz + 1)
+
+		if u + v <= 1.0 then
+			return h00 + u * (h10 - h00) + v * (h01 - h00)
+		end
+		return h11 + (1.0 - u) * (h01 - h11) + (1.0 - v) * (h10 - h11)
+	end
+
 	export function render_terrain_visible(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, tick: u32)
 		if (rt as u64) == 0 or (cam as u64) == 0 or (chunk as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
 			return
 		end
 		local tx_f: f32 = cam.target_x
@@ -551,6 +642,572 @@ region text
 		q[6] = x0; q[7] = y1; q[8] = z1
 		q[9] = x0; q[10] = y0; q[11] = z1
 		draw_quad_3d(rt, cam, &q[0], col_left, pick_id)
+	end
+
+	export function render_terrain_visible_pal(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tick: u32)
+		if (rt as u64) == 0 or (cam as u64) == 0 or (chunk as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
+			return
+		end
+		if (pal as u64) == 0 or pal.loaded == 0 then
+			render_terrain_visible(rt, cam, chunk, tick)
+			return
+		end
+
+		local tx_f: f32 = cam.target_x
+		local tz_f: f32 = cam.target_z
+		if not (tx_f >= -1024.0 and 1024.0 >= tx_f and tz_f >= -1024.0 and 1024.0 >= tz_f) then
+			return
+		end
+		local cx: i32 = tx_f as i32
+		local cz: i32 = tz_f as i32
+
+		local tx0: i32 = cx - TERRAIN_VIEW_RADIUS
+		local tx1: i32 = cx + TERRAIN_VIEW_RADIUS
+		local tz0: i32 = cz - TERRAIN_VIEW_RADIUS
+		local tz1: i32 = cz + TERRAIN_VIEW_RADIUS
+
+		if tx0 < 0 then tx0 = 0 end
+		if tz0 < 0 then tz0 = 0 end
+		if tx1 > 62 then tx1 = 62 end
+		if tz1 > 62 then tz1 = 62 end
+
+		local rad_sq: i32 = TERRAIN_VIEW_RADIUS * TERRAIN_VIEW_RADIUS
+		local tri: [9]f32
+
+		local tz: i32 = tz0
+		while tz <= tz1 do
+			local dz: i32 = tz - cz
+			local dz2: i32 = dz * dz
+			local tx: i32 = tx0
+			while tx <= tx1 do
+				local dx: i32 = tx - cx
+				if dx * dx + dz2 <= rad_sq then
+					local utx: u32 = tx as u32
+					local utz: u32 = tz as u32
+					local h00: f32 = terr_mod.terrain_height_at(chunk, utx, utz)
+					local h10: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz)
+					local h01: f32 = terr_mod.terrain_height_at(chunk, utx, utz + 1)
+					local h11: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz + 1)
+
+					// Surface normal = normalize(-(h10 - h00), 1.0, -(h01 - h00))
+					local nx: f32 = h00 - h10
+					local ny: f32 = 1.0
+					local nz: f32 = h00 - h01
+					local nlen: f32 = cam_mod.sqrt_f32(nx * nx + 1.0 + nz * nz)
+					local inv_n: f32 = 1.0 / nlen
+					local light: u32 = sun_light_q8(nx * inv_n, ny * inv_n, nz * inv_n)
+
+					local tile_idx: usize = ((utz as usize) << 6) | (utx as usize)
+					local ov: u8 = chunk.tiles[tile_idx].overlay_id
+					local ul: u8 = chunk.tiles[tile_idx].underlay_id
+					local flags: u8 = chunk.tiles[tile_idx].flags
+					local base_col: u32 = 0xFF3E6A30
+					if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+						base_col = pal.overlay_rgb[ov as usize]
+					elseif ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 then
+						base_col = pal.underlay_rgb[ul as usize]
+					end
+
+					local br: u32 = (base_col >> 16) & 0xFF
+					local bg: u32 = (base_col >> 8) & 0xFF
+					local bb: u32 = base_col & 0xFF
+					local is_bridge: bool = (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0
+					local is_water: bool = (not is_bridge) and (ov == 112 or ((flags & terr_mod.TILE_FLAG_WATER) ~= 0) or (bb > br + 24 and chunk.tiles[tile_idx].height_q8 == 0))
+
+					if is_water then
+						local phase: u32 = (tick + ((utx * 7 + utz * 13) & 7)) & 7
+						local delta: u32 = phase
+						if delta > 4 then
+							delta = 8 - delta
+						end
+						local wr: u32 = br + delta * 2
+						local wg: u32 = bg + delta * 4
+						local wb: u32 = bb + delta * 5
+						if wr > 255 then wr = 255 end
+						if wg > 255 then wg = 255 end
+						if wb > 255 then wb = 255 end
+						base_col = 0xFF000000 | (wr << 16) | (wg << 8) | wb
+					else
+						if ((utx + utz) & 1) == 1 then
+							light = (light * 246) >> 8
+						end
+					end
+
+					local lit_col: u32 = shade_rgba(base_col, light)
+					local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
+
+					local fx0: f32 = utx as f32
+					local fx1: f32 = (utx + 1) as f32
+					local fz0: f32 = utz as f32
+					local fz1: f32 = (utz + 1) as f32
+
+					// Tri 1: (p00, p01, p10)
+					tri[0] = fx0
+					tri[1] = h00
+					tri[2] = fz0
+					tri[3] = fx0
+					tri[4] = h01
+					tri[5] = fz1
+					tri[6] = fx1
+					tri[7] = h10
+					tri[8] = fz0
+					draw_tri_3d(rt, cam, &tri[0], lit_col, pid)
+
+					// Tri 2: (p10, p01, p11)
+					tri[0] = fx1
+					tri[1] = h10
+					tri[2] = fz0
+					tri[3] = fx0
+					tri[4] = h01
+					tri[5] = fz1
+					tri[6] = fx1
+					tri[7] = h11
+					tri[8] = fz1
+					draw_tri_3d(rt, cam, &tri[0], lit_col, pid)
+				end
+				tx += 1
+			end
+			tz += 1
+		end
+	end
+
+	export function render_rs578_model(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform)
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
+		if (cam as u64) == 0 or (model as u64) == 0 or (xf as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
+			return
+		end
+
+		local vc: u32 = model.vert_count as u32
+		local fc: u32 = model.face_count as u32
+		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
+			return
+		end
+		if not (xf.scale > 0.0001 and 1.0e6 >= xf.scale) then
+			return
+		end
+		if not (clip_finite(xf.wx) and clip_finite(xf.wy) and clip_finite(xf.wz)) then
+			return
+		end
+		if not (xf.yaw_rad >= -100000.0 and 100000.0 >= xf.yaw_rad) then
+			return
+		end
+
+		// Early distance cull & fog from target distance (cull > 30.0 tiles)
+		local tdx: f32 = xf.wx - cam.target_x
+		local tdz: f32 = xf.wz - cam.target_z
+		local tdist_sq: f32 = tdx * tdx + tdz * tdz
+		if not (tdist_sq <= 900.0) then
+			return
+		end
+
+		local fog_q8: u32 = 0
+		if tdist_sq > 256.0 then
+			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
+			local fog_f: f32 = (tdist - 16.0) * 0.05
+			if fog_f > 1.0 then
+				fog_f = 1.0
+			end
+			if fog_f > 0.0 then
+				fog_q8 = (fog_f * 256.0) as u32
+			end
+		end
+
+		local cos_y: f32 = cam_mod.cos_f32(xf.yaw_rad)
+		local sin_y: f32 = cam_mod.sin_f32(xf.yaw_rad)
+		local s: f32 = xf.scale * 0.0078125 // scale / 128.0
+		local wx: f32 = xf.wx
+		local wy: f32 = xf.wy
+		local wz: f32 = xf.wz
+		local pick_id: u32 = xf.pick_id
+		local tint_rgb: u32 = xf.tint_rgb
+		local two_sided: u8 = xf.two_sided
+
+		local tri: [9]f32
+		local fi: u32 = 0
+		while fi < fc do
+			local base_col: u32 = model.face_rgb[fi as usize]
+			if (base_col >> 24) ~= 0 then
+				local ia: u32 = model.fa[fi as usize] as u32
+				local ib: u32 = model.fb[fi as usize] as u32
+				local ic: u32 = model.fc[fi as usize] as u32
+				if ia < vc and ib < vc and ic < vc then
+					local vax: f32 = model.vx[ia as usize] as f32
+					local vay: f32 = model.vy[ia as usize] as f32
+					local vaz: f32 = model.vz[ia as usize] as f32
+					local ax: f32 = (vax * cos_y + vaz * sin_y) * s + wx
+					local ay: f32 = (-vay) * s + wy
+					local az: f32 = (-vax * sin_y + vaz * cos_y) * s + wz
+
+					local vbx: f32 = model.vx[ib as usize] as f32
+					local vby: f32 = model.vy[ib as usize] as f32
+					local vbz: f32 = model.vz[ib as usize] as f32
+					local bx: f32 = (vbx * cos_y + vbz * sin_y) * s + wx
+					local by: f32 = (-vby) * s + wy
+					local bz: f32 = (-vbx * sin_y + vbz * cos_y) * s + wz
+
+					local vcx: f32 = model.vx[ic as usize] as f32
+					local vcy: f32 = model.vy[ic as usize] as f32
+					local vcz: f32 = model.vz[ic as usize] as f32
+					local cx: f32 = (vcx * cos_y + vcz * sin_y) * s + wx
+					local cy: f32 = (-vcy) * s + wy
+					local cz: f32 = (-vcx * sin_y + vcz * cos_y) * s + wz
+
+					// Face normal for (A, C, B): e1 = C - A, e2 = B - A, N = e1 x e2
+					local e1x: f32 = cx - ax
+					local e1y: f32 = cy - ay
+					local e1z: f32 = cz - az
+					local e2x: f32 = bx - ax
+					local e2y: f32 = by - ay
+					local e2z: f32 = bz - az
+					local nx: f32 = e1y * e2z - e1z * e2y
+					local ny: f32 = e1z * e2x - e1x * e2z
+					local nz: f32 = e1x * e2y - e1y * e2x
+					local len_sq: f32 = nx * nx + ny * ny + nz * nz
+					if len_sq > 0.0000000001 and 1.0e20 >= len_sq then
+						local inv_len: f32 = 1.0 / cam_mod.sqrt_f32(len_sq)
+						nx *= inv_len
+						ny *= inv_len
+						nz *= inv_len
+					else
+						nx = 0.0
+						ny = 1.0
+						nz = 0.0
+					end
+
+					local light_q8: u32 = 0
+					if two_sided ~= 0 then
+						light_q8 = sun_light_twosided_q8(nx, ny, nz)
+					else
+						light_q8 = sun_light_q8(nx, ny, nz)
+					end
+					if (tint_rgb & 0x00FFFFFF) ~= 0 then
+						base_col = apply_tint_rgba(base_col, tint_rgb)
+					end
+					local shaded_col: u32 = shade_rgba(base_col, light_q8)
+
+					// Winding (A, C, B) to compensate for RS2 -vy reflection
+					tri[0] = ax; tri[1] = ay; tri[2] = az
+					tri[3] = cx; tri[4] = cy; tri[5] = cz
+					tri[6] = bx; tri[7] = by; tri[8] = bz
+					render_tri_world(rt, cam, &tri[0], shaded_col, fog_q8, pick_id)
+
+					if two_sided ~= 0 then
+						tri[3] = bx; tri[4] = by; tri[5] = bz
+						tri[6] = cx; tri[7] = cy; tri[8] = cz
+						render_tri_world(rt, cam, &tri[0], shaded_col, fog_q8, pick_id)
+					end
+				end
+			end
+			fi += 1
+		end
+	end
+
+	export function render_rs578_icon(model: *const rs578.Rs578Model, dst_argb: *u32, icon_w: u32, icon_h: u32, yaw_rad: f32, pitch_rad: f32): bool
+		if (model as u64) == 0 or (dst_argb as u64) == 0 then
+			return false
+		end
+		if icon_w == 0 or icon_h == 0 or icon_w > 32 or icon_h > 32 then
+			return false
+		end
+		local vc: u32 = model.vert_count as u32
+		local fc: u32 = model.face_count as u32
+		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
+			return false
+		end
+		if not (yaw_rad >= -100000.0 and 100000.0 >= yaw_rad and pitch_rad >= -100000.0 and 100000.0 >= pitch_rad) then
+			return false
+		end
+
+		local zbuf: [1024]u16
+		local total_px: usize = (icon_w as usize) * (icon_h as usize)
+		local pi: usize = 0
+		while pi < total_px do
+			dst_argb[pi] = 0
+			zbuf[pi] = 65535
+			pi += 1
+		end
+
+		// Compute model bounding box in RS2 Y-up coordinates (-vy)
+		local min_x: f32 = model.vx[0] as f32
+		local max_x: f32 = min_x
+		local min_y: f32 = -(model.vy[0] as f32)
+		local max_y: f32 = min_y
+		local min_z: f32 = model.vz[0] as f32
+		local max_z: f32 = min_z
+		local vi: u32 = 1
+		while vi < vc do
+			local x: f32 = model.vx[vi as usize] as f32
+			local y: f32 = -(model.vy[vi as usize] as f32)
+			local z: f32 = model.vz[vi as usize] as f32
+			if x < min_x then min_x = x end
+			if x > max_x then max_x = x end
+			if y < min_y then min_y = y end
+			if y > max_y then max_y = y end
+			if z < min_z then min_z = z end
+			if z > max_z then max_z = z end
+			vi += 1
+		end
+
+		local mcx: f32 = 0.5 * (min_x + max_x)
+		local mcy: f32 = 0.5 * (min_y + max_y)
+		local mcz: f32 = 0.5 * (min_z + max_z)
+
+		local cyaw: f32 = cam_mod.cos_f32(yaw_rad)
+		local syaw: f32 = cam_mod.sin_f32(yaw_rad)
+		local cpitch: f32 = cam_mod.cos_f32(pitch_rad)
+		local spitch: f32 = cam_mod.sin_f32(pitch_rad)
+
+		// Compute rotated 3D bounding box for tight ~82% auto-fit & 16-bit depth quantization
+		local rmin_x: f32 = 1.0e9
+		local rmax_x: f32 = -1.0e9
+		local rmin_y: f32 = 1.0e9
+		local rmax_y: f32 = -1.0e9
+		local rmin_z: f32 = 1.0e9
+		local rmax_z: f32 = -1.0e9
+		vi = 0
+		while vi < vc do
+			local px: f32 = (model.vx[vi as usize] as f32) - mcx
+			local py: f32 = -(model.vy[vi as usize] as f32) - mcy
+			local pz: f32 = (model.vz[vi as usize] as f32) - mcz
+			local rx: f32 = px * cyaw + pz * syaw
+			local rz1: f32 = -px * syaw + pz * cyaw
+			local ry: f32 = py * cpitch - rz1 * spitch
+			local rz: f32 = py * spitch + rz1 * cpitch
+			if rx < rmin_x then rmin_x = rx end
+			if rx > rmax_x then rmax_x = rx end
+			if ry < rmin_y then rmin_y = ry end
+			if ry > rmax_y then rmax_y = ry end
+			if rz < rmin_z then rmin_z = rz end
+			if rz > rmax_z then rmax_z = rz end
+			vi += 1
+		end
+
+		local span_x: f32 = rmax_x - rmin_x
+		local span_y: f32 = rmax_y - rmin_y
+		local max_span: f32 = span_x
+		if span_y > max_span then
+			max_span = span_y
+		end
+		if max_span < 1.0 then
+			max_span = 1.0
+		end
+		local z_span: f32 = rmax_z - rmin_z
+		if z_span < 1.0 then
+			z_span = 1.0
+		end
+		local z_scale: f32 = 65530.0 / z_span
+
+		local wf: f32 = icon_w as f32
+		local hf: f32 = icon_h as f32
+		local min_dim: f32 = wf
+		if hf < min_dim then
+			min_dim = hf
+		end
+		local scale: f32 = (min_dim * 0.82) / max_span
+		local mid_x: f32 = 0.5 * (rmin_x + rmax_x)
+		local mid_y: f32 = 0.5 * (rmin_y + rmax_y)
+		local half_w: f32 = wf * 0.5
+		local half_h: f32 = hf * 0.5
+		local iw: i32 = icon_w as i32
+		local ih: i32 = icon_h as i32
+
+		// Rasterize all opaque faces (both windings) into icon buffer + zbuf
+		local fi: u32 = 0
+		while fi < fc do
+			local base_col: u32 = model.face_rgb[fi as usize]
+			if (base_col >> 24) ~= 0 then
+				local ia: u32 = model.fa[fi as usize] as u32
+				local ib: u32 = model.fb[fi as usize] as u32
+				local ic: u32 = model.fc[fi as usize] as u32
+				if ia < vc and ib < vc and ic < vc then
+					// A
+					local pax: f32 = (model.vx[ia as usize] as f32) - mcx
+					local pay: f32 = -(model.vy[ia as usize] as f32) - mcy
+					local paz: f32 = (model.vz[ia as usize] as f32) - mcz
+					local rx0: f32 = pax * cyaw + paz * syaw
+					local rz0_1: f32 = -pax * syaw + paz * cyaw
+					local ry0: f32 = pay * cpitch - rz0_1 * spitch
+					local rz0: f32 = pay * spitch + rz0_1 * cpitch
+
+					// C
+					local pcx: f32 = (model.vx[ic as usize] as f32) - mcx
+					local pcy: f32 = -(model.vy[ic as usize] as f32) - mcy
+					local pcz: f32 = (model.vz[ic as usize] as f32) - mcz
+					local rx1: f32 = pcx * cyaw + pcz * syaw
+					local rz1_1: f32 = -pcx * syaw + pcz * cyaw
+					local ry1: f32 = pcy * cpitch - rz1_1 * spitch
+					local rz1: f32 = pcy * spitch + rz1_1 * cpitch
+
+					// B
+					local pbx: f32 = (model.vx[ib as usize] as f32) - mcx
+					local pby: f32 = -(model.vy[ib as usize] as f32) - mcy
+					local pbz: f32 = (model.vz[ib as usize] as f32) - mcz
+					local rx2: f32 = pbx * cyaw + pbz * syaw
+					local rz2_1: f32 = -pbx * syaw + pbz * cyaw
+					local ry2: f32 = pby * cpitch - rz2_1 * spitch
+					local rz2: f32 = pby * spitch + rz2_1 * cpitch
+
+					// Directional sun shading in rotated space (two-sided)
+					local e1x: f32 = rx1 - rx0
+					local e1y: f32 = ry1 - ry0
+					local e1z: f32 = rz1 - rz0
+					local e2x: f32 = rx2 - rx0
+					local e2y: f32 = ry2 - ry0
+					local e2z: f32 = rz2 - rz0
+					local nx: f32 = e1y * e2z - e1z * e2y
+					local ny: f32 = e1z * e2x - e1x * e2z
+					local nz: f32 = e1x * e2y - e1y * e2x
+					local len_sq: f32 = nx * nx + ny * ny + nz * nz
+					if len_sq > 0.0000000001 and 1.0e20 >= len_sq then
+						local inv_len: f32 = 1.0 / cam_mod.sqrt_f32(len_sq)
+						nx *= inv_len
+						ny *= inv_len
+						nz *= inv_len
+					else
+						nx = 0.0
+						ny = 1.0
+						nz = 0.0
+					end
+					local shaded_col: u32 = shade_rgba(base_col, sun_light_twosided_q8(nx, ny, nz))
+
+					local sx0: f32 = half_w + (rx0 - mid_x) * scale
+					local sy0: f32 = half_h - (ry0 - mid_y) * scale
+					local sz0: f32 = (rmax_z - rz0) * z_scale
+
+					local sx1: f32 = half_w + (rx1 - mid_x) * scale
+					local sy1: f32 = half_h - (ry1 - mid_y) * scale
+					local sz1: f32 = (rmax_z - rz1) * z_scale
+
+					local sx2: f32 = half_w + (rx2 - mid_x) * scale
+					local sy2: f32 = half_h - (ry2 - mid_y) * scale
+					local sz2: f32 = (rmax_z - rz2) * z_scale
+
+					local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
+					if area > 0.0001 then
+						local tx_s: f32 = sx1; sx1 = sx2; sx2 = tx_s
+						local ty_s: f32 = sy1; sy1 = sy2; sy2 = ty_s
+						local tz_s: f32 = sz1; sz1 = sz2; sz2 = tz_s
+						area = -area
+					end
+					local neg_area: f32 = -area
+					if neg_area >= 0.0001 and 1.0e15 >= neg_area then
+						local bmin_x: f32 = sx0
+						if sx1 < bmin_x then bmin_x = sx1 end
+						if sx2 < bmin_x then bmin_x = sx2 end
+						local bmax_x: f32 = sx0
+						if sx1 > bmax_x then bmax_x = sx1 end
+						if sx2 > bmax_x then bmax_x = sx2 end
+
+						local bmin_y: f32 = sy0
+						if sy1 < bmin_y then bmin_y = sy1 end
+						if sy2 < bmin_y then bmin_y = sy2 end
+						local bmax_y: f32 = sy0
+						if sy1 > bmax_y then bmax_y = sy1 end
+						if sy2 > bmax_y then bmax_y = sy2 end
+
+						if bmax_x >= 0.0 and wf > bmin_x and bmax_y >= 0.0 and hf > bmin_y then
+							if bmin_x < 0.0 then bmin_x = 0.0 end
+							if bmin_y < 0.0 then bmin_y = 0.0 end
+							if bmax_x > wf then bmax_x = wf end
+							if bmax_y > hf then bmax_y = hf end
+
+							local ix0: i32 = bmin_x as i32
+							local iy0: i32 = bmin_y as i32
+							local ix1: i32 = (bmax_x as i32) + 1
+							local iy1: i32 = (bmax_y as i32) + 1
+							if ix0 < 0 then ix0 = 0 end
+							if iy0 < 0 then iy0 = 0 end
+							if ix1 > iw then ix1 = iw end
+							if iy1 > ih then iy1 = ih end
+
+							if ix0 < ix1 and iy0 < iy1 then
+								local inv_area: f32 = 1.0 / area
+								local dw0_dx: f32 = sy1 - sy2
+								local dw0_dy: f32 = sx2 - sx1
+								local dw1_dx: f32 = sy2 - sy0
+								local dw1_dy: f32 = sx0 - sx2
+								local dw2_dx: f32 = sy0 - sy1
+								local dw2_dy: f32 = sx1 - sx0
+
+								local start_x: f32 = (ix0 as f32) + 0.5
+								local start_y: f32 = (iy0 as f32) + 0.5
+								local w0_row: f32 = (sx2 - sx1) * (start_y - sy1) - (sy2 - sy1) * (start_x - sx1)
+								local w1_row: f32 = (sx0 - sx2) * (start_y - sy2) - (sy0 - sy2) * (start_x - sx2)
+								local w2_row: f32 = (sx1 - sx0) * (start_y - sy0) - (sy1 - sy0) * (start_x - sx0)
+
+								local py_i: i32 = iy0
+								while py_i < iy1 do
+									local w0: f32 = w0_row
+									local w1: f32 = w1_row
+									local w2: f32 = w2_row
+									local row_base: usize = (py_i as usize) * (icon_w as usize)
+									local px_i: i32 = ix0
+									while px_i < ix1 do
+										if 0.0 >= w0 and 0.0 >= w1 and 0.0 >= w2 then
+											local zf: f32 = (w0 * sz0 + w1 * sz1 + w2 * sz2) * inv_area
+											if zf < 0.0 then zf = 0.0 end
+											if zf > 65534.0 then zf = 65534.0 end
+											local zu: u16 = zf as u16
+											local idx: usize = row_base + (px_i as usize)
+											if zbuf[idx] > zu then
+												zbuf[idx] = zu
+												dst_argb[idx] = shaded_col
+											end
+										end
+										w0 += dw0_dx
+										w1 += dw1_dx
+										w2 += dw2_dx
+										px_i += 1
+									end
+									w0_row += dw0_dy
+									w1_row += dw1_dy
+									w2_row += dw2_dy
+									py_i += 1
+								end
+							end
+						end
+					end
+				end
+			end
+			fi += 1
+		end
+
+		// 1px dark RS2 silhouette outline around rendered model pixels
+		local oy: u32 = 0
+		while oy < icon_h do
+			local row_base: usize = (oy as usize) * (icon_w as usize)
+			local ox: u32 = 0
+			while ox < icon_w do
+				local idx: usize = row_base + (ox as usize)
+				if dst_argb[idx] == 0 then
+					local adj: bool = false
+					if ox > 0 and zbuf[idx - 1] < 65535 then
+						adj = true
+					elseif ox + 1 < icon_w and zbuf[idx + 1] < 65535 then
+						adj = true
+					elseif oy > 0 and zbuf[idx - (icon_w as usize)] < 65535 then
+						adj = true
+					elseif oy + 1 < icon_h and zbuf[idx + (icon_w as usize)] < 65535 then
+						adj = true
+					end
+					if adj then
+						dst_argb[idx] = 0xFF101010
+					end
+				end
+				ox += 1
+			end
+			oy += 1
+		end
+
+		return true
 	end
 
 end
