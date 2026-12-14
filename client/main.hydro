@@ -165,10 +165,12 @@ struct WorldState
     region_stream:     *const terr_mod.RegionStreamState
     assets:            *const assets.Rs578AssetBank
     vsc:               *const vpak_scene.VpakScene
-    chat_log:          *const examine_mod.ChatLog
-    chunk_is_rs578:    u8
-    player_plane:      u8
-    player_anim_slot:  u8
+    chat_log:            *const examine_mod.ChatLog
+    chunk_is_rs578:      u8
+    player_plane:        u8
+    player_anim_slot:    u8
+    player_anim_blend:   u8
+    player_anim_time_ms: u32
 end
 
 region text
@@ -2007,7 +2009,7 @@ region text
             end
             if vsc.anims[slot as usize].loaded ~= 0 then
                 local t_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
-                local akey: u64 = vpak_scene.vpak_pack_anim_key(slot, 0, t_ms)
+                local akey: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_GOBLIN, 0, 0, t_ms)
                 vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.goblin_merged, akey, xf)
                 return
             end
@@ -2043,14 +2045,21 @@ region text
 
         if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_anims ~= 0 and vsc.player_merged ~= nil then
             local slot: u32 = anim_slot
-            if slot > vpak_scene.VPAK_ANIM_PLAYER_SLASH or vsc.anims[slot as usize].loaded == 0 then
+            if slot >= (vpak_scene.VPAK_ANIM_COUNT as u32) or vsc.anims[slot as usize].loaded == 0 then
                 slot = vpak_scene.VPAK_ANIM_PLAYER_STAND
             end
-            local t_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
-            local body_key: u64 = vpak_scene.vpak_pack_anim_key(slot, 0, t_ms)
+            local t_ms: u32 = ws.player_anim_time_ms
+            if t_ms == 0 then
+                t_ms = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
+            end
+            local b_q8: u32 = ws.player_anim_blend as u32
+            local save_p: u32 = 1
+            if b_q8 > 0 then
+                save_p = 0
+            end
+            local body_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, b_q8, save_p, t_ms)
             vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
-            local wep_start: u32 = vsc.anims[slot as usize].body_verts as u32
-            local wep_key: u64 = vpak_scene.vpak_pack_anim_key(slot, wep_start, t_ms)
+            local wep_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_WEAPON, 0, 0, t_ms)
             if ad.weapon_id == 1321 and bank.has_bronze_scim ~= 0 then
                 vpak_scene.vpak_render_anim(rt, cam, vsc, &bank.scim_bronze, wep_key, &xf)
             elseif ad.weapon_id == 1333 and bank.has_rune_scim ~= 0 then
@@ -2283,7 +2292,7 @@ region text
                             cxf._pad[2]   = 0
                             if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.anims[vpak_scene.VPAK_ANIM_COOK_STAND as usize].loaded ~= 0 then
                                 local c_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
-                                local c_key: u64 = vpak_scene.vpak_pack_anim_key(vpak_scene.VPAK_ANIM_COOK_STAND, 0, c_ms)
+                                local c_key: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_COOK_STAND, vpak_scene.VPAK_ACTOR_COOK, 0, 0, c_ms)
                                 vpak_scene.vpak_render_anim(rt, cam, ws.vsc, &ws.assets.cook_model, c_key, &cxf)
                             else
                                 rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
@@ -2567,9 +2576,11 @@ region text
         ws.assets            = 0 as *const assets.Rs578AssetBank
         ws.vsc               = 0 as *const vpak_scene.VpakScene
         ws.chat_log          = 0 as *const examine_mod.ChatLog
-        ws.chunk_is_rs578    = 0
-        ws.player_plane      = 0
-        ws.player_anim_slot  = 0
+        ws.chunk_is_rs578      = 0
+        ws.player_plane        = 0
+        ws.player_anim_slot    = 0
+        ws.player_anim_blend   = 0
+        ws.player_anim_time_ms = 0
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -2783,9 +2794,11 @@ region text
         ws.assets            = bank as *const assets.Rs578AssetBank
         ws.vsc               = vsc as *const vpak_scene.VpakScene
         ws.chat_log          = 0 as *const examine_mod.ChatLog
-        ws.chunk_is_rs578    = 1
-        ws.player_plane      = 0
-        ws.player_anim_slot  = 0
+        ws.chunk_is_rs578      = 1
+        ws.player_plane        = 0
+        ws.player_anim_slot    = 0
+        ws.player_anim_blend   = 0
+        ws.player_anim_time_ms = 0
 
         local router: inp.InputRouter
         inp.input_init(&router)
@@ -3126,6 +3139,124 @@ region text
         pm.yaw = step_yaw_smooth(pm.yaw, pm.target_yaw, dt_s)
     end
 
+    struct PlayerAnimCtrl
+        oneshot_slot:    u8
+        last_slot:       u8
+        run_mode:        u8
+        _pad:            u8
+        oneshot_start:   u64
+        oneshot_until:   u64
+        blend_start_ns:  u64
+    end
+
+    function trigger_player_oneshot(pa: *PlayerAnimCtrl, slot: u32, dur_ms: u32, now_ns: u64)
+        pa.oneshot_slot  = slot as u8
+        pa.oneshot_start = now_ns
+        pa.oneshot_until = now_ns + ((dur_ms as u64) * 1000000)
+    end
+
+    function trigger_player_emote(pa: *PlayerAnimCtrl, emote_id: u8, now_ns: u64, chat_log: *examine_mod.ChatLog)
+        match emote_id
+        when 1 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_WAVE, 1800, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You wave cheerfully.", 0xFF103070) end
+        when 2 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_DANCE, 4080, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You break into a lively dance!", 0xFF103070) end
+        when 3 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_BOW, 1500, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You bow respectfully.", 0xFF103070) end
+        when 4 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_CHEER, 2140, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You cheer enthusiastically!", 0xFF103070) end
+        when 5 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_YES, 1600, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You nod emphatically.", 0xFF103070) end
+        when 6 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_PLAYER_SLASH, 780, now_ns)
+            if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You flourish your weapon!", 0xFF103070) end
+        else
+        end
+    end
+
+    function resolve_player_anim(pa: *PlayerAnimCtrl, base_slot: u8, moving: u32, now_ns: u64, out_ws: *WorldState)
+        local slot: u8 = base_slot
+        local t_ms: u32 = ((now_ns / 1000000) & 0xFFFFFFFF) as u32
+        if moving ~= 0 then
+            // Moving cancels any active emote/action cleanly just like RS2
+            pa.oneshot_until = 0
+            if pa.run_mode ~= 0 then
+                slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
+            else
+                slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
+            end
+        elseif pa.oneshot_until > now_ns then
+            slot = pa.oneshot_slot
+            if now_ns >= pa.oneshot_start then
+                t_ms = (((now_ns - pa.oneshot_start) / 1000000) & 0xFFFFFFFF) as u32
+            else
+                t_ms = 0
+            end
+        end
+        if slot ~= pa.last_slot then
+            pa.last_slot = slot
+            pa.blend_start_ns = now_ns
+        end
+        local blend: u8 = 0
+        if pa.blend_start_ns > 0 and now_ns >= pa.blend_start_ns then
+            local age_ns: u64 = now_ns - pa.blend_start_ns
+            if age_ns < 120000000 then
+                local rem: u64 = 120000000 - age_ns
+                local b: u64 = (rem * 255) / 120000000
+                if b > 255 then b = 255 end
+                blend = b as u8
+            end
+        end
+        out_ws.player_anim_slot    = slot
+        out_ws.player_anim_blend   = blend
+        out_ws.player_anim_time_ms = t_ms
+    end
+
+    function handle_minimap_chrome_click(mx: i32, my: i32, hud: *const fb.HudLayout, pa: *PlayerAnimCtrl, chat_log: *examine_mod.ChatLog): i32
+        // Returns: 0 = not handled, 1 = handled, 2 = logout requested
+        local mm_r: i32 = (hud.minimap_size as i32) / 2
+        local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
+        local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
+        local top_y: i32 = (hud.minimap_y as i32) - 4
+        // Help (?) button (2198, 21x21)
+        if mx >= mm_cx + mm_r - 32 and mx < mm_cx + mm_r - 11 and my >= top_y and my < top_y + 21 then
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                examine_mod.chat_log_push(chat_log, "Controls: Arrows/MMB=Orbit, Left=Walk/Use, Right=Examine, F1-F5=Tabs.", 0xFF103070)
+            end
+            return 1
+        end
+        // Logout (X) button (2201, 21x21)
+        if mx >= mm_cx + mm_r - 8 and mx < mm_cx + mm_r + 13 and my >= top_y and my < top_y + 21 then
+            return 2
+        end
+        // Run Orb (3rd orb on left of minimap)
+        local orb_r: i32 = mm_r / 5
+        if orb_r < 7 then orb_r = 7 end
+        local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
+        if orb_x < orb_r + 4 then orb_x = orb_r + 4 end
+        local step_y: i32 = (mm_r * 9) / 20
+        if step_y < 14 then step_y = 14 end
+        local run_cy: i32 = (hud.minimap_y as i32) + (mm_r / 4) + step_y * 2
+        local rdx: i32 = mx - (orb_x - 4)
+        local rdy: i32 = my - run_cy
+        if rdx * rdx + rdy * rdy <= (orb_r + 6) * (orb_r + 6) then
+            if pa.run_mode ~= 0 then
+                pa.run_mode = 0
+                if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: Off (Walking).", 0xFF3A2814) end
+            else
+                pa.run_mode = 1
+                if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: On (Running).", 0xFF005000) end
+            end
+            return 1
+        end
+        return 0
+    end
+
     function run_interactive(platform_ctx: u64, cfg: *const ClientLaunchCfg): i64
         local connect_arg: *const u8 = cfg.connect_arg
         local account_id: u64 = cfg.account_id
@@ -3356,6 +3487,14 @@ region text
             end
         end
         local prev_frame_ns: u64 = ostime.clock_monotonic_ns()
+        local anim_ctrl: PlayerAnimCtrl
+        anim_ctrl.oneshot_slot   = 0
+        anim_ctrl.last_slot      = 0
+        anim_ctrl.run_mode       = 1
+        anim_ctrl._pad           = 0
+        anim_ctrl.oneshot_start  = 0
+        anim_ctrl.oneshot_until  = 0
+        anim_ctrl.blend_start_ns = 0
         local hp0: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
 
         local cam: cam_mod.OrbitCamera
@@ -3864,6 +4003,11 @@ region text
                                     local talk_id: u32 = router.menu[ridx].target_id
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
+                                            if talk_id == 1276 or talk_id == 1278 or talk_id == 1281 or talk_id == 1309 or talk_id == 5552 then
+                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
+                                            elseif talk_id == 114 or talk_id == 2728 or talk_id == 36973 then
+                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
+                                            end
                                             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and talk_id > 0 then
                                                 netc.net_client_send_skill_action(nc, 100, ((talk_id >> 16) & 0x3F) as u8, (talk_id & 0xFFFF) as u16)
                                             elseif talk_id == 36786 or talk_id == 36788 then
@@ -3900,7 +4044,12 @@ region text
                             end
                         else
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
-                            if point_in_compass(ev.a, ev.b, &hud) then
+                            local mm_act: i32 = handle_minimap_chrome_click(ev.a, ev.b, &hud, &anim_ctrl, chat_log)
+                            if mm_act == 2 then
+                                running = false
+                            elseif mm_act == 1 then
+                                // Handled Help (?) or Run Orb toggle
+                            elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
                                 inp.ctx_menu_clear(&router)
@@ -3967,7 +4116,10 @@ region text
                                     local ui_act: u32 = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
                                     if ui_act == uiviews.UI_ACT_LOGOUT then
                                         running = false
+                                    elseif ui_act == uiviews.UI_ACT_EMOTE then
+                                        trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
+                                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                         local spell_id: u16 = (ui_act >> 8) as u16
                                         local req_lvl: u8 = 255
                                         if spell_id == 1 then
@@ -4232,7 +4384,7 @@ region text
                     end
                 end
                 ws.player_plane      = p_plane_cur
-                ws.player_anim_slot  = player_anim_slot
+                resolve_player_anim(&anim_ctrl, player_anim_slot, player_moving, now_ns, &ws)
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 

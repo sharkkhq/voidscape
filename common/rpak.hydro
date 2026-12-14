@@ -32,6 +32,8 @@ export const RPAK_TYPE_SPRITE: u16        = 25
 export const RPAK_TYPE_FONT: u16          = 26
 export const RPAK_TYPE_LOC_DEFS: u16      = 27
 export const RPAK_TYPE_ANIM: u16          = 28
+export const RPAK_TYPE_ANIM_BASE: u16     = 29
+export const RPAK_TYPE_VSKIN: u16         = 30
 
 export struct RpakHeader
 	magic: u32

@@ -1,0 +1,726 @@
+// render/skel_anim.hydro — Clean-Room, Zero-Heap, Portable RS2 Build 578 Skeletal Animation
+// Implements Model.animate() with a compact CSR vertex-group index, exact 256-entry integer
+// SIN_Q14 LUT, keyframe interpolation, and smooth pose cross-fading.
+// Portable across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_a64 (stack peak < 256 B).
+
+import "std/mem.asm" as smem
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+
+export const SKEL_MAGIC: u32       = 0x534B454C
+export const SKEL_MAX_GROUPS: usize = 256
+export const SKEL_MAX_VERTS: usize  = 1024
+export const SKEL_POSE_INTS: usize  = 3072
+
+const assert(SKEL_MAX_VERTS == 1024)
+const assert(SKEL_POSE_INTS == SKEL_MAX_VERTS * 3)
+
+export struct SkelBase
+	base_id:          u16
+	bone_count:       u16
+	total_group_refs: u32
+	loaded:           u8
+	_pad:             [7]u8
+	raw:              *const u8
+	alloc_bytes:      usize
+end
+const assert(sizeof(SkelBase) == 32)
+const assert(alignof(SkelBase) == 8)
+const assert(offsetof(SkelBase, base_id) == 0)
+const assert(offsetof(SkelBase, bone_count) == 2)
+const assert(offsetof(SkelBase, total_group_refs) == 4)
+const assert(offsetof(SkelBase, loaded) == 8)
+const assert(offsetof(SkelBase, raw) == 16)
+const assert(offsetof(SkelBase, alloc_bytes) == 24)
+
+export struct SkelAnim
+	anim_id:     u16
+	frame_count: u16
+	base_id:     u16
+	total_ops:   u16
+	total_ms:    u32
+	loaded:      u8
+	_pad:        [3]u8
+	raw:         *const u8
+	alloc_bytes: usize
+end
+const assert(sizeof(SkelAnim) == 32)
+const assert(alignof(SkelAnim) == 8)
+const assert(offsetof(SkelAnim, anim_id) == 0)
+const assert(offsetof(SkelAnim, frame_count) == 2)
+const assert(offsetof(SkelAnim, base_id) == 4)
+const assert(offsetof(SkelAnim, total_ops) == 6)
+const assert(offsetof(SkelAnim, total_ms) == 8)
+const assert(offsetof(SkelAnim, loaded) == 12)
+const assert(offsetof(SkelAnim, raw) == 16)
+const assert(offsetof(SkelAnim, alloc_bytes) == 24)
+
+export struct SkelMeshCsr
+	vert_count:  u16
+	_pad:        u16
+	group_head:  [256]u16
+	group_count: [256]u16
+	group_verts: [1024]u16
+end
+const assert(sizeof(SkelMeshCsr) == 3076)
+const assert(alignof(SkelMeshCsr) == 2)
+const assert(offsetof(SkelMeshCsr, vert_count) == 0)
+const assert(offsetof(SkelMeshCsr, group_head) == 4)
+const assert(offsetof(SkelMeshCsr, group_count) == 516)
+const assert(offsetof(SkelMeshCsr, group_verts) == 1028)
+
+export struct SkelEvalCtx
+	base:      *const SkelBase
+	anim:      *const SkelAnim
+	rest:      *const rs578.Rs578Model
+	csr:       *const SkelMeshCsr
+	pose0:     *i32
+	pose1:     *i32
+	prev_pose: *i32
+	dst:       *rs578.Rs578Model
+	prev_vc:   u16
+	blend_q8:  u16
+	save_prev: u8
+	_pad:      [3]u8
+end
+const assert(sizeof(SkelEvalCtx) == 72)
+const assert(alignof(SkelEvalCtx) == 8)
+const assert(offsetof(SkelEvalCtx, base) == 0)
+const assert(offsetof(SkelEvalCtx, anim) == 8)
+const assert(offsetof(SkelEvalCtx, rest) == 16)
+const assert(offsetof(SkelEvalCtx, csr) == 24)
+const assert(offsetof(SkelEvalCtx, pose0) == 32)
+const assert(offsetof(SkelEvalCtx, pose1) == 40)
+const assert(offsetof(SkelEvalCtx, prev_pose) == 48)
+const assert(offsetof(SkelEvalCtx, dst) == 56)
+const assert(offsetof(SkelEvalCtx, prev_vc) == 64)
+const assert(offsetof(SkelEvalCtx, blend_q8) == 66)
+const assert(offsetof(SkelEvalCtx, save_prev) == 68)
+
+region text
+
+	// ---- Unaligned Little-Endian Readers ----
+
+	function rd_le16(buf: *const u8, off: usize): u16
+		local b0: u32 = buf[off] as u32
+		local b1: u32 = buf[off + 1] as u32
+		return (b0 | (b1 << 8)) as u16
+	end
+
+	function rd_le16_i16(buf: *const u8, off: usize): i16
+		return rd_le16(buf, off) as i16
+	end
+
+	function rd_le32(buf: *const u8, off: usize): u32
+		local b0: u32 = buf[off] as u32
+		local b1: u32 = buf[off + 1] as u32
+		local b2: u32 = buf[off + 2] as u32
+		local b3: u32 = buf[off + 3] as u32
+		return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+	end
+
+	function clamp_i16(v: i32): i16
+		if v > 32767 then
+			return 32767
+		elseif v < -32768 then
+			return -32768
+		end
+		return v as i16
+	end
+
+	// ---- Exact 256-Entry Integer SIN_Q14 LUT (Quarter-Wave Exact Symmetry) ----
+	// Entry k in 0..64 = round(sin(2 * pi * k / 256) * 16384).
+	// Quarter-wave fold reproduces all 256 entries bit-identically:
+	//   SIN_Q14[0] == 0, SIN_Q14[64] == 16384, SIN_Q14[128] == 0, SIN_Q14[192] == -16384.
+
+	function sin_q14_quad(k: u32): i32
+		match k
+		when 0  then return 0
+		when 1  then return 402
+		when 2  then return 804
+		when 3  then return 1205
+		when 4  then return 1606
+		when 5  then return 2006
+		when 6  then return 2404
+		when 7  then return 2801
+		when 8  then return 3196
+		when 9  then return 3590
+		when 10 then return 3981
+		when 11 then return 4370
+		when 12 then return 4756
+		when 13 then return 5139
+		when 14 then return 5520
+		when 15 then return 5897
+		when 16 then return 6270
+		when 17 then return 6639
+		when 18 then return 7005
+		when 19 then return 7366
+		when 20 then return 7723
+		when 21 then return 8076
+		when 22 then return 8423
+		when 23 then return 8765
+		when 24 then return 9102
+		when 25 then return 9434
+		when 26 then return 9760
+		when 27 then return 10080
+		when 28 then return 10394
+		when 29 then return 10702
+		when 30 then return 11003
+		when 31 then return 11297
+		when 32 then return 11585
+		when 33 then return 11866
+		when 34 then return 12140
+		when 35 then return 12406
+		when 36 then return 12665
+		when 37 then return 12916
+		when 38 then return 13160
+		when 39 then return 13395
+		when 40 then return 13623
+		when 41 then return 13842
+		when 42 then return 14053
+		when 43 then return 14256
+		when 44 then return 14449
+		when 45 then return 14635
+		when 46 then return 14811
+		when 47 then return 14978
+		when 48 then return 15137
+		when 49 then return 15286
+		when 50 then return 15426
+		when 51 then return 15557
+		when 52 then return 15679
+		when 53 then return 15791
+		when 54 then return 15893
+		when 55 then return 15986
+		when 56 then return 16069
+		when 57 then return 16143
+		when 58 then return 16207
+		when 59 then return 16261
+		when 60 then return 16305
+		when 61 then return 16340
+		when 62 then return 16364
+		when 63 then return 16379
+		else         return 16384
+		end
+	end
+
+	function sin_q14(idx: u32): i32
+		local k: u32 = idx & 255
+		if k <= 64 then
+			return sin_q14_quad(k)
+		elseif k <= 128 then
+			return sin_q14_quad(128 - k)
+		elseif k <= 192 then
+			return -sin_q14_quad(k - 128)
+		else
+			return -sin_q14_quad(256 - k)
+		end
+	end
+
+	function cos_q14(idx: u32): i32
+		return sin_q14((idx + 64) & 255)
+	end
+
+	// ---- Binary Chunk Parsers ----
+
+	// Parses RPAK_TYPE_ANIM_BASE (29):
+	//   Header (8 B): u16 base_id, u16 bone_count (<= 255), u32 total_group_refs
+	//   bone_head: u16[bone_count] at +8
+	//   bone_len:  u16[bone_count] at +8 + bone_count*2
+	//   group_ids: u8[total_group_refs] at +8 + bone_count*4
+	export function skel_parse_base(raw: *const u8, raw_len: usize, out: *SkelBase): bool
+		if out == (0 as *SkelBase) then
+			return false
+		end
+		smem.zero(out as *u8, sizeof(SkelBase))
+		if raw == (0 as *const u8) or raw_len < 8 then
+			return false
+		end
+
+		local base_id: u16 = rd_le16(raw, 0)
+		local bone_count: u16 = rd_le16(raw, 2)
+		local total_group_refs: u32 = rd_le32(raw, 4)
+
+		if bone_count > 255 then
+			return false
+		end
+		local need: u64 = 8 + ((bone_count as u64) * 4) + (total_group_refs as u64)
+		if need > (raw_len as u64) then
+			return false
+		end
+
+		out.base_id = base_id
+		out.bone_count = bone_count
+		out.total_group_refs = total_group_refs
+		out.loaded = 1
+		out.raw = raw
+		out.alloc_bytes = 0
+		return true
+	end
+
+	// Parses RPAK_TYPE_ANIM (28) SKEL format:
+	//   Header (16 B): u16 anim_id, u16 frame_count, u16 base_id, u16 total_ops,
+	//                  u32 total_ms, u32 magic_flags (0x534B454C)
+	//   Frame table at +16 (frame_count * 8 B): u16 delay_ms, u16 op_count, u32 op_offset
+	//   Op array at +16 + frame_count*8 (total_ops * 8 B): u8 bone_idx, u8 ttype, i16 dx, dy, dz
+	export function skel_parse_anim(raw: *const u8, raw_len: usize, out: *SkelAnim): bool
+		if out == (0 as *SkelAnim) then
+			return false
+		end
+		smem.zero(out as *u8, sizeof(SkelAnim))
+		if raw == (0 as *const u8) or raw_len < 16 then
+			return false
+		end
+
+		local anim_id: u16 = rd_le16(raw, 0)
+		local frame_count: u16 = rd_le16(raw, 2)
+		local base_id: u16 = rd_le16(raw, 4)
+		local total_ops: u16 = rd_le16(raw, 6)
+		local total_ms: u32 = rd_le32(raw, 8)
+		local magic_flags: u32 = rd_le32(raw, 12)
+
+		if magic_flags ~= SKEL_MAGIC or frame_count == 0 or total_ms == 0 then
+			return false
+		end
+		local need: u64 = 16 + ((frame_count as u64) * 8) + ((total_ops as u64) * 8)
+		if need > (raw_len as u64) then
+			return false
+		end
+
+		out.anim_id = anim_id
+		out.frame_count = frame_count
+		out.base_id = base_id
+		out.total_ops = total_ops
+		out.total_ms = total_ms
+		out.loaded = 1
+		out.raw = raw
+		out.alloc_bytes = 0
+		return true
+	end
+
+	// ---- O(V) Two-Pass CSR Vertex-Group Builder ----
+
+	// Builds compact bone-group -> vertex index from RPAK_TYPE_VSKIN (30) vskin[vert_count].
+	// Unskinned vertices (vskin[v] == 255) are skipped. Null-safe and clamped to SKEL_MAX_VERTS.
+	export function skel_build_csr(vskin: *const u8, vert_count: u16, out: *SkelMeshCsr)
+		if out == (0 as *SkelMeshCsr) then
+			return
+		end
+		smem.zero(out as *u8, sizeof(SkelMeshCsr))
+
+		local vc: usize = vert_count as usize
+		if vc > SKEL_MAX_VERTS then
+			vc = SKEL_MAX_VERTS
+		end
+		out.vert_count = vc as u16
+
+		if vskin == (0 as *const u8) or vc == 0 then
+			return
+		end
+
+		// Pass 1: count vertices per bone group
+		local v: usize = 0
+		while v < vc do
+			local g: u8 = vskin[v]
+			if g < 255 then
+				out.group_count[g as usize] += 1
+			end
+			v += 1
+		end
+
+		// Prefix sum into group_head, reset group_count as write cursors
+		local running: u16 = 0
+		local g_idx: usize = 0
+		while g_idx < SKEL_MAX_GROUPS do
+			out.group_head[g_idx] = running
+			running += out.group_count[g_idx]
+			out.group_count[g_idx] = 0
+			g_idx += 1
+		end
+
+		// Pass 2: scatter vertex indices into group_verts
+		v = 0
+		while v < vc do
+			local g: u8 = vskin[v]
+			if g < 255 then
+				local gi: usize = g as usize
+				local pos: usize = (out.group_head[gi] as usize) + (out.group_count[gi] as usize)
+				if pos < SKEL_MAX_VERTS then
+					out.group_verts[pos] = v as u16
+					out.group_count[gi] += 1
+				end
+			end
+			v += 1
+		end
+	end
+
+	// ---- Single-Frame RS2 Build 578 Skeletal Pose Evaluator ----
+
+	// Evaluates anim frame `frame_idx` onto `rest` into caller-provided `out_pose` (3072 i32s:
+	// [0..1023]=x, [1024..2047]=y, [2048..3071]=z). Keeps full i32 precision across chained ops.
+	export function skel_eval_frame(
+		base: *const SkelBase,
+		anim: *const SkelAnim,
+		frame_idx: u32,
+		rest: *const rs578.Rs578Model,
+		csr: *const SkelMeshCsr,
+		out_pose: *i32
+	): bool
+		if base == (0 as *const SkelBase) or base.loaded == 0 or base.raw == (0 as *const u8) then
+			return false
+		end
+		if anim == (0 as *const SkelAnim) or anim.loaded == 0 or anim.raw == (0 as *const u8) then
+			return false
+		end
+		if rest == (0 as *const rs578.Rs578Model) or csr == (0 as *const SkelMeshCsr) or out_pose == (0 as *i32) then
+			return false
+		end
+		if frame_idx >= (anim.frame_count as u32) then
+			return false
+		end
+
+		local vc: usize = rest.vert_count as usize
+		if vc > SKEL_MAX_VERTS then
+			vc = SKEL_MAX_VERTS
+		end
+
+		// Copy rest vertices into i32 scratch channels
+		local vi_init: usize = 0
+		while vi_init < vc do
+			out_pose[vi_init] = rest.vx[vi_init] as i32
+			out_pose[1024 + vi_init] = rest.vy[vi_init] as i32
+			out_pose[2048 + vi_init] = rest.vz[vi_init] as i32
+			vi_init += 1
+		end
+
+		local anim_raw: *const u8 = anim.raw
+		local base_raw: *const u8 = base.raw
+		local frame_off: usize = 16 + ((frame_idx as usize) * 8)
+		local op_count: usize = rd_le16(anim_raw, frame_off + 2) as usize
+		local op_offset: usize = rd_le32(anim_raw, frame_off + 4) as usize
+		if ((op_offset as u64) + (op_count as u64)) > (anim.total_ops as u64) then
+			return false
+		end
+
+		local bc: usize = base.bone_count as usize
+		local bone_head_off: usize = 8
+		local bone_len_off: usize = 8 + (bc * 2)
+		local group_ids_off: usize = 8 + (bc * 4)
+		local ops_base_off: usize = 16 + ((anim.frame_count as usize) * 8)
+
+		local ox: i32 = 0
+		local oy: i32 = 0
+		local oz: i32 = 0
+
+		local op_i: usize = 0
+		while op_i < op_count do
+			local op_off: usize = ops_base_off + ((op_offset + op_i) * 8)
+			local bone_idx: usize = anim_raw[op_off] as usize
+			local ttype: u8 = anim_raw[op_off + 1]
+			local dx: i32 = rd_le16_i16(anim_raw, op_off + 2) as i32
+			local dy: i32 = rd_le16_i16(anim_raw, op_off + 4) as i32
+			local dz: i32 = rd_le16_i16(anim_raw, op_off + 6) as i32
+
+			if bone_idx < bc then
+				local gh: usize = rd_le16(base_raw, bone_head_off + (bone_idx * 2)) as usize
+				local gl: usize = rd_le16(base_raw, bone_len_off + (bone_idx * 2)) as usize
+
+				if ((gh as u64) + (gl as u64)) <= (base.total_group_refs as u64) then
+					if ttype == 0 then
+						// Set pivot origin to centroid of referenced vertex groups + (dx, dy, dz)
+						local sx: i64 = 0
+						local sy: i64 = 0
+						local sz: i64 = 0
+						local cnt: i64 = 0
+						local r: usize = 0
+						while r < gl do
+							local g: usize = base_raw[group_ids_off + gh + r] as usize
+							local vh: usize = csr.group_head[g] as usize
+							local vn: usize = csr.group_count[g] as usize
+							local j: usize = 0
+							while j < vn do
+								local vi: usize = csr.group_verts[vh + j] as usize
+								if vi < vc then
+									sx += out_pose[vi] as i64
+									sy += out_pose[1024 + vi] as i64
+									sz += out_pose[2048 + vi] as i64
+									cnt += 1
+								end
+								j += 1
+							end
+							r += 1
+						end
+						if cnt > 0 then
+							ox = ((sx / cnt) as i32) + dx
+							oy = ((sy / cnt) as i32) + dy
+							oz = ((sz / cnt) as i32) + dz
+						else
+							ox = dx
+							oy = dy
+							oz = dz
+						end
+					elseif ttype == 1 then
+						// Translate
+						if dx ~= 0 or dy ~= 0 or dz ~= 0 then
+							local r: usize = 0
+							while r < gl do
+								local g: usize = base_raw[group_ids_off + gh + r] as usize
+								local vh: usize = csr.group_head[g] as usize
+								local vn: usize = csr.group_count[g] as usize
+								local j: usize = 0
+								while j < vn do
+									local vi: usize = csr.group_verts[vh + j] as usize
+									if vi < vc then
+										out_pose[vi] += dx
+										out_pose[1024 + vi] += dy
+										out_pose[2048 + vi] += dz
+									end
+									j += 1
+								end
+								r += 1
+							end
+						end
+					elseif ttype == 2 then
+						// Rotate around (ox, oy, oz) in exact RS2 Z -> X -> Y order
+						if dx ~= 0 or dy ~= 0 or dz ~= 0 then
+							local sz_r: i64 = 0
+							local cz_r: i64 = 16384
+							local sx_r: i64 = 0
+							local cx_r: i64 = 16384
+							local sy_r: i64 = 0
+							local cy_r: i64 = 16384
+							if dz ~= 0 then
+								local az: u32 = (dz as u32) & 255
+								sz_r = sin_q14(az) as i64
+								cz_r = cos_q14(az) as i64
+							end
+							if dx ~= 0 then
+								local ax: u32 = (dx as u32) & 255
+								sx_r = sin_q14(ax) as i64
+								cx_r = cos_q14(ax) as i64
+							end
+							if dy ~= 0 then
+								local ay: u32 = (dy as u32) & 255
+								sy_r = sin_q14(ay) as i64
+								cy_r = cos_q14(ay) as i64
+							end
+
+							local r: usize = 0
+							while r < gl do
+								local g: usize = base_raw[group_ids_off + gh + r] as usize
+								local vh: usize = csr.group_head[g] as usize
+								local vn: usize = csr.group_count[g] as usize
+								local j: usize = 0
+								while j < vn do
+									local vi: usize = csr.group_verts[vh + j] as usize
+									if vi < vc then
+										local x: i64 = (out_pose[vi] - ox) as i64
+										local y: i64 = (out_pose[1024 + vi] - oy) as i64
+										local z: i64 = (out_pose[2048 + vi] - oz) as i64
+										if dz ~= 0 then
+											local nx: i64 = (y * sz_r + x * cz_r) >> 14
+											local ny: i64 = (y * cz_r - x * sz_r) >> 14
+											x = nx
+											y = ny
+										end
+										if dx ~= 0 then
+											local ny: i64 = (y * cx_r - z * sx_r) >> 14
+											local nz: i64 = (y * sx_r + z * cx_r) >> 14
+											y = ny
+											z = nz
+										end
+										if dy ~= 0 then
+											local nx: i64 = (z * sy_r + x * cy_r) >> 14
+											local nz: i64 = (z * cy_r - x * sy_r) >> 14
+											x = nx
+											z = nz
+										end
+										out_pose[vi] = (x as i32) + ox
+										out_pose[1024 + vi] = (y as i32) + oy
+										out_pose[2048 + vi] = (z as i32) + oz
+									end
+									j += 1
+								end
+								r += 1
+							end
+						end
+					elseif ttype == 3 then
+						// Scale around (ox, oy, oz) in Q7 (128 = 1.0)
+						if dx ~= 128 or dy ~= 128 or dz ~= 128 then
+							local sdx: i64 = dx as i64
+							local sdy: i64 = dy as i64
+							local sdz: i64 = dz as i64
+							local r: usize = 0
+							while r < gl do
+								local g: usize = base_raw[group_ids_off + gh + r] as usize
+								local vh: usize = csr.group_head[g] as usize
+								local vn: usize = csr.group_count[g] as usize
+								local j: usize = 0
+								while j < vn do
+									local vi: usize = csr.group_verts[vh + j] as usize
+									if vi < vc then
+										local rx: i64 = (out_pose[vi] - ox) as i64
+										local ry: i64 = (out_pose[1024 + vi] - oy) as i64
+										local rz: i64 = (out_pose[2048 + vi] - oz) as i64
+										out_pose[vi] = (((rx * sdx) / 128) as i32) + ox
+										out_pose[1024 + vi] = (((ry * sdy) / 128) as i32) + oy
+										out_pose[2048 + vi] = (((rz * sdz) / 128) as i32) + oz
+									end
+									j += 1
+								end
+								r += 1
+							end
+						end
+					end
+				end
+			end
+
+			op_i += 1
+		end
+
+		return true
+	end
+
+	// ---- Keyframe-Interpolated & Cross-Faded Pose Sampler ----
+
+	export function skel_sample_pose(ctx: *SkelEvalCtx, time_ms: u32): bool
+		if ctx == (0 as *SkelEvalCtx) then
+			return false
+		end
+		if ctx.base == (0 as *const SkelBase) or ctx.base.loaded == 0 or ctx.base.raw == (0 as *const u8) then
+			return false
+		end
+		if ctx.anim == (0 as *const SkelAnim) or ctx.anim.loaded == 0 or ctx.anim.raw == (0 as *const u8) then
+			return false
+		end
+		if ctx.rest == (0 as *const rs578.Rs578Model) or ctx.csr == (0 as *const SkelMeshCsr) then
+			return false
+		end
+		if ctx.pose0 == (0 as *i32) or ctx.pose1 == (0 as *i32) or ctx.dst == (0 as *rs578.Rs578Model) then
+			return false
+		end
+
+		local fc: u32 = ctx.anim.frame_count as u32
+		local total_ms: u32 = ctx.anim.total_ms
+		if fc == 0 or total_ms == 0 then
+			return false
+		end
+
+		// Locate enclosing keyframe f0 and fractional Q8 progress t_q8 in [0..255]
+		local rem: u32 = time_ms % total_ms
+		local f0: u32 = 0
+		local dur0: u32 = 0
+		local fi: u32 = 0
+		while fi < fc do
+			local d: u32 = rd_le16(ctx.anim.raw, 16 + ((fi as usize) * 8)) as u32
+			if rem < d or (fi + 1) == fc then
+				f0 = fi
+				dur0 = d
+				break
+			end
+			rem -= d
+			fi += 1
+		end
+
+		local f1: u32 = f0 + 1
+		if f1 >= fc then
+			f1 = 0
+		end
+
+		local t_q8: u32 = 0
+		if dur0 > 0 then
+			local q: u64 = ((rem as u64) * 256) / (dur0 as u64)
+			if q > 255 then
+				q = 255
+			end
+			t_q8 = q as u32
+		end
+
+		if not skel_eval_frame(ctx.base, ctx.anim, f0, ctx.rest, ctx.csr, ctx.pose0) then
+			return false
+		end
+
+		local vc: usize = ctx.rest.vert_count as usize
+		if vc > SKEL_MAX_VERTS then
+			vc = SKEL_MAX_VERTS
+		end
+
+		local p0: *i32 = ctx.pose0
+		local p1: *i32 = ctx.pose1
+
+		// Keyframe linear interpolation: pose0 -> pose1 by t_q8
+		if t_q8 > 0 and f1 ~= f0 then
+			if not skel_eval_frame(ctx.base, ctx.anim, f1, ctx.rest, ctx.csr, p1) then
+				return false
+			end
+			local t64: i64 = t_q8 as i64
+			local i: usize = 0
+			while i < vc do
+				local vx0: i64 = p0[i] as i64
+				local vx1: i64 = p1[i] as i64
+				p0[i] = (vx0 + (((vx1 - vx0) * t64) >> 8)) as i32
+
+				local vy0: i64 = p0[1024 + i] as i64
+				local vy1: i64 = p1[1024 + i] as i64
+				p0[1024 + i] = (vy0 + (((vy1 - vy0) * t64) >> 8)) as i32
+
+				local vz0: i64 = p0[2048 + i] as i64
+				local vz1: i64 = p1[2048 + i] as i64
+				p0[2048 + i] = (vz0 + (((vz1 - vz0) * t64) >> 8)) as i32
+				i += 1
+			end
+		end
+
+		// Optional smooth cross-fade from prev_pose (0 = 100% curr, 255 = ~100% prev)
+		if ctx.blend_q8 > 0 and ctx.prev_pose ~= (0 as *i32) and ctx.prev_vc == ctx.rest.vert_count then
+			local bq: u32 = ctx.blend_q8 as u32
+			if bq > 255 then
+				bq = 255
+			end
+			local b64: i64 = bq as i64
+			local pp: *i32 = ctx.prev_pose
+			local i: usize = 0
+			while i < vc do
+				local cx: i64 = p0[i] as i64
+				local px: i64 = pp[i] as i64
+				p0[i] = (cx + (((px - cx) * b64) >> 8)) as i32
+
+				local cy: i64 = p0[1024 + i] as i64
+				local py: i64 = pp[1024 + i] as i64
+				p0[1024 + i] = (cy + (((py - cy) * b64) >> 8)) as i32
+
+				local cz: i64 = p0[2048 + i] as i64
+				local pz: i64 = pp[2048 + i] as i64
+				p0[2048 + i] = (cz + (((pz - cz) * b64) >> 8)) as i32
+				i += 1
+			end
+		end
+
+		// Copy topology/colors from rest into dst, then write clamped i16 vertices
+		if (ctx.dst as usize) ~= (ctx.rest as usize) then
+			smem.copy(ctx.dst as *u8, ctx.rest as *const u8, sizeof(rs578.Rs578Model))
+		end
+
+		local dst: *rs578.Rs578Model = ctx.dst
+		local wi: usize = 0
+		while wi < vc do
+			dst.vx[wi] = clamp_i16(p0[wi])
+			dst.vy[wi] = clamp_i16(p0[1024 + wi])
+			dst.vz[wi] = clamp_i16(p0[2048 + wi])
+			wi += 1
+		end
+
+		// Optionally snapshot final pose into prev_pose for the next state transition
+		if ctx.save_prev ~= 0 and ctx.prev_pose ~= (0 as *i32) then
+			local pp: *i32 = ctx.prev_pose
+			local si: usize = 0
+			while si < vc do
+				pp[si] = p0[si]
+				pp[1024 + si] = p0[1024 + si]
+				pp[2048 + si] = p0[2048 + si]
+				si += 1
+			end
+		end
+
+		return true
+	end
+
+end

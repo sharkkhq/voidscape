@@ -14,6 +14,7 @@ export const MODAL_GE: u8       = 3
 export const UI_ACT_NONE: u32           = 0
 export const UI_ACT_LOGOUT: u32         = 1
 export const UI_ACT_CAST_SPELL_VFX: u32 = 2
+export const UI_ACT_EMOTE: u32          = 3
 
 export struct UiState
 	modal_kind:      u8
@@ -686,25 +687,37 @@ region text
 			if ui ~= nil then
 				last_em = ui.last_emote_id
 			end
-			local ey0: i32 = r.y + 20
-			local bh: i32 = clamp_i32((r.h - 44) / 3, 18, 26)
-			local bw: i32 = r.w - 8
+			local ey0: i32 = r.y + 22
+			local bh: i32 = clamp_i32((r.h - 46) / 3, 18, 28)
+			local col_w: i32 = (r.w - 12) / 2
+			if col_w < 24 then col_w = 24 end
 			local ty_off: i32 = (bh - th) / 2
+			local c0x: i32 = r.x + 4
+			local c1x: i32 = r.x + 8 + col_w
 
-			local ebg0: u32 = COL_BTN_BG
-			if last_em == 1 then ebg0 = COL_BTN_ACTIVE end
-			draw_btn(fb, r.x + 4, ey0, bw, bh, ebg0)
-			ui_text(fb, bank, r.x + 10, ey0 + ty_off, "Wave", COL_TEXT_WHITE)
+			local b1: u32 = COL_BTN_BG; if last_em == 1 then b1 = COL_BTN_ACTIVE end
+			draw_btn(fb, c0x, ey0, col_w, bh, b1)
+			ui_text(fb, bank, c0x + 6, ey0 + ty_off, "Wave", COL_TEXT_WHITE)
 
-			local ebg1: u32 = COL_BTN_BG
-			if last_em == 2 then ebg1 = COL_BTN_ACTIVE end
-			draw_btn(fb, r.x + 4, ey0 + (bh + 6), bw, bh, ebg1)
-			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) + ty_off, "Dance", COL_TEXT_WHITE)
+			local b2: u32 = COL_BTN_BG; if last_em == 2 then b2 = COL_BTN_ACTIVE end
+			draw_btn(fb, c1x, ey0, col_w, bh, b2)
+			ui_text(fb, bank, c1x + 6, ey0 + ty_off, "Dance", COL_TEXT_WHITE)
 
-			local ebg2: u32 = COL_BTN_BG
-			if last_em == 3 then ebg2 = COL_BTN_ACTIVE end
-			draw_btn(fb, r.x + 4, ey0 + (bh + 6) * 2, bw, bh, ebg2)
-			ui_text(fb, bank, r.x + 10, ey0 + (bh + 6) * 2 + ty_off, "Air Guitar", COL_TEXT_GOLD)
+			local b3: u32 = COL_BTN_BG; if last_em == 3 then b3 = COL_BTN_ACTIVE end
+			draw_btn(fb, c0x, ey0 + (bh + 6), col_w, bh, b3)
+			ui_text(fb, bank, c0x + 6, ey0 + (bh + 6) + ty_off, "Bow", COL_TEXT_WHITE)
+
+			local b4: u32 = COL_BTN_BG; if last_em == 4 then b4 = COL_BTN_ACTIVE end
+			draw_btn(fb, c1x, ey0 + (bh + 6), col_w, bh, b4)
+			ui_text(fb, bank, c1x + 6, ey0 + (bh + 6) + ty_off, "Cheer", COL_TEXT_WHITE)
+
+			local b5: u32 = COL_BTN_BG; if last_em == 5 then b5 = COL_BTN_ACTIVE end
+			draw_btn(fb, c0x, ey0 + (bh + 6) * 2, col_w, bh, b5)
+			ui_text(fb, bank, c0x + 6, ey0 + (bh + 6) * 2 + ty_off, "Yes", COL_TEXT_WHITE)
+
+			local b6: u32 = COL_BTN_BG; if last_em == 6 then b6 = COL_BTN_ACTIVE end
+			draw_btn(fb, c1x, ey0 + (bh + 6) * 2, col_w, bh, b6)
+			ui_text(fb, bank, c1x + 6, ey0 + (bh + 6) * 2 + ty_off, "Slash", COL_TEXT_GOLD)
 		when 13 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Music Player", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
@@ -831,15 +844,30 @@ region text
 			end
 			return UI_ACT_NONE
 		when 12 then
-			local ey0: i32 = r.y + 20
-			local bh: i32 = clamp_i32((r.h - 44) / 3, 18, 26)
-			local bw: i32 = r.w - 8
-			if pt_in_rect(mx, my, r.x + 4, ey0, bw, bh) then
+			local ey0: i32 = r.y + 22
+			local bh: i32 = clamp_i32((r.h - 46) / 3, 18, 28)
+			local col_w: i32 = (r.w - 12) / 2
+			if col_w < 24 then col_w = 24 end
+			local c0x: i32 = r.x + 4
+			local c1x: i32 = r.x + 8 + col_w
+			if pt_in_rect(mx, my, c0x, ey0, col_w, bh) then
 				ui.last_emote_id = 1
-			elseif pt_in_rect(mx, my, r.x + 4, ey0 + (bh + 6), bw, bh) then
+				return UI_ACT_EMOTE
+			elseif pt_in_rect(mx, my, c1x, ey0, col_w, bh) then
 				ui.last_emote_id = 2
-			elseif pt_in_rect(mx, my, r.x + 4, ey0 + (bh + 6) * 2, bw, bh) then
+				return UI_ACT_EMOTE
+			elseif pt_in_rect(mx, my, c0x, ey0 + (bh + 6), col_w, bh) then
 				ui.last_emote_id = 3
+				return UI_ACT_EMOTE
+			elseif pt_in_rect(mx, my, c1x, ey0 + (bh + 6), col_w, bh) then
+				ui.last_emote_id = 4
+				return UI_ACT_EMOTE
+			elseif pt_in_rect(mx, my, c0x, ey0 + (bh + 6) * 2, col_w, bh) then
+				ui.last_emote_id = 5
+				return UI_ACT_EMOTE
+			elseif pt_in_rect(mx, my, c1x, ey0 + (bh + 6) * 2, col_w, bh) then
+				ui.last_emote_id = 6
+				return UI_ACT_EMOTE
 			end
 			return UI_ACT_NONE
 		else

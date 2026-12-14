@@ -14,7 +14,6 @@ import argparse
 import bz2
 import gzip
 import json
-import math
 import os
 import struct
 import sys
@@ -38,6 +37,10 @@ RPAK_TYPE_SPRITE = 25
 RPAK_TYPE_FONT = 26
 RPAK_TYPE_LOC_DEFS = 27
 RPAK_TYPE_ANIM = 28
+RPAK_TYPE_ANIM_BASE = 29
+RPAK_TYPE_VSKIN = 30
+
+RPAK_ANIM_MAGIC_SKEL = 0x534B454C  # "SKEL" little-endian
 
 RS578_MAX_VERTS = 4096
 RS578_MAX_FACES = 4096
@@ -46,6 +49,78 @@ PLAYER_PART_IDS = (230, 249, 292, 151, 176, 40250, 181)
 GOBLIN_PART_IDS = (24458, 24482, 24431, 24472, 24441, 24448)
 MERGED_PLAYER_MODEL_ID = 900001
 MERGED_GOBLIN_MODEL_ID = 900002
+
+# Core animated actor & weapon models that also receive RPAK_TYPE_VSKIN (30)
+CORE_VSKIN_MODEL_IDS = (
+    MERGED_PLAYER_MODEL_ID,
+    MERGED_GOBLIN_MODEL_ID,
+    49838,  # Cook
+    490,    # Bronze scimitar
+    48112,  # Rune scimitar
+)
+
+# Curated Build 578 Character Creation IdentiKit single-part models (both MODEL(24) & VSKIN(30))
+IDENTIKIT_SINGLE_MODEL_IDS = (
+    # Male Hair (8)
+    230, 210, 214, 217, 223, 215, 235, 206,
+    # Male Beard (5)
+    249, 250, 251, 247, 246,
+    # Male Torso single parts (3)
+    292, 310, 40202,
+    # Male Arms (6)
+    151, 167, 170, 162, 163, 158,
+    # Male Hands (2)
+    176, 10218,
+    # Male Legs (6)
+    40250, 40252, 40265, 40257, 275, 40251,
+    # Male Feet (2)
+    181, 183,
+    # Female Hair (8)
+    403, 378, 387, 390, 393, 399, 391, 408,
+    # Female Torso (6)
+    456, 469, 470, 471, 40419, 27673,
+    # Female Arms (5)
+    332, 40401, 346, 348, 343,
+    # Female Hands (2)
+    353, 10706,
+    # Female Legs (6)
+    40489, 433, 40488, 428, 421, 438,
+    # Female Feet (2)
+    358, 360,
+)
+
+# Curated Build 578 merged Male emblem torsos (both MODEL(24) & VSKIN(30))
+IDENTIKIT_MERGED_MODELS: Dict[int, Tuple[int, ...]] = {
+    900101: (292, 322),
+    900102: (292, 326),
+    900103: (292, 320),
+}
+
+# Build 578 AnimBase IDs to pack into RPAK_TYPE_ANIM_BASE (29)
+ANIM_BASE_IDS = (0, 1415)
+
+# All 16 Build 578 skeletal sequences: (seq_id, expected_base_id, label)
+BUILD578_ANIM_SPECS: Tuple[Tuple[int, int, str], ...] = (
+    # Player (base_id = 0)
+    (808, 0, "player_stand"),
+    (819, 0, "player_walk"),
+    (824, 0, "player_run"),
+    (451, 0, "player_slash"),
+    (879, 0, "player_woodcut"),
+    (883, 0, "player_cook"),
+    (711, 0, "player_magic_cast"),
+    (855, 0, "player_yes"),
+    (858, 0, "player_bow"),
+    (862, 0, "player_cheer"),
+    (863, 0, "player_wave"),
+    (866, 0, "player_dance"),
+    # Cook (base_id = 0)
+    (9870, 0, "cook_stand"),
+    # Goblin (base_id = 1415)
+    (6181, 1415, "goblin_stand"),
+    (6180, 1415, "goblin_walk"),
+    (6184, 1415, "goblin_attack"),
+)
 
 # ---- Collision Bitmasks (common/types.hydro & engine/world/collision.hydro) ----
 
@@ -1778,132 +1853,69 @@ def parse_anim_frame(fraw: bytes, btypes: Sequence[int]) -> List[Tuple[int, int,
     return ops
 
 
-def apply_rs2_frame(
-    vx0: Sequence[int],
-    vy0: Sequence[int],
-    vz0: Sequence[int],
-    vgroups: Sequence[int],
+def pack_vskin_chunk(vgroups: Sequence[int]) -> bytes:
+    """Pack RPAK_TYPE_VSKIN (30): <HH (vert_count, 0) + u8[vert_count] (255 = unskinned)."""
+    vc = len(vgroups)
+    vskins = bytes((g & 0xFF) if (0 <= g <= 254) else 255 for g in vgroups)
+    return struct.pack("<HH", vc, 0) + vskins
+
+
+def pack_anim_base_chunk(
+    base_id: int,
     bgroups: Sequence[Sequence[int]],
-    ops: Sequence[Tuple[int, int, int, int, int]],
-) -> Tuple[List[int], List[int], List[int]]:
-    """Apply RS2 Model.transform() skeletal ops to base vertices -> (vx, vy, vz) clamped to i16."""
-    vx = [float(x) for x in vx0]
-    vy = [float(y) for y in vy0]
-    vz = [float(z) for z in vz0]
-
-    # Map vertex group ID -> vertex indices
-    gmap: Dict[int, List[int]] = {}
-    for vi, g in enumerate(vgroups):
-        if g >= 0:
-            gmap.setdefault(g, []).append(vi)
-
-    ox = oy = oz = 0.0
-    two_pi_256 = (2.0 * math.pi) / 256.0
-
-    for bone_idx, ttype, dx, dy, dz in ops:
-        glist = bgroups[bone_idx]
-        if ttype == 0:
-            sx = sy = sz = 0.0
-            cnt = 0
-            for g in glist:
-                vis = gmap.get(g)
-                if vis:
-                    for vi in vis:
-                        sx += vx[vi]
-                        sy += vy[vi]
-                        sz += vz[vi]
-                        cnt += 1
-            if cnt > 0:
-                ox = (sx / cnt) + dx
-                oy = (sy / cnt) + dy
-                oz = (sz / cnt) + dz
-            else:
-                ox = float(dx)
-                oy = float(dy)
-                oz = float(dz)
-        elif ttype == 1:
-            for g in glist:
-                vis = gmap.get(g)
-                if vis:
-                    for vi in vis:
-                        vx[vi] += dx
-                        vy[vi] += dy
-                        vz[vi] += dz
-        elif ttype == 2:
-            az = (dz & 255) * two_pi_256
-            ax = (dx & 255) * two_pi_256
-            ay = (dy & 255) * two_pi_256
-            sz_s, cz_c = (math.sin(az), math.cos(az)) if az != 0.0 else (0.0, 1.0)
-            sx_s, cx_c = (math.sin(ax), math.cos(ax)) if ax != 0.0 else (0.0, 1.0)
-            sy_s, cy_c = (math.sin(ay), math.cos(ay)) if ay != 0.0 else (0.0, 1.0)
-            for g in glist:
-                vis = gmap.get(g)
-                if vis:
-                    for vi in vis:
-                        x = vx[vi] - ox
-                        y = vy[vi] - oy
-                        z = vz[vi] - oz
-                        if az != 0.0:
-                            nx = y * sz_s + x * cz_c
-                            ny = y * cz_c - x * sz_s
-                            x, y = nx, ny
-                        if ax != 0.0:
-                            ny = y * cx_c - z * sx_s
-                            nz = y * sx_s + z * cx_c
-                            y, z = ny, nz
-                        if ay != 0.0:
-                            nx = z * sy_s + x * cy_c
-                            nz = z * cy_c - x * sy_s
-                            x, z = nx, nz
-                        vx[vi] = x + ox
-                        vy[vi] = y + oy
-                        vz[vi] = z + oz
-        elif ttype == 3:
-            fx = dx / 128.0
-            fy = dy / 128.0
-            fz = dz / 128.0
-            for g in glist:
-                vis = gmap.get(g)
-                if vis:
-                    for vi in vis:
-                        vx[vi] = (vx[vi] - ox) * fx + ox
-                        vy[vi] = (vy[vi] - oy) * fy + oy
-                        vz[vi] = (vz[vi] - oz) * fz + oz
-
-    out_x = [max(-32768, min(32767, int(round(v)))) for v in vx]
-    out_y = [max(-32768, min(32767, int(round(v)))) for v in vy]
-    out_z = [max(-32768, min(32767, int(round(v)))) for v in vz]
-    return out_x, out_y, out_z
+) -> Tuple[bytes, int, int]:
+    """Pack RPAK_TYPE_ANIM_BASE (29): header(8B) + bone_head[bone_count] + bone_len[bone_count] + group_ids."""
+    bone_count = len(bgroups)
+    heads: List[int] = []
+    lens: List[int] = []
+    group_ids = bytearray()
+    for glist in bgroups:
+        heads.append(len(group_ids))
+        lens.append(len(glist))
+        for g in glist:
+            if not (0 <= g <= 255):
+                raise ValueError(f"AnimBase {base_id} group id {g} out of u8 range")
+            group_ids.append(g)
+    total_group_refs = len(group_ids)
+    if total_group_refs > 65535:
+        raise ValueError(f"AnimBase {base_id} total_group_refs {total_group_refs} exceeds u16")
+    blob = b"".join((
+        struct.pack("<HHI", base_id, bone_count, total_group_refs),
+        struct.pack(f"<{bone_count}H", *heads),
+        struct.pack(f"<{bone_count}H", *lens),
+        bytes(group_ids),
+    ))
+    return blob, bone_count, total_group_refs
 
 
-def pack_anim_chunk(
+def pack_anim_skel_chunk(
     cache_dir: str,
     fids20: Dict[int, List[int]],
     fids0: Dict[int, List[int]],
     anim_id: int,
-    vx0: Sequence[int],
-    vy0: Sequence[int],
-    vz0: Sequence[int],
-    vgroups: Sequence[int],
-    body_verts: int,
+    expected_base_id: int,
     frame_arch_cache: Dict[int, Dict[int, bytes]],
     base_cache: Dict[int, Tuple[List[int], List[List[int]]]],
-) -> Tuple[bytes, int, int, int, int]:
-    """Bake an RS2 Build 578 sequence into an RPAK_TYPE_ANIM (28) binary payload."""
+) -> Tuple[bytes, int, int, int]:
+    """Pack an RS2 Build 578 sequence into a compact SKEL op-stream RPAK_TYPE_ANIM (28) payload."""
     frames, delays = parse_seq_type(cache_dir, fids20, anim_id)
     frame_count = len(frames)
-    vert_count = len(vx0)
-    delay_ms = [max(20, d * 20) for d in delays]
-    total_ms = sum(delay_ms)
+    if frame_count == 0:
+        raise ValueError(f"animation {anim_id} has 0 frames")
 
-    parts = [
-        struct.pack("<HHHHII", anim_id, frame_count, vert_count, body_verts, total_ms, 0),
-        struct.pack(f"<{frame_count}H", *delay_ms),
-    ]
-    pack_v = struct.Struct(f"<{vert_count}h").pack
-    max_abs_v = 0
+    base = base_cache.get(expected_base_id)
+    if base is None:
+        base = parse_anim_base(cache_dir, expected_base_id)
+        base_cache[expected_base_id] = base
+    btypes, bgroups = base
+    bone_count = len(bgroups)
 
-    for fid_full in frames:
+    frame_table_parts: List[bytes] = []
+    op_parts: List[bytes] = []
+    total_ops = 0
+    total_ms = 0
+
+    for fidx, fid_full in enumerate(frames):
         aid = fid_full >> 16
         fid = fid_full & 0xFFFF
         arch = frame_arch_cache.get(aid)
@@ -1912,24 +1924,46 @@ def pack_anim_chunk(
             arch = unpack_js5_archive(dec, fids0[aid])
             frame_arch_cache[aid] = arch
         fraw = arch[fid]
-        base_id = struct.unpack_from(">H", fraw, 0)[0]
-        base = base_cache.get(base_id)
-        if base is None:
-            base = parse_anim_base(cache_dir, base_id)
-            base_cache[base_id] = base
-        btypes, bgroups = base
-        ops = parse_anim_frame(fraw, btypes)
-        fvx, fvy, fvz = apply_rs2_frame(vx0, vy0, vz0, vgroups, bgroups, ops)
-        for arr in (fvx, fvy, fvz):
-            for v in arr:
-                av = -v if v < 0 else v
-                if av > max_abs_v:
-                    max_abs_v = av
-        parts.append(pack_v(*fvx))
-        parts.append(pack_v(*fvy))
-        parts.append(pack_v(*fvz))
+        frame_base_id = struct.unpack_from(">H", fraw, 0)[0]
+        if frame_base_id != expected_base_id:
+            raise ValueError(
+                f"animation {anim_id} frame {fidx} has base_id={frame_base_id}, expected {expected_base_id}"
+            )
+        raw_ops = parse_anim_frame(fraw, btypes)
+        op_offset = total_ops
+        op_count = 0
+        for bone_idx, ttype, dx, dy, dz in raw_ops:
+            if ttype not in (0, 1, 2, 3):
+                continue
+            if not (0 <= bone_idx < bone_count):
+                raise ValueError(
+                    f"animation {anim_id} frame {fidx} bone_idx={bone_idx} >= bone_count={bone_count}"
+                )
+            cx = -32768 if dx < -32768 else (32767 if dx > 32767 else dx)
+            cy = -32768 if dy < -32768 else (32767 if dy > 32767 else dy)
+            cz = -32768 if dz < -32768 else (32767 if dz > 32767 else dz)
+            op_parts.append(struct.pack("<BBhhh", bone_idx & 0xFF, ttype & 0xFF, cx, cy, cz))
+            op_count += 1
+        d_ms = max(20, delays[fidx] * 20)
+        total_ms += d_ms
+        frame_table_parts.append(struct.pack("<HHI", d_ms, op_count, op_offset))
+        total_ops += op_count
 
-    return b"".join(parts), frame_count, vert_count, total_ms, max_abs_v
+    if total_ops > 65535:
+        raise ValueError(f"animation {anim_id} total_ops={total_ops} exceeds u16")
+
+    header = struct.pack(
+        "<HHHHII",
+        anim_id,
+        frame_count,
+        expected_base_id,
+        total_ops,
+        total_ms,
+        RPAK_ANIM_MAGIC_SKEL,
+    )
+    blob = header + b"".join(frame_table_parts) + b"".join(op_parts)
+    assert len(blob) == 16 + frame_count * 8 + total_ops * 8
+    return blob, frame_count, total_ops, total_ms
 
 
 # ---- Sprite Decoder (idx 8) ----
@@ -2315,6 +2349,19 @@ def convert_cache(
     models_to_pack[MERGED_PLAYER_MODEL_ID] = (PLAYER_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
     models_to_pack[MERGED_GOBLIN_MODEL_ID] = (GOBLIN_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
 
+    # Seed curated Build 578 Character Creation IdentiKit models (skipping duplicates already in CORE_MODEL_IDS)
+    for mid in IDENTIKIT_SINGLE_MODEL_IDS:
+        if mid not in models_to_pack:
+            models_to_pack[mid] = ((mid,), (), (), False, (128, 128, 128), (0, 0, 0), False)
+    for merged_id, part_ids in IDENTIKIT_MERGED_MODELS.items():
+        models_to_pack[merged_id] = (part_ids, (), (), False, (128, 128, 128), (0, 0, 0), False)
+
+    vskin_model_ids = (
+        set(CORE_VSKIN_MODEL_IDS)
+        | set(IDENTIKIT_SINGLE_MODEL_IDS)
+        | set(IDENTIKIT_MERGED_MODELS.keys())
+    )
+
     used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
     kahlua_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]] = {}
     raw_model_cache: Dict[int, Optional[bytes]] = {}
@@ -2475,8 +2522,9 @@ def convert_cache(
     # 3. LocDefs (RPAK_TYPE_LOC_DEFS = 27, id = 0)
     pak.add_chunk(RPAK_TYPE_LOC_DEFS, 0, pack_loc_defs_chunk(used_loc_defs), "loc_defs")
 
-    # 4. Models (RPAK_TYPE_MODEL = 24, id = vmodel_id)
+    # 4. Models (RPAK_TYPE_MODEL = 24) & Vertex Skins (RPAK_TYPE_VSKIN = 30)
     packed_models = 0
+    packed_vskins = set()
     skipped_models = 0
     model_stats: Dict[str, int] = {}
     mod_counts = {"mirror": 0, "scale": 0, "offset": 0, "retex": 0, "recol": 0, "z_mirror": 0, "merged": 0}
@@ -2508,12 +2556,12 @@ def convert_cache(
             total_vc = sum(len(p[0]) for p in decoded_parts)
             total_fc = sum(len(p[3]) for p in decoded_parts)
             if total_vc > RS578_MAX_VERTS or total_fc > RS578_MAX_FACES:
-                vx, vy, vz, fa, fb, fc_arr, face_argb, _ = decoded_parts[0]
+                vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
             else:
-                vx, vy, vz, fa, fb, fc_arr, face_argb, _ = merge_model_parts(decoded_parts)
+                vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = merge_model_parts(decoded_parts)
                 mod_counts["merged"] += 1
         else:
-            vx, vy, vz, fa, fb, fc_arr, face_argb, _ = decoded_parts[0]
+            vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
         mesh_blob = pack_model_parts(vmodel_id, vx, vy, vz, fa, fb, fc_arr, face_argb)
         if mirror:
             mod_counts["mirror"] += 1
@@ -2529,6 +2577,15 @@ def convert_cache(
             mod_counts["z_mirror"] += 1
         pak.add_chunk(RPAK_TYPE_MODEL, vmodel_id, mesh_blob, f"model_{vmodel_id}")
         packed_models += 1
+        if vmodel_id in vskin_model_ids:
+            vskin_blob = pack_vskin_chunk(vgroups)
+            assert len(vskin_blob) == 4 + len(vx)
+            pak.add_chunk(RPAK_TYPE_VSKIN, vmodel_id, vskin_blob, f"vskin_{vmodel_id}")
+            packed_vskins.add(vmodel_id)
+
+    missing_vskins = sorted(vskin_model_ids - packed_vskins)
+    if missing_vskins:
+        raise ValueError(f"failed to pack required VSKIN models: {missing_vskins}")
 
     print(
         f"[ok] model fixes: restored_tex_faces={model_stats.get('restored_tex_faces', 0)} "
@@ -2556,7 +2613,7 @@ def convert_cache(
         fblob = decode_font_chunk(cache_dir, fid)
         pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
 
-    # 7. Skeletal Animations (RPAK_TYPE_ANIM = 28, id = anim_id)
+    # 7. Skeletal AnimBase (RPAK_TYPE_ANIM_BASE = 29) & Compact SKEL Op-Streams (RPAK_TYPE_ANIM = 28)
     ref20 = js5_decompress(open(os.path.join(cache_dir, "255", "20.dat"), "rb").read())
     _, _, fids20 = parse_ref_table(ref20)
     ref0 = js5_decompress(open(os.path.join(cache_dir, "255", "0.dat"), "rb").read())
@@ -2564,50 +2621,24 @@ def convert_cache(
     frame_arch_cache: Dict[int, Dict[int, bytes]] = {}
     base_cache: Dict[int, Tuple[List[int], List[List[int]]]] = {}
 
-    def load_merged_rig(mids: Sequence[int]) -> Tuple[List[int], List[int], List[int], List[int]]:
-        parts = []
-        for mid in mids:
-            raw_m = get_raw_model(mid)
-            if raw_m is None:
-                raise ValueError(f"missing animation rig model {mid}")
-            p = decode_model_parts(raw_m, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail)
-            if p is None:
-                raise ValueError(f"failed to decode animation rig model {mid}")
-            parts.append(p)
-        mvx, mvy, mvz, _, _, _, _, mvg = merge_model_parts(parts)
-        return mvx, mvy, mvz, mvg
+    for base_id in ANIM_BASE_IDS:
+        btypes, bgroups = parse_anim_base(cache_dir, base_id)
+        base_cache[base_id] = (btypes, bgroups)
+        base_blob, bone_cnt, ref_cnt = pack_anim_base_chunk(base_id, bgroups)
+        pak.add_chunk(RPAK_TYPE_ANIM_BASE, base_id, base_blob, f"anim_base_{base_id}")
+        print(
+            f"[anim_base] {base_id:4d}: bones={bone_cnt}, group_refs={ref_cnt}, bytes={len(base_blob)}"
+        )
 
-    p_vx, p_vy, p_vz, p_vg = load_merged_rig(PLAYER_PART_IDS)
-    w_vx, w_vy, w_vz, w_vg = load_merged_rig((490,))
-    player_body_verts = len(p_vx)
-    pw_vx = p_vx + w_vx
-    pw_vy = p_vy + w_vy
-    pw_vz = p_vz + w_vz
-    pw_vg = p_vg + w_vg
-
-    cook_vx, cook_vy, cook_vz, cook_vg = load_merged_rig((49838,))
-    gob_vx, gob_vy, gob_vz, gob_vg = load_merged_rig(GOBLIN_PART_IDS)
-
-    anim_specs = (
-        (808, "player_stand", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
-        (819, "player_walk", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
-        (824, "player_run", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
-        (451, "player_slash", pw_vx, pw_vy, pw_vz, pw_vg, player_body_verts),
-        (9870, "cook_stand", cook_vx, cook_vy, cook_vz, cook_vg, len(cook_vx)),
-        (6181, "goblin_stand", gob_vx, gob_vy, gob_vz, gob_vg, len(gob_vx)),
-        (6180, "goblin_walk", gob_vx, gob_vy, gob_vz, gob_vg, len(gob_vx)),
-    )
-    for anim_id, label, avx, avy, avz, avg, bverts in anim_specs:
-        ablob, fcnt, vcnt, tot_ms, max_v = pack_anim_chunk(
-            cache_dir, fids20, fids0, anim_id, avx, avy, avz, avg, bverts,
+    for anim_id, expected_base_id, label in BUILD578_ANIM_SPECS:
+        ablob, fcnt, tot_ops, tot_ms = pack_anim_skel_chunk(
+            cache_dir, fids20, fids0, anim_id, expected_base_id,
             frame_arch_cache, base_cache,
         )
-        if max_v >= 2000:
-            raise ValueError(f"animation {anim_id} ({label}) vertex bound exploded: max|v|={max_v}")
         pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_{label}")
         print(
-            f"[anim] {anim_id:4d} ({label:12s}): frames={fcnt:2d}, verts={vcnt} (body={bverts}), "
-            f"total_ms={tot_ms}, max|v|={max_v}, bytes={len(ablob)}"
+            f"[anim] {anim_id:4d} ({label:17s}): base={expected_base_id:4d}, "
+            f"frames={fcnt:2d}, ops={tot_ops:4d}, total_ms={tot_ms:4d}, bytes={len(ablob)}"
         )
 
     # 8. Finalize & write .rpak
@@ -2635,6 +2666,8 @@ def convert_cache(
         RPAK_TYPE_FONT: "FONT(26)",
         RPAK_TYPE_LOC_DEFS: "LOC_DEFS(27)",
         RPAK_TYPE_ANIM: "ANIM(28)",
+        RPAK_TYPE_ANIM_BASE: "ANIM_BASE(29)",
+        RPAK_TYPE_VSKIN: "VSKIN(30)",
     }
     for t in sorted(counts.keys()):
         print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")

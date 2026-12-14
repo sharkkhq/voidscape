@@ -270,6 +270,8 @@ function chunk_type_name(t: u16): *const u8
 		when rpak.RPAK_TYPE_FONT then return "FONT"
 		when rpak.RPAK_TYPE_LOC_DEFS then return "LOC_DEFS"
 		when rpak.RPAK_TYPE_ANIM then return "ANIM"
+		when rpak.RPAK_TYPE_ANIM_BASE then return "ANIM_BASE"
+		when rpak.RPAK_TYPE_VSKIN then return "VSKIN"
 		else return 0 as *const u8
 	end
 end

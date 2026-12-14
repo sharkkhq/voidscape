@@ -7,6 +7,7 @@ import "std/mem.asm" as smem
 import "build/gen/common/rpak.hydro.asm" as rpak
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/render/skel_anim.hydro.asm" as skel
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/render/terrain.hydro.asm" as terr
 import "build/gen/render/camera.hydro.asm" as cam_mod
@@ -26,37 +27,32 @@ const VPAK_INVALID_MODEL_IDX: u32   = 0xFFFFFFFF
 const assert(sizeof(rs578.Rs578Model) <= VPAK_TMP_MODEL_BYTES)
 const assert(VPAK_REGION_MAP_BYTES <= VPAK_SCRATCH_BYTES)
 
-export const VPAK_ANIM_PLAYER_STAND: u32 = 0
-export const VPAK_ANIM_PLAYER_WALK:  u32 = 1
-export const VPAK_ANIM_PLAYER_RUN:   u32 = 2
-export const VPAK_ANIM_PLAYER_SLASH: u32 = 3
-export const VPAK_ANIM_COOK_STAND:   u32 = 4
-export const VPAK_ANIM_GOBLIN_STAND: u32 = 5
-export const VPAK_ANIM_GOBLIN_WALK:  u32 = 6
-export const VPAK_ANIM_COUNT:        usize = 7
+export const VPAK_ANIM_PLAYER_STAND:   u32 = 0
+export const VPAK_ANIM_PLAYER_WALK:    u32 = 1
+export const VPAK_ANIM_PLAYER_RUN:     u32 = 2
+export const VPAK_ANIM_PLAYER_SLASH:   u32 = 3
+export const VPAK_ANIM_PLAYER_WOODCUT: u32 = 4
+export const VPAK_ANIM_PLAYER_COOK:    u32 = 5
+export const VPAK_ANIM_PLAYER_CAST:    u32 = 6
+export const VPAK_ANIM_EMOTE_YES:      u32 = 7
+export const VPAK_ANIM_EMOTE_BOW:      u32 = 8
+export const VPAK_ANIM_EMOTE_CHEER:    u32 = 9
+export const VPAK_ANIM_EMOTE_WAVE:     u32 = 10
+export const VPAK_ANIM_EMOTE_DANCE:    u32 = 11
+export const VPAK_ANIM_COOK_STAND:     u32 = 12
+export const VPAK_ANIM_GOBLIN_STAND:   u32 = 13
+export const VPAK_ANIM_GOBLIN_WALK:    u32 = 14
+export const VPAK_ANIM_GOBLIN_ATK:     u32 = 15
+export const VPAK_ANIM_COUNT:          usize = 16
 
-export struct VpakAnim
-	anim_id:     u16
-	frame_count: u16
-	vert_count:  u16
-	body_verts:  u16
-	total_ms:    u32
-	loaded:      u8
-	_pad:        [3]u8
-	raw:         *u8
-	alloc_bytes: usize
-end
-const assert(sizeof(VpakAnim) == 32)
-const assert(alignof(VpakAnim) == 8)
-const assert(offsetof(VpakAnim, anim_id) == 0)
-const assert(offsetof(VpakAnim, frame_count) == 2)
-const assert(offsetof(VpakAnim, vert_count) == 4)
-const assert(offsetof(VpakAnim, body_verts) == 6)
-const assert(offsetof(VpakAnim, total_ms) == 8)
-const assert(offsetof(VpakAnim, loaded) == 12)
-const assert(offsetof(VpakAnim, _pad) == 13)
-const assert(offsetof(VpakAnim, raw) == 16)
-const assert(offsetof(VpakAnim, alloc_bytes) == 24)
+export const VPAK_ACTOR_PLAYER: u32 = 0
+export const VPAK_ACTOR_WEAPON: u32 = 1
+export const VPAK_ACTOR_COOK:   u32 = 2
+export const VPAK_ACTOR_GOBLIN: u32 = 3
+
+const VPAK_POSE_BUF_BYTES: usize = 36864 // 3 * 3072 * 4 B (pose0, pose1, prev_pose)
+const VPAK_CSR_BYTES:      usize = 4096  // >= sizeof(SkelMeshCsr) == 3076
+const assert(sizeof(skel.SkelMeshCsr) <= VPAK_CSR_BYTES)
 
 export struct VpakBigSprite
 	w:           u16
@@ -122,12 +118,20 @@ export struct VpakScene
 	has_chrome:          u8
 	_pad1:               [7]u8
 	vscratch:            *u8
-	anims:               [7]VpakAnim
+	skel_bases:          [2]skel.SkelBase
+	anims:               [16]skel.SkelAnim
 	player_merged:       *rs578.Rs578Model
 	goblin_merged:       *rs578.Rs578Model
 	anim_work:           *rs578.Rs578Model
-	has_anims:             u8
-	_pad2:                 [7]u8
+	skel_pose_buf:       *i32
+	csr_player:          *skel.SkelMeshCsr
+	csr_weapon:          *skel.SkelMeshCsr
+	csr_cook:            *skel.SkelMeshCsr
+	csr_goblin:          *skel.SkelMeshCsr
+	has_anims:           u8
+	_pad2:               u8
+	player_prev_vc:      u16
+	_pad3:               [4]u8
 	model_bound_r:         *u8
 	model_bound_alloc:     usize
 	model_ndotl_off:       *u32
@@ -135,7 +139,7 @@ export struct VpakScene
 	face_ndotl:            *u32
 	face_ndotl_alloc:      usize
 end
-const assert(sizeof(VpakScene) == 1088)
+const assert(sizeof(VpakScene) == 1480)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -184,18 +188,24 @@ const assert(offsetof(VpakScene, sp_xp_pill) == 744)
 const assert(offsetof(VpakScene, has_chrome) == 768)
 const assert(offsetof(VpakScene, _pad1) == 769)
 const assert(offsetof(VpakScene, vscratch) == 776)
-const assert(offsetof(VpakScene, anims) == 784)
-const assert(offsetof(VpakScene, player_merged) == 1008)
-const assert(offsetof(VpakScene, goblin_merged) == 1016)
-const assert(offsetof(VpakScene, anim_work) == 1024)
-const assert(offsetof(VpakScene, has_anims) == 1032)
-const assert(offsetof(VpakScene, _pad2) == 1033)
-const assert(offsetof(VpakScene, model_bound_r) == 1040)
-const assert(offsetof(VpakScene, model_bound_alloc) == 1048)
-const assert(offsetof(VpakScene, model_ndotl_off) == 1056)
-const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1064)
-const assert(offsetof(VpakScene, face_ndotl) == 1072)
-const assert(offsetof(VpakScene, face_ndotl_alloc) == 1080)
+const assert(offsetof(VpakScene, skel_bases) == 784)
+const assert(offsetof(VpakScene, anims) == 848)
+const assert(offsetof(VpakScene, player_merged) == 1360)
+const assert(offsetof(VpakScene, goblin_merged) == 1368)
+const assert(offsetof(VpakScene, anim_work) == 1376)
+const assert(offsetof(VpakScene, skel_pose_buf) == 1384)
+const assert(offsetof(VpakScene, csr_player) == 1392)
+const assert(offsetof(VpakScene, csr_weapon) == 1400)
+const assert(offsetof(VpakScene, csr_cook) == 1408)
+const assert(offsetof(VpakScene, csr_goblin) == 1416)
+const assert(offsetof(VpakScene, has_anims) == 1424)
+const assert(offsetof(VpakScene, player_prev_vc) == 1426)
+const assert(offsetof(VpakScene, model_bound_r) == 1432)
+const assert(offsetof(VpakScene, model_bound_alloc) == 1440)
+const assert(offsetof(VpakScene, model_ndotl_off) == 1448)
+const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1456)
+const assert(offsetof(VpakScene, face_ndotl) == 1464)
+const assert(offsetof(VpakScene, face_ndotl_alloc) == 1472)
 
 region text
 
@@ -506,57 +516,76 @@ region text
 		smem.zero(sp as *u8, sizeof(VpakBigSprite))
 	end
 
-	function load_anim_chunk(arc: *const vpak.VpakArchive, anim_id: u32, dst: *VpakAnim): bool
-		smem.zero(dst as *u8, sizeof(VpakAnim))
+	function load_skel_base_chunk(arc: *const vpak.VpakArchive, base_id: u32, dst: *skel.SkelBase): bool
+		smem.zero(dst as *u8, sizeof(skel.SkelBase))
+		local raw_len: usize = 0
+		local alloc_sz: usize = 0
+		local buf: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_ANIM_BASE, base_id, &raw_len, &alloc_sz)
+		if buf == (0 as *u8) then
+			return false
+		end
+		if not skel.skel_parse_base(buf as *const u8, raw_len, dst) then
+			if alloc_sz > 0 then vm.free(buf, alloc_sz) end
+			return false
+		end
+		dst.alloc_bytes = alloc_sz
+		return true
+	end
+
+	function free_skel_base_chunk(b: *skel.SkelBase)
+		if b == (0 as *skel.SkelBase) then return end
+		if b.raw ~= (0 as *const u8) and b.alloc_bytes > 0 then
+			vm.free((b.raw as u64) as *u8, b.alloc_bytes)
+		end
+		smem.zero(b as *u8, sizeof(skel.SkelBase))
+	end
+
+	function load_anim_chunk(arc: *const vpak.VpakArchive, anim_id: u32, dst: *skel.SkelAnim): bool
+		smem.zero(dst as *u8, sizeof(skel.SkelAnim))
 		local raw_len: usize = 0
 		local alloc_sz: usize = 0
 		local buf: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_ANIM, anim_id, &raw_len, &alloc_sz)
 		if buf == (0 as *u8) then
 			return false
 		end
-		if raw_len < 18 then
-			if alloc_sz > 0 then
-				vm.free(buf, alloc_sz)
-			end
+		if not skel.skel_parse_anim(buf as *const u8, raw_len, dst) then
+			if alloc_sz > 0 then vm.free(buf, alloc_sz) end
 			return false
 		end
-		local aid: u16 = rd_le16(buf, 0)
-		local fcnt: u16 = rd_le16(buf, 2)
-		local vcnt: u16 = rd_le16(buf, 4)
-		local bcnt: u16 = rd_le16(buf, 6)
-		local tot_ms: u32 = rd_le32(buf, 8)
-		if fcnt == 0 or vcnt == 0 or bcnt > vcnt or tot_ms == 0 then
-			if alloc_sz > 0 then
-				vm.free(buf, alloc_sz)
-			end
-			return false
-		end
-		local need: usize = 16 + (fcnt as usize) * 2 + (fcnt as usize) * (vcnt as usize) * 6
-		if need > raw_len then
-			if alloc_sz > 0 then
-				vm.free(buf, alloc_sz)
-			end
-			return false
-		end
-		dst.anim_id = aid
-		dst.frame_count = fcnt
-		dst.vert_count = vcnt
-		dst.body_verts = bcnt
-		dst.total_ms = tot_ms
-		dst.loaded = 1
-		dst.raw = buf
 		dst.alloc_bytes = alloc_sz
 		return true
 	end
 
-	function free_anim_chunk(a: *VpakAnim)
-		if a == (0 as *VpakAnim) then
-			return
+	function free_anim_chunk(a: *skel.SkelAnim)
+		if a == (0 as *skel.SkelAnim) then return end
+		if a.raw ~= (0 as *const u8) and a.alloc_bytes > 0 then
+			vm.free((a.raw as u64) as *u8, a.alloc_bytes)
 		end
-		if a.raw ~= (0 as *u8) and a.alloc_bytes > 0 then
-			vm.free(a.raw, a.alloc_bytes)
+		smem.zero(a as *u8, sizeof(skel.SkelAnim))
+	end
+
+	function load_vskin_csr(arc: *const vpak.VpakArchive, model_id: u32): *skel.SkelMeshCsr
+		local raw_len: usize = 0
+		local alloc_sz: usize = 0
+		local buf: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_VSKIN, model_id, &raw_len, &alloc_sz)
+		if buf == (0 as *u8) then
+			return 0 as *skel.SkelMeshCsr
 		end
-		smem.zero(a as *u8, sizeof(VpakAnim))
+		local csr_mem: *u8 = 0 as *u8
+		if raw_len >= 4 then
+			local vc: u16 = rd_le16(buf as *const u8, 0)
+			if vc > 0 and (4 + (vc as usize)) <= raw_len then
+				csr_mem = vm.alloc_rw(VPAK_CSR_BYTES)
+				if csr_mem ~= (0 as *u8) then
+					local csr: *skel.SkelMeshCsr = (csr_mem as u64) as *skel.SkelMeshCsr
+					skel.skel_build_csr(ptr_add_const(buf as *const u8, 4), vc, csr)
+				end
+			end
+		end
+		if alloc_sz > 0 then
+			vm.free(buf, alloc_sz)
+		end
+		return (csr_mem as u64) as *skel.SkelMeshCsr
 	end
 
 	// Releases all per-region dynamically allocated buffers while keeping the archive, LocDefs, and chrome sprites open.
@@ -714,14 +743,34 @@ region text
 		if aw_mem ~= (0 as *u8) then
 			sc.anim_work = (aw_mem as u64) as *rs578.Rs578Model
 		end
+		local pb_mem: *u8 = vm.alloc_rw(VPAK_POSE_BUF_BYTES)
+		if pb_mem ~= (0 as *u8) then
+			sc.skel_pose_buf = (pb_mem as u64) as *i32
+		end
+		local b0: bool = load_skel_base_chunk(&sc.arc, 0,    &sc.skel_bases[0])
+		local _b1: bool = load_skel_base_chunk(&sc.arc, 1415, &sc.skel_bases[1])
+		sc.csr_player = load_vskin_csr(&sc.arc, 900001)
+		sc.csr_weapon = load_vskin_csr(&sc.arc, 490)
+		sc.csr_cook   = load_vskin_csr(&sc.arc, 49838)
+		sc.csr_goblin = load_vskin_csr(&sc.arc, 900002)
+
 		local a0: bool = load_anim_chunk(&sc.arc, 808,  &sc.anims[VPAK_ANIM_PLAYER_STAND as usize])
 		local a1: bool = load_anim_chunk(&sc.arc, 819,  &sc.anims[VPAK_ANIM_PLAYER_WALK as usize])
-		local a2: bool = load_anim_chunk(&sc.arc, 824,  &sc.anims[VPAK_ANIM_PLAYER_RUN as usize])
-		local a3: bool = load_anim_chunk(&sc.arc, 451,  &sc.anims[VPAK_ANIM_PLAYER_SLASH as usize])
-		local a4: bool = load_anim_chunk(&sc.arc, 9870, &sc.anims[VPAK_ANIM_COOK_STAND as usize])
-		local a5: bool = load_anim_chunk(&sc.arc, 6181, &sc.anims[VPAK_ANIM_GOBLIN_STAND as usize])
-		local a6: bool = load_anim_chunk(&sc.arc, 6180, &sc.anims[VPAK_ANIM_GOBLIN_WALK as usize])
-		if a0 and a1 and sc.player_merged ~= (0 as *rs578.Rs578Model) and sc.anim_work ~= (0 as *rs578.Rs578Model) then
+		local _a: bool = load_anim_chunk(&sc.arc, 824,  &sc.anims[VPAK_ANIM_PLAYER_RUN as usize])
+		_a = load_anim_chunk(&sc.arc, 451,  &sc.anims[VPAK_ANIM_PLAYER_SLASH as usize])
+		_a = load_anim_chunk(&sc.arc, 879,  &sc.anims[VPAK_ANIM_PLAYER_WOODCUT as usize])
+		_a = load_anim_chunk(&sc.arc, 883,  &sc.anims[VPAK_ANIM_PLAYER_COOK as usize])
+		_a = load_anim_chunk(&sc.arc, 711,  &sc.anims[VPAK_ANIM_PLAYER_CAST as usize])
+		_a = load_anim_chunk(&sc.arc, 855,  &sc.anims[VPAK_ANIM_EMOTE_YES as usize])
+		_a = load_anim_chunk(&sc.arc, 858,  &sc.anims[VPAK_ANIM_EMOTE_BOW as usize])
+		_a = load_anim_chunk(&sc.arc, 862,  &sc.anims[VPAK_ANIM_EMOTE_CHEER as usize])
+		_a = load_anim_chunk(&sc.arc, 863,  &sc.anims[VPAK_ANIM_EMOTE_WAVE as usize])
+		_a = load_anim_chunk(&sc.arc, 866,  &sc.anims[VPAK_ANIM_EMOTE_DANCE as usize])
+		_a = load_anim_chunk(&sc.arc, 9870, &sc.anims[VPAK_ANIM_COOK_STAND as usize])
+		_a = load_anim_chunk(&sc.arc, 6181, &sc.anims[VPAK_ANIM_GOBLIN_STAND as usize])
+		_a = load_anim_chunk(&sc.arc, 6180, &sc.anims[VPAK_ANIM_GOBLIN_WALK as usize])
+		_a = load_anim_chunk(&sc.arc, 6184, &sc.anims[VPAK_ANIM_GOBLIN_ATK as usize])
+		if b0 and a0 and a1 and sc.player_merged ~= (0 as *rs578.Rs578Model) and sc.anim_work ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) and sc.csr_player ~= (0 as *skel.SkelMeshCsr) then
 			sc.has_anims = 1
 		end
 
@@ -764,6 +813,23 @@ region text
 		while ai < VPAK_ANIM_COUNT do
 			free_anim_chunk(&sc.anims[ai])
 			ai += 1
+		end
+		free_skel_base_chunk(&sc.skel_bases[0])
+		free_skel_base_chunk(&sc.skel_bases[1])
+		if sc.skel_pose_buf ~= (0 as *i32) then
+			vm.free(sc.skel_pose_buf as *u8, VPAK_POSE_BUF_BYTES)
+		end
+		if sc.csr_player ~= (0 as *skel.SkelMeshCsr) then
+			vm.free(sc.csr_player as *u8, VPAK_CSR_BYTES)
+		end
+		if sc.csr_weapon ~= (0 as *skel.SkelMeshCsr) then
+			vm.free(sc.csr_weapon as *u8, VPAK_CSR_BYTES)
+		end
+		if sc.csr_cook ~= (0 as *skel.SkelMeshCsr) then
+			vm.free(sc.csr_cook as *u8, VPAK_CSR_BYTES)
+		end
+		if sc.csr_goblin ~= (0 as *skel.SkelMeshCsr) then
+			vm.free(sc.csr_goblin as *u8, VPAK_CSR_BYTES)
 		end
 		if sc.player_merged ~= (0 as *rs578.Rs578Model) then
 			vm.free(sc.player_merged as *u8, VPAK_TMP_MODEL_BYTES)
@@ -1600,96 +1666,89 @@ region text
 		end
 	end
 
-	// Packs (anim_slot, vert_start, time_ms) into one u64 for 6-param Hydro rendering calls:
-	// bits 0..7 = anim_slot, bits 8..23 = vert_start, bits 24..63 = time_ms.
-	export function vpak_pack_anim_key(anim_slot: u32, vert_start: u32, time_ms: u32): u64
-		return ((anim_slot & 0xFF) as u64) | (((vert_start & 0xFFFF) as u64) << 8) | ((time_ms as u64) << 24)
+	// Packs (anim_slot, actor_kind, blend_q8, save_prev, time_ms) into one u64 for 6-param Hydro calls:
+	// bits 0..7 = anim_slot, 8..15 = actor_kind, 16..23 = blend_q8, 24..31 = save_prev, 32..63 = time_ms.
+	export function vpak_pack_skel_key(anim_slot: u32, actor_kind: u32, blend_q8: u32, save_prev: u32, time_ms: u32): u64
+		return ((anim_slot & 0xFF) as u64) | (((actor_kind & 0xFF) as u64) << 8) | (((blend_q8 & 0xFF) as u64) << 16) | (((save_prev & 0xFF) as u64) << 24) | ((time_ms as u64) << 32)
 	end
 
-	// Smooth 60fps integer-lerp skeletal animation sampler + fast-path rasterizer.
-	// Falls back cleanly to static base model when animation slot is absent or mismatched.
+	// Runtime RS2 Build 578 skeletal skinning + smooth 60fps keyframe interpolation + optional 120ms cross-fade.
 	export function vpak_render_anim(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, sc: *const VpakScene, base: *const rs578.Rs578Model, anim_key: u64, xf: *const rast.RsModelXform)
 		if rt == (0 as *rast.RenderTarget3D) or cam == (0 as *const cam_mod.OrbitCamera) or base == (0 as *const rs578.Rs578Model) or base.vert_count == 0 or xf == (0 as *const rast.RsModelXform) then
 			return
 		end
-		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.anim_work == (0 as *rs578.Rs578Model) then
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.anim_work == (0 as *rs578.Rs578Model) or sc.skel_pose_buf == (0 as *i32) then
 			rast.render_rs578_model(rt, cam, base, xf)
 			return
 		end
 		local slot: usize = (anim_key & 0xFF) as usize
-		local v_start: usize = ((anim_key >> 8) & 0xFFFF) as usize
-		local time_ms: u32 = ((anim_key >> 24) & 0xFFFFFFFF) as u32
+		local actor_kind: u32 = ((anim_key >> 8) & 0xFF) as u32
+		local blend_q8: u16 = ((anim_key >> 16) & 0xFF) as u16
+		local save_prev: u8 = ((anim_key >> 24) & 0xFF) as u8
+		local time_ms: u32 = ((anim_key >> 32) & 0xFFFFFFFF) as u32
 		if slot >= VPAK_ANIM_COUNT then
 			rast.render_rs578_model(rt, cam, base, xf)
 			return
 		end
-		local an: *const VpakAnim = &sc.anims[slot]
-		local bvc: usize = base.vert_count as usize
-		if an.loaded == 0 or an.raw == (0 as *u8) or an.frame_count == 0 or an.total_ms == 0 or v_start + bvc > (an.vert_count as usize) then
+		local an: *const skel.SkelAnim = &sc.anims[slot]
+		if an.loaded == 0 then
 			rast.render_rs578_model(rt, cam, base, xf)
 			return
 		end
 
-		// Locate keyframes f0, f1 and sub-frame blend factor t_q8 in [0, 255]
-		local rem: u32 = time_ms % an.total_ms
-		local fcnt: usize = an.frame_count as usize
-		local raw: *const u8 = an.raw
-		local f0: usize = 0
-		local dur0: u32 = 20
-		local fi: usize = 0
-		while fi < fcnt do
-			local d: u32 = rd_le16(raw, 16 + fi * 2) as u32
-			if d == 0 then
-				d = 20
-			end
-			if rem < d or fi + 1 == fcnt then
-				f0 = fi
-				dur0 = d
-				break
-			end
-			rem -= d
-			fi += 1
+		local sbase: *const skel.SkelBase = &sc.skel_bases[0]
+		if an.base_id == 1415 then
+			sbase = &sc.skel_bases[1]
 		end
-		local f1: usize = f0 + 1
-		if f1 >= fcnt then
-			f1 = 0
+		local csr: *const skel.SkelMeshCsr = 0 as *const skel.SkelMeshCsr
+		if actor_kind == VPAK_ACTOR_PLAYER then
+			csr = sc.csr_player as *const skel.SkelMeshCsr
+		elseif actor_kind == VPAK_ACTOR_WEAPON then
+			csr = sc.csr_weapon as *const skel.SkelMeshCsr
+		elseif actor_kind == VPAK_ACTOR_COOK then
+			csr = sc.csr_cook as *const skel.SkelMeshCsr
+		elseif actor_kind == VPAK_ACTOR_GOBLIN then
+			csr = sc.csr_goblin as *const skel.SkelMeshCsr
 		end
-		local t_q8: i32 = ((rem * 256) / dur0) as i32
-		if t_q8 > 255 then
-			t_q8 = 255
+		if sbase.loaded == 0 or csr == (0 as *const skel.SkelMeshCsr) then
+			rast.render_rs578_model(rt, cam, base, xf)
+			return
 		end
 
-		// Copy base topology/colors into anim_work and interpolate vx/vy/vz
-		local work: *rs578.Rs578Model = sc.anim_work
-		smem.copy(work as *u8, base as *const u8, sizeof(rs578.Rs578Model))
-
-		local avc: usize = an.vert_count as usize
-		local frames_base: usize = 16 + fcnt * 2
-		local frame_stride: usize = avc * 6
-		local off0: usize = frames_base + f0 * frame_stride
-		local off1: usize = frames_base + f1 * frame_stride
-		local y_off: usize = avc * 2
-		local z_off: usize = avc * 4
-
-		local vi: usize = 0
-		while vi < bvc do
-			local so: usize = (v_start + vi) * 2
-			local x0: i32 = (rd_le16(raw, off0 + so) as i16) as i32
-			local x1: i32 = (rd_le16(raw, off1 + so) as i16) as i32
-			local y0: i32 = (rd_le16(raw, off0 + y_off + so) as i16) as i32
-			local y1: i32 = (rd_le16(raw, off1 + y_off + so) as i16) as i32
-			local z0: i32 = (rd_le16(raw, off0 + z_off + so) as i16) as i32
-			local z1: i32 = (rd_le16(raw, off1 + z_off + so) as i16) as i32
-			work.vx[vi] = (x0 + (((x1 - x0) * t_q8) >> 8)) as i16
-			work.vy[vi] = (y0 + (((y1 - y0) * t_q8) >> 8)) as i16
-			work.vz[vi] = (z0 + (((z1 - z0) * t_q8) >> 8)) as i16
-			vi += 1
+		local pbase: u64 = sc.skel_pose_buf as u64
+		local ctx: skel.SkelEvalCtx
+		ctx.base      = sbase
+		ctx.anim      = an
+		ctx.rest      = base
+		ctx.csr       = csr
+		ctx.pose0     = pbase as *i32
+		ctx.pose1     = (pbase + 12288) as *i32
+		ctx.prev_pose = 0 as *i32
+		ctx.dst       = sc.anim_work
+		ctx.prev_vc   = 0
+		ctx.blend_q8  = 0
+		ctx.save_prev = 0
+		ctx._pad[0]   = 0; ctx._pad[1] = 0; ctx._pad[2] = 0
+		if actor_kind == VPAK_ACTOR_PLAYER then
+			ctx.prev_pose = (pbase + 24576) as *i32
+			ctx.prev_vc   = sc.player_prev_vc
+			ctx.blend_q8  = blend_q8
+			ctx.save_prev = save_prev
 		end
 
-		if sc.vscratch ~= (0 as *u8) and bvc <= 1024 then
-			rast.render_rs578_model_fast(rt, cam, work, xf, sc.vscratch, 0 as *const u32)
+		if not skel.skel_sample_pose(&ctx, time_ms) then
+			rast.render_rs578_model(rt, cam, base, xf)
+			return
+		end
+		if actor_kind == VPAK_ACTOR_PLAYER and save_prev ~= 0 then
+			local sc_mut: *VpakScene = (sc as u64) as *VpakScene
+			sc_mut.player_prev_vc = base.vert_count
+		end
+
+		if sc.vscratch ~= (0 as *u8) and (sc.anim_work.vert_count as usize) <= 1024 then
+			rast.render_rs578_model_fast(rt, cam, sc.anim_work, xf, sc.vscratch, 0 as *const u32)
 		else
-			rast.render_rs578_model(rt, cam, work, xf)
+			rast.render_rs578_model(rt, cam, sc.anim_work, xf)
 		end
 	end
 
