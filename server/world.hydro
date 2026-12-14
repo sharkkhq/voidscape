@@ -235,14 +235,14 @@ region text
 		w.npcs[0].move_kind = sync.MOVE_NONE
 		w.npcs[0].dir1 = 0
 
-		// Spawn stationary Lumbridge Cook NPC in slot 1 at (30, 33)
+		// Spawn stationary Lumbridge Cook NPC in slot 1 at (32, 34) in open courtyard
 		w.npcs[1].active = 1
 		w.npcs[1].size = 1
 		w.npcs[1].plane = 0
-		w.npcs[1].x = 30
-		w.npcs[1].y = 33
-		w.npcs[1].spawn_x = 30
-		w.npcs[1].spawn_y = 33
+		w.npcs[1].x = 32
+		w.npcs[1].y = 34
+		w.npcs[1].spawn_x = 32
+		w.npcs[1].spawn_y = 34
 		w.npcs[1].target_player = 0
 		w.npcs[1].move_kind = sync.MOVE_NONE
 		w.npcs[1].dir1 = 0

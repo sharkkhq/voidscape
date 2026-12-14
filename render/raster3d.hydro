@@ -263,7 +263,9 @@ region text
 					if z >= 0.0 and depth[idx] > z then
 						depth[idx] = z
 						color[idx] = final_col
-						pick[idx] = pick_id
+						if pick_id ~= 0 then
+							pick[idx] = pick_id
+						end
 					end
 				end
 				w0 += dw0_dx

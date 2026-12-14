@@ -1,0 +1,578 @@
+// client/vfx.hydro — Milestone M22 3D Visual Effects & Overhead Badges
+// Portable zero-global, zero-heap Hydro module:
+//   - Spell projectiles (Wind Strike, Fire Surge, Ice Barrage) with smooth parabolic arc
+//   - 3D Ice Barrage crystal freeze block (4 shimmering frost pillars)
+//   - Vengeance skull overhead badge & 3D crimson burst
+//   - Overhead Prayer icons (Protect Melee / Magic / Range)
+//   - Skilling & combat 3D burst particles (wood, ore, fire, hit, ice) with gravity
+
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+
+export const VFX_MAX_PROJ: usize = 8
+export const VFX_MAX_PARTS: usize = 16
+export const VFX_BURST_WOOD: u8 = 1
+export const VFX_BURST_ORE: u8  = 2
+export const VFX_BURST_FIRE: u8 = 3
+export const VFX_BURST_HIT: u8  = 4
+export const VFX_BURST_ICE: u8  = 5
+
+const PROJ_DUR_NS: u64   = 450000000
+const PART_DUR_NS: u64   = 650000000
+const ICE_DUR_NS: u64    = 3500000000
+const VENG_DUR_NS: u64   = 5000000000
+
+const PRAY_PROT_MAGIC: u32 = 1 << 17
+const PRAY_PROT_RANGE: u32 = 1 << 18
+const PRAY_PROT_MELEE: u32 = 1 << 19
+
+export struct VfxPos3
+	x: f32
+	y: f32
+	z: f32
+end
+const assert(sizeof(VfxPos3) == 12)
+const assert(alignof(VfxPos3) == 4)
+const assert(offsetof(VfxPos3, x) == 0)
+const assert(offsetof(VfxPos3, y) == 4)
+const assert(offsetof(VfxPos3, z) == 8)
+
+export struct VfxProjectile
+	active:   u8
+	_pad0:    u8
+	spell_id: u16
+	sx:       f32
+	sz:       f32
+	tx:       f32
+	tz:       f32
+	start_ns: u64
+	dur_ns:   u64
+end
+const assert(sizeof(VfxProjectile) == 40)
+const assert(alignof(VfxProjectile) == 8)
+const assert(offsetof(VfxProjectile, active) == 0)
+const assert(offsetof(VfxProjectile, spell_id) == 2)
+const assert(offsetof(VfxProjectile, sx) == 4)
+const assert(offsetof(VfxProjectile, sz) == 8)
+const assert(offsetof(VfxProjectile, tx) == 12)
+const assert(offsetof(VfxProjectile, tz) == 16)
+const assert(offsetof(VfxProjectile, start_ns) == 24)
+const assert(offsetof(VfxProjectile, dur_ns) == 32)
+
+export struct VfxParticle
+	active:   u8
+	kind:     u8
+	_pad:     u16
+	wx:       f32
+	wy:       f32
+	wz:       f32
+	vx:       f32
+	vy:       f32
+	vz:       f32
+	col:      u32
+	start_ns: u64
+	dur_ns:   u64
+end
+const assert(sizeof(VfxParticle) == 48)
+const assert(alignof(VfxParticle) == 8)
+const assert(offsetof(VfxParticle, active) == 0)
+const assert(offsetof(VfxParticle, kind) == 1)
+const assert(offsetof(VfxParticle, wx) == 4)
+const assert(offsetof(VfxParticle, vx) == 16)
+const assert(offsetof(VfxParticle, col) == 28)
+const assert(offsetof(VfxParticle, start_ns) == 32)
+const assert(offsetof(VfxParticle, dur_ns) == 40)
+
+export struct VfxState
+	projs:             [8]VfxProjectile
+	parts:             [16]VfxParticle
+	ice_active:        u8
+	_p1:               [3]u8
+	ice_x:             f32
+	ice_z:             f32
+	ice_until_ns:      u64
+	veng_until_ns:     u64
+	active_proj_count: u32
+	active_part_count: u32
+end
+const assert(sizeof(VfxState) == 1128)
+const assert(sizeof(VfxState) <= 2048)
+const assert(alignof(VfxState) == 8)
+const assert(offsetof(VfxState, projs) == 0)
+const assert(offsetof(VfxState, parts) == 320)
+const assert(offsetof(VfxState, ice_active) == 1088)
+const assert(offsetof(VfxState, ice_x) == 1092)
+const assert(offsetof(VfxState, ice_z) == 1096)
+const assert(offsetof(VfxState, ice_until_ns) == 1104)
+const assert(offsetof(VfxState, veng_until_ns) == 1112)
+const assert(offsetof(VfxState, active_proj_count) == 1120)
+const assert(offsetof(VfxState, active_part_count) == 1124)
+
+region text
+
+	function clamp_coord_f32(val: f32): f32
+		if val >= -8192.0 and 8192.0 >= val then
+			return val
+		end
+		if val < -8192.0 then
+			return -8192.0
+		end
+		if val > 8192.0 then
+			return 8192.0
+		end
+		return 0.0
+	end
+
+	function unpack_x(xz: u64): f32
+		local qx: i32 = ((xz & 0xFFFFFFFF) as u32) as i32
+		return (qx as f32) * 0.00390625
+	end
+
+	function unpack_z(xz: u64): f32
+		local qz: i32 = ((xz >> 32) as u32) as i32
+		return (qz as f32) * 0.00390625
+	end
+
+	function burst_color(kind: u8, idx: usize): u32
+		local variant: usize = idx % 3
+		if kind == VFX_BURST_WOOD then
+			if variant == 0 then return 0xFF8B5A2B end
+			if variant == 1 then return 0xFF6B4423 end
+			return 0xFF4F8A38
+		elseif kind == VFX_BURST_ORE then
+			if variant == 0 then return 0xFFFFD040 end
+			if variant == 1 then return 0xFFB8B8C0 end
+			return 0xFFFFB020
+		elseif kind == VFX_BURST_FIRE then
+			if variant == 0 then return 0xFFFF6818 end
+			if variant == 1 then return 0xFFFFD840 end
+			return 0xFFFF3810
+		elseif kind == VFX_BURST_HIT then
+			if variant == 0 then return 0xFFD81820 end
+			if variant == 1 then return 0xFFFF3838 end
+			return 0xFFA01018
+		elseif kind == VFX_BURST_ICE then
+			if variant == 0 then return 0xFF60E8FF end
+			if variant == 1 then return 0xFFC0F8FF end
+			return 0xFF28B8F0
+		end
+		return 0xFFE8E8E8
+	end
+
+	function recount_active(v: *VfxState)
+		local pc: u32 = 0
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			if v.projs[i].active ~= 0 then
+				pc += 1
+			end
+			i += 1
+		end
+		v.active_proj_count = pc
+
+		local qc: u32 = 0
+		i = 0
+		while i < VFX_MAX_PARTS do
+			if v.parts[i].active ~= 0 then
+				qc += 1
+			end
+			i += 1
+		end
+		v.active_part_count = qc
+	end
+
+	export function vfx_init(v: *VfxState)
+		if v == nil then
+			return
+		end
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			v.projs[i].active = 0
+			v.projs[i]._pad0 = 0
+			v.projs[i].spell_id = 0
+			v.projs[i].sx = 0.0
+			v.projs[i].sz = 0.0
+			v.projs[i].tx = 0.0
+			v.projs[i].tz = 0.0
+			v.projs[i].start_ns = 0
+			v.projs[i].dur_ns = 0
+			i += 1
+		end
+		i = 0
+		while i < VFX_MAX_PARTS do
+			v.parts[i].active = 0
+			v.parts[i].kind = 0
+			v.parts[i]._pad = 0
+			v.parts[i].wx = 0.0
+			v.parts[i].wy = 0.0
+			v.parts[i].wz = 0.0
+			v.parts[i].vx = 0.0
+			v.parts[i].vy = 0.0
+			v.parts[i].vz = 0.0
+			v.parts[i].col = 0
+			v.parts[i].start_ns = 0
+			v.parts[i].dur_ns = 0
+			i += 1
+		end
+		v.ice_active = 0
+		v._p1[0] = 0
+		v._p1[1] = 0
+		v._p1[2] = 0
+		v.ice_x = 0.0
+		v.ice_z = 0.0
+		v.ice_until_ns = 0
+		v.veng_until_ns = 0
+		v.active_proj_count = 0
+		v.active_part_count = 0
+	end
+
+	export function vfx_pack_xz(x: f32, z: f32): u64
+		local cx: f32 = clamp_coord_f32(x)
+		local cz: f32 = clamp_coord_f32(z)
+		local qx: i32 = (cx * 256.0) as i32
+		local qz: i32 = (cz * 256.0) as i32
+		local lo: u64 = (qx as u32) as u64
+		local hi: u64 = ((qz as u32) as u64) << 32
+		return lo | hi
+	end
+
+	export function vfx_spawn_burst(v: *VfxState, kind: u8, pos: *const VfxPos3, now_ns: u64)
+		if v == nil or pos == nil then
+			return
+		end
+		local px: f32 = clamp_coord_f32(pos.x)
+		local py: f32 = clamp_coord_f32(pos.y)
+		local pz: f32 = clamp_coord_f32(pos.z)
+
+		local dir_x: [6]f32
+		local dir_z: [6]f32
+		local up_v:  [6]f32
+		dir_x[0] =  0.85; dir_z[0] =  0.00; up_v[0] = 1.65
+		dir_x[1] =  0.42; dir_z[1] =  0.74; up_v[1] = 1.35
+		dir_x[2] = -0.45; dir_z[2] =  0.72; up_v[2] = 1.80
+		dir_x[3] = -0.82; dir_z[3] = -0.05; up_v[3] = 1.45
+		dir_x[4] = -0.38; dir_z[4] = -0.76; up_v[4] = 1.70
+		dir_x[5] =  0.44; dir_z[5] = -0.70; up_v[5] = 1.25
+
+		local k: usize = 0
+		while k < 6 do
+			// Prefer inactive or expired slot; otherwise evict oldest start_ns
+			local slot: usize = 0
+			local found: bool = false
+			local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+			local oldest_idx: usize = 0
+			local step: usize = 0
+			while step < VFX_MAX_PARTS do
+				local i: usize = (k + step) % VFX_MAX_PARTS
+				local expired: bool = false
+				if v.parts[i].active == 0 then
+					slot = i
+					found = true
+					break
+				end
+				if v.parts[i].dur_ns == 0 or now_ns < v.parts[i].start_ns or (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
+					expired = true
+				end
+				if expired then
+					slot = i
+					found = true
+					break
+				end
+				if v.parts[i].start_ns < oldest_ns then
+					oldest_ns = v.parts[i].start_ns
+					oldest_idx = i
+				end
+				step += 1
+			end
+			if not found then
+				slot = oldest_idx
+			end
+
+			v.parts[slot].active = 1
+			v.parts[slot].kind = kind
+			v.parts[slot]._pad = 0
+			v.parts[slot].wx = px
+			v.parts[slot].wy = py
+			v.parts[slot].wz = pz
+			v.parts[slot].vx = dir_x[k]
+			v.parts[slot].vy = up_v[k]
+			v.parts[slot].vz = dir_z[k]
+			v.parts[slot].col = burst_color(kind, k)
+			v.parts[slot].start_ns = now_ns
+			v.parts[slot].dur_ns = PART_DUR_NS
+			k += 1
+		end
+
+		recount_active(v)
+	end
+
+	export function vfx_spawn_spell(v: *VfxState, spell_id: u16, src_xz: u64, dst_xz: u64, now_ns: u64)
+		if v == nil then
+			return
+		end
+		local sx: f32 = unpack_x(src_xz)
+		local sz: f32 = unpack_z(src_xz)
+		local tx: f32 = unpack_x(dst_xz)
+		local tz: f32 = unpack_z(dst_xz)
+
+		// Spell 4: Vengeance — 5s glowing skull above player + crimson burst at caster
+		if spell_id == 4 then
+			v.veng_until_ns = now_ns + VENG_DUR_NS
+			local bpos: VfxPos3
+			bpos.x = sx
+			bpos.y = 1.0
+			bpos.z = sz
+			vfx_spawn_burst(v, VFX_BURST_HIT, &bpos, now_ns)
+			return
+		end
+
+		// Allocate projectile slot (evicting oldest if full)
+		local slot: usize = 0
+		local found: bool = false
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local oldest_idx: usize = 0
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			if v.projs[i].active == 0 then
+				slot = i
+				found = true
+				break
+			end
+			if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+				slot = i
+				found = true
+				break
+			end
+			if v.projs[i].start_ns < oldest_ns then
+				oldest_ns = v.projs[i].start_ns
+				oldest_idx = i
+			end
+			i += 1
+		end
+		if not found then
+			slot = oldest_idx
+		end
+
+		v.projs[slot].active = 1
+		v.projs[slot]._pad0 = 0
+		v.projs[slot].spell_id = spell_id
+		v.projs[slot].sx = sx
+		v.projs[slot].sz = sz
+		v.projs[slot].tx = tx
+		v.projs[slot].tz = tz
+		v.projs[slot].start_ns = now_ns
+		v.projs[slot].dur_ns = PROJ_DUR_NS
+
+		// Spell 3: Ice Barrage — 3.5s 3D crystal freeze block + icy cyan burst at target
+		if spell_id == 3 then
+			v.ice_active = 1
+			v.ice_x = tx
+			v.ice_z = tz
+			v.ice_until_ns = now_ns + ICE_DUR_NS
+			local ipos: VfxPos3
+			ipos.x = tx
+			ipos.y = 0.8
+			ipos.z = tz
+			vfx_spawn_burst(v, VFX_BURST_ICE, &ipos, now_ns)
+		end
+
+		recount_active(v)
+	end
+
+	export function vfx_render_3d(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, now_ns: u64)
+		if v == nil or rt == nil or cam == nil then
+			return
+		end
+
+		local box: [6]f32
+
+		// 1. Active spell projectiles
+		local active_projs: u32 = 0
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			if v.projs[i].active ~= 0 then
+				if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+					v.projs[i].active = 0
+				else
+					local elapsed_ns: u64 = now_ns - v.projs[i].start_ns
+					local t: f32 = (elapsed_ns as f32) / (v.projs[i].dur_ns as f32)
+					if t < 0.0 then t = 0.0 end
+					if t > 1.0 then t = 1.0 end
+
+					local wx: f32 = v.projs[i].sx + (v.projs[i].tx - v.projs[i].sx) * t
+					local wz: f32 = v.projs[i].sz + (v.projs[i].tz - v.projs[i].sz) * t
+					local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
+					local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+					local gy: f32 = sy_g + t * (ty_g - sy_g)
+					local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
+
+					local sid: u16 = v.projs[i].spell_id
+					if sid == 2 then
+						// Fire Surge: fiery orange core + bright yellow upper glow
+						box[0] = wx; box[1] = wy; box[2] = wz
+						box[3] = 0.28; box[4] = 0.28; box[5] = 0.28
+						rast.render_box_entity(rt, cam, &box[0], 0xFFFF6818, 0)
+
+						box[0] = wx; box[1] = wy + 0.14; box[2] = wz
+						box[3] = 0.18; box[4] = 0.18; box[5] = 0.18
+						rast.render_box_entity(rt, cam, &box[0], 0xFFFFD840, 0)
+					elseif sid == 3 then
+						// Ice Barrage: cyan crystal orb + frost core
+						box[0] = wx; box[1] = wy; box[2] = wz
+						box[3] = 0.30; box[4] = 0.30; box[5] = 0.30
+						rast.render_box_entity(rt, cam, &box[0], 0xFF60E8FF, 0)
+					else
+						// Wind Strike (1) & default
+						box[0] = wx; box[1] = wy; box[2] = wz
+						box[3] = 0.24; box[4] = 0.24; box[5] = 0.24
+						rast.render_box_entity(rt, cam, &box[0], 0xFFE8F8FF, 0)
+					end
+					active_projs += 1
+				end
+			end
+			i += 1
+		end
+		v.active_proj_count = active_projs
+
+		// 2. 3D Ice Barrage crystal freeze block (4 shimmering frost pillars)
+		if v.ice_active ~= 0 then
+			if now_ns >= v.ice_until_ns then
+				v.ice_active = 0
+			else
+				local ix: f32 = v.ice_x
+				local iz: f32 = v.ice_z
+				local iy: f32 = rast.terrain_surface_height(chunk, ix, iz)
+				local shimmer: u64 = (now_ns >> 25) & 1
+				local col_a: u32 = 0xFF60E8FF
+				local col_b: u32 = 0xFFA8F4FF
+				if shimmer ~= 0 then
+					col_a = 0xFFA8F4FF
+					col_b = 0xFF60E8FF
+				end
+
+				box[0] = ix - 0.34; box[1] = iy; box[2] = iz - 0.34
+				box[3] = 0.24; box[4] = 1.65; box[5] = 0.24
+				rast.render_box_entity(rt, cam, &box[0], col_a, 0)
+
+				box[0] = ix + 0.34; box[1] = iy; box[2] = iz - 0.34
+				box[3] = 0.24; box[4] = 1.80; box[5] = 0.24
+				rast.render_box_entity(rt, cam, &box[0], col_b, 0)
+
+				box[0] = ix - 0.34; box[1] = iy; box[2] = iz + 0.34
+				box[3] = 0.24; box[4] = 1.75; box[5] = 0.24
+				rast.render_box_entity(rt, cam, &box[0], col_b, 0)
+
+				box[0] = ix + 0.34; box[1] = iy; box[2] = iz + 0.34
+				box[3] = 0.24; box[4] = 1.60; box[5] = 0.24
+				rast.render_box_entity(rt, cam, &box[0], col_a, 0)
+			end
+		end
+
+		// 3. Active rising 3D burst particles (gravity -1.8 * dt^2)
+		local active_parts: u32 = 0
+		i = 0
+		while i < VFX_MAX_PARTS do
+			if v.parts[i].active ~= 0 then
+				if v.parts[i].dur_ns == 0 or now_ns < v.parts[i].start_ns or (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
+					v.parts[i].active = 0
+				else
+					local dt_ns: u64 = now_ns - v.parts[i].start_ns
+					local dt: f32 = (dt_ns as f32) * 0.000000001
+					local px: f32 = v.parts[i].wx + v.parts[i].vx * dt
+					local py: f32 = v.parts[i].wy + v.parts[i].vy * dt - 1.8 * dt * dt
+					local pz: f32 = v.parts[i].wz + v.parts[i].vz * dt
+					local min_py: f32 = rast.terrain_surface_height(chunk, px, pz) + 0.15
+					if py < min_py then
+						py = min_py
+					end
+					local life_t: f32 = (dt_ns as f32) / (v.parts[i].dur_ns as f32)
+					local sz: f32 = 0.14 * (1.0 - 0.5 * life_t)
+					if sz < 0.06 then
+						sz = 0.06
+					end
+
+					box[0] = px; box[1] = py; box[2] = pz
+					box[3] = sz; box[4] = sz; box[5] = sz
+					rast.render_box_entity(rt, cam, &box[0], v.parts[i].col, 0)
+					active_parts += 1
+				end
+			end
+			i += 1
+		end
+		v.active_part_count = active_parts
+	end
+
+	export function vfx_render_overheads(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, pray_mask: u32, now_ns: u64)
+		if fb == nil or cam == nil or pos == nil then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 then
+			return
+		end
+
+		local ndc: [4]f32
+		if not cam_mod.camera_project(cam, pos.x, pos.y + 2.05, pos.z, &ndc[0]) then
+			return
+		end
+		// Reject off-screen NDC outside [-1, 1]
+		if not (ndc[0] >= -1.0 and 1.0 >= ndc[0] and ndc[1] >= -1.0 and 1.0 >= ndc[1]) then
+			return
+		end
+
+		local sx_u: u32, sy_u: u32 = cam_mod.camera_ndc_to_px(&ndc[0], fb.w, fb.h)
+		local sx: i32 = sx_u as i32
+		local sy: i32 = sy_u as i32
+		local next_y: i32 = sy - 22
+
+		// 1. RS2009 Overhead Prayer icon badge (18x18 dark stone plate + gold/cyan rim + M/G/R)
+		local prot_bits: u32 = pray_mask & (PRAY_PROT_MELEE | PRAY_PROT_MAGIC | PRAY_PROT_RANGE)
+		if prot_bits ~= 0 then
+			local bx: i32 = sx - 9
+			local by: i32 = next_y
+			local rim_col: u32 = 0xFFD9A638
+			local glyph_col: u32 = 0xFFE6ECF2
+			local lbl: [2]u8
+			lbl[1] = 0
+
+			if (pray_mask & PRAY_PROT_MELEE) ~= 0 then
+				lbl[0] = 77 // 'M' — Protect from Melee (silver)
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFFE6ECF2
+			elseif (pray_mask & PRAY_PROT_MAGIC) ~= 0 then
+				lbl[0] = 71 // 'G' — Protect from Magic (cyan)
+				rim_col = 0xFF42C8E8
+				glyph_col = 0xFF5CE8FF
+			else
+				lbl[0] = 82 // 'R' — Protect from Missiles (green)
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFF68E868
+			end
+
+			swfb.draw_rect_filled(fb, bx, by, 18, 18, 0xFF241E18)
+			swfb.draw_rect_outline(fb, bx, by, 18, 18, rim_col)
+			swfb.draw_rect_outline(fb, bx + 1, by + 1, 16, 16, 0xFF4A3F32)
+			swfb.draw_text_5x7(fb, bx + 6, by + 6, &lbl[0], glyph_col)
+
+			next_y = by - 20
+		end
+
+		// 2. Crimson/bone Vengeance skull badge ("V" + skull rim) right above overhead slot
+		if v ~= nil and now_ns < v.veng_until_ns then
+			local vx: i32 = sx - 9
+			local vy: i32 = next_y
+			local vlbl: [2]u8
+			vlbl[0] = 86 // 'V'
+			vlbl[1] = 0
+
+			swfb.draw_rect_filled(fb, vx, vy, 18, 18, 0xFF3A0C10)
+			swfb.draw_rect_outline(fb, vx, vy, 18, 18, 0xFFEDE2C8)
+			swfb.draw_rect_outline(fb, vx + 1, vy + 1, 16, 16, 0xFFD62828)
+			swfb.draw_rect_filled(fb, vx + 4, vy + 2, 2, 2, 0xFFEDE2C8)
+			swfb.draw_rect_filled(fb, vx + 12, vy + 2, 2, 2, 0xFFEDE2C8)
+			swfb.draw_text_5x7(fb, vx + 6, vy + 6, &vlbl[0], 0xFFFFF4DC)
+		end
+	end
+
+end

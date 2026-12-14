@@ -1,6 +1,6 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M21)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M22)
 // Supports:
-//   --version              prints "voidscape-client 0.21.0 (m21)" and exits 0
+//   --version              prints "voidscape-client 0.22.0 (m22)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
@@ -32,13 +32,15 @@ import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/client/ui_views.hydro.asm" as uiviews
+import "build/gen/client/vfx.hydro.asm" as vfx
 
 const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
 const BACKEND_BYTES:          usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
 const CHUNK_ALLOC_BYTES:      usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
 const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 3760)
-const AUDIO_HOST_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(AudioHost) == 2184)
+const AUDIO_HOST_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
+const VFX_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(VfxState) == 1128)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
 const RHI_RING_ALLOC_BYTES:   usize = 16384   // 16 KiB (>= RHI_CMD_RING_SIZE == 8224)
 
@@ -141,6 +143,7 @@ struct WorldState
     now_ns:            u64
     hud_state:         *const hud_mod.HudState
     ui_state:          *const uiviews.UiState
+    vfx_state:         *vfx.VfxState
     rhi_ring:          *u8
     player_mesh_slot:  u32
     player_vert_count: u32
@@ -1656,7 +1659,27 @@ region text
             draw_pillar(rt, cam, chunk, 36.5, 36.5, 123)
         end
 
-        // 5b. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
+        // 5a. M22 3D VFX (spell projectiles, Ice Barrage frost cube, skilling & combat bursts)
+        if ws.vfx_state ~= nil then
+            vfx.vfx_render_3d(ws.vfx_state, rt, cam, chunk, ws.now_ns)
+        end
+
+        // 5b. M22 Overhead Prayer & Vengeance skull badges (underneath 2D HUD)
+        if not online or online_ready then
+            local ov_fb: fb.SwFb
+            rt_to_swfb(rt, &ov_fb)
+            local p_pos: vfx.VfxPos3
+            p_pos.x = ws.player_x
+            p_pos.y = hp
+            p_pos.z = ws.player_z
+            local pray_mask: u32 = 0
+            if online_ready then
+                pray_mask = nc.pray_active_mask
+            end
+            vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
+        end
+
+        // 5c. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
         draw_hitsplat_overlay(rt, cam, chunk, ws, nc)
 
         // 6. Composite RS2 HD HUD directly over the 3D scene
@@ -1726,6 +1749,7 @@ region text
         ws.now_ns            = 0
         ws.hud_state         = 0 as *const hud_mod.HudState
         ws.ui_state          = 0 as *const uiviews.UiState
+        ws.vfx_state         = nil
         ws.rhi_ring          = nil
         ws.player_mesh_slot  = 0
         ws.player_vert_count = 240
@@ -1927,6 +1951,46 @@ region text
         end
     end
 
+    function synth_sfx_tone(out: *i16, count: u32)
+        local s: u32 = 0
+        while s < count do
+            local phase: u32 = s & 31
+            local amp: i32 = 0
+            if phase < 16 then
+                amp = ((phase as i32) * 512) - 4096
+            else
+                amp = (((32 - phase) as i32) * 512) - 4096
+            end
+            out[s as usize] = amp as i16
+            s = s + 1
+        end
+    end
+
+    function resolve_loc_pos(chunk: *const terr_mod.TerrainChunk, loc_id: u32, is_rs578: u8, out_pos: *vfx.VfxPos3)
+        local lx: f32 = 32.5
+        local lz: f32 = 32.5
+        if loc_id == 200 then
+            if is_rs578 ~= 0 then lx = 30.5; lz = 34.5 else lx = 37.5; lz = 35.5 end
+        elseif loc_id == 201 then
+            if is_rs578 ~= 0 then lx = 33.5; lz = 37.5 else lx = 28.5; lz = 24.5 end
+        elseif loc_id == 202 then
+            if is_rs578 ~= 0 then lx = 35.5; lz = 29.5 else lx = 39.5; lz = 26.5 end
+        elseif loc_id == 203 then
+            if is_rs578 ~= 0 then lx = 29.5; lz = 27.5 else lx = 30.5; lz = 39.5 end
+        elseif loc_id == 220 then
+            if is_rs578 ~= 0 then lx = 35.5; lz = 33.5 else lx = 36.5; lz = 33.5 end
+        elseif loc_id == 221 then
+            if is_rs578 ~= 0 then lx = 36.0; lz = 31.5 else lx = 38.5; lz = 32.5 end
+        elseif loc_id == 222 then
+            if is_rs578 ~= 0 then lx = 34.5; lz = 35.5 else lx = 37.5; lz = 31.5 end
+        elseif loc_id == 241 then
+            lx = 30.5; lz = 30.5
+        end
+        out_pos.x = lx
+        out_pos.y = rast.terrain_surface_height(chunk, lx, lz) + 0.9
+        out_pos.z = lz
+    end
+
     function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64, cache_dir: *const u8, token_ptr: *u8): i64
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
@@ -2111,7 +2175,7 @@ region text
         local ui_st: uiviews.UiState
         uiviews.ui_state_init(&ui_st)
 
-        // M13 Presentation State: 14-tab HUD + World Map 755, AudioHost (live w/ headless fallback), PlayerMeshCache
+        // M13/M22 Presentation State: 14-tab HUD + World Map 755, AudioHost (safe non-blocking ring-only), VfxState, PlayerMeshCache
         local hud_state_mem: *u8 = vm.alloc_rw(HUD_STATE_ALLOC_BYTES)
         local hud_state: *hud_mod.HudState = 0 as *hud_mod.HudState
         if (hud_state_mem as u64) ~= 0 then
@@ -2119,15 +2183,32 @@ region text
             hud_mod.hud_state_init(hud_state, true)
         end
 
+        local vfx_mem: *u8 = vm.alloc_rw(VFX_STATE_ALLOC_BYTES)
+        local vfx_st: *vfx.VfxState = nil
+        if (vfx_mem as u64) ~= 0 then
+            vfx_st = vfx_mem as *vfx.VfxState
+            vfx.vfx_init(vfx_st)
+        end
+
+        local sfx_tone: [256]i16
+        synth_sfx_tone(&sfx_tone[0], 256)
+
         local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
         local audio_host: *audio_mod.AudioHost = 0 as *audio_mod.AudioHost
         if (audio_mem as u64) ~= 0 then
             audio_host = audio_mem as *audio_mod.AudioHost
-            if not audio_mod.audio_host_open(audio_host, false) then
+            if audio_mod.audio_host_open(audio_host, true) then
+                audio_mod.audio_host_unlock_track(audio_host, 76) // Lumbridge: Harmony
+            else
                 vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
                 audio_mem = nil
                 audio_host = 0 as *audio_mod.AudioHost
             end
+        end
+
+        local last_hit_count: u32 = 0
+        if nc ~= (0 as *netc.NetClient) then
+            last_hit_count = nc.hit_count
         end
 
         local mesh_cache_mem: *u8 = vm.alloc_rw(MESH_CACHE_ALLOC_BYTES)
@@ -2166,6 +2247,41 @@ region text
                         chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, nc.region_x, nc.region_y, chunk)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
+                        if vfx_st ~= nil then
+                            vfx.vfx_init(vfx_st)
+                        end
+                        if audio_host ~= (0 as *audio_mod.AudioHost) then
+                            if rstream.region_kind == 1 then
+                                audio_mod.audio_host_unlock_track(audio_host, 33)
+                            elseif rstream.region_kind == 2 then
+                                audio_mod.audio_host_unlock_track(audio_host, 5)
+                            elseif rstream.region_kind == 3 then
+                                audio_mod.audio_host_unlock_track(audio_host, 125)
+                            else
+                                audio_mod.audio_host_unlock_track(audio_host, 76)
+                            end
+                        end
+                    end
+                end
+                if nc.hit_count ~= last_hit_count then
+                    last_hit_count = nc.hit_count
+                    local hx: f32 = nc.hitsplat_x
+                    local hz: f32 = nc.hitsplat_z
+                    if hx < 0.0 or hz < 0.0 then
+                        hx = player_x
+                        hz = player_z
+                    end
+                    if vfx_st ~= nil then
+                        local hpos: vfx.VfxPos3
+                        hpos.x = hx
+                        hpos.y = rast.terrain_surface_height(chunk, hx, hz) + 0.9
+                        hpos.z = hz
+                        vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_HIT, &hpos, now_ns)
+                    end
+                    if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                        if hx >= 0.0 and hx <= 64.0 and hz >= 0.0 and hz <= 64.0 then
+                            mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, hx as i32, hz as i32)
+                        end
                     end
                 end
             end
@@ -2219,6 +2335,12 @@ region text
                             hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_LUMBRIDGE_X
                             last_net_ry = terr_mod.REGION_LUMBRIDGE_Y
+                            if vfx_st ~= nil then
+                                vfx.vfx_init(vfx_st)
+                            end
+                            if audio_host ~= (0 as *audio_mod.AudioHost) then
+                                audio_mod.audio_host_unlock_track(audio_host, 76)
+                            end
                         elseif ev.a == EVDEV_KEY_F7 then
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
@@ -2227,6 +2349,12 @@ region text
                             hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_DRAYNOR_X
                             last_net_ry = terr_mod.REGION_DRAYNOR_Y
+                            if vfx_st ~= nil then
+                                vfx.vfx_init(vfx_st)
+                            end
+                            if audio_host ~= (0 as *audio_mod.AudioHost) then
+                                audio_mod.audio_host_unlock_track(audio_host, 33)
+                            end
                         elseif ev.a == EVDEV_KEY_F8 then
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
@@ -2235,6 +2363,12 @@ region text
                             hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_AL_KHARID_X
                             last_net_ry = terr_mod.REGION_AL_KHARID_Y
+                            if vfx_st ~= nil then
+                                vfx.vfx_init(vfx_st)
+                            end
+                            if audio_host ~= (0 as *audio_mod.AudioHost) then
+                                audio_mod.audio_host_unlock_track(audio_host, 5)
+                            end
                         elseif ev.a == EVDEV_KEY_F9 then
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
@@ -2243,6 +2377,12 @@ region text
                             hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_VARROCK_X
                             last_net_ry = terr_mod.REGION_VARROCK_Y
+                            if vfx_st ~= nil then
+                                vfx.vfx_init(vfx_st)
+                            end
+                            if audio_host ~= (0 as *audio_mod.AudioHost) then
+                                audio_mod.audio_host_unlock_track(audio_host, 125)
+                            end
                         elseif ev.a == EVDEV_KEY_B then
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
@@ -2559,6 +2699,49 @@ region text
                                     local ui_act: u32 = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
                                     if ui_act == uiviews.UI_ACT_LOGOUT then
                                         running = false
+                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
+                                        local spell_id: u16 = (ui_act >> 8) as u16
+                                        local req_lvl: u8 = 255
+                                        if spell_id == 1 then
+                                            req_lvl = 1
+                                        elseif spell_id == 2 then
+                                            req_lvl = 95
+                                        elseif spell_id == 3 or spell_id == 4 then
+                                            req_lvl = 94
+                                        end
+                                        local gx: f32 = 35.5
+                                        local gz: f32 = 30.5
+                                        local can_cast: bool = false
+                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                            if nc.skill_lvl[6] >= req_lvl then
+                                                if spell_id == 4 then
+                                                    gx = player_x
+                                                    gz = player_z
+                                                    can_cast = true
+                                                elseif spell_id >= 1 and spell_id <= 3 then
+                                                    local gi: u32 = 0
+                                                    while gi < netc.MAX_NET_NPCS do
+                                                        if nc.npcs[gi as usize].active ~= 0 and nc.npcs[gi as usize].npc_type == NPC_TYPE_GOBLIN then
+                                                            gx = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_x, nc.npcs[gi as usize].curr_x, nc.npcs[gi as usize].step_tick_ns, now_ns)
+                                                            gz = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_y, nc.npcs[gi as usize].curr_y, nc.npcs[gi as usize].step_tick_ns, now_ns)
+                                                            can_cast = true
+                                                            break
+                                                        end
+                                                        gi = gi + 1
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if can_cast then
+                                            if vfx_st ~= nil then
+                                                vfx.vfx_spawn_spell(vfx_st, spell_id, vfx.vfx_pack_xz(player_x, player_z), vfx.vfx_pack_xz(gx, gz), now_ns)
+                                            end
+                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                                                if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
+                                                    mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, player_x as i32, player_z as i32)
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
@@ -2572,9 +2755,25 @@ region text
                                             if is_online_ready then
                                                 netc.net_client_send_skill_action(nc, 1, 0, 0)
                                             end
+                                            local bpos: vfx.VfxPos3
+                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
+                                            if vfx_st ~= nil then
+                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_WOOD, &bpos, now_ns)
+                                            end
+                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
+                                            end
                                         elseif peid >= 220 and peid <= 222 then
                                             if is_online_ready then
                                                 netc.net_client_send_skill_action(nc, 2, 0, 0)
+                                            end
+                                            local bpos: vfx.VfxPos3
+                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
+                                            if vfx_st ~= nil then
+                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_ORE, &bpos, now_ns)
+                                            end
+                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
                                             end
                                         elseif peid == 240 then
                                             inp.ctx_menu_clear(&router)
@@ -2587,6 +2786,14 @@ region text
                                         elseif peid == 241 then
                                             if is_online_ready then
                                                 netc.net_client_send_skill_action(nc, 4, 0, 0)
+                                            end
+                                            local bpos: vfx.VfxPos3
+                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
+                                            if vfx_st ~= nil then
+                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_FIRE, &bpos, now_ns)
+                                            end
+                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
                                             end
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
@@ -2749,6 +2956,7 @@ region text
                 ws.now_ns            = now_ns
                 ws.hud_state         = hud_state as *const hud_mod.HudState
                 ws.ui_state          = &ui_st as *const uiviews.UiState
+                ws.vfx_state         = vfx_st
                 ws.rhi_ring          = rhi_ring
                 ws.player_mesh_slot  = local_mesh_slot
                 ws.player_vert_count = 240
@@ -2771,14 +2979,18 @@ region text
             end
 
             if audio_host ~= (0 as *audio_mod.AudioHost) then
-                mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
-                // Pump up to 4 x 256-frame blocks (21.3 ms @ 48 kHz) per 16 ms frame to prevent XRUN starvation
+                if ui_st.music_muted ~= 0 then
+                    audio_host.mixer.master_q15 = 0
+                else
+                    audio_host.mixer.master_q15 = 32767
+                end
+                if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
+                    mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
+                end
                 local ablk: u32 = 0
-                while ablk < 4 do
-                    if audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES) <= 0 then
-                        break
-                    end
-                    ablk += 1
+                while ablk < 3 do
+                    audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES)
+                    ablk = ablk + 1
                 end
             end
 
@@ -2802,6 +3014,9 @@ region text
             audio_mod.audio_host_close(audio_host)
             vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
         end
+        if (vfx_mem as u64) ~= 0 then
+            vm.free(vfx_mem, VFX_STATE_ALLOC_BYTES)
+        end
         if hud_state ~= (0 as *hud_mod.HudState) then
             vm.free(hud_state_mem, HUD_STATE_ALLOC_BYTES)
         end
@@ -2819,7 +3034,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.21.0 (m21)\n")
+            write_stdout("voidscape-client 0.22.0 (m22)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
