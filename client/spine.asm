@@ -38,6 +38,7 @@ import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
+import "build/gen/client/ui_views.hydro.asm" as uiviews
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/client/net_client.hydro.asm" as netc
@@ -85,6 +86,8 @@ _client_entry:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit uiviews.text
+	emit uiviews.rodata
 	emit rhi.text
 	emit rhi.rodata
 	emit proto.text
@@ -191,6 +194,8 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit uiviews.text
+	emit uiviews.rodata
 	emit rhi.text
 	emit rhi.rodata
 	emit proto.text
@@ -278,6 +283,7 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit uiviews.text
 	emit rhi.text
 	emit proto.text
 	emit sync.text
@@ -312,6 +318,7 @@ text_end:
 rdata_start:
 	emit rhi.rodata
 	emit netc.rodata
+	emit uiviews.rodata
 	emit cmain.rodata
 	emit crc32.rodata
 	emit crc32c.rodata
