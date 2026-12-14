@@ -116,7 +116,7 @@ function parse_hex_pubkey32(hex: *const u8, out32: *u8): bool
 end
 
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-server 0.18.0 (m18)\n")
+	print_cstr(STDOUT_FD, "voidscape-server 1.0.0 (Build 1)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-server --help | -h\n")
@@ -573,7 +573,7 @@ function server_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-server 0.18.0 (m18)\n")
+		print_cstr(STDOUT_FD, "voidscape-server 1.0.0 (Build 1)\n")
 		return 0
 	end
 

@@ -82,7 +82,7 @@ function print_u32_hex(fd: i64, val: u32)
 end
 
 function print_help()
-	print_cstr(STDOUT_FD, "voidscape-toolkit 0.18.0 (m18)\n")
+	print_cstr(STDOUT_FD, "voidscape-toolkit 1.0.0 (Build 1)\n")
 	print_cstr(STDOUT_FD, "Usage:\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit --version | -v\n")
 	print_cstr(STDOUT_FD, "  voidscape-toolkit --help | -h\n")
@@ -409,7 +409,7 @@ function toolkit_main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 
 	if cli.has_flag(argc, argv, "--version") ~= 0 or cli.has_flag(argc, argv, "-v") ~= 0 then
-		print_cstr(STDOUT_FD, "voidscape-toolkit 0.18.0 (m18)\n")
+		print_cstr(STDOUT_FD, "voidscape-toolkit 1.0.0 (Build 1)\n")
 		return 0
 	end
 

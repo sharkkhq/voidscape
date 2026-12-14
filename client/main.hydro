@@ -1,6 +1,6 @@
 // client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M22)
 // Supports:
-//   --version              prints "voidscape-client 0.22.0 (m22)" and exits 0
+//   --version              prints "voidscape-client 1.0.0 (Build 1)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
@@ -636,7 +636,7 @@ region text
         if hud.chat_w > 120 and hud.chat_h > 48 then
             local cx: i32 = (hud.chat_x as i32) + 8
             local cy: i32 = (hud.chat_y as i32) + 8
-            fb.draw_text_5x7(&sfb, cx, cy, "VOIDSCAPE 2009 HD", 0xFFFFD700)
+            fb.draw_text_5x7(&sfb, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
             if online_ready then
                 fb.draw_text_5x7(&sfb, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
             elseif online then
@@ -841,13 +841,13 @@ region text
         // Title bar with active Dec 2009 region name
         fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 20, 0xFF1E1913)
         if rkind == 1 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - DRAYNOR", 0xFFFFD700)
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - DRAYNOR", 0xFFFFD700)
         elseif rkind == 2 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - AL KHARID", 0xFFFFD700)
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - AL KHARID", 0xFFFFD700)
         elseif rkind == 3 then
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - VARROCK", 0xFFFFD700)
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - VARROCK", 0xFFFFD700)
         else
-            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP 755 - LUMBRIDGE", 0xFFFFD700)
+            fb.draw_text_5x7(&sfb, mx + 10, my + 10, "WORLD MAP - LUMBRIDGE", 0xFFFFD700)
         end
         if mw > 360 then
             fb.draw_text_5x7(&sfb, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
@@ -2080,7 +2080,7 @@ region text
         cfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT
         cfg.width         = 1280
         cfg.height        = 720
-        cfg.title_utf8_z  = ("Voidscape (2009 RS2 HD)" as *const u8) as u64
+        cfg.title_utf8_z  = ("Voidscape — Build 1" as *const u8) as u64
         cfg.app_id_utf8_z = ("voidscape-client" as *const u8) as u64
         cfg.platform_ctx  = platform_ctx
         cfg.backdrop      = wabi.WIN_BLUR_NONE
@@ -3034,7 +3034,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.22.0 (m22)\n")
+            write_stdout("voidscape-client 1.0.0 (Build 1)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
