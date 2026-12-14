@@ -12,7 +12,12 @@ import "std/os/time.asm" as ostime
 import "std/os/net.asm" as osnet
 import "std/os/audio.asm" as os_audio
 import "std/mem.asm" as mem
+import "std/str.asm" as sstr
+import "std/hash/crc32.asm" as crc32
 import "std/hash/crc32c.asm" as crc32c
+import "std/compress/deflate.asm" as deflate
+import "std/compress/gzip.asm" as gzip
+import "std/compress/bzip2.asm" as bzip2
 import "std/cli.asm" as cli
 import "std/crypto/fe25519.asm" as fe
 import "std/crypto/x25519.asm" as x25519
@@ -26,7 +31,9 @@ import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
@@ -70,7 +77,10 @@ _client_entry:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit rs578.text
+	emit rs578.rodata
 	emit rast.text
+	emit assets.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -98,6 +108,14 @@ _client_entry:
 	emit noise.text
 	emit rng.text
 	emit bs.text
+	emit sstr.text
+	emit crc32.text
+	emit crc32.rodata
+	emit deflate.text
+	emit deflate.rodata
+	emit gzip.text
+	emit bzip2.text
+	emit bzip2.rodata
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -165,7 +183,10 @@ _start:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit rs578.text
+	emit rs578.rodata
 	emit rast.text
+	emit assets.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -199,6 +220,14 @@ _start:
 	emit noise.text
 	emit rng.text
 	emit bs.text
+	emit sstr.text
+	emit crc32.text
+	emit crc32.rodata
+	emit deflate.text
+	emit deflate.rodata
+	emit gzip.text
+	emit bzip2.text
+	emit bzip2.rodata
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -242,7 +271,9 @@ _start:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit rs578.text
 	emit rast.text
+	emit assets.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -255,6 +286,7 @@ _start:
 	emit win.text
 	emit wcsd.text
 	emit mem.text
+	emit sstr.text
 	emit vm.text
 	emit osfs.text
 	emit ostime.text
@@ -267,6 +299,10 @@ _start:
 	emit noise.text
 	emit rng.text
 	emit bs.text
+	emit crc32.text
+	emit deflate.text
+	emit gzip.text
+	emit bzip2.text
 	emit crc32c.text
 	emit cli.text
 
@@ -277,7 +313,11 @@ rdata_start:
 	emit rhi.rodata
 	emit netc.rodata
 	emit cmain.rodata
+	emit crc32.rodata
 	emit crc32c.rodata
+	emit deflate.rodata
+	emit bzip2.rodata
+	emit rs578.rodata
 	emit vm.rdata
 	emit osfs.rdata
 	emit ostime.rdata

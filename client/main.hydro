@@ -1,12 +1,13 @@
-// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M18)
+// client/main.hydro — Voidscape Platform-Agnostic Client Executable Entrypoint (Milestone M20)
 // Supports:
-//   --version              prints "voidscape-client 0.18.0 (m18)" and exits 0
+//   --version              prints "voidscape-client 0.20.0 (m20)" and exits 0
 //   --headless-smoke       queries RHI caps, renders 3D Lumbridge + entities + HUD at 640x480,
 //                          1920x1080, 3440x1440, asserts R32_UINT picking + deterministic CRC32C
 //   --selftest-audio-soak  opens AudioHost in CTX_RING_ONLY mode, mixes 256 blocks (65,536 frames)
 //                          with active mixer voices, asserts 0 underruns
 //   --connect <ip:port>    connects to a live voidscape-server over Noise_XX
 //   --account <u64>        authenticates with a persistent 64-bit account ID on --connect
+//   --cache <dir>          loads real Dec 21, 2009 RS2 Build 578 terrain, 3D models & item icons
 //   (default)              opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
@@ -27,6 +28,7 @@ import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
+import "build/gen/client/cache_assets.hydro.asm" as assets
 
 const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
 const BACKEND_BYTES:          usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
@@ -94,6 +96,8 @@ struct BoneBoxDesc
     sx:      f32
     sy:      f32
     sz:      f32
+    cos_y:   f32
+    sin_y:   f32
     col:     u32
     pick_id: u32
 end
@@ -102,6 +106,7 @@ struct ActorDesc
     wx:        f32
     wy:        f32
     wz:        f32
+    yaw_rad:   f32
     tunic_col: u32
     pants_col: u32
     skin_col:  u32
@@ -124,6 +129,7 @@ end
 struct WorldState
     player_x:          f32
     player_z:          f32
+    player_yaw:        f32
     tick:              u32
     player_moving:     u32
     cursor_xy:         u64
@@ -133,6 +139,8 @@ struct WorldState
     player_mesh_slot:  u32
     player_vert_count: u32
     region_stream:     *const terr_mod.RegionStreamState
+    assets:            *const assets.Rs578AssetBank
+    chunk_is_rs578:    u8
 end
 
 region text
@@ -584,7 +592,7 @@ region text
         end
     end
 
-    function draw_live_hud_details(rt: *rast.RenderTarget3D, nc: *const netc.NetClient, hud_state: *const hud_mod.HudState)
+    function draw_live_hud_details(rt: *rast.RenderTarget3D, nc: *const netc.NetClient, hud_state: *const hud_mod.HudState, bank: *const assets.Rs578AssetBank)
         local sfb: fb.SwFb
         rt_to_swfb(rt, &sfb)
         local hud: fb.HudLayout
@@ -724,8 +732,10 @@ region text
                                 local iw: i32 = cell_w - 8
                                 local ih: i32 = cell_h - 8
                                 if iw > 4 and ih > 4 then
-                                    fb.draw_rect_filled(&sfb, sx, sy, iw, ih, item_color(item_id))
-                                    fb.draw_rect_outline(&sfb, sx, sy, iw, ih, 0xFF181410)
+                                    if not assets.assets_blit_item_icon(bank, &sfb, item_id, sx, sy, assets.assets_pack_wh(iw, ih)) then
+                                        fb.draw_rect_filled(&sfb, sx, sy, iw, ih, item_color(item_id))
+                                        fb.draw_rect_outline(&sfb, sx, sy, iw, ih, 0xFF181410)
+                                    end
                                     if amt > 1 then
                                         fb.draw_u32_5x7(&sfb, sx + 1, sy + 1, amt, 0xFFFFFF00)
                                     end
@@ -746,8 +756,12 @@ region text
                         fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 22, "WEAPON:", 0xFFE0D4C0)
                         fb.draw_u32_5x7(&sfb, gx0 + 50, gy0 + 22, wep_id, 0xFF80F0FF)
                         if wep_id ~= 0 then
-                            fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 36, 28, 28, item_color(wep_id))
-                            fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 36, 28, 28, 0xFFD9A638)
+                            if not assets.assets_blit_item_icon(bank, &sfb, wep_id, gx0 + 4, gy0 + 36, assets.assets_pack_wh(36, 32)) then
+                                fb.draw_rect_filled(&sfb, gx0 + 4, gy0 + 36, 28, 28, item_color(wep_id))
+                                fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 36, 28, 28, 0xFFD9A638)
+                            else
+                                fb.draw_rect_outline(&sfb, gx0 + 4, gy0 + 36, 36, 32, 0xFFD9A638)
+                            end
                         end
                     elseif active_tab == hud_mod.TAB_SKILLS then
                         fb.draw_text_5x7(&sfb, gx0 + 4, gy0 + 4, "SKILLS", 0xFFFFD700)
@@ -858,7 +872,7 @@ region text
             return
         end
 
-        local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
+        local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
         local ndc: [4]f32
         if not cam_mod.camera_project(cam, nx, nh + 1.55, nz, &ndc[0]) then
             return
@@ -1083,7 +1097,7 @@ region text
     end
 
     function draw_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
-        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
 
@@ -1107,7 +1121,7 @@ region text
     end
 
     function draw_willow_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
-        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
 
@@ -1129,7 +1143,7 @@ region text
     end
 
     function draw_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
-        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
         box[0] = wx
@@ -1142,7 +1156,7 @@ region text
     end
 
     function draw_sandstone_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
-        local h: f32 = terr_mod.terrain_height_at(chunk, wx as u32, wz as u32)
+        local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
         box[0] = wx
@@ -1206,9 +1220,12 @@ region text
         if sc <= 0.01 then
             return
         end
-        local bx: f32 = d.wx + ((b.tx_q8 as f32) * 0.00390625)
-        local by_c: f32 = d.wy + ((b.ty_q8 as f32) * 0.00390625)
-        local bz: f32 = d.wz + ((b.tz_q8 as f32) * 0.00390625)
+        local lx: f32 = (b.tx_q8 as f32) * 0.00390625
+        local ly: f32 = (b.ty_q8 as f32) * 0.00390625
+        local lz: f32 = (b.tz_q8 as f32) * 0.00390625
+        local bx: f32 = d.wx + (lx * d.cos_y + lz * d.sin_y)
+        local by_c: f32 = d.wy + ly
+        local bz: f32 = d.wz + (-lx * d.sin_y + lz * d.cos_y)
         local rsx: f32 = d.sx * sc
         local rsy: f32 = d.sy * sc
         local rsz: f32 = d.sz * sc
@@ -1265,6 +1282,8 @@ region text
         bd.wx = ad.wx
         bd.wy = ad.wy
         bd.wz = ad.wz
+        bd.cos_y = cam_mod.cos_f32(ad.yaw_rad)
+        bd.sin_y = cam_mod.sin_f32(ad.yaw_rad)
         bd.pick_id = ad.pick_id
 
         // Left & Right Legs
@@ -1325,13 +1344,93 @@ region text
         rhi.rhi_cmd_push(ring, &cmd as *const u8)
     end
 
+    function yaw_from_delta(dx: f32, dz: f32): f32
+        if not (dx >= -1e9 and 1e9 >= dx and dz >= -1e9 and 1e9 >= dz) then
+            return 0.0
+        end
+        local ax: f32 = dx
+        if ax < 0.0 then
+            ax = -ax
+        end
+        local az: f32 = dz
+        if az < 0.0 then
+            az = -az
+        end
+        if az >= ax * 2.4142135 then
+            if dz >= 0.0 then
+                return 0.0
+            end
+            return 3.1415927
+        elseif ax >= az * 2.4142135 then
+            if dx >= 0.0 then
+                return 1.5707963
+            end
+            return -1.5707963
+        else
+            if dx >= 0.0 and dz >= 0.0 then
+                return 0.7853982
+            elseif dx >= 0.0 and dz < 0.0 then
+                return 2.3561945
+            elseif dx < 0.0 and dz >= 0.0 then
+                return -0.7853982
+            end
+            return -2.3561945
+        end
+    end
+
+    function draw_rs578_goblin(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, bank: *const assets.Rs578AssetBank, xf: *const rast.RsModelXform)
+        local pi: usize = 0
+        while pi < 6 do
+            rast.render_rs578_model(rt, cam, &bank.goblin_parts[pi], xf)
+            pi = pi + 1
+        end
+    end
+
+    function pack_scenery(wx: f32, wz: f32, loc_id: u32, is_rock: u32): u64
+        local x_q4: u32 = (wx * 16.0) as u32
+        local z_q4: u32 = (wz * 16.0) as u32
+        return (x_q4 as u64) | ((z_q4 as u64) << 16) | ((loc_id as u64) << 32) | ((is_rock as u64) << 63)
+    end
+
+    function draw_rs578_scenery(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x7FFFFFFF) as u32
+        local is_rock: u32 = (packed >> 63) as u32
+        local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
+        local xf: rast.RsModelXform
+        xf.wx        = wx
+        xf.wy        = h
+        xf.wz        = wz
+        xf.yaw_rad   = 0.0
+        xf.scale     = 1.0
+        xf.pick_id   = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
+        xf.tint_rgb  = 0
+        xf.two_sided = 1
+        xf._pad[0]   = 0
+        xf._pad[1]   = 0
+        xf._pad[2]   = 0
+        if is_rock ~= 0 then
+            xf.two_sided = 0
+            rast.render_rs578_model(rt, cam, &bank.rock_model, &xf)
+        else
+            rast.render_rs578_model(rt, cam, &bank.tree_model, &xf)
+        end
+    end
+
     // Renders the complete 3D world + skeletal actors + RHI cmd ring + anchored RS2 HD HUD overlay + context menu
     function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient)
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
         rast.rt3d_clear(rt, SKY_RGBA)
 
-        // 2. Render visible 64x64 region terrain tiles
-        rast.render_terrain_visible(rt, cam, chunk, ws.tick)
+        local has_assets: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0
+
+        // 2. Render visible 64x64 region terrain tiles (real Build 578 palette ONLY when RS578 chunk loaded)
+        if has_assets and ws.chunk_is_rs578 ~= 0 then
+            rast.render_terrain_visible_pal(rt, cam, chunk, &ws.assets.palette, ws.tick)
+        else
+            rast.render_terrain_visible(rt, cam, chunk, ws.tick)
+        end
 
         // 2b. Reset per-frame RHI command ring before submitting actor draws
         if (ws.rhi_ring as u64) ~= 0 then
@@ -1339,7 +1438,7 @@ region text
         end
 
         // 3. Render Local Player skeletal avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
-        local hp: f32 = terr_mod.terrain_height_at(chunk, ws.player_x as u32, ws.player_z as u32)
+        local hp: f32 = rast.terrain_surface_height(chunk, ws.player_x, ws.player_z)
         local local_idx: u32 = 1
         local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
         local online_ready: bool = online and nc.logged_in ~= 0
@@ -1371,11 +1470,35 @@ region text
             if p_verts == 0 then
                 p_verts = 240
             end
-            ad.wx = ws.player_x; ad.wy = hp; ad.wz = ws.player_z
+            local use_real_bronze: bool = has_assets and wep_id == 1321 and ws.assets.has_bronze_scim ~= 0
+            local use_real_rune: bool = has_assets and wep_id == 1333 and ws.assets.has_rune_scim ~= 0
+            ad.wx = ws.player_x; ad.wy = hp; ad.wz = ws.player_z; ad.yaw_rad = ws.player_yaw
             ad.tunic_col = PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
             ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
             rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
+            if use_real_bronze or use_real_rune then
+                ad.weapon_id = 0
+            end
             draw_skeletal_actor(rt, cam, &pose, &ad)
+            if use_real_bronze or use_real_rune then
+                local wxf: rast.RsModelXform
+                wxf.wx        = ws.player_x
+                wxf.wy        = hp
+                wxf.wz        = ws.player_z
+                wxf.yaw_rad   = ws.player_yaw + 3.14159265
+                wxf.scale     = 1.0
+                wxf.pick_id   = player_pid
+                wxf.tint_rgb  = 0
+                wxf.two_sided = 1
+                wxf._pad[0]   = 0
+                wxf._pad[1]   = 0
+                wxf._pad[2]   = 0
+                if use_real_bronze then
+                    rast.render_rs578_model(rt, cam, &ws.assets.scim_bronze, &wxf)
+                else
+                    rast.render_rs578_model(rt, cam, &ws.assets.scim_rune, &wxf)
+                end
+            end
         end
 
         local rkind: u8 = 0
@@ -1390,11 +1513,17 @@ region text
                 if nc.remote_players[ri as usize].active ~= 0 then
                     local rx: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_x, nc.remote_players[ri as usize].curr_x, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
                     local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
-                    local rh: f32 = terr_mod.terrain_height_at(chunk, rx as u32, rz as u32)
+                    local rh: f32 = rast.terrain_surface_height(chunk, rx, rz)
                     local rpid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, nc.remote_players[ri as usize].entity_id as u32, 0)
                     local r_moving: bool = nc.remote_players[ri as usize].prev_x ~= nc.remote_players[ri as usize].curr_x or nc.remote_players[ri as usize].prev_y ~= nc.remote_players[ri as usize].curr_y
+                    local ryaw: f32 = 0.0
+                    if r_moving then
+                        local rdx: f32 = (nc.remote_players[ri as usize].curr_x as i32 - nc.remote_players[ri as usize].prev_x as i32) as f32
+                        local rdz: f32 = (nc.remote_players[ri as usize].curr_y as i32 - nc.remote_players[ri as usize].prev_y as i32) as f32
+                        ryaw = yaw_from_delta(rdx, rdz)
+                    end
                     compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
-                    ad.wx = rx; ad.wy = rh; ad.wz = rz
+                    ad.wx = rx; ad.wy = rh; ad.wz = rz; ad.yaw_rad = ryaw
                     ad.tunic_col = REMOTE_PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                     ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
                     rhi_push_actor(ws.rhi_ring, &ad, 128 + ri, 240, 1)
@@ -1408,51 +1537,130 @@ region text
                 if nc.npcs[ni as usize].active ~= 0 then
                     local nx: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
                     local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                    local nh: f32 = terr_mod.terrain_height_at(chunk, nx as u32, nz as u32)
+                    local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
                     local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
                     local n_moving: bool = nc.npcs[ni as usize].prev_x ~= nc.npcs[ni as usize].curr_x or nc.npcs[ni as usize].prev_y ~= nc.npcs[ni as usize].curr_y
+                    local nyaw: f32 = 0.0
+                    if n_moving then
+                        local ndx: f32 = (nc.npcs[ni as usize].curr_x as i32 - nc.npcs[ni as usize].prev_x as i32) as f32
+                        local ndz: f32 = (nc.npcs[ni as usize].curr_y as i32 - nc.npcs[ni as usize].prev_y as i32) as f32
+                        nyaw = yaw_from_delta(ndx, ndz)
+                    end
 
                     if nc.npcs[ni as usize].npc_type == NPC_TYPE_COOK then
-                        compute_actor_pose(&pose, 0, n_moving, false, ws.now_ns)
-                        ad.wx = nx; ad.wy = nh; ad.wz = nz
+                        ad.wx = nx; ad.wy = nh; ad.wz = nz; ad.yaw_rad = nyaw
                         ad.tunic_col = COOK_BODY_RGBA; ad.pants_col = COOK_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                         ad.weapon_id = 0; ad.is_cook = 1; ad.is_goblin = 0; ad.pick_id = npid
                         rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 280, 2)
-                        draw_skeletal_actor(rt, cam, &pose, &ad)
+                        if has_assets and ws.assets.has_cook ~= 0 then
+                            local cxf: rast.RsModelXform
+                            cxf.wx        = nx
+                            cxf.wy        = nh
+                            cxf.wz        = nz
+                            cxf.yaw_rad   = nyaw + 3.14159265
+                            cxf.scale     = 1.0
+                            cxf.pick_id   = npid
+                            cxf.tint_rgb  = 0
+                            cxf.two_sided = 1
+                            cxf._pad[0]   = 0
+                            cxf._pad[1]   = 0
+                            cxf._pad[2]   = 0
+                            rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
+                        else
+                            compute_actor_pose(&pose, 0, n_moving, false, ws.now_ns)
+                            draw_skeletal_actor(rt, cam, &pose, &ad)
+                        end
                     else
-                        compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
-                        ad.wx = nx; ad.wy = nh; ad.wz = nz
+                        ad.wx = nx; ad.wy = nh; ad.wz = nz; ad.yaw_rad = nyaw
                         ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
                         ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = npid
                         rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 220, 2)
-                        draw_skeletal_actor(rt, cam, &pose, &ad)
+                        if has_assets and ws.assets.has_goblin ~= 0 and nc.npcs[ni as usize].npc_type == NPC_TYPE_GOBLIN then
+                            local gxf: rast.RsModelXform
+                            gxf.wx        = nx
+                            gxf.wy        = nh
+                            gxf.wz        = nz
+                            gxf.yaw_rad   = nyaw + 3.14159265
+                            gxf.scale     = 1.0
+                            gxf.pick_id   = npid
+                            gxf.tint_rgb  = 0
+                            gxf.two_sided = 1
+                            gxf._pad[0]   = 0
+                            gxf._pad[1]   = 0
+                            gxf._pad[2]   = 0
+                            draw_rs578_goblin(rt, cam, ws.assets, &gxf)
+                        else
+                            compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
+                            draw_skeletal_actor(rt, cam, &pose, &ad)
+                        end
                     end
                 end
                 ni = ni + 1
             end
         elseif rkind == 0 then
-            local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
+            local hg: f32 = rast.terrain_surface_height(chunk, 35.5, 30.5)
             local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
-            compute_actor_pose(&pose, 1, false, false, ws.now_ns)
-            ad.wx = 35.5; ad.wy = hg; ad.wz = 30.5
+            ad.wx = 35.5; ad.wy = hg; ad.wz = 30.5; ad.yaw_rad = 0.0
             ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
             ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = goblin_pid
             rhi_push_actor(ws.rhi_ring, &ad, 160, 220, 2)
-            draw_skeletal_actor(rt, cam, &pose, &ad)
+            if has_assets and ws.assets.has_goblin ~= 0 then
+                local gxf: rast.RsModelXform
+                gxf.wx        = 35.5
+                gxf.wy        = hg
+                gxf.wz        = 30.5
+                gxf.yaw_rad   = 3.14159265
+                gxf.scale     = 1.0
+                gxf.pick_id   = goblin_pid
+                gxf.tint_rgb  = 0
+                gxf.two_sided = 1
+                gxf._pad[0]   = 0
+                gxf._pad[1]   = 0
+                gxf._pad[2]   = 0
+                draw_rs578_goblin(rt, cam, ws.assets, &gxf)
+            else
+                compute_actor_pose(&pose, 1, false, false, ws.now_ns)
+                draw_skeletal_actor(rt, cam, &pose, &ad)
+            end
         end
 
         // 5. Render region-specific decorative landmarks (PICK_LOC)
         if rkind == 0 then
-            // Lumbridge Castle pillars & meadow trees
+            // Lumbridge Castle pillars, meadow trees & mining rocks
             draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
             draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
             draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
             draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
 
-            draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
-            draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
-            draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
-            draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+            if has_assets and ws.assets.has_tree ~= 0 then
+                if ws.chunk_is_rs578 ~= 0 then
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(30.5, 34.5, 200, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(33.5, 37.5, 201, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(35.5, 29.5, 202, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(29.5, 27.5, 203, 0))
+                else
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 35.5, 200, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 24.5, 201, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(39.5, 26.5, 202, 0))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(30.5, 39.5, 203, 0))
+                end
+            else
+                draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
+                draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
+                draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
+                draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+            end
+            if has_assets and ws.assets.has_rock ~= 0 then
+                if ws.chunk_is_rs578 ~= 0 then
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(35.5, 33.5, 220, 1))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.0, 31.5, 221, 1))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(34.5, 35.5, 222, 1))
+                else
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 33.5, 220, 1))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(38.5, 32.5, 221, 1))
+                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 31.5, 222, 1))
+                end
+            end
         elseif rkind == 1 then
             // Draynor: 2 dark willow trees north of the marsh
             draw_willow_tree(rt, cam, chunk, 27.5, 42.5, 210)
@@ -1475,8 +1683,8 @@ region text
         // 6. Composite RS2 HD HUD directly over the 3D scene
         fb.render_hud_overlay(rt.color, rt.width, rt.height, rt.stride_px, ws.tick, ws.cursor_xy)
 
-        // 6b. Live M15 HUD details (14-tab highlight/labels, active tab content, orbs, chatbox)
-        draw_live_hud_details(rt, nc, ws.hud_state)
+        // 6b. Live M15/M20 HUD details (14-tab highlight/labels, active tab content, 3D item icons, orbs, chatbox)
+        draw_live_hud_details(rt, nc, ws.hud_state, ws.assets)
 
         // 6c. World Map 755 overlay when toggled open
         if ws.hud_state ~= (0 as *const hud_mod.HudState) and ws.hud_state.world_map.open ~= 0 then
@@ -1505,7 +1713,7 @@ region text
 
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
-        local hp: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+        local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
         cam.target_x = player_x
         cam.target_y = hp + 0.9
         cam.target_z = player_z
@@ -1523,6 +1731,7 @@ region text
         local ws: WorldState
         ws.player_x          = player_x
         ws.player_z          = player_z
+        ws.player_yaw        = 0.0
         ws.tick              = 1
         ws.player_moving     = 0
         ws.cursor_xy         = fb.pack_cursor((w / 2) as i32, (h / 2) as i32)
@@ -1532,6 +1741,8 @@ region text
         ws.player_mesh_slot  = 0
         ws.player_vert_count = 240
         ws.region_stream     = &rstream
+        ws.assets            = 0 as *const assets.Rs578AssetBank
+        ws.chunk_is_rs578    = 0
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -1548,7 +1759,7 @@ region text
         end
 
         // Verify R32_UINT picking hits Goblin (PICK_NPC, index 42)
-        local hg: f32 = terr_mod.terrain_height_at(chunk, 35, 30)
+        local hg: f32 = rast.terrain_surface_height(chunk, 35.5, 30.5)
         if not cam_mod.camera_project(cam, 35.5, hg + 0.65, 30.5, &ndc[0]) then
             return false
         end
@@ -1559,7 +1770,7 @@ region text
         end
 
         // Verify R32_UINT picking hits open Lumbridge terrain tile (PICK_TILE)
-        local ht: f32 = terr_mod.terrain_height_at(chunk, 31, 33)
+        local ht: f32 = rast.terrain_surface_height(chunk, 31.5, 33.5)
         if not cam_mod.camera_project(cam, 31.5, ht, 33.5, &ndc[0]) then
             return false
         end
@@ -1614,7 +1825,7 @@ region text
         local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
         terr_mod.terrain_generate_lumbridge(chunk)
 
-        local hp: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+        local hp: f32 = rast.terrain_surface_height(chunk, 32.5, 32.5)
         local cam: cam_mod.OrbitCamera
         cam_mod.camera_init(&cam, 32.5, hp + 0.9, 32.5)
 
@@ -1709,7 +1920,25 @@ region text
         return 0
     end
 
-    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64): i64
+    function load_region_rs578_or_fallback(bank: *const assets.Rs578AssetBank, rx: u16, ry: u16, chunk: *terr_mod.TerrainChunk): u8
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 then
+            if assets.assets_load_region(bank, rx, ry, chunk) then
+                return 1
+            end
+            terr_mod.terrain_generate_region(chunk, rx, ry)
+        end
+        return 0
+    end
+
+    function hotkey_switch_region(rstream: *terr_mod.RegionStreamState, chunk: *terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, rx_ry: u32, out_is_rs578: *u8)
+        local rx: u16 = ((rx_ry >> 16) & 0xFFFF) as u16
+        local ry: u16 = (rx_ry & 0xFFFF) as u16
+        if terr_mod.region_stream_sync(rstream, chunk, (rx as u32) * 64 + 32, (ry as u32) * 64 + 32, 0) then
+            out_is_rs578[0] = load_region_rs578_or_fallback(bank, rx, ry, chunk)
+        end
+    end
+
+    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64, cache_dir: *const u8): i64
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
         if connect_arg ~= (0 as *const u8) then
@@ -1793,9 +2022,8 @@ region text
         cfg.backdrop      = wabi.WIN_BLUR_NONE
         cfg.titlebar_h    = 0
 
-        local evq: wabi.WinEventQueue
-        local rc: i64 = win.open(&window, &cfg, &evq)
-        if rc < 0 then
+        local evq_mem: *u8 = vm.alloc_rw(4096)
+        if (evq_mem as u64) == 0 then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
             vm.free(backend, BACKEND_BYTES)
@@ -1804,6 +2032,38 @@ region text
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
             return 1
+        end
+        local evq: *wabi.WinEventQueue = evq_mem as *wabi.WinEventQueue
+        local rc: i64 = win.open(&window, &cfg, evq)
+        if rc < 0 then
+            vm.free(evq_mem, 4096)
+            vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+            fb_free(&fbs)
+            vm.free(backend, BACKEND_BYTES)
+            if nc ~= (0 as *netc.NetClient) then
+                netc.net_client_disconnect(nc)
+                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+            end
+            return 1
+        end
+
+        // M20 Real Dec 21, 2009 RS2 Build 578 Cache Asset Bank (--cache <dir>)
+        local bank_mem: *u8 = nil
+        local bank: *assets.Rs578AssetBank = 0 as *assets.Rs578AssetBank
+        local chunk_is_rs578: u8 = 0
+        if cache_dir ~= (0 as *const u8) and cache_dir[0] ~= 0 then
+            bank_mem = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
+            if (bank_mem as u64) ~= 0 then
+                bank = bank_mem as *assets.Rs578AssetBank
+                if assets.assets_load(bank, cache_dir) then
+                    chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y, chunk)
+                else
+                    write_stderr("[WARN] failed to load Build 578 cache; using procedural fallback\n")
+                    vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+                    bank_mem = nil
+                    bank = 0 as *assets.Rs578AssetBank
+                end
+            end
         end
 
         local frame_dt_ms: f64 = 16.0
@@ -1818,9 +2078,10 @@ region text
 
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
+        local player_yaw: f32 = 0.0
         local target_x: f32 = 32.5
         local target_z: f32 = 32.5
-        local hp0: f32 = terr_mod.terrain_height_at(chunk, 32, 32)
+        local hp0: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
 
         local cam: cam_mod.OrbitCamera
         cam_mod.camera_init(&cam, player_x, hp0 + 0.9, player_z)
@@ -1900,6 +2161,7 @@ region text
                             p_plane = 3
                         end
                         terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
+                        chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, nc.region_x, nc.region_y, chunk)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
                     end
@@ -1949,22 +2211,22 @@ region text
                             running = false
                         elseif ev.a == EVDEV_KEY_F6 then
                             inp.ctx_menu_clear(&router)
-                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_LUMBRIDGE_X as u32) * 64 + 32, (terr_mod.REGION_LUMBRIDGE_Y as u32) * 64 + 32, 0)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_LUMBRIDGE_X
                             last_net_ry = terr_mod.REGION_LUMBRIDGE_Y
                         elseif ev.a == EVDEV_KEY_F7 then
                             inp.ctx_menu_clear(&router)
-                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_DRAYNOR_X as u32) * 64 + 32, (terr_mod.REGION_DRAYNOR_Y as u32) * 64 + 32, 0)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_DRAYNOR_X
                             last_net_ry = terr_mod.REGION_DRAYNOR_Y
                         elseif ev.a == EVDEV_KEY_F8 then
                             inp.ctx_menu_clear(&router)
-                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_AL_KHARID_X as u32) * 64 + 32, (terr_mod.REGION_AL_KHARID_Y as u32) * 64 + 32, 0)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_AL_KHARID_X
                             last_net_ry = terr_mod.REGION_AL_KHARID_Y
                         elseif ev.a == EVDEV_KEY_F9 then
                             inp.ctx_menu_clear(&router)
-                            terr_mod.region_stream_sync(&rstream, chunk, (terr_mod.REGION_VARROCK_X as u32) * 64 + 32, (terr_mod.REGION_VARROCK_Y as u32) * 64 + 32, 0)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_VARROCK_X
                             last_net_ry = terr_mod.REGION_VARROCK_Y
                         elseif ev.a == EVDEV_KEY_M and hud_state ~= (0 as *hud_mod.HudState) then
@@ -2355,6 +2617,8 @@ region text
             end
 
             // Update player avatar position: 600ms server-tick interpolation when online, else offline glide
+            local prev_px: f32 = player_x
+            local prev_pz: f32 = player_z
             local player_moving: u32 = 0
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                 if nc.local_player.active ~= 0 then
@@ -2382,9 +2646,15 @@ region text
                     end
                 end
             end
+            local move_dx: f32 = player_x - prev_px
+            local move_dz: f32 = player_z - prev_pz
+            local move_sq: f32 = move_dx * move_dx + move_dz * move_dz
+            if move_sq > 0.000001 and move_sq <= 16.0 then
+                player_yaw = yaw_from_delta(move_dx, move_dz)
+            end
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
-                local hp: f32 = terr_mod.terrain_height_at(chunk, player_x as u32, player_z as u32)
+                local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
                 cam.target_x = player_x
                 cam.target_y = hp + 0.9
                 cam.target_z = player_z
@@ -2401,6 +2671,7 @@ region text
                 local ws: WorldState
                 ws.player_x          = player_x
                 ws.player_z          = player_z
+                ws.player_yaw        = player_yaw
                 ws.tick              = tick
                 ws.player_moving     = player_moving
                 ws.cursor_xy         = fb.pack_cursor(cursor_x, cursor_y)
@@ -2413,6 +2684,8 @@ region text
                     ws.player_vert_count = mesh_cache.entries[local_mesh_slot as usize].vert_count as u32
                 end
                 ws.region_stream     = &rstream
+                ws.assets            = bank as *const assets.Rs578AssetBank
+                ws.chunk_is_rs578    = chunk_is_rs578
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
@@ -2441,6 +2714,9 @@ region text
             ostime.sleep_ns(16000000)
         end
 
+        if (bank_mem as u64) ~= 0 then
+            vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+        end
         if (rhi_ring as u64) ~= 0 then
             vm.free(rhi_ring, RHI_RING_ALLOC_BYTES)
         end
@@ -2458,6 +2734,7 @@ region text
             vm.free(hud_state_mem, HUD_STATE_ALLOC_BYTES)
         end
         win.close(&window)
+        vm.free(evq_mem, 4096)
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
         vm.free(backend, BACKEND_BYTES)
@@ -2470,7 +2747,7 @@ region text
 
     export function client_run(argc: u64, argv: **const u8, envp: **const u8, platform_ctx: u64): i64
         if cli.has_flag(argc, argv, "--version") ~= 0 then
-            write_stdout("voidscape-client 0.18.0 (m18)\n")
+            write_stdout("voidscape-client 0.20.0 (m20)\n")
             return 0
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
@@ -2490,7 +2767,14 @@ region text
             end
             account_id = parsed_id
         end
-        return run_interactive(platform_ctx, connect_arg, account_id)
+        local cache_arg: *const u8 = cli.find_flag(argc, argv, "--cache")
+        if cli.has_flag(argc, argv, "--cache") ~= 0 or cache_arg ~= (0 as *const u8) then
+            if cache_arg == (0 as *const u8) or cache_arg[0] == 0 or cache_arg[0] == 45 then
+                write_stderr("[ERR] --cache requires a directory path\n")
+                return 1
+            end
+        end
+        return run_interactive(platform_ctx, connect_arg, account_id, cache_arg)
     end
 
     export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64
