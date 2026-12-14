@@ -38,6 +38,7 @@ import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/common/rpak.hydro.asm" as rpak
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
@@ -92,6 +93,7 @@ _client_entry:
 	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
+	emit rfast.text
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
@@ -210,6 +212,7 @@ _start:
 	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
+	emit rfast.text
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
@@ -309,6 +312,7 @@ _start:
 	emit rpak.text
 	emit vpak.text
 	emit rs578.text
+	emit rfast.text
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text

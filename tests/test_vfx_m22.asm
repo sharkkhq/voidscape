@@ -12,6 +12,7 @@ import "build/gen/client/audio_host.hydro.asm" as audio_host
 import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terrain
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/vfx.hydro.asm" as vfx
 import "build/gen/tests/test_vfx_m22.hydro.asm" as tmain
@@ -38,6 +39,7 @@ emit audio_host.text
 emit swfb.text
 emit cam_mod.text
 emit terrain.text
+emit rfast.text
 emit rast.text
 emit vfx.text
 emit tmain.text

@@ -126,10 +126,16 @@ export struct VpakScene
 	player_merged:       *rs578.Rs578Model
 	goblin_merged:       *rs578.Rs578Model
 	anim_work:           *rs578.Rs578Model
-	has_anims:           u8
-	_pad2:               [7]u8
+	has_anims:             u8
+	_pad2:                 [7]u8
+	model_bound_r:         *u8
+	model_bound_alloc:     usize
+	model_ndotl_off:       *u32
+	model_ndotl_off_alloc: usize
+	face_ndotl:            *u32
+	face_ndotl_alloc:      usize
 end
-const assert(sizeof(VpakScene) == 1040)
+const assert(sizeof(VpakScene) == 1088)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -184,6 +190,12 @@ const assert(offsetof(VpakScene, goblin_merged) == 1016)
 const assert(offsetof(VpakScene, anim_work) == 1024)
 const assert(offsetof(VpakScene, has_anims) == 1032)
 const assert(offsetof(VpakScene, _pad2) == 1033)
+const assert(offsetof(VpakScene, model_bound_r) == 1040)
+const assert(offsetof(VpakScene, model_bound_alloc) == 1048)
+const assert(offsetof(VpakScene, model_ndotl_off) == 1056)
+const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1064)
+const assert(offsetof(VpakScene, face_ndotl) == 1072)
+const assert(offsetof(VpakScene, face_ndotl_alloc) == 1080)
 
 region text
 
@@ -570,6 +582,15 @@ region text
 		if sc.flags_raw ~= (0 as *u8) and sc.flags_alloc > 0 then
 			vm.free(sc.flags_raw, sc.flags_alloc)
 		end
+		if sc.model_bound_r ~= (0 as *u8) and sc.model_bound_alloc > 0 then
+			vm.free(sc.model_bound_r, sc.model_bound_alloc)
+		end
+		if sc.model_ndotl_off ~= (0 as *u32) and sc.model_ndotl_off_alloc > 0 then
+			vm.free(sc.model_ndotl_off as *u8, sc.model_ndotl_off_alloc)
+		end
+		if sc.face_ndotl ~= (0 as *u32) and sc.face_ndotl_alloc > 0 then
+			vm.free(sc.face_ndotl as *u8, sc.face_ndotl_alloc)
+		end
 
 		sc.region_id = 0
 		sc.has_region = 0
@@ -588,6 +609,12 @@ region text
 		sc.heights_alloc = 0
 		sc.flags_raw = 0 as *u8
 		sc.flags_alloc = 0
+		sc.model_bound_r = 0 as *u8
+		sc.model_bound_alloc = 0
+		sc.model_ndotl_off = 0 as *u32
+		sc.model_ndotl_off_alloc = 0
+		sc.face_ndotl = 0 as *u32
+		sc.face_ndotl_alloc = 0
 	end
 
 	// Opens a validated .rpak archive, extracts RPAK_TYPE_LOC_DEFS (27, id=0), and loads Build 578 UI chrome sprites.
@@ -1080,10 +1107,43 @@ region text
 		sc.models_alloc = models_alloc
 		sc.model_count = unique_count
 
+		local total_faces: usize = 0
 		local mi: usize = 0
 		while mi < unique_count do
 			local _ = vpak_unpack_model(&sc.arc, model_ids[mi], &models[mi], scratch, VPAK_SCRATCH_BYTES)
+			total_faces += models[mi].face_count as usize
 			mi += 1
+		end
+
+		// 4b. Precompute tight per-model bounding radius (Q4 tiles) + 4-rotation packed face lighting
+		local br_alloc: usize = page_round_up(unique_count)
+		local no_alloc: usize = page_round_up(unique_count * 4)
+		local fn_alloc: usize = page_round_up((total_faces + 1) * 4)
+		if br_alloc > 0 and no_alloc > 0 and fn_alloc > 0 then
+			local br_mem: *u8 = vm.alloc_rw(br_alloc)
+			local no_mem: *u8 = vm.alloc_rw(no_alloc)
+			local fn_mem: *u8 = vm.alloc_rw(fn_alloc)
+			if br_mem ~= (0 as *u8) and no_mem ~= (0 as *u8) and fn_mem ~= (0 as *u8) then
+				sc.model_bound_r = br_mem
+				sc.model_bound_alloc = br_alloc
+				sc.model_ndotl_off = (no_mem as u64) as *u32
+				sc.model_ndotl_off_alloc = no_alloc
+				sc.face_ndotl = (fn_mem as u64) as *u32
+				sc.face_ndotl_alloc = fn_alloc
+				local f_cur: usize = 0
+				mi = 0
+				while mi < unique_count do
+					sc.model_ndotl_off[mi] = f_cur as u32
+					local dst_fn: *u32 = ((fn_mem as u64) + (f_cur as u64) * 4) as *u32
+					sc.model_bound_r[mi] = rast.precompute_model_lighting(&models[mi], dst_fn)
+					f_cur += models[mi].face_count as usize
+					mi += 1
+				end
+			else
+				if br_mem ~= (0 as *u8) then vm.free(br_mem, br_alloc) end
+				if no_mem ~= (0 as *u8) then vm.free(no_mem, no_alloc) end
+				if fn_mem ~= (0 as *u8) then vm.free(fn_mem, fn_alloc) end
+			end
 		end
 
 		// 5. Pre-resolve O(1) model index per placement
@@ -1255,13 +1315,23 @@ region text
 								yaw = yaw + 0.78539816
 							end
 							xf.yaw_rad = yaw
-							if ltype <= 9 or ltype == 22 then
+							if ltype <= 9 then
 								xf.two_sided = 1
 							else
 								xf.two_sided = 0
 							end
+							if sc.model_bound_r ~= (0 as *u8) then
+								xf._pad[2] = sc.model_bound_r[mi]
+							else
+								xf._pad[2] = 0
+							end
 							xf.pick_id = rast.pick_pack(terr.PICK_LOC, loc.obj_id, 0)
-							rast.render_rs578_model_fast(rt, cam, &sc.models[mi], &xf, sc.vscratch)
+							local fn_ptr: *const u32 = 0 as *const u32
+							if ltype ~= 11 and sc.face_ndotl ~= (0 as *u32) and sc.model_ndotl_off ~= (0 as *u32) then
+								local foff: u64 = sc.model_ndotl_off[mi] as u64
+								fn_ptr = ((sc.face_ndotl as u64) + foff * 4) as *const u32
+							end
+							rast.render_rs578_model_fast(rt, cam, &sc.models[mi], &xf, sc.vscratch, fn_ptr)
 						end
 					end
 				end
@@ -1399,19 +1469,27 @@ region text
 		local src_px: *const u32 = sp.pixels as *const u32
 		local stride: usize = fb.stride_px as usize
 		local sw_u: usize = sw as usize
+		// 16.16 fixed-point DDA eliminates all per-pixel hardware integer divisions
+		local step_x: u64 = ((sw as u64) << 16) / (dw as u64)
+		local step_y: u64 = ((sh as u64) << 16) / (dh as u64)
+		local sy_fp: u64 = (ry0 as u64) * step_y
+		local sx_start: u64 = (rx0 as u64) * step_x
+		local max_sx: u64 = (sw - 1) as u64
+		local max_sy: u64 = (sh - 1) as u64
 		local ry: i64 = ry0
 		while ry < ry1 do
-			local sy: i64 = (ry * sh) / dh
-			if sy >= sh then
-				sy = sh - 1
+			local sy: u64 = sy_fp >> 16
+			if sy > max_sy then
+				sy = max_sy
 			end
 			local src_row: usize = (sy as usize) * sw_u
 			local dst_row: usize = ((dy0 + ry) as usize) * stride
+			local sx_fp: u64 = sx_start
 			local rx: i64 = rx0
 			while rx < rx1 do
-				local sx: i64 = (rx * sw) / dw
-				if sx >= sw then
-					sx = sw - 1
+				local sx: u64 = sx_fp >> 16
+				if sx > max_sx then
+					sx = max_sx
 				end
 				local src: u32 = src_px[src_row + (sx as usize)]
 				local a: u32 = src >> 24
@@ -1420,14 +1498,16 @@ region text
 				elseif a > 0 then
 					local dst_idx: usize = dst_row + ((dx0 + rx) as usize)
 					local dst: u32 = dst_px[dst_idx]
-					local inv: u32 = 255 - a
-					local rr: u32 = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv + 127) / 255
-					local rg: u32 = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv + 127) / 255
-					local rb: u32 = ((src & 255) * a + (dst & 255) * inv + 127) / 255
+					local inv: u32 = 256 - a
+					local rr: u32 = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv + 128) >> 8
+					local rg: u32 = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv + 128) >> 8
+					local rb: u32 = ((src & 255) * a + (dst & 255) * inv + 128) >> 8
 					dst_px[dst_idx] = 0xFF000000 | (rr << 16) | (rg << 8) | rb
 				end
+				sx_fp += step_x
 				rx += 1
 			end
+			sy_fp += step_y
 			ry += 1
 		end
 	end
@@ -1607,7 +1687,7 @@ region text
 		end
 
 		if sc.vscratch ~= (0 as *u8) and bvc <= 1024 then
-			rast.render_rs578_model_fast(rt, cam, work, xf, sc.vscratch)
+			rast.render_rs578_model_fast(rt, cam, work, xf, sc.vscratch, 0 as *const u32)
 		else
 			rast.render_rs578_model(rt, cam, work, xf)
 		end

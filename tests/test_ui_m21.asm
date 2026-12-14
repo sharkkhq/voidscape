@@ -61,6 +61,7 @@ import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terrain
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/client/net_client.hydro.asm" as netc
@@ -149,6 +150,7 @@ emit swfb.text
 emit cam_mod.text
 emit terrain.text
 emit rs578.text
+emit rfast.text
 emit rast.text
 emit assets.text
 emit netc.text

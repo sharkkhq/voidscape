@@ -1,9 +1,66 @@
 // render/raster3d.hydro — Software 3D Depth + R32_UINT Picking Rasterizer
 // Target-agnostic portable Hydro (zero OS dependencies).
 
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
+
+struct TriFastArgs
+	rt:        *RenderTarget3D
+	s9:        *const f32
+	final_col: u32
+	pick_id:   u32
+	two_sided: u32
+	_pad:      u32
+end
+const assert(sizeof(TriFastArgs) == 32)
+const assert(offsetof(TriFastArgs, rt) == 0)
+const assert(offsetof(TriFastArgs, s9) == 8)
+const assert(offsetof(TriFastArgs, final_col) == 16)
+const assert(offsetof(TriFastArgs, pick_id) == 20)
+const assert(offsetof(TriFastArgs, two_sided) == 24)
+
+struct XformVertsArgs
+	vx:      *const i16
+	vy:      *const i16
+	vz:      *const i16
+	mvp:     *const f32
+	csx:     *f32
+	csy:     *f32
+	csz:     *f32
+	ccode:   *u8
+	vc:      u32
+	half_wf: f32
+	half_hf: f32
+	_pad:    u32
+end
+const assert(sizeof(XformVertsArgs) == 80)
+const assert(offsetof(XformVertsArgs, vx) == 0)
+const assert(offsetof(XformVertsArgs, vy) == 8)
+const assert(offsetof(XformVertsArgs, vz) == 16)
+const assert(offsetof(XformVertsArgs, mvp) == 24)
+const assert(offsetof(XformVertsArgs, csx) == 32)
+const assert(offsetof(XformVertsArgs, csy) == 40)
+const assert(offsetof(XformVertsArgs, csz) == 48)
+const assert(offsetof(XformVertsArgs, ccode) == 56)
+const assert(offsetof(XformVertsArgs, vc) == 64)
+const assert(offsetof(XformVertsArgs, half_wf) == 68)
+const assert(offsetof(XformVertsArgs, half_hf) == 72)
+
+struct ClearRowArgs
+	color:   *u32
+	depth:   *f32
+	pick:    *u32
+	count:   u32
+	row_col: u32
+end
+const assert(sizeof(ClearRowArgs) == 32)
+const assert(offsetof(ClearRowArgs, color) == 0)
+const assert(offsetof(ClearRowArgs, depth) == 8)
+const assert(offsetof(ClearRowArgs, pick) == 16)
+const assert(offsetof(ClearRowArgs, count) == 24)
+const assert(offsetof(ClearRowArgs, row_col) == 28)
 
 export struct RenderTarget3D
 	color: *u32
@@ -141,24 +198,24 @@ region text
 		if w == 0 or h == 0 or w > 32768 or h > 32768 or rt.stride_px < w then
 			return
 		end
-		local stride: usize = rt.stride_px as usize
-		local color: *u32 = rt.color
-		local depth: *f32 = rt.depth
-		local pick: *u32 = rt.pick
+		local stride_b: u64 = (rt.stride_px as u64) * 4
+		local col_p: u64 = rt.color as u64
+		local dep_p: u64 = rt.depth as u64
+		local pck_p: u64 = rt.pick as u64
+		local cargs: ClearRowArgs
+		cargs.count = w
 
 		local y: u32 = 0
 		while y < h do
-			local t_q8: u32 = (y * 256) / h
-			local row_col: u32 = lerp_rgba(sky_rgba, FOG_HORIZON_RGBA, t_q8)
-			local row_base: usize = (y as usize) * stride
-			local x: u32 = 0
-			while x < w do
-				local idx: usize = row_base + (x as usize)
-				color[idx] = row_col
-				depth[idx] = 1.0
-				pick[idx] = 0
-				x += 1
-			end
+			local t_q8: u32 = (y << 8) / h
+			cargs.row_col = lerp_rgba(sky_rgba, FOG_HORIZON_RGBA, t_q8)
+			cargs.color = col_p as *u32
+			cargs.depth = dep_p as *f32
+			cargs.pick  = pck_p as *u32
+			rfast.rt3d_clear_row(&cargs as *const u8)
+			col_p += stride_b
+			dep_p += stride_b
+			pck_p += stride_b
 			y += 1
 		end
 	end
@@ -168,322 +225,14 @@ region text
 	end
 
 	function raster_screen_tri_ex(rt: *RenderTarget3D, s9: *const f32, final_col: u32, pick_id: u32, two_sided: u8)
-		local wf: f32 = rt.width as f32
-		local hf: f32 = rt.height as f32
-
-		local sx0: f32 = s9[0]
-		local sy0: f32 = s9[1]
-		local sz0: f32 = s9[2]
-		local sx1: f32 = s9[3]
-		local sy1: f32 = s9[4]
-		local sz1: f32 = s9[5]
-		local sx2: f32 = s9[6]
-		local sy2: f32 = s9[7]
-		local sz2: f32 = s9[8]
-
-		// Backface + zero-area + NaN/Inf cull: CCW front-facing triangles in Y-up world have negative area in Y-down screen space
-		local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
-		if two_sided ~= 0 and area > 0.0 then
-			local tx: f32 = sx1; sx1 = sx2; sx2 = tx
-			local ty: f32 = sy1; sy1 = sy2; sy2 = ty
-			local tz: f32 = sz1; sz1 = sz2; sz2 = tz
-			area = -area
-		end
-		local neg_area: f32 = -area
-		if not (neg_area >= 0.0001 and 1.0e15 >= neg_area) then
-			return
-		end
-		if not (clip_finite(sz0) and clip_finite(sz1) and clip_finite(sz2)) then
-			return
-		end
-
-		// Depth plane gradients computed ONCE per triangle (invariant under vertex permutation)
-		local inv_area: f32 = 1.0 / area
-		local dz_dx: f32 = ((sy1 - sy2) * sz0 + (sy2 - sy0) * sz1 + (sy0 - sy1) * sz2) * inv_area
-		local dz_dy: f32 = ((sx2 - sx1) * sz0 + (sx0 - sx2) * sz1 + (sx1 - sx0) * sz2) * inv_area
-
-		// Sort vertices by ascending Y: sy0 <= sy1 <= sy2
-		if sy1 < sy0 then
-			local tx: f32 = sx0; sx0 = sx1; sx1 = tx
-			local ty: f32 = sy0; sy0 = sy1; sy1 = ty
-			local tz: f32 = sz0; sz0 = sz1; sz1 = tz
-		end
-		if sy2 < sy1 then
-			local tx: f32 = sx1; sx1 = sx2; sx2 = tx
-			local ty: f32 = sy1; sy1 = sy2; sy2 = ty
-			local tz: f32 = sz1; sz1 = sz2; sz2 = tz
-			if sy1 < sy0 then
-				local tx2: f32 = sx0; sx0 = sx1; sx1 = tx2
-				local ty2: f32 = sy0; sy0 = sy1; sy1 = ty2
-				local tz2: f32 = sz0; sz0 = sz1; sz1 = tz2
-			end
-		end
-
-		// Off-screen rejection
-		local min_x: f32 = sx0
-		if sx1 < min_x then min_x = sx1 end
-		if sx2 < min_x then min_x = sx2 end
-		local max_x: f32 = sx0
-		if sx1 > max_x then max_x = sx1 end
-		if sx2 > max_x then max_x = sx2 end
-
-		local dy02: f32 = sy2 - sy0
-		if not (dy02 > 0.0 and sy2 > 0.0 and hf > sy0 and max_x > 0.0 and wf > min_x) then
-			return
-		end
-
-		local iw: i32 = rt.width as i32
-		local ih: i32 = rt.height as i32
-
-		// Integer scanline bounds: py0 = clamp(ceil(sy0 - 0.5), 0, ih), etc.
-		local v0: f32 = sy0 - 0.5
-		local py0: i32 = 0
-		if v0 >= hf then
-			py0 = ih
-		elseif v0 > 0.0 then
-			py0 = v0 as i32
-			if (py0 as f32) < v0 then py0 += 1 end
-		end
-
-		local v1: f32 = sy1 - 0.5
-		local py1: i32 = 0
-		if v1 >= hf then
-			py1 = ih
-		elseif v1 > 0.0 then
-			py1 = v1 as i32
-			if (py1 as f32) < v1 then py1 += 1 end
-		end
-
-		local v2: f32 = sy2 - 0.5
-		local py2: i32 = 0
-		if v2 >= hf then
-			py2 = ih
-		elseif v2 > 0.0 then
-			py2 = v2 as i32
-			if (py2 as f32) < v2 then py2 += 1 end
-		end
-
-		if py0 >= py2 then
-			return
-		end
-
-		local slope02: f32 = (sx2 - sx0) / dy02
-		local color: *u32 = rt.color
-		local depth: *f32 = rt.depth
-		local stride: usize = rt.stride_px as usize
-
-		// Top half: [sy0 .. sy1)
-		local dy01: f32 = sy1 - sy0
-		if py0 < py1 and dy01 > 0.0001 then
-			local slope01: f32 = (sx1 - sx0) / dy01
-			local dxl: f32 = slope02
-			local dxr: f32 = slope01
-			if slope01 < slope02 then
-				dxl = slope01
-				dxr = slope02
-			end
-			local fy0: f32 = (py0 as f32) + 0.5
-			local dy_start: f32 = fy0 - sy0
-			local xl_f: f32 = sx0 + dy_start * dxl
-			local xr_f: f32 = sx0 + dy_start * dxr
-			local z_row: f32 = sz0 + dy_start * dz_dy
-			local row_base: usize = (py0 as usize) * stride
-			local py: i32 = py0
-
-			if pick_id ~= 0 then
-				local pick: *u32 = rt.pick
-				while py < py1 do
-					local fx0: f32 = xl_f - 0.5
-					local ix0: i32 = 0
-					if fx0 >= wf then
-						ix0 = iw
-					elseif fx0 > 0.0 then
-						ix0 = fx0 as i32
-						if (ix0 as f32) < fx0 then ix0 += 1 end
-					end
-
-					local fx1: f32 = xr_f - 0.5
-					local ix1: i32 = 0
-					if fx1 >= wf then
-						ix1 = iw
-					elseif fx1 > 0.0 then
-						ix1 = fx1 as i32
-						if (ix1 as f32) < fx1 then ix1 += 1 end
-					end
-
-					local cnt: i32 = ix1 - ix0
-					if cnt > 0 then
-						local z: f32 = z_row + (((ix0 as f32) + 0.5) - sx0) * dz_dx
-						local idx: usize = row_base + (ix0 as usize)
-						while cnt > 0 do
-							if z >= 0.0 and depth[idx] > z then
-								depth[idx] = z
-								color[idx] = final_col
-								pick[idx] = pick_id
-							end
-							z += dz_dx
-							idx += 1
-							cnt -= 1
-						end
-					end
-
-					xl_f += dxl
-					xr_f += dxr
-					z_row += dz_dy
-					row_base += stride
-					py += 1
-				end
-			else
-				while py < py1 do
-					local fx0: f32 = xl_f - 0.5
-					local ix0: i32 = 0
-					if fx0 >= wf then
-						ix0 = iw
-					elseif fx0 > 0.0 then
-						ix0 = fx0 as i32
-						if (ix0 as f32) < fx0 then ix0 += 1 end
-					end
-
-					local fx1: f32 = xr_f - 0.5
-					local ix1: i32 = 0
-					if fx1 >= wf then
-						ix1 = iw
-					elseif fx1 > 0.0 then
-						ix1 = fx1 as i32
-						if (ix1 as f32) < fx1 then ix1 += 1 end
-					end
-
-					local cnt: i32 = ix1 - ix0
-					if cnt > 0 then
-						local z: f32 = z_row + (((ix0 as f32) + 0.5) - sx0) * dz_dx
-						local idx: usize = row_base + (ix0 as usize)
-						while cnt > 0 do
-							if z >= 0.0 and depth[idx] > z then
-								depth[idx] = z
-								color[idx] = final_col
-							end
-							z += dz_dx
-							idx += 1
-							cnt -= 1
-						end
-					end
-
-					xl_f += dxl
-					xr_f += dxr
-					z_row += dz_dy
-					row_base += stride
-					py += 1
-				end
-			end
-		end
-
-		// Bottom half: [sy1 .. sy2)
-		local dy12: f32 = sy2 - sy1
-		if py1 < py2 and dy12 > 0.0001 then
-			local slope12: f32 = (sx2 - sx1) / dy12
-			local fy1: f32 = (py1 as f32) + 0.5
-			local x_long: f32 = sx0 + (fy1 - sy0) * slope02
-			local x_short: f32 = sx1 + (fy1 - sy1) * slope12
-			local xl_f: f32 = x_long
-			local xr_f: f32 = x_short
-			local dxl: f32 = slope02
-			local dxr: f32 = slope12
-			if sx1 < sx0 + (sy1 - sy0) * slope02 then
-				xl_f = x_short
-				xr_f = x_long
-				dxl = slope12
-				dxr = slope02
-			end
-			local z_row: f32 = sz0 + (fy1 - sy0) * dz_dy
-			local row_base: usize = (py1 as usize) * stride
-			local py: i32 = py1
-
-			if pick_id ~= 0 then
-				local pick: *u32 = rt.pick
-				while py < py2 do
-					local fx0: f32 = xl_f - 0.5
-					local ix0: i32 = 0
-					if fx0 >= wf then
-						ix0 = iw
-					elseif fx0 > 0.0 then
-						ix0 = fx0 as i32
-						if (ix0 as f32) < fx0 then ix0 += 1 end
-					end
-
-					local fx1: f32 = xr_f - 0.5
-					local ix1: i32 = 0
-					if fx1 >= wf then
-						ix1 = iw
-					elseif fx1 > 0.0 then
-						ix1 = fx1 as i32
-						if (ix1 as f32) < fx1 then ix1 += 1 end
-					end
-
-					local cnt: i32 = ix1 - ix0
-					if cnt > 0 then
-						local z: f32 = z_row + (((ix0 as f32) + 0.5) - sx0) * dz_dx
-						local idx: usize = row_base + (ix0 as usize)
-						while cnt > 0 do
-							if z >= 0.0 and depth[idx] > z then
-								depth[idx] = z
-								color[idx] = final_col
-								pick[idx] = pick_id
-							end
-							z += dz_dx
-							idx += 1
-							cnt -= 1
-						end
-					end
-
-					xl_f += dxl
-					xr_f += dxr
-					z_row += dz_dy
-					row_base += stride
-					py += 1
-				end
-			else
-				while py < py2 do
-					local fx0: f32 = xl_f - 0.5
-					local ix0: i32 = 0
-					if fx0 >= wf then
-						ix0 = iw
-					elseif fx0 > 0.0 then
-						ix0 = fx0 as i32
-						if (ix0 as f32) < fx0 then ix0 += 1 end
-					end
-
-					local fx1: f32 = xr_f - 0.5
-					local ix1: i32 = 0
-					if fx1 >= wf then
-						ix1 = iw
-					elseif fx1 > 0.0 then
-						ix1 = fx1 as i32
-						if (ix1 as f32) < fx1 then ix1 += 1 end
-					end
-
-					local cnt: i32 = ix1 - ix0
-					if cnt > 0 then
-						local z: f32 = z_row + (((ix0 as f32) + 0.5) - sx0) * dz_dx
-						local idx: usize = row_base + (ix0 as usize)
-						while cnt > 0 do
-							if z >= 0.0 and depth[idx] > z then
-								depth[idx] = z
-								color[idx] = final_col
-							end
-							z += dz_dx
-							idx += 1
-							cnt -= 1
-						end
-					end
-
-					xl_f += dxl
-					xr_f += dxr
-					z_row += dz_dy
-					row_base += stride
-					py += 1
-				end
-			end
-		end
+		local targs: TriFastArgs
+		targs.rt        = rt
+		targs.s9        = s9
+		targs.final_col = final_col
+		targs.pick_id   = pick_id
+		targs.two_sided = two_sided as u32
+		targs._pad      = 0
+		rfast.raster_tri_fast(&targs as *const u8)
 	end
 
 	function clip_raster_homog_tri(rt: *RenderTarget3D, in_c: *const f32, final_col: u32, pick_id: u32, two_sided: u8)
@@ -1515,7 +1264,78 @@ region text
 		end
 	end
 
-	export function render_rs578_model_fast(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform, vscratch: *u8)
+	// Precomputes 4 cardinal-rotation (rot 0..3) L1-normalized signed ndotl_q7 bytes packed into one u32 per face,
+	// plus the model's exact bounding radius in Q4 tiles (clamped [8..255] = 0.5..15.9 tiles).
+	export function precompute_model_lighting(model: *const rs578.Rs578Model, out_ndotl: *u32): u8
+		if (model as u64) == 0 then
+			return 56
+		end
+		local vc: usize = model.vert_count as usize
+		local fc: usize = model.face_count as usize
+		local max_r2: f32 = 0.25
+		local vi: usize = 0
+		while vi < vc do
+			local x: f32 = (model.vx[vi] as f32) * 0.0078125
+			local y: f32 = ((model.vy[vi] as f32) * -0.0078125) - 1.0
+			local z: f32 = (model.vz[vi] as f32) * 0.0078125
+			local r2: f32 = x * x + y * y + z * z
+			if r2 > max_r2 then
+				max_r2 = r2
+			end
+			vi += 1
+		end
+		local br_q4: i32 = ((cam_mod.sqrt_f32(max_r2) + 0.35) * 16.0) as i32
+		if br_q4 < 8 then br_q4 = 8 end
+		if br_q4 > 255 then br_q4 = 255 end
+
+		if (out_ndotl as u64) ~= 0 then
+			local fi: usize = 0
+			while fi < fc do
+				local ia: usize = model.fa[fi] as usize
+				local ib: usize = model.fb[fi] as usize
+				local ic: usize = model.fc[fi] as usize
+				local packed: u32 = 0x66666666 // default ndotl ~0.80 (102)
+				if ia < vc and ib < vc and ic < vc then
+					local vax: f32 = model.vx[ia] as f32
+					local vay: f32 = model.vy[ia] as f32
+					local vaz: f32 = model.vz[ia] as f32
+					local e1x: f32 = (model.vx[ic] as f32) - vax
+					local e1y: f32 = (model.vy[ic] as f32) - vay
+					local e1z: f32 = (model.vz[ic] as f32) - vaz
+					local e2x: f32 = (model.vx[ib] as f32) - vax
+					local e2y: f32 = (model.vy[ib] as f32) - vay
+					local e2z: f32 = (model.vz[ib] as f32) - vaz
+					local nx: f32 = e1y * e2z - e1z * e2y
+					local ny: f32 = e1z * e2x - e1x * e2z
+					local nz: f32 = e1x * e2y - e1y * e2x
+					local anx: f32 = nx; if anx < 0.0 then anx = -anx end
+					local any: f32 = ny; if any < 0.0 then any = -any end
+					local anz: f32 = nz; if anz < 0.0 then anz = -anz end
+					local abs_sum: f32 = anx + any + anz
+					if abs_sum > 0.00001 and 1.0e15 >= abs_sum then
+						local inv: f32 = 127.0 / abs_sum
+						local ux: f32 = nx * inv
+						local uy: f32 = ny * inv * 0.80
+						local uz: f32 = nz * inv
+						local d0: i32 = (uy - 0.45 * ux - 0.395 * uz) as i32
+						local d1: i32 = (uy + 0.395 * ux - 0.45 * uz) as i32
+						local d2: i32 = (uy + 0.45 * ux + 0.395 * uz) as i32
+						local d3: i32 = (uy - 0.395 * ux + 0.45 * uz) as i32
+						if d0 > 127 then d0 = 127 elseif d0 < -127 then d0 = -127 end
+						if d1 > 127 then d1 = 127 elseif d1 < -127 then d1 = -127 end
+						if d2 > 127 then d2 = 127 elseif d2 < -127 then d2 = -127 end
+						if d3 > 127 then d3 = 127 elseif d3 < -127 then d3 = -127 end
+						packed = ((d0 & 0xFF) as u32) | (((d1 & 0xFF) as u32) << 8) | (((d2 & 0xFF) as u32) << 16) | (((d3 & 0xFF) as u32) << 24)
+					end
+				end
+				out_ndotl[fi] = packed
+				fi += 1
+			end
+		end
+		return br_q4 as u8
+	end
+
+	export function render_rs578_model_fast(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform, vscratch: *u8, face_ndotl: *const u32)
 		if (vscratch as u64) == 0 then
 			render_rs578_model(rt, cam, model, xf)
 			return
@@ -1564,6 +1384,9 @@ region text
 		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * mwy + cam.view_proj[10] * wz + cam.view_proj[14]
 		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * mwy + cam.view_proj[11] * wz + cam.view_proj[15]
 		local r_pad: f32 = xf.scale * 3.5
+		if xf._pad[2] ~= 0 then
+			r_pad = xf.scale * ((xf._pad[2] as f32) * 0.0625)
+		end
 		local mcw_pad: f32 = mcw + r_pad
 		if mcw < -r_pad or mcz < -r_pad or mcx < -mcw_pad or mcx > mcw_pad or mcy < -mcw_pad or mcy > mcw_pad then
 			return
@@ -1583,7 +1406,21 @@ region text
 
 		local cos_y: f32 = 1.0
 		local sin_y: f32 = 0.0
-		if xf.yaw_rad ~= 0.0 then
+		local rot_shift: u32 = 0
+		local use_pre_light: bool = (face_ndotl as u64) ~= 0 and (xf.tint_rgb & 0x00FFFFFF) == 0
+		if use_pre_light then
+			// Cardinal rotation fast path (0, pi/2, pi, 3*pi/2): zero trig!
+			local yr: f32 = xf.yaw_rad
+			if yr < 0.78 then
+				cos_y = 1.0; sin_y = 0.0; rot_shift = 0
+			elseif yr < 2.35 then
+				cos_y = 0.0; sin_y = 1.0; rot_shift = 8
+			elseif yr < 3.92 then
+				cos_y = -1.0; sin_y = 0.0; rot_shift = 16
+			else
+				cos_y = 0.0; sin_y = -1.0; rot_shift = 24
+			end
+		elseif xf.yaw_rad ~= 0.0 then
 			cos_y = cam_mod.cos_f32(xf.yaw_rad)
 			sin_y = cam_mod.sin_f32(xf.yaw_rad)
 		end
@@ -1628,43 +1465,31 @@ region text
 		local csz: *f32 = (vbase + 8192) as *f32
 		local ccode: *u8 = (vbase + 12288) as *u8
 
-		local and_oc: u8 = 0xFF
-		local vi: u32 = 0
-		while vi < vc do
-			local vx: f32 = model.vx[vi as usize] as f32
-			local vy: f32 = model.vy[vi as usize] as f32
-			local vz: f32 = model.vz[vi as usize] as f32
-			local cx: f32 = mvp[0] * vx + mvp[4] * vy + mvp[8] * vz + mvp[12]
-			local cy: f32 = mvp[1] * vx + mvp[5] * vy + mvp[9] * vz + mvp[13]
-			local cz: f32 = mvp[2] * vx + mvp[6] * vy + mvp[10] * vz + mvp[14]
-			local cw: f32 = mvp[3] * vx + mvp[7] * vy + mvp[11] * vz + mvp[15]
-
-			local oc: u8 = 0
-			if not (cw > 0.0001 and cz >= 0.0 and 1.0e15 >= cw) then
-				oc = 16
-				csx[vi as usize] = 0.0
-				csy[vi as usize] = 0.0
-				csz[vi as usize] = 0.0
-			else
-				if cx < -cw then oc |= 1 end
-				if cx > cw then oc |= 2 end
-				if cy < -cw then oc |= 4 end
-				if cy > cw then oc |= 8 end
-				local inv_w: f32 = 1.0 / cw
-				csx[vi as usize] = half_wf + cx * inv_w * half_wf
-				csy[vi as usize] = half_hf - cy * inv_w * half_hf
-				csz[vi as usize] = cz * inv_w
-			end
-			ccode[vi as usize] = oc
-			and_oc = and_oc & oc
-			vi += 1
-		end
-		if and_oc ~= 0 then
+		local xfa: XformVertsArgs
+		xfa.vx      = &model.vx[0]
+		xfa.vy      = &model.vy[0]
+		xfa.vz      = &model.vz[0]
+		xfa.mvp     = &mvp[0]
+		xfa.csx     = csx
+		xfa.csy     = csy
+		xfa.csz     = csz
+		xfa.ccode   = ccode
+		xfa.vc      = vc
+		xfa.half_wf = half_wf
+		xfa.half_hf = half_hf
+		xfa._pad    = 0
+		if rfast.raster_xform_verts(&xfa as *const u8) ~= 0 then
 			return
 		end
 
 		local in_c: [12]f32
 		local s9: [9]f32
+		local targs: TriFastArgs
+		targs.rt        = rt
+		targs.s9        = &s9[0]
+		targs.pick_id   = pick_id
+		targs.two_sided = two_sided as u32
+		targs._pad      = 0
 
 		local fi: u32 = 0
 		while fi < fc do
@@ -1680,27 +1505,35 @@ region text
 					if (ca & cc & cb) == 0 then
 						if ((ca | cc | cb) & 16) == 0 then
 							// Winding (A, C, B) to compensate for RS2 -vy reflection
-							local sx0: f32 = csx[ia as usize]
-							local sy0: f32 = csy[ia as usize]
-							local sx1: f32 = csx[ic as usize]
-							local sy1: f32 = csy[ic as usize]
-							local sx2: f32 = csx[ib as usize]
-							local sy2: f32 = csy[ib as usize]
-							local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
-							local visible: bool = false
-							if two_sided ~= 0 then
-								local abs_a: f32 = area
-								if abs_a < 0.0 then abs_a = -abs_a end
-								visible = abs_a >= 0.25 and 1.0e15 >= abs_a
+							s9[0] = csx[ia as usize]; s9[1] = csy[ia as usize]; s9[2] = csz[ia as usize]
+							s9[3] = csx[ic as usize]; s9[4] = csy[ic as usize]; s9[5] = csz[ic as usize]
+							s9[6] = csx[ib as usize]; s9[7] = csy[ib as usize]; s9[8] = csz[ib as usize]
+							if use_pre_light then
+								// O(1) precomputed integer face lighting (zero float ops, zero cross product, zero division!)
+								local nd: i32 = ((face_ndotl[fi as usize] >> rot_shift) as i8) as i32
+								if nd < 0 then
+									if two_sided ~= 0 then
+										nd = -nd
+									else
+										nd = 0
+									end
+								end
+								local light_q8: u32 = (108 + ((nd * 148) >> 7)) as u32
+								local r_c: u32 = (((base_col >> 16) & 0xFF) * light_q8) >> 8
+								local g_c: u32 = (((base_col >> 8) & 0xFF) * light_q8) >> 8
+								local b_c: u32 = ((base_col & 0xFF) * light_q8) >> 8
+								if r_c > 255 then r_c = 255 end
+								if g_c > 255 then g_c = 255 end
+								if b_c > 255 then b_c = 255 end
+								local final_col: u32 = 0xFF000000 | (r_c << 16) | (g_c << 8) | b_c
+								if fog_q8 > 0 then
+									final_col = lerp_rgba(final_col, FOG_HORIZON_RGBA, fog_q8)
+								end
+								targs.final_col = final_col
+								rfast.raster_tri_fast(&targs as *const u8)
 							else
-								visible = (-area) >= 0.25 and 1.0e15 >= (-area)
-							end
-							if visible then
-								local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
-								s9[0] = sx0; s9[1] = sy0; s9[2] = csz[ia as usize]
-								s9[3] = sx1; s9[4] = sy1; s9[5] = csz[ic as usize]
-								s9[6] = sx2; s9[7] = sy2; s9[8] = csz[ib as usize]
-								raster_screen_tri_ex(rt, &s9[0], final_col, pick_id, two_sided)
+								targs.final_col = model_face_color(model, fi, &lsun[0], xf, fog_q8)
+								rfast.raster_tri_fast(&targs as *const u8)
 							end
 						else
 							// Near-plane straddling triangle: clip in homogeneous space using mvp

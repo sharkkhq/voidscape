@@ -51,7 +51,7 @@ $(GEN_DIR)/%.hydro.asm: %.hydro | $(GEN_DIR)
 # ---- Hydro Dependency Order (generated .hydro.asm imports) ----
 $(GEN_DIR)/engine/world/pathfind.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm
 $(GEN_DIR)/engine/sim/replay.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/engine/sim/prayer.hydro.asm
-$(GEN_DIR)/render/raster3d.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm
+$(GEN_DIR)/render/raster3d.hydro.asm: render/raster_fast.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm
 $(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm
 $(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/client/cache_assets.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
@@ -106,7 +106,7 @@ $(BUILD_DIR)/voidscape-toolkit: toolkit/spine.asm $(TOOLKIT_GEN) | $(BUILD_DIR)
 	@chmod +x $@
 
 client: $(BUILD_DIR)/voidscape-client
-$(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/shaders/world.asm script/host.asm $(CLIENT_GEN) | $(BUILD_DIR)
+$(BUILD_DIR)/voidscape-client: client/spine.asm render/rhi.asm render/raster_fast.asm render/shaders/world.asm script/host.asm $(CLIENT_GEN) | $(BUILD_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) client/spine.asm -o $@ -m $@.map
 	@chmod +x $@
 
@@ -116,6 +116,7 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/engine/sim/era2009.
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) net/nb_send.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) script/host.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/rhi.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt --pin-safe $(SAPPHIRE_FLAGS) render/raster_fast.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --lint --fmt $(SAPPHIRE_FLAGS) render/shaders/world.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts --lint --fmt $(SAPPHIRE_FLAGS) tests/test_common_m0.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_kahlua_m0.asm
@@ -363,7 +364,7 @@ verify-cross-arch: $(BUILD_DIR)/test_hardening_m17 $(BUILD_DIR)/test_soak_m9
 	chmod +x scripts/verify_cross_arch.sh
 	SAPPHIRE_ROOT=$(SAPPHIRE_ROOT) ./scripts/verify_cross_arch.sh
 
-audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm client/spine.asm toolkit/spine.asm script/host.asm common/crash.asm net/nb_send.asm render/rhi.asm render/shaders/world.asm
+audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm client/spine.asm toolkit/spine.asm script/host.asm common/crash.asm net/nb_send.asm render/rhi.asm render/raster_fast.asm render/shaders/world.asm
 	@for tgt in sysv_x64 aapcs64 darwin_a64 darwin_x64 win64_a64; do \
 		mkdir -p build/$$tgt; \
 		sf=""; \

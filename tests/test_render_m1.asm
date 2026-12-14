@@ -8,6 +8,7 @@ import "std/os/vm.asm" as vm
 import "std/hash/crc32c.asm" as crc32c
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 
 // Compile-time layout & constant invariants
@@ -580,6 +581,7 @@ main:
 
 emit cam_mod.text
 emit terr_mod.text
+emit rfast.text
 emit rast.text
 emit vm.text
 emit crc32c.text

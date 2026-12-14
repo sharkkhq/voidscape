@@ -941,12 +941,15 @@ region text
         local cos_y: f32 = cam_mod.cos_f32(cam.yaw_rad)
         local sin_y: f32 = cam_mod.sin_f32(cam.yaw_rad)
         local scale: f32 = 0.28
+        local cos_s: f32 = cos_y * scale
+        local sin_s: f32 = sin_y * scale
         local px_pl: f32 = ws.player_x
         local pz_pl: f32 = ws.player_z
         local dst_px: *u32 = sfb.pixels
         local stride: usize = sfb.stride_px as usize
 
         if px0 < px1 and py0 < py1 then
+            local dx0_f: f32 = (px0 - cx64) as f32
             local py: i64 = py0
             while py < py1 do
                 local dy_i: i64 = py - cy64
@@ -954,13 +957,12 @@ region text
                 if dy2 <= r2 then
                     local dy_f: f32 = dy_i as f32
                     local row_dst: usize = (py as usize) * stride
+                    local wx: f32 = px_pl + dx0_f * cos_s + dy_f * sin_s
+                    local wz: f32 = pz_pl - dx0_f * sin_s + dy_f * cos_s
                     local px: i64 = px0
                     while px < px1 do
                         local dx_i: i64 = px - cx64
                         if dx_i * dx_i + dy2 <= r2 then
-                            local dx_f: f32 = dx_i as f32
-                            local wx: f32 = px_pl + (dx_f * cos_y + dy_f * sin_y) * scale
-                            local wz: f32 = pz_pl + (-dx_f * sin_y + dy_f * cos_y) * scale
                             local col: u32 = 0xFF141210
                             if wx >= 0.0 and wx < 64.0 and wz >= 0.0 and wz < 64.0 then
                                 local tx: u32 = wx as u32
@@ -995,6 +997,8 @@ region text
                             end
                             dst_px[row_dst + (px as usize)] = col
                         end
+                        wx = wx + cos_s
+                        wz = wz - sin_s
                         px += 1
                     end
                 end
@@ -4258,7 +4262,17 @@ region text
             end
 
             tick = tick + 1
-            ostime.sleep_ns(16000000)
+            local frame_end_ns: u64 = ostime.clock_monotonic_ns()
+            if frame_end_ns > now_ns then
+                local spent_ns: u64 = frame_end_ns - now_ns
+                if spent_ns < 16666667 then
+                    ostime.sleep_ns(16666667 - spent_ns)
+                else
+                    ostime.sleep_ns(1000000)
+                end
+            else
+                ostime.sleep_ns(16000000)
+            end
         end
 
         if vsc ~= (0 as *vpak_scene.VpakScene) then

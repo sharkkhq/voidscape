@@ -16,6 +16,7 @@ import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terrain
 import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/tests/test_render_m20.hydro.asm" as tmain
@@ -47,6 +48,7 @@ emit cam_mod.text
 emit terrain.text
 emit swfb.text
 emit rs578.text
+emit rfast.text
 emit rast.text
 emit assets.text
 emit tmain.text
