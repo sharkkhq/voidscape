@@ -148,6 +148,21 @@ const assert(offsetof(Rs578Font, gy) == 292)
 const assert(offsetof(Rs578Font, adv) == 388)
 const assert(offsetof(Rs578Font, bits) == 484)
 
+export struct Rs578LocPlacement
+	obj_id:   u32
+	x:        u8
+	y:        u8
+	plane:    u8
+	loc_type: u8 // bits 0..5 = type (0..22), bits 6..7 = rotation (0..3)
+end
+const assert(sizeof(Rs578LocPlacement) == 8)
+const assert(alignof(Rs578LocPlacement) == 4)
+const assert(offsetof(Rs578LocPlacement, obj_id) == 0)
+const assert(offsetof(Rs578LocPlacement, x) == 4)
+const assert(offsetof(Rs578LocPlacement, y) == 5)
+const assert(offsetof(Rs578LocPlacement, plane) == 6)
+const assert(offsetof(Rs578LocPlacement, loc_type) == 7)
+
 region text
 
 	// Uncalled helper: osfs clobbers volatile FP/SIMD regs on Win64;
@@ -1744,6 +1759,481 @@ region text
 
 		out_font.loaded = 1
 		return 0
+	end
+
+	// ---- OpenRS2 xteas.json Parser ----
+
+	function json_skip_ws(buf: *const u8, len: usize, pos_in: usize): usize
+		local pos: usize = pos_in
+		while pos < len do
+			local c: u8 = buf[pos]
+			if c == 32 or c == 9 or c == 10 or c == 13 then
+				pos += 1
+			else
+				break
+			end
+		end
+		return pos
+	end
+
+	function json_skip_string(buf: *const u8, len: usize, pos_in: usize): isize
+		if pos_in >= len or buf[pos_in] ~= 34 then
+			return -1
+		end
+		local pos: usize = pos_in + 1
+		while pos < len do
+			local c: u8 = buf[pos]
+			if c == 92 then
+				pos += 2
+				if pos > len then
+					return -1
+				end
+			elseif c == 34 then
+				return (pos + 1) as isize
+			else
+				pos += 1
+			end
+		end
+		return -1
+	end
+
+	function json_match_key(buf: *const u8, len: usize, pos_in: usize, key: *const u8, key_len: usize): isize
+		if pos_in + key_len + 2 > len then
+			return -1
+		end
+		if buf[pos_in] ~= 34 or buf[pos_in + 1 + key_len] ~= 34 then
+			return -1
+		end
+		local i: usize = 0
+		while i < key_len do
+			if buf[pos_in + 1 + i] ~= key[i] then
+				return -1
+			end
+			i += 1
+		end
+		return (pos_in + key_len + 2) as isize
+	end
+
+	function json_parse_u32(buf: *const u8, len: usize, pos_ptr: *usize, out_val: *u32): bool
+		local pos: usize = json_skip_ws(buf, len, pos_ptr[0])
+		if pos >= len then
+			return false
+		end
+		local c: u8 = buf[pos]
+		if c < 48 or c > 57 then
+			return false
+		end
+		local val: u64 = 0
+		while pos < len do
+			local ch: u8 = buf[pos]
+			if ch < 48 or ch > 57 then
+				break
+			end
+			val = val * 10 + ((ch - 48) as u64)
+			if val > 4294967295 then
+				return false
+			end
+			pos += 1
+		end
+		pos_ptr[0] = pos
+		out_val[0] = val as u32
+		return true
+	end
+
+	function json_parse_i32_bits(buf: *const u8, len: usize, pos_ptr: *usize, out_bits: *u32): bool
+		local pos: usize = json_skip_ws(buf, len, pos_ptr[0])
+		if pos >= len then
+			return false
+		end
+		local neg: bool = false
+		if buf[pos] == 45 then
+			neg = true
+			pos += 1
+		end
+		if pos >= len then
+			return false
+		end
+		local c: u8 = buf[pos]
+		if c < 48 or c > 57 then
+			return false
+		end
+		local val: u64 = 0
+		while pos < len do
+			local ch: u8 = buf[pos]
+			if ch < 48 or ch > 57 then
+				break
+			end
+			val = val * 10 + ((ch - 48) as u64)
+			if neg then
+				if val > 2147483648 then
+					return false
+				end
+			else
+				if val > 4294967295 then
+					return false
+				end
+			end
+			pos += 1
+		end
+		pos_ptr[0] = pos
+		if neg and val > 0 then
+			out_bits[0] = (4294967296 - val) as u32
+		else
+			out_bits[0] = val as u32
+		end
+		return true
+	end
+
+	function json_skip_value(buf: *const u8, len: usize, pos_in: usize): isize
+		local pos: usize = json_skip_ws(buf, len, pos_in)
+		if pos >= len then
+			return -1
+		end
+		local c: u8 = buf[pos]
+		if c == 34 then
+			return json_skip_string(buf, len, pos)
+		end
+		if c == 123 or c == 91 then
+			local depth: usize = 1
+			pos += 1
+			while pos < len and depth > 0 do
+				local ch: u8 = buf[pos]
+				if ch == 34 then
+					local npos: isize = json_skip_string(buf, len, pos)
+					if npos < 0 then
+						return -1
+					end
+					pos = npos as usize
+				elseif ch == 123 or ch == 91 then
+					depth += 1
+					pos += 1
+				elseif ch == 125 or ch == 93 then
+					depth -= 1
+					pos += 1
+				else
+					pos += 1
+				end
+			end
+			if depth ~= 0 then
+				return -1
+			end
+			return pos as isize
+		end
+		local start: usize = pos
+		while pos < len do
+			local ch: u8 = buf[pos]
+			if ch == 44 or ch == 125 or ch == 93 or ch == 32 or ch == 9 or ch == 10 or ch == 13 then
+				break
+			end
+			pos += 1
+		end
+		if pos == start then
+			return -1
+		end
+		return pos as isize
+	end
+
+	export function rs578_find_xtea_key(json: *const u8, json_len: usize, region_id: u32, out_key16: *u8): bool
+		if json == (0 as *const u8) or out_key16 == (0 as *u8) or json_len == 0 then
+			return false
+		end
+		local pos: usize = json_skip_ws(json, json_len, 0)
+		if pos >= json_len or json[pos] ~= 91 then
+			return false
+		end
+		pos += 1
+
+		while pos < json_len do
+			pos = json_skip_ws(json, json_len, pos)
+			if pos >= json_len then
+				return false
+			end
+			if json[pos] == 93 then
+				return false
+			end
+			if json[pos] ~= 123 then
+				return false
+			end
+			pos += 1
+
+			local has_ms: bool = false
+			local ms_val: u32 = 0
+			local has_key: bool = false
+			local k_arr: [4]u32
+			k_arr[0] = 0
+			k_arr[1] = 0
+			k_arr[2] = 0
+			k_arr[3] = 0
+
+			while pos < json_len do
+				pos = json_skip_ws(json, json_len, pos)
+				if pos >= json_len then
+					return false
+				end
+				if json[pos] == 125 then
+					pos += 1
+					break
+				end
+				if json[pos] ~= 34 then
+					return false
+				end
+
+				local field_kind: u8 = 0
+				local npos: isize = json_match_key(json, json_len, pos, "mapsquare", 9)
+				if npos >= 0 then
+					field_kind = 1
+					pos = npos as usize
+				else
+					npos = json_match_key(json, json_len, pos, "key", 3)
+					if npos >= 0 then
+						field_kind = 2
+						pos = npos as usize
+					else
+						npos = json_skip_string(json, json_len, pos)
+						if npos < 0 then
+							return false
+						end
+						pos = npos as usize
+					end
+				end
+
+				pos = json_skip_ws(json, json_len, pos)
+				if pos >= json_len or json[pos] ~= 58 then
+					return false
+				end
+				pos = json_skip_ws(json, json_len, pos + 1)
+				if pos >= json_len then
+					return false
+				end
+
+				if field_kind == 1 then
+					if json[pos] >= 48 and json[pos] <= 57 then
+						if not json_parse_u32(json, json_len, &pos, &ms_val) then
+							return false
+						end
+						has_ms = true
+					else
+						npos = json_skip_value(json, json_len, pos)
+						if npos < 0 then
+							return false
+						end
+						pos = npos as usize
+					end
+				elseif field_kind == 2 then
+					if json[pos] == 91 then
+						pos += 1
+						local ki: usize = 0
+						while ki < 4 do
+							if not json_parse_i32_bits(json, json_len, &pos, &k_arr[ki]) then
+								return false
+							end
+							pos = json_skip_ws(json, json_len, pos)
+							if ki < 3 then
+								if pos >= json_len or json[pos] ~= 44 then
+									return false
+								end
+								pos += 1
+							end
+							ki += 1
+						end
+						if pos >= json_len or json[pos] ~= 93 then
+							return false
+						end
+						pos += 1
+						has_key = true
+					else
+						npos = json_skip_value(json, json_len, pos)
+						if npos < 0 then
+							return false
+						end
+						pos = npos as usize
+					end
+				else
+					npos = json_skip_value(json, json_len, pos)
+					if npos < 0 then
+						return false
+					end
+					pos = npos as usize
+				end
+
+				pos = json_skip_ws(json, json_len, pos)
+				if pos >= json_len then
+					return false
+				end
+				if json[pos] == 44 then
+					pos += 1
+				elseif json[pos] == 125 then
+					pos += 1
+					break
+				else
+					return false
+				end
+			end
+
+			if has_ms and has_key and ms_val == region_id then
+				local wi: usize = 0
+				while wi < 4 do
+					local w: u32 = k_arr[wi]
+					out_key16[wi * 4 + 0] = ((w >> 24) & 255) as u8
+					out_key16[wi * 4 + 1] = ((w >> 16) & 255) as u8
+					out_key16[wi * 4 + 2] = ((w >> 8) & 255) as u8
+					out_key16[wi * 4 + 3] = (w & 255) as u8
+					wi += 1
+				end
+				return true
+			end
+
+			pos = json_skip_ws(json, json_len, pos)
+			if pos >= json_len then
+				return false
+			end
+			if json[pos] == 44 then
+				pos += 1
+			elseif json[pos] == 93 then
+				return false
+			else
+				return false
+			end
+		end
+		return false
+	end
+
+	// ---- RS2 JS5 Landscape Object Placement Decoder (idx 5, l<rx>_<ry>) ----
+
+	function read_smart_inc(buf: *const u8, len: usize, pos_ptr: *usize): u32
+		local pos: usize = pos_ptr[0]
+		if pos >= len then
+			return 0
+		end
+		local b: u8 = buf[pos]
+		if b < 128 then
+			pos_ptr[0] = pos + 1
+			return b as u32
+		end
+		if pos + 2 > len then
+			return 0
+		end
+		local v: u32 = rd_be16(buf, pos) as u32
+		pos_ptr[0] = pos + 2
+		return v - 32768
+	end
+
+	export function rs578_decode_landscape_buf(buf: *const u8, len: usize, out_locs: *Rs578LocPlacement, max_locs: usize): usize
+		if buf == (0 as *const u8) or len == 0 or out_locs == (0 as *Rs578LocPlacement) then
+			return 0
+		end
+		local pos: usize = 0
+		local count: usize = 0
+		local obj_id: i32 = -1
+		while pos < len do
+			local d_obj: u32 = read_smart_inc(buf, len, &pos)
+			if d_obj == 0 then
+				break
+			end
+			local next_id: i64 = (obj_id as i64) + (d_obj as i64)
+			if next_id > 2147483647 then
+				break
+			end
+			obj_id = next_id as i32
+			local packed_pos: u32 = 0
+			while pos < len do
+				local d_pos: u32 = read_smart_inc(buf, len, &pos)
+				if d_pos == 0 then
+					break
+				end
+				if d_pos - 1 >= 16384 - packed_pos then
+					break
+				end
+				packed_pos += d_pos - 1
+				if pos >= len then
+					return count
+				end
+				local attrs: u8 = buf[pos]
+				pos += 1
+				local ly: u8 = (packed_pos & 63) as u8
+				local lx: u8 = ((packed_pos >> 6) & 63) as u8
+				local plane: u8 = ((packed_pos >> 12) & 3) as u8
+				local ltype: u8 = (attrs >> 2) & 63
+				local rot: u8 = attrs & 3
+				if count < max_locs then
+					out_locs[count].obj_id = obj_id as u32
+					out_locs[count].x = lx
+					out_locs[count].y = ly
+					out_locs[count].plane = plane
+					out_locs[count].loc_type = ltype | (rot << 6)
+					count += 1
+				end
+			end
+		end
+		return count
+	end
+
+	export function rs578_load_landscape_locs(cache_dir: *const u8, region_id: u32, key16: *const u8, out_locs: *Rs578LocPlacement, max_locs: usize, scratch: *u8): isize
+		if cache_dir == (0 as *const u8) or out_locs == (0 as *Rs578LocPlacement) or scratch == (0 as *u8) then
+			return -1
+		end
+		if max_locs == 0 then
+			return 0
+		end
+		local raw_buf: *u8 = ptr_add_mut(scratch, SCRATCH_RAW_OFF)
+		local dec_buf: *u8 = ptr_add_mut(scratch, SCRATCH_DEC_OFF)
+		local ref_buf: *u8 = ptr_add_mut(scratch, SCRATCH_REF_OFF)
+		local path: [512]u8
+
+		// 1. Read & decompress 255/5.dat reference table
+		if format_cache_path(&path[0], 512, cache_dir, 255, 5) == 0 then
+			return -1
+		end
+		local rlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if rlen <= 0 then
+			return -2
+		end
+		local ref_len: isize = rs578_js5_decompress(raw_buf, rlen as usize, ref_buf, SCRATCH_REF_CAP, scratch)
+		if ref_len <= 0 then
+			return -2
+		end
+
+		// 2. Format "l<rx>_<ry>" and look up archive ID in index 5
+		local rx: u32 = region_id >> 8
+		local ry: u32 = region_id & 255
+		local lname: [32]u8
+		lname[0] = 108 // 'l'
+		local lpos: usize = append_u32(&lname[0], 1, 32, rx)
+		if lpos + 1 >= 32 then
+			return -1
+		end
+		lname[lpos] = 95 // '_'
+		lpos += 1
+		lpos = append_u32(&lname[0], lpos, 32, ry)
+		local nhash: u32 = rs578_djb2(&lname[0], lpos)
+		local arch_id: i32 = rs578_ref_find_by_name(ref_buf, ref_len as usize, nhash)
+		if arch_id < 0 then
+			return -3
+		end
+
+		// 3. Read 5/<arch_id>.dat
+		if format_cache_path(&path[0], 512, cache_dir, 5, arch_id as u32) == 0 then
+			return -1
+		end
+		local lrlen: isize = read_file_exact(&path[0], raw_buf, SCRATCH_RAW_CAP)
+		if lrlen <= 0 then
+			return -4
+		end
+
+		// 4. Optional XTEA decrypt + JS5 decompress
+		if key16 ~= (0 as *const u8) then
+			if not rs578_xtea_decrypt_js5(raw_buf, lrlen as usize, key16) then
+				return -5
+			end
+		end
+		local ldlen: isize = rs578_js5_decompress(raw_buf, lrlen as usize, dec_buf, SCRATCH_DEC_CAP, scratch)
+		if ldlen < 0 then
+			return -5
+		end
+
+		// 5. Decode landscape placements
+		local n: usize = rs578_decode_landscape_buf(dec_buf, ldlen as usize, out_locs, max_locs)
+		return n as isize
 	end
 
 end

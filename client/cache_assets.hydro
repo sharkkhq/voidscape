@@ -3,6 +3,7 @@
 // Portable across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_a64.
 
 import "std/os/vm.asm" as vm
+import "std/os/fs.asm" as osfs
 import "std/mem.asm" as smem
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/raster3d.hydro.asm" as rast
@@ -788,6 +789,52 @@ region text
 			buf[n] = 0
 		end
 		assets_draw_text(fb, font, x, y, &buf[0], rgba)
+	end
+
+	// Reads OpenRS2 xteas.json, resolves key for region_id, and decodes l<rx>_<ry> placements.
+	export function assets_probe_xtea_landscape(bank: *const Rs578AssetBank, xteas_path: *const u8, region_id: u32): isize
+		if bank == nil or bank.loaded == 0 or xteas_path == nil or xteas_path[0] == 0 then
+			return -1
+		end
+		local fd: i64 = osfs.open_ro(xteas_path)
+		if fd < 0 then
+			return -2
+		end
+		local jcap: usize = 524288
+		local jbuf: *u8 = vm.alloc_rw(jcap)
+		if (jbuf as u64) == 0 then
+			local _ = osfs.close(fd)
+			return -3
+		end
+		local jlen: usize = 0
+		while jlen < jcap do
+			local n: isize = osfs.read(fd, (jbuf as u64 + jlen as u64) as *u8, jcap - jlen)
+			if n <= 0 then
+				break
+			end
+			jlen += n as usize
+		end
+		local _ = osfs.close(fd)
+
+		local key16: [16]u8
+		local found: bool = rs578.rs578_find_xtea_key(jbuf as *const u8, jlen, region_id, &key16[0])
+		vm.free(jbuf, jcap)
+		if not found then
+			return -4
+		end
+
+		local scratch: *u8 = vm.alloc_rw(rs578.RS578_SCRATCH_BYTES)
+		local locs_mem: *u8 = vm.alloc_rw(32768)
+		if (scratch as u64) == 0 or (locs_mem as u64) == 0 then
+			if (scratch as u64) ~= 0 then vm.free(scratch, rs578.RS578_SCRATCH_BYTES) end
+			if (locs_mem as u64) ~= 0 then vm.free(locs_mem, 32768) end
+			return -5
+		end
+		local locs: *rs578.Rs578LocPlacement = (locs_mem as u64) as *rs578.Rs578LocPlacement
+		local res: isize = rs578.rs578_load_landscape_locs(&bank.cache_dir[0], region_id, &key16[0], locs, 4096, scratch)
+		vm.free(locs_mem, 32768)
+		vm.free(scratch, rs578.RS578_SCRATCH_BYTES)
+		return res
 	end
 
 end

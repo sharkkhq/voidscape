@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/play.sh — Build, pack .rpak, launch voidscape-server, and open voidscape-client.
+# scripts/play.sh — Build, pack .rpak, launch voidscape-server, and open voidscape-client (Voidscape Build 1).
 # Cleans up the server automatically when the client closes or on Ctrl+C.
 
 set -euo pipefail
@@ -16,13 +16,14 @@ ACCOUNT="${VOIDSCAPE_ACCOUNT:-1}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
 CACHE_DIR="${VOIDSCAPE_CACHE:-}"
+XTEAS_JSON="${XTEAS_JSON:-}"
 TARBALL_DEFAULT="$HOME/Downloads/cache-runescape-live-en-b578-2009-12-21-17-57-35-openrs2#259.tar.gz"
 
 usage() {
 	cat <<EOF
-Usage: $0 [--port <port>] [--account <u64>] [--cache <dir>] [--save-db <path>]
+Usage: $0 [--port <port>] [--account <u64>] [--cache <dir>] [--xteas <path>] [--save-db <path>]
 
-Builds Voidscape (if needed), packs $RPAK_PATH, starts voidscape-server on
+Builds Voidscape Build 1 (if needed), packs $RPAK_PATH, starts voidscape-server on
 127.0.0.1:<port> (defaults to 43594, falling back to an OS-assigned free port
 if 43594 is already in use), and opens voidscape-client connected to it.
 EOF
@@ -31,13 +32,20 @@ EOF
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--port)
-			PORT="${2:-}"; PORT_EXPLICIT=1; shift 2 ;;
+			[ "$#" -ge 2 ] || { echo "[ERR] --port requires a value" >&2; usage >&2; exit 1; }
+			PORT="$2"; PORT_EXPLICIT=1; shift 2 ;;
 		--account)
-			ACCOUNT="${2:-}"; shift 2 ;;
+			[ "$#" -ge 2 ] || { echo "[ERR] --account requires a value" >&2; usage >&2; exit 1; }
+			ACCOUNT="$2"; shift 2 ;;
 		--cache)
-			CACHE_DIR="${2:-}"; shift 2 ;;
+			[ "$#" -ge 2 ] || { echo "[ERR] --cache requires a value" >&2; usage >&2; exit 1; }
+			CACHE_DIR="$2"; shift 2 ;;
+		--xteas)
+			[ "$#" -ge 2 ] || { echo "[ERR] --xteas requires a value" >&2; usage >&2; exit 1; }
+			XTEAS_JSON="$2"; shift 2 ;;
 		--save-db)
-			SAVE_DB="${2:-}"; shift 2 ;;
+			[ "$#" -ge 2 ] || { echo "[ERR] --save-db requires a value" >&2; usage >&2; exit 1; }
+			SAVE_DB="$2"; shift 2 ;;
 		-h|--help)
 			usage; exit 0 ;;
 		*)
@@ -60,9 +68,11 @@ SERVER_BIN="$BIN_DIR/voidscape-server"
 CLIENT_BIN="$BIN_DIR/voidscape-client"
 TOOLKIT_BIN="$BIN_DIR/voidscape-toolkit"
 
+echo "[play] Voidscape Build 1 ($HOST_ABI)"
+
 # 1. Build binaries if any are missing
 if [ ! -x "$SERVER_BIN" ] || [ ! -x "$CLIENT_BIN" ] || [ ! -x "$TOOLKIT_BIN" ]; then
-	echo "[play] Building Voidscape ($HOST_ABI)..."
+	echo "[play] Building Voidscape Build 1 ($HOST_ABI)..."
 	make all
 fi
 
@@ -79,6 +89,15 @@ if [ -z "$CACHE_DIR" ]; then
 		if [ -f "build/rs578/cache/255/5.dat" ]; then
 			CACHE_DIR="build/rs578/cache"
 		fi
+	fi
+fi
+
+# 2b. Resolve optional XTEA keys JSON (env/flag > build/rs578 > /tmp/opencode/rs578)
+if [ -z "$XTEAS_JSON" ]; then
+	if [ -f "build/rs578/xteas.json" ]; then
+		XTEAS_JSON="build/rs578/xteas.json"
+	elif [ -f "/tmp/opencode/rs578/xteas.json" ]; then
+		XTEAS_JSON="/tmp/opencode/rs578/xteas.json"
 	fi
 fi
 
@@ -145,10 +164,18 @@ cat "$SRV_LOG"
 # 5. Launch client connected to the local server
 CLIENT_ARGS=(--connect "127.0.0.1:$PORT" --account "$ACCOUNT")
 if [ -n "$CACHE_DIR" ]; then
-	echo "[play] Opening voidscape-client on 127.0.0.1:$PORT with Build 578 cache: $CACHE_DIR"
 	CLIENT_ARGS+=(--cache "$CACHE_DIR")
+fi
+if [ -n "$XTEAS_JSON" ]; then
+	CLIENT_ARGS+=(--xteas "$XTEAS_JSON")
+fi
+
+if [ -n "$CACHE_DIR" ] && [ -n "$XTEAS_JSON" ]; then
+	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR, xteas: $XTEAS_JSON)"
+elif [ -n "$CACHE_DIR" ]; then
+	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR)"
 else
-	echo "[play] Opening voidscape-client on 127.0.0.1:$PORT (procedural mode; pass --cache <dir> for Build 578 assets)"
+	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (procedural mode; pass --cache <dir> for Build 578 assets)"
 fi
 
 "$CLIENT_BIN" "${CLIENT_ARGS[@]}"

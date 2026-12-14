@@ -192,6 +192,62 @@ region text
 			end
 		end
 
+		// 1c. OpenRS2 xteas.json parser (signed 32-bit BE keys, key-before-mapsquare, escapes, malformed/overflow)
+		if rc == 0 then
+			local sample_json: *const u8 = "[{\"name\":\"lum\\\"\\\\\",\"key\":[1,-1,305419896,-2147483648],\"mapsquare\":12850}]"
+			local jlen: usize = sstr.len(sample_json)
+			local out_k: [16]u8
+			if not rs578.rs578_find_xtea_key(sample_json, jlen, 12850, &out_k[0]) then
+				rc = 24
+			elseif out_k[0] ~= 0 or out_k[3] ~= 1 or out_k[4] ~= 0xFF or out_k[7] ~= 0xFF then
+				rc = 25
+			elseif out_k[8] ~= 0x12 or out_k[9] ~= 0x34 or out_k[10] ~= 0x56 or out_k[11] ~= 0x78 then
+				rc = 26
+			elseif out_k[12] ~= 0x80 or out_k[13] ~= 0 or out_k[14] ~= 0 or out_k[15] ~= 0 then
+				rc = 27
+			elseif rs578.rs578_find_xtea_key(sample_json, jlen, 9999, &out_k[0]) then
+				rc = 28
+			end
+			// Overflow (-2147483649) and unclosed JSON must fail cleanly
+			local bad_ovf: *const u8 = "[{\"mapsquare\":12850,\"key\":[-2147483649,0,0,0]}]"
+			local bad_eof: *const u8 = "[{\"mapsquare\":12850,\"key\":[1,2"
+			if rc == 0 and rs578.rs578_find_xtea_key(bad_ovf, sstr.len(bad_ovf), 12850, &out_k[0]) then
+				rc = 33
+			elseif rc == 0 and rs578.rs578_find_xtea_key(bad_eof, sstr.len(bad_eof), 12850, &out_k[0]) then
+				rc = 34
+			elseif rc == 0 and rs578.rs578_find_xtea_key(0 as *const u8, 0, 12850, &out_k[0]) then
+				rc = 35
+			end
+		end
+
+		// 1d. RS2 l<rx>_<ry> smart-encoded landscape object placement decoder (1B + 2B smarts, truncation, max_locs=0)
+		if rc == 0 then
+			// obj_id=-1 + 200 (2B smart: 0x80,0xC8) => 199; pos=0 + (65-1) => 64 (plane=0,x=1,y=0), attrs=(10<<2)|2=42;
+			// pos=64 + (1-1) => 64 (d_pos=1 same tile), attrs=(4<<2)|1=17; end pos=0; end obj=0
+			local lbuf: [8]u8
+			lbuf[0] = 0x80
+			lbuf[1] = 200
+			lbuf[2] = 65
+			lbuf[3] = 42
+			lbuf[4] = 1
+			lbuf[5] = 17
+			lbuf[6] = 0
+			lbuf[7] = 0
+			local locs: [4]rs578.Rs578LocPlacement
+			local nloc: usize = rs578.rs578_decode_landscape_buf(&lbuf[0], 8, &locs[0], 4)
+			if nloc ~= 2 then
+				rc = 29
+			elseif locs[0].obj_id ~= 199 or locs[0].x ~= 1 or locs[0].y ~= 0 or locs[0].plane ~= 0 or (locs[0].loc_type & 63) ~= 10 or ((locs[0].loc_type >> 6) & 3) ~= 2 then
+				rc = 31
+			elseif locs[1].obj_id ~= 199 or locs[1].x ~= 1 or locs[1].y ~= 0 or locs[1].plane ~= 0 or (locs[1].loc_type & 63) ~= 4 or ((locs[1].loc_type >> 6) & 3) ~= 1 then
+				rc = 32
+			elseif rs578.rs578_decode_landscape_buf(&lbuf[0], 8, &locs[0], 0) ~= 0 then
+				rc = 36
+			elseif rs578.rs578_decode_landscape_buf(&lbuf[0], 1, &locs[0], 4) ~= 0 then
+				rc = 37
+			end
+		end
+
 		vm.free(sp_mem, 32768)
 		return rc
 	end

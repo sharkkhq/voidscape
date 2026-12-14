@@ -2216,7 +2216,7 @@ region text
         out_pos.z = lz
     end
 
-    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64, cache_dir: *const u8, token_ptr: *u8): i64
+    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64, cache_dir: *const u8, token_ptr: *u8, xteas_path: *const u8): i64
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
         if connect_arg ~= (0 as *const u8) then
@@ -2346,6 +2346,13 @@ region text
                 bank = bank_mem as *assets.Rs578AssetBank
                 if assets.assets_load(bank, cache_dir) then
                     chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y, chunk)
+                    if xteas_path ~= (0 as *const u8) and xteas_path[0] ~= 0 then
+                        local lum_rid: u32 = ((terr_mod.REGION_LUMBRIDGE_X as u32) << 8) | (terr_mod.REGION_LUMBRIDGE_Y as u32)
+                        local nlocs: isize = assets.assets_probe_xtea_landscape(bank as *const assets.Rs578AssetBank, xteas_path, lum_rid)
+                        if nlocs < 0 then
+                            write_stderr("[WARN] --xteas key lookup/decode unavailable for Lumbridge (12850)\n")
+                        end
+                    end
                 else
                     write_stderr("[WARN] failed to load Build 578 cache; using procedural fallback\n")
                     vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
@@ -3306,7 +3313,17 @@ region text
                 return 1
             end
         end
-        return run_interactive(platform_ctx, connect_arg, account_id, cache_arg, token_ptr)
+        local xteas_arg: *const u8 = cli.find_flag(argc, argv, "--xteas")
+        if cli.has_flag(argc, argv, "--xteas") ~= 0 or xteas_arg ~= (0 as *const u8) then
+            if xteas_arg == (0 as *const u8) or xteas_arg[0] == 0 or xteas_arg[0] == 45 then
+                if token_ptr ~= (0 as *u8) then
+                    mem.zero(token_ptr, 88)
+                end
+                write_stderr("[ERR] --xteas requires a file path\n")
+                return 1
+            end
+        end
+        return run_interactive(platform_ctx, connect_arg, account_id, cache_arg, token_ptr, xteas_arg)
     end
 
     export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64
