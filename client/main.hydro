@@ -9,6 +9,7 @@
 //   --account <u64>        authenticates with a persistent 64-bit account ID on --connect
 //   --token <hex176>       authenticates with an 88-byte Ed25519 SessionToken on --connect
 //   --cache <dir>          loads real Dec 21, 2009 RS2 Build 578 terrain, 3D models & item icons
+//   --assets <path.rpak>   loads native .rpak asset bank + full 3D region landscape placements
 //   (default)              opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
@@ -31,6 +32,8 @@ import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/client/ui_views.hydro.asm" as uiviews
 import "build/gen/client/vfx.hydro.asm" as vfx
 
@@ -41,6 +44,7 @@ const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 
 const AUDIO_HOST_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
 const VFX_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(VfxState) == 1128)
+const VPAK_SCENE_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(VpakScene) == 160)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
 const RHI_RING_ALLOC_BYTES:   usize = 16384   // 16 KiB (>= RHI_CMD_RING_SIZE == 8224)
 
@@ -133,6 +137,15 @@ struct FrameBuffers
     pick_cap:  usize
 end
 
+struct ClientLaunchCfg
+    connect_arg: *const u8
+    account_id:  u64
+    cache_dir:   *const u8
+    token_ptr:   *u8
+    xteas_path:  *const u8
+    assets_path: *const u8
+end
+
 struct WorldState
     player_x:          f32
     player_z:          f32
@@ -149,7 +162,9 @@ struct WorldState
     player_vert_count: u32
     region_stream:     *const terr_mod.RegionStreamState
     assets:            *const assets.Rs578AssetBank
+    vsc:               *const vpak_scene.VpakScene
     chunk_is_rs578:    u8
+    player_plane:      u8
 end
 
 region text
@@ -555,7 +570,7 @@ region text
         hud_u32(sfb, bank, tx, bg_y + 12, val, col)
     end
 
-    function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank)
+    function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene)
         if rt == (0 as *rast.RenderTarget3D) or router == (0 as *const inp.InputRouter) then
             return
         end
@@ -660,11 +675,58 @@ region text
                 if act == inp.ACT_ATTACK then
                     hud_text(&sfb, bank, mx + 16, ry + 3, "ATTACK", 0xFFFFE040)
                 elseif act == inp.ACT_INTERACT then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
+                    if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
+                        if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                            local lbl: [64]u8
+                            local pos: usize = 0
+                            if def.action0[0] ~= 0 then
+                                local ai: usize = 0
+                                while ai < 20 and def.action0[ai] ~= 0 and pos < 60 do
+                                    lbl[pos] = def.action0[ai]
+                                    pos += 1
+                                    ai += 1
+                                end
+                                lbl[pos] = 32
+                                pos += 1
+                            end
+                            local ni: usize = 0
+                            while ni < 32 and def.name[ni] ~= 0 and pos < 63 do
+                                lbl[pos] = def.name[ni]
+                                pos += 1
+                                ni += 1
+                            end
+                            lbl[pos] = 0
+                            hud_text(&sfb, bank, mx + 16, ry + 3, &lbl[0] as *const u8, 0xFF60F080)
+                        else
+                            hud_text(&sfb, bank, mx + 16, ry + 3, "USE", 0xFF60F080)
+                        end
+                    else
+                        hud_text(&sfb, bank, mx + 16, ry + 3, "TALK-TO", 0xFF60F080)
+                    end
                 elseif act == inp.ACT_WALK_HERE then
                     hud_text(&sfb, bank, mx + 16, ry + 3, "WALK HERE", 0xFFFFFFFF)
                 elseif act == inp.ACT_EXAMINE then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                    if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
+                        if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                            local elbl: [48]u8
+                            elbl[0] = 69; elbl[1] = 88; elbl[2] = 65; elbl[3] = 77; elbl[4] = 73; elbl[5] = 78; elbl[6] = 69; elbl[7] = 32
+                            local pos: usize = 8
+                            local ni: usize = 0
+                            while ni < 32 and def.name[ni] ~= 0 and pos < 47 do
+                                elbl[pos] = def.name[ni]
+                                pos += 1
+                                ni += 1
+                            end
+                            elbl[pos] = 0
+                            hud_text(&sfb, bank, mx + 16, ry + 3, &elbl[0] as *const u8, 0xFF80E0FF)
+                        else
+                            hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                        end
+                    else
+                        hud_text(&sfb, bank, mx + 16, ry + 3, "EXAMINE", 0xFF80E0FF)
+                    end
                 else
                     hud_text(&sfb, bank, mx + 16, ry + 3, "CANCEL", 0xFFD0C8B8)
                 end
@@ -1776,8 +1838,20 @@ region text
             end
         end
 
-        // 5. Render region-specific decorative landmarks (PICK_LOC)
-        if rkind == 0 then
+        // 5. Render full .rpak 3D region placements (or fallback decorative landmarks) (PICK_LOC)
+        local has_vpak_locs: bool = ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and ws.vsc.loc_count > 0
+        if has_vpak_locs then
+            local cx_q4: u32 = 0
+            if ws.player_x > 0.0 then
+                cx_q4 = (ws.player_x * 16.0) as u32
+            end
+            local cz_q4: u32 = 0
+            if ws.player_z > 0.0 then
+                cz_q4 = (ws.player_z * 16.0) as u32
+            end
+            local center_packed: u64 = (cx_q4 as u64) | ((cz_q4 as u64) << 32)
+            vpak_scene.vpak_scene_render(ws.vsc, rt, cam, chunk, center_packed, ws.player_plane as u32)
+        elseif rkind == 0 then
             // Lumbridge Castle pillars, meadow trees & mining rocks
             if has_assets and ws.assets.has_pillar ~= 0 then
                 draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(25.5, 29.5, 100, 4))
@@ -1929,7 +2003,7 @@ region text
 
         // 7. Composite live 2009 priority context menu overlay on top of HUD if open
         if router ~= (0 as *const inp.InputRouter) and router.menu_open ~= 0 then
-            draw_context_menu(rt, router, ws.assets)
+            draw_context_menu(rt, router, ws.assets, ws.vsc)
         end
     end
 
@@ -1980,7 +2054,9 @@ region text
         ws.player_vert_count = 240
         ws.region_stream     = &rstream
         ws.assets            = 0 as *const assets.Rs578AssetBank
+        ws.vsc               = 0 as *const vpak_scene.VpakScene
         ws.chunk_is_rs578    = 0
+        ws.player_plane      = 0
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -2158,7 +2234,15 @@ region text
         return 0
     end
 
-    function load_region_rs578_or_fallback(bank: *const assets.Rs578AssetBank, rx: u16, ry: u16, chunk: *terr_mod.TerrainChunk): u8
+    function load_region_rs578_or_fallback(bank: *const assets.Rs578AssetBank, vsc: *vpak_scene.VpakScene, rx: u16, ry: u16, chunk: *terr_mod.TerrainChunk): u8
+        if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+            local rid: u32 = ((rx as u32) << 8) | (ry as u32)
+            if vpak_scene.vpak_scene_load_region(vsc, rid, chunk, bank) then
+                return 1
+            end
+            terr_mod.terrain_generate_region(chunk, rx, ry)
+            return 0
+        end
         if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 then
             if assets.assets_load_region(bank, rx, ry, chunk) then
                 return 1
@@ -2168,11 +2252,11 @@ region text
         return 0
     end
 
-    function hotkey_switch_region(rstream: *terr_mod.RegionStreamState, chunk: *terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, rx_ry: u32, out_is_rs578: *u8)
+    function hotkey_switch_region(rstream: *terr_mod.RegionStreamState, chunk: *terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, vsc: *vpak_scene.VpakScene, rx_ry: u32, out_is_rs578: *u8)
         local rx: u16 = ((rx_ry >> 16) & 0xFFFF) as u16
         local ry: u16 = (rx_ry & 0xFFFF) as u16
         if terr_mod.region_stream_sync(rstream, chunk, (rx as u32) * 64 + 32, (ry as u32) * 64 + 32, 0) then
-            out_is_rs578[0] = load_region_rs578_or_fallback(bank, rx, ry, chunk)
+            out_is_rs578[0] = load_region_rs578_or_fallback(bank, vsc, rx, ry, chunk)
         end
     end
 
@@ -2216,7 +2300,13 @@ region text
         out_pos.z = lz
     end
 
-    function run_interactive(platform_ctx: u64, connect_arg: *const u8, account_id: u64, cache_dir: *const u8, token_ptr: *u8, xteas_path: *const u8): i64
+    function run_interactive(platform_ctx: u64, cfg: *const ClientLaunchCfg): i64
+        local connect_arg: *const u8 = cfg.connect_arg
+        local account_id: u64 = cfg.account_id
+        local cache_dir: *const u8 = cfg.cache_dir
+        local token_ptr: *u8 = cfg.token_ptr
+        local xteas_path: *const u8 = cfg.xteas_path
+        local assets_path: *const u8 = cfg.assets_path
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
         if connect_arg ~= (0 as *const u8) then
@@ -2300,16 +2390,16 @@ region text
         window.blur_active     = 0
         window.cfg_flags       = 0
 
-        local cfg: wabi.WinConfig
-        cfg.size          = 48
-        cfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT
-        cfg.width         = 1280
-        cfg.height        = 720
-        cfg.title_utf8_z  = ("Voidscape — Build 1" as *const u8) as u64
-        cfg.app_id_utf8_z = ("voidscape-client" as *const u8) as u64
-        cfg.platform_ctx  = platform_ctx
-        cfg.backdrop      = wabi.WIN_BLUR_NONE
-        cfg.titlebar_h    = 0
+        local wcfg: wabi.WinConfig
+        wcfg.size          = 48
+        wcfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT
+        wcfg.width         = 1280
+        wcfg.height        = 720
+        wcfg.title_utf8_z  = ("Voidscape — Build 1" as *const u8) as u64
+        wcfg.app_id_utf8_z = ("voidscape-client" as *const u8) as u64
+        wcfg.platform_ctx  = platform_ctx
+        wcfg.backdrop      = wabi.WIN_BLUR_NONE
+        wcfg.titlebar_h    = 0
 
         local evq_mem: *u8 = vm.alloc_rw(4096)
         if (evq_mem as u64) == 0 then
@@ -2323,7 +2413,7 @@ region text
             return 1
         end
         local evq: *wabi.WinEventQueue = evq_mem as *wabi.WinEventQueue
-        local rc: i64 = win.open(&window, &cfg, evq)
+        local rc: i64 = win.open(&window, &wcfg, evq)
         if rc < 0 then
             vm.free(evq_mem, 4096)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
@@ -2336,16 +2426,57 @@ region text
             return 1
         end
 
-        // M20 Real Dec 21, 2009 RS2 Build 578 Cache Asset Bank (--cache <dir>)
+        // Native .rpak Asset Bank & 3D Region Scene (--assets <path.rpak>) or M20 raw Build 578 cache (--cache <dir>)
+        local vsc_mem: *u8 = nil
+        local vsc: *vpak_scene.VpakScene = 0 as *vpak_scene.VpakScene
         local bank_mem: *u8 = nil
         local bank: *assets.Rs578AssetBank = 0 as *assets.Rs578AssetBank
         local chunk_is_rs578: u8 = 0
-        if cache_dir ~= (0 as *const u8) and cache_dir[0] ~= 0 then
+        local vpak_active: bool = false
+        if assets_path ~= (0 as *const u8) and assets_path[0] ~= 0 then
+            vsc_mem = vm.alloc_rw(VPAK_SCENE_ALLOC_BYTES)
+            if (vsc_mem as u64) ~= 0 then
+                vsc = vsc_mem as *vpak_scene.VpakScene
+                if vpak_scene.vpak_scene_open(vsc, assets_path) then
+                    bank_mem = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
+                    if (bank_mem as u64) ~= 0 then
+                        bank = bank_mem as *assets.Rs578AssetBank
+                        if vpak_scene.vpak_load_asset_bank(vsc as *const vpak_scene.VpakScene, bank) then
+                            if vpak_scene.vpak_scene_load_region(vsc, 12850, chunk, bank as *const assets.Rs578AssetBank) then
+                                chunk_is_rs578 = 1
+                                vpak_active = true
+                            else
+                                write_stderr("[WARN] failed to load Lumbridge (12850) from --assets; using procedural fallback\n")
+                            end
+                        else
+                            write_stderr("[WARN] failed to load asset bank from --assets; using procedural fallback\n")
+                        end
+                    end
+                    if not vpak_active then
+                        terr_mod.terrain_generate_region(chunk, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y)
+                        vpak_scene.vpak_scene_close(vsc)
+                        vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+                        vsc_mem = nil
+                        vsc = 0 as *vpak_scene.VpakScene
+                        if (bank_mem as u64) ~= 0 then
+                            vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+                            bank_mem = nil
+                            bank = 0 as *assets.Rs578AssetBank
+                        end
+                    end
+                else
+                    write_stderr("[WARN] failed to open --assets .rpak; using procedural fallback\n")
+                    vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+                    vsc_mem = nil
+                    vsc = 0 as *vpak_scene.VpakScene
+                end
+            end
+        elseif cache_dir ~= (0 as *const u8) and cache_dir[0] ~= 0 then
             bank_mem = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
             if (bank_mem as u64) ~= 0 then
                 bank = bank_mem as *assets.Rs578AssetBank
                 if assets.assets_load(bank, cache_dir) then
-                    chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y, chunk)
+                    chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, 0 as *vpak_scene.VpakScene, terr_mod.REGION_LUMBRIDGE_X, terr_mod.REGION_LUMBRIDGE_Y, chunk)
                     if xteas_path ~= (0 as *const u8) and xteas_path[0] ~= 0 then
                         local lum_rid: u32 = ((terr_mod.REGION_LUMBRIDGE_X as u32) << 8) | (terr_mod.REGION_LUMBRIDGE_Y as u32)
                         local nlocs: isize = assets.assets_probe_xtea_landscape(bank as *const assets.Rs578AssetBank, xteas_path, lum_rid)
@@ -2377,6 +2508,13 @@ region text
         local player_yaw: f32 = 0.0
         local target_x: f32 = 32.5
         local target_z: f32 = 32.5
+        if vpak_active then
+            player_x = 22.5
+            player_z = 18.5
+            target_x = 22.5
+            target_z = 18.5
+            player_yaw = -1.5708
+        end
         local hp0: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
 
         local cam: cam_mod.OrbitCamera
@@ -2476,7 +2614,7 @@ region text
                             p_plane = 3
                         end
                         terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
-                        chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, nc.region_x, nc.region_y, chunk)
+                        chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
                         if vfx_st ~= nil then
@@ -2564,7 +2702,7 @@ region text
                             inp.drag_abort(&router)
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32), &chunk_is_rs578)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_LUMBRIDGE_X
                             last_net_ry = terr_mod.REGION_LUMBRIDGE_Y
                             if vfx_st ~= nil then
@@ -2578,7 +2716,7 @@ region text
                             inp.drag_abort(&router)
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32), &chunk_is_rs578)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_DRAYNOR_X
                             last_net_ry = terr_mod.REGION_DRAYNOR_Y
                             if vfx_st ~= nil then
@@ -2592,7 +2730,7 @@ region text
                             inp.drag_abort(&router)
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32), &chunk_is_rs578)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_AL_KHARID_X
                             last_net_ry = terr_mod.REGION_AL_KHARID_Y
                             if vfx_st ~= nil then
@@ -2606,7 +2744,7 @@ region text
                             inp.drag_abort(&router)
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32), &chunk_is_rs578)
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32), &chunk_is_rs578)
                             last_net_rx = terr_mod.REGION_VARROCK_X
                             last_net_ry = terr_mod.REGION_VARROCK_Y
                             if vfx_st ~= nil then
@@ -2726,6 +2864,8 @@ region text
                             local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
                             local picked_npc: bool = false
                             local npc_id: u32 = 42
+                            local picked_loc: bool = false
+                            local loc_id: u32 = 0
                             local have_walk: bool = false
                             if has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                 local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
@@ -2734,6 +2874,9 @@ region text
                                 if rkind == terr_mod.PICK_TILE then
                                     walk_tid = reid
                                     have_walk = true
+                                elseif rkind == terr_mod.PICK_LOC then
+                                    picked_loc = true
+                                    loc_id = reid
                                 elseif rkind == terr_mod.PICK_NPC then
                                     picked_npc = true
                                     npc_id = reid
@@ -2753,6 +2896,17 @@ region text
                                         have_walk = true
                                     end
                                 end
+                            end
+                            if picked_loc then
+                                local e_loc: inp.ContextMenuEntry
+                                e_loc.action_code = inp.ACT_INTERACT
+                                e_loc.priority = inp.PRIO_INTERACT
+                                e_loc.target_kind = inp.TARGET_LOC
+                                e_loc.target_sub = 0
+                                e_loc._pad = 0
+                                e_loc.target_id = loc_id
+                                e_loc.label_id = 0
+                                inp.ctx_menu_push(&router, &e_loc)
                             end
                             if picked_npc then
                                 local ntype: u16 = find_online_npc_type(nc, npc_id)
@@ -2780,6 +2934,17 @@ region text
                                 e_walk.target_id = walk_tid
                                 e_walk.label_id = 0
                                 inp.ctx_menu_push(&router, &e_walk)
+                            end
+                            if picked_loc then
+                                local e_exam_loc: inp.ContextMenuEntry
+                                e_exam_loc.action_code = inp.ACT_EXAMINE
+                                e_exam_loc.priority = inp.PRIO_EXAMINE
+                                e_exam_loc.target_kind = inp.TARGET_LOC
+                                e_exam_loc.target_sub = 0
+                                e_exam_loc._pad = 0
+                                e_exam_loc.target_id = loc_id
+                                e_exam_loc.label_id = 0
+                                inp.ctx_menu_push(&router, &e_exam_loc)
                             end
                             if picked_npc then
                                 local e_exam: inp.ContextMenuEntry
@@ -2838,18 +3003,28 @@ region text
                                     end
                                 elseif act == inp.ACT_INTERACT then
                                     local talk_id: u32 = router.menu[ridx].target_id
-                                    local ntype: u16 = find_online_npc_type(nc, talk_id)
-                                    if ntype == NPC_TYPE_COOK then
-                                        inp.ctx_menu_clear(&router)
-                                        inp.drag_abort(&router)
-                                        ui_st.modal_kind = uiviews.MODAL_DIALOGUE
-                                        ui_st.dialogue_npc_id = talk_id as u16
-                                        ui_st.dialogue_step = 0
-                                        if hud_state ~= (0 as *hud_mod.HudState) then
-                                            hud_state.world_map.open = 0
+                                    if router.menu[ridx].target_kind == inp.TARGET_LOC then
+                                        if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
+                                            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and talk_id > 0 then
+                                                netc.net_client_send_skill_action(nc, 100, ((talk_id >> 16) & 0x3F) as u8, (talk_id & 0xFFFF) as u16)
+                                            elseif talk_id == 36786 or talk_id == 36788 then
+                                                ui_st.modal_kind = uiviews.MODAL_BANK
+                                            end
                                         end
-                                    elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                        netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
+                                    else
+                                        local ntype: u16 = find_online_npc_type(nc, talk_id)
+                                        if ntype == NPC_TYPE_COOK then
+                                            inp.ctx_menu_clear(&router)
+                                            inp.drag_abort(&router)
+                                            ui_st.modal_kind = uiviews.MODAL_DIALOGUE
+                                            ui_st.dialogue_npc_id = talk_id as u16
+                                            ui_st.dialogue_step = 0
+                                            if hud_state ~= (0 as *hud_mod.HudState) then
+                                                hud_state.world_map.open = 0
+                                            end
+                                        elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                            netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
+                                        end
                                     end
                                 end
                             end
@@ -2983,7 +3158,13 @@ region text
                                     local peid: u32 = (pid >> 12) & 0x1FFFF
                                     local is_online_ready: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
                                     if pkind == terr_mod.PICK_LOC then
-                                        if peid >= 200 and peid <= 203 then
+                                        if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
+                                            if is_online_ready and peid > 0 then
+                                                netc.net_client_send_skill_action(nc, 100, ((peid >> 16) & 0x3F) as u8, (peid & 0xFFFF) as u16)
+                                            elseif peid == 36786 or peid == 36788 then
+                                                ui_st.modal_kind = uiviews.MODAL_BANK
+                                            end
+                                        elseif peid >= 200 and peid <= 203 then
                                             if is_online_ready then
                                                 netc.net_client_send_skill_action(nc, 1, 0, 0)
                                             end
@@ -3197,7 +3378,16 @@ region text
                 end
                 ws.region_stream     = &rstream
                 ws.assets            = bank as *const assets.Rs578AssetBank
+                ws.vsc               = vsc as *const vpak_scene.VpakScene
                 ws.chunk_is_rs578    = chunk_is_rs578
+                local p_plane_cur: u8 = 0
+                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                    p_plane_cur = nc.local_player.plane
+                    if p_plane_cur >= 4 then
+                        p_plane_cur = 3
+                    end
+                end
+                ws.player_plane      = p_plane_cur
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
@@ -3230,6 +3420,10 @@ region text
             ostime.sleep_ns(16000000)
         end
 
+        if vsc ~= (0 as *vpak_scene.VpakScene) then
+            vpak_scene.vpak_scene_close(vsc)
+            vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
+        end
         if (bank_mem as u64) ~= 0 then
             vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
         end
@@ -3323,7 +3517,24 @@ region text
                 return 1
             end
         end
-        return run_interactive(platform_ctx, connect_arg, account_id, cache_arg, token_ptr, xteas_arg)
+        local assets_arg: *const u8 = cli.find_flag(argc, argv, "--assets")
+        if cli.has_flag(argc, argv, "--assets") ~= 0 or assets_arg ~= (0 as *const u8) then
+            if assets_arg == (0 as *const u8) or assets_arg[0] == 0 or assets_arg[0] == 45 then
+                if token_ptr ~= (0 as *u8) then
+                    mem.zero(token_ptr, 88)
+                end
+                write_stderr("[ERR] --assets requires a file path\n")
+                return 1
+            end
+        end
+        local lcfg: ClientLaunchCfg
+        lcfg.connect_arg = connect_arg
+        lcfg.account_id  = account_id
+        lcfg.cache_dir   = cache_arg
+        lcfg.token_ptr   = token_ptr
+        lcfg.xteas_path  = xteas_arg
+        lcfg.assets_path = assets_arg
+        return run_interactive(platform_ctx, &lcfg)
     end
 
     export function client_main(argc: u64, argv: **const u8, envp: **const u8): i64

@@ -18,11 +18,13 @@ import "std/hash/crc32c.asm" as crc32c
 import "std/compress/deflate.asm" as deflate
 import "std/compress/gzip.asm" as gzip
 import "std/compress/bzip2.asm" as bzip2
+import "std/compress/lz4.asm" as lz4
 import "std/cli.asm" as cli
 import "std/crypto/fe25519.asm" as fe
 import "std/crypto/x25519.asm" as x25519
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/crypto/sha256.asm" as sha
+import "std/crypto/blake3.asm" as blake3
 import "std/crypto/noise.asm" as noise
 import "std/crypto/xtea.asm" as xtea
 import "std/crypto/random.asm" as rng
@@ -32,9 +34,13 @@ import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
@@ -80,10 +86,14 @@ _client_entry:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit col.text
+	emit rpak.text
+	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
 	emit rast.text
 	emit assets.text
+	emit vpak_scene.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -111,6 +121,7 @@ _client_entry:
 	emit x25519.text
 	emit cc.text
 	emit sha.text
+	emit blake3.text
 	emit noise.text
 	emit xtea.text
 	emit rng.text
@@ -123,6 +134,7 @@ _client_entry:
 	emit gzip.text
 	emit bzip2.text
 	emit bzip2.rodata
+	emit lz4.text
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -190,10 +202,14 @@ _start:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit col.text
+	emit rpak.text
+	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
 	emit rast.text
 	emit assets.text
+	emit vpak_scene.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -227,6 +243,7 @@ _start:
 	emit x25519.text
 	emit cc.text
 	emit sha.text
+	emit blake3.text
 	emit noise.text
 	emit xtea.text
 	emit rng.text
@@ -239,6 +256,7 @@ _start:
 	emit gzip.text
 	emit bzip2.text
 	emit bzip2.rodata
+	emit lz4.text
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
@@ -282,9 +300,13 @@ _start:
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
+	emit col.text
+	emit rpak.text
+	emit vpak.text
 	emit rs578.text
 	emit rast.text
 	emit assets.text
+	emit vpak_scene.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -309,6 +331,7 @@ _start:
 	emit x25519.text
 	emit cc.text
 	emit sha.text
+	emit blake3.text
 	emit noise.text
 	emit xtea.text
 	emit rng.text
@@ -317,6 +340,7 @@ _start:
 	emit deflate.text
 	emit gzip.text
 	emit bzip2.text
+	emit lz4.text
 	emit crc32c.text
 	emit cli.text
 
