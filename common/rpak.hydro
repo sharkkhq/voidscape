@@ -22,6 +22,15 @@ export const RPAK_TYPE_SPELLBOOKS: u16 = 6
 export const RPAK_TYPE_FAMILIARS: u16 = 7
 export const RPAK_TYPE_DIARIES: u16 = 8
 export const RPAK_TYPE_KAHLUA_SRC: u16 = 11
+export const RPAK_TYPE_REGION_SCRIPT: u16 = 12
+export const RPAK_TYPE_PALETTE: u16       = 20
+export const RPAK_TYPE_REGION_MAP: u16    = 21
+export const RPAK_TYPE_REGION_COLL: u16   = 22
+export const RPAK_TYPE_REGION_LOCS: u16   = 23
+export const RPAK_TYPE_MODEL: u16         = 24
+export const RPAK_TYPE_SPRITE: u16        = 25
+export const RPAK_TYPE_FONT: u16          = 26
+export const RPAK_TYPE_LOC_DEFS: u16      = 27
 
 export struct RpakHeader
 	magic: u32
@@ -98,7 +107,8 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 	if toc_off < 64 or toc_off > total then
 		return -5
 	end
-	if chunk_count > 65536 then
+	local max_chunks: u64 = (total - toc_off) / 48
+	if chunk_count > max_chunks then
 		return -5
 	end
 	local toc_bytes: u64 = chunk_count * 48
@@ -159,13 +169,15 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 			end
 		end
 
-		local prev_idx: u64 = 0
-		while prev_idx < idx do
-			local prev: *const RpakTocEntry = (base + toc_off + (prev_idx * 48)) as *const RpakTocEntry
-			if prev.chunk_type == entry.chunk_type and prev.chunk_id == entry.chunk_id then
-				return -10
+		if chunk_count <= 8192 then
+			local prev_idx: u64 = 0
+			while prev_idx < idx do
+				local prev: *const RpakTocEntry = (base + toc_off + (prev_idx * 48)) as *const RpakTocEntry
+				if prev.chunk_type == entry.chunk_type and prev.chunk_id == entry.chunk_id then
+					return -10
+				end
+				prev_idx += 1
 			end
-			prev_idx += 1
 		end
 
 		idx += 1
@@ -184,16 +196,19 @@ export function rpak_find_chunk(buf: *const u8, len: usize, chunk_type: u16, chu
 	if hdr.magic ~= RPAK_MAGIC or hdr.version ~= RPAK_VERSION then
 		return false
 	end
+	if (hdr.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 or hdr.total_bytes ~= (len as u64) then
+		return false
+	end
 
 	local toc_off: u64 = hdr.toc_offset as u64
 	local chunk_count: u64 = hdr.chunk_count as u64
 	local total: u64 = len as u64
 
-	if toc_off < 64 or toc_off > total or chunk_count > 65536 then
+	if toc_off < 64 or toc_off > total then
 		return false
 	end
-	local toc_bytes: u64 = chunk_count * 48
-	if toc_bytes > (total - toc_off) then
+	local max_chunks: u64 = (total - toc_off) / 48
+	if chunk_count > max_chunks then
 		return false
 	end
 
@@ -210,6 +225,15 @@ export function rpak_find_chunk(buf: *const u8, len: usize, chunk_type: u16, chu
 	end
 
 	return false
+end
+
+// Searches TOC for (chunk_type, chunk_id) and copies matching entry into out_entry.
+// Returns 0 on hit, or -1 on miss / invalid header.
+export function rpak_find_chunk_by_id(buf: *const u8, len: usize, chunk_type: u16, chunk_id: u32, out_entry: *RpakTocEntry): i32
+	if rpak_find_chunk(buf, len, chunk_type, chunk_id, out_entry) then
+		return 0
+	end
+	return -1
 end
 
 // Verifies CRC32C of chunk payload and LZ4-decompresses into dst if RPAK_FLAG_LZ4 is set.

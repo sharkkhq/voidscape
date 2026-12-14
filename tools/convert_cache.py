@@ -1,0 +1,1958 @@
+#!/usr/bin/env python3
+"""
+tools/convert_cache.py — Zero-dependency RS2 Build 578 flat cache -> Voidscape .rpak converter.
+
+Packs a Build 578 OpenRS2 flat cache (--cache <dir>) + xteas.json (--xteas <path>)
+directly into Voidscape's native .rpak archive format (LZ4-compressed chunks,
+CRC32C Castagnoli per-chunk checksums, BLAKE3-256 archive root digest) and
+optionally emits a typed Kahlua Lua 5.5 region interaction scaffold (--emit-kahlua).
+
+Python 3 standard library ONLY — zero external pip dependencies.
+"""
+
+import argparse
+import bz2
+import gzip
+import json
+import os
+import struct
+import sys
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# ---- Voidscape .rpak Format Constants (common/rpak.hydro) ----
+
+RPAK_MAGIC = 0x4B415052  # "RPAK" little-endian
+RPAK_VERSION = 1
+RPAK_FLAG_LZ4 = 1
+RPAK_HEADER_SIZE = 64
+RPAK_TOC_ENTRY_SIZE = 48
+
+RPAK_TYPE_PALETTE = 20
+RPAK_TYPE_REGION_MAP = 21
+RPAK_TYPE_REGION_COLL = 22
+RPAK_TYPE_REGION_LOCS = 23
+RPAK_TYPE_MODEL = 24
+RPAK_TYPE_SPRITE = 25
+RPAK_TYPE_FONT = 26
+RPAK_TYPE_LOC_DEFS = 27
+
+# ---- Collision Bitmasks (common/types.hydro & engine/world/collision.hydro) ----
+
+CLIP_WALL_NORTH_WEST = 0x00000001
+CLIP_WALL_NORTH = 0x00000002
+CLIP_WALL_NORTH_EAST = 0x00000004
+CLIP_WALL_EAST = 0x00000008
+CLIP_WALL_SOUTH_EAST = 0x00000010
+CLIP_WALL_SOUTH = 0x00000020
+CLIP_WALL_SOUTH_WEST = 0x00000040
+CLIP_WALL_WEST = 0x00000080
+CLIP_LOC = 0x00000100
+
+CLIP_WALL_NW_PROJ = 0x00000200
+CLIP_WALL_N_PROJ = 0x00000400
+CLIP_WALL_NE_PROJ = 0x00000800
+CLIP_WALL_E_PROJ = 0x00001000
+CLIP_WALL_SE_PROJ = 0x00002000
+CLIP_WALL_S_PROJ = 0x00004000
+CLIP_WALL_SW_PROJ = 0x00008000
+CLIP_WALL_W_PROJ = 0x00010000
+CLIP_LOC_PROJ = 0x00020000
+
+CLIP_GROUND_DECOR = 0x00040000
+CLIP_GROUND = 0x00200000
+CLIP_WALK_BLOCKED = 0x00240100
+
+DIR_NORTH = 0
+DIR_EAST = 1
+DIR_SOUTH = 2
+DIR_WEST = 3
+DIR_NORTH_WEST = 4
+DIR_NORTH_EAST = 5
+DIR_SOUTH_EAST = 6
+DIR_SOUTH_WEST = 7
+
+# ---- Build 1 Core Asset Manifests (client/cache_assets.hydro) ----
+
+BRONZE_SCIM_RECOLORS = (
+    (127, 4580),
+    (82, 4535),
+    (75, 4528),
+    (41, 4494),
+    (48, 4501),
+    (57, 4510),
+)
+
+WIND_STRIKE_RECOLORS = (
+    (947, 127),
+    (926, 43119),
+    (11200, 127),
+)
+
+CORE_MODEL_IDS = (
+    # 7-part male player
+    230, 249, 292, 151, 176, 40250, 181,
+    # Cook
+    49838,
+    # Goblin (6 parts)
+    24458, 24482, 24431, 24472, 24441, 24448,
+    # Weapons + inventory icons
+    490, 2373, 48112, 48105,
+    2484, 2437, 2504, 2406, 2435, 2440,
+    # Spell GFX
+    3081, 3087, 6387, 16828,
+    # Fallback scenery
+    1570, 37372, 1270, 12616, 37408, 5528, 50136,
+)
+
+CORE_MODEL_RECOLORS: Dict[int, Sequence[Tuple[int, int]]] = {
+    490: BRONZE_SCIM_RECOLORS,
+    2373: BRONZE_SCIM_RECOLORS,
+    3081: WIND_STRIKE_RECOLORS,
+}
+
+# All 55 Build 1 UI sprites: (sprite_id, frame_idx)
+BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
+    (169, 0),
+    (1207, 0),
+    (1208, 0), (1209, 0), (1210, 0), (1244, 0),
+    (1197, 0), (1198, 0), (1199, 0), (1200, 0),
+    (298, 0), (298, 1),
+    (440, 0), (440, 1), (440, 2),
+    (1835, 0), (1836, 0),
+    # 14 tab icons
+    (1817, 0), (1818, 0), (1819, 0), (1821, 0), (1822, 0), (1823, 0), (1824, 0),
+    (1825, 0), (1826, 0), (1827, 0), (1828, 0), (1829, 0), (1830, 0), (1832, 0),
+    # 24 skill icons
+    (197, 0), (198, 0), (199, 0), (200, 0), (201, 0), (202, 0), (203, 0), (204, 0),
+    (205, 0), (206, 0), (207, 0), (208, 0), (209, 0), (210, 0), (211, 0), (212, 0),
+    (213, 0), (214, 0), (215, 0), (216, 0), (217, 0), (220, 0), (221, 0), (222, 0),
+)
+
+BUILD1_FONTS = (495, 496)
+
+# ============================================================================
+# 1. Pure-Python Zero-Dependency Crypto & Compression (CRC32C, BLAKE3, LZ4)
+# ============================================================================
+
+def _build_crc32c_table() -> Tuple[int, ...]:
+    poly = 0x82F63B78
+    tbl = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            if c & 1:
+                c = (c >> 1) ^ poly
+            else:
+                c >>= 1
+        tbl.append(c)
+    return tuple(tbl)
+
+
+_CRC32C_TABLE = _build_crc32c_table()
+
+
+def crc32c(data: bytes) -> int:
+    """CRC32C (Castagnoli 0x82F63B78), matching std/hash/crc32c.asm."""
+    tbl = _CRC32C_TABLE
+    c = 0xFFFFFFFF
+    for b in data:
+        c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+# ---- BLAKE3-256 (standard spec, bit-for-bit identical to std/crypto/blake3.asm) ----
+
+_B3_IV = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+)
+
+_B3_MSG_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+
+_B3_CHUNK_START = 1
+_B3_CHUNK_END = 2
+_B3_PARENT = 4
+_B3_ROOT = 8
+
+
+def _b3_compress(cv: List[int], block_words: List[int], counter: int, block_len: int, flags: int) -> List[int]:
+    s0, s1, s2, s3, s4, s5, s6, s7 = cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]
+    s8, s9, s10, s11 = _B3_IV[0], _B3_IV[1], _B3_IV[2], _B3_IV[3]
+    s12 = counter & 0xFFFFFFFF
+    s13 = (counter >> 32) & 0xFFFFFFFF
+    s14 = block_len & 0xFFFFFFFF
+    s15 = flags & 0xFFFFFFFF
+    m = block_words
+    M32 = 0xFFFFFFFF
+
+    for r in range(7):
+        # Column step 0: (0, 4, 8, 12, m[0], m[1])
+        s0 = (s0 + s4 + m[0]) & M32; x = s12 ^ s0; s12 = ((x >> 16) | (x << 16)) & M32
+        s8 = (s8 + s12) & M32; x = s4 ^ s8; s4 = ((x >> 12) | (x << 20)) & M32
+        s0 = (s0 + s4 + m[1]) & M32; x = s12 ^ s0; s12 = ((x >> 8) | (x << 24)) & M32
+        s8 = (s8 + s12) & M32; x = s4 ^ s8; s4 = ((x >> 7) | (x << 25)) & M32
+        # Column step 1: (1, 5, 9, 13, m[2], m[3])
+        s1 = (s1 + s5 + m[2]) & M32; x = s13 ^ s1; s13 = ((x >> 16) | (x << 16)) & M32
+        s9 = (s9 + s13) & M32; x = s5 ^ s9; s5 = ((x >> 12) | (x << 20)) & M32
+        s1 = (s1 + s5 + m[3]) & M32; x = s13 ^ s1; s13 = ((x >> 8) | (x << 24)) & M32
+        s9 = (s9 + s13) & M32; x = s5 ^ s9; s5 = ((x >> 7) | (x << 25)) & M32
+        # Column step 2: (2, 6, 10, 14, m[4], m[5])
+        s2 = (s2 + s6 + m[4]) & M32; x = s14 ^ s2; s14 = ((x >> 16) | (x << 16)) & M32
+        s10 = (s10 + s14) & M32; x = s6 ^ s10; s6 = ((x >> 12) | (x << 20)) & M32
+        s2 = (s2 + s6 + m[5]) & M32; x = s14 ^ s2; s14 = ((x >> 8) | (x << 24)) & M32
+        s10 = (s10 + s14) & M32; x = s6 ^ s10; s6 = ((x >> 7) | (x << 25)) & M32
+        # Column step 3: (3, 7, 11, 15, m[6], m[7])
+        s3 = (s3 + s7 + m[6]) & M32; x = s15 ^ s3; s15 = ((x >> 16) | (x << 16)) & M32
+        s11 = (s11 + s15) & M32; x = s7 ^ s11; s7 = ((x >> 12) | (x << 20)) & M32
+        s3 = (s3 + s7 + m[7]) & M32; x = s15 ^ s3; s15 = ((x >> 8) | (x << 24)) & M32
+        s11 = (s11 + s15) & M32; x = s7 ^ s11; s7 = ((x >> 7) | (x << 25)) & M32
+        # Diagonal step 0: (0, 5, 10, 15, m[8], m[9])
+        s0 = (s0 + s5 + m[8]) & M32; x = s15 ^ s0; s15 = ((x >> 16) | (x << 16)) & M32
+        s10 = (s10 + s15) & M32; x = s5 ^ s10; s5 = ((x >> 12) | (x << 20)) & M32
+        s0 = (s0 + s5 + m[9]) & M32; x = s15 ^ s0; s15 = ((x >> 8) | (x << 24)) & M32
+        s10 = (s10 + s15) & M32; x = s5 ^ s10; s5 = ((x >> 7) | (x << 25)) & M32
+        # Diagonal step 1: (1, 6, 11, 12, m[10], m[11])
+        s1 = (s1 + s6 + m[10]) & M32; x = s12 ^ s1; s12 = ((x >> 16) | (x << 16)) & M32
+        s11 = (s11 + s12) & M32; x = s6 ^ s11; s6 = ((x >> 12) | (x << 20)) & M32
+        s1 = (s1 + s6 + m[11]) & M32; x = s12 ^ s1; s12 = ((x >> 8) | (x << 24)) & M32
+        s11 = (s11 + s12) & M32; x = s6 ^ s11; s6 = ((x >> 7) | (x << 25)) & M32
+        # Diagonal step 2: (2, 7, 8, 13, m[12], m[13])
+        s2 = (s2 + s7 + m[12]) & M32; x = s13 ^ s2; s13 = ((x >> 16) | (x << 16)) & M32
+        s8 = (s8 + s13) & M32; x = s7 ^ s8; s7 = ((x >> 12) | (x << 20)) & M32
+        s2 = (s2 + s7 + m[13]) & M32; x = s13 ^ s2; s13 = ((x >> 8) | (x << 24)) & M32
+        s8 = (s8 + s13) & M32; x = s7 ^ s8; s7 = ((x >> 7) | (x << 25)) & M32
+        # Diagonal step 3: (3, 4, 9, 14, m[14], m[15])
+        s3 = (s3 + s4 + m[14]) & M32; x = s14 ^ s3; s14 = ((x >> 16) | (x << 16)) & M32
+        s9 = (s9 + s14) & M32; x = s4 ^ s9; s4 = ((x >> 12) | (x << 20)) & M32
+        s3 = (s3 + s4 + m[15]) & M32; x = s14 ^ s3; s14 = ((x >> 8) | (x << 24)) & M32
+        s9 = (s9 + s14) & M32; x = s4 ^ s9; s4 = ((x >> 7) | (x << 25)) & M32
+
+        if r < 6:
+            m = [m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+                 m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]]
+
+    return [
+        s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11,
+        s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
+    ]
+
+
+def blake3_256(data: bytes) -> bytes:
+    """Standard BLAKE3-256 hash matching std/crypto/blake3.asm bit-for-bit."""
+    n = len(data)
+    unpack16 = struct.Struct("<16I").unpack_from
+    pack8 = struct.Struct("<8I").pack
+    iv = list(_B3_IV)
+
+    if n <= 1024:
+        # Single-chunk fast path (including empty input)
+        cv = iv
+        if n == 0:
+            out = _b3_compress(cv, [0] * 16, 0, 0, _B3_CHUNK_START | _B3_CHUNK_END | _B3_ROOT)
+            return pack8(*out)
+        pos = 0
+        blocks_done = 0
+        while pos < n:
+            rem = n - pos
+            blen = 64 if rem > 64 else rem
+            if blen == 64:
+                words = list(unpack16(data, pos))
+            else:
+                padded = data[pos:pos + blen] + b"\x00" * (64 - blen)
+                words = list(unpack16(padded, 0))
+            fl = 0
+            if blocks_done == 0:
+                fl |= _B3_CHUNK_START
+            if pos + blen >= n:
+                fl |= _B3_CHUNK_END | _B3_ROOT
+            cv = _b3_compress(cv, words, 0, blen, fl)
+            pos += blen
+            blocks_done += 1
+        return pack8(*cv)
+
+    cv_stack: List[List[int]] = []
+    chunk_counter = 0
+    pos = 0
+    while pos < n:
+        chunk_end = min(pos + 1024, n)
+        is_last_chunk = (chunk_end == n)
+        cv = iv
+        bpos = pos
+        blocks_done = 0
+        while bpos < chunk_end:
+            rem = chunk_end - bpos
+            blen = 64 if rem > 64 else rem
+            if blen == 64:
+                words = list(unpack16(data, bpos))
+            else:
+                padded = data[bpos:bpos + blen] + b"\x00" * (64 - blen)
+                words = list(unpack16(padded, 0))
+            fl = 0
+            if blocks_done == 0:
+                fl |= _B3_CHUNK_START
+            if bpos + blen >= chunk_end:
+                fl |= _B3_CHUNK_END
+            cv = _b3_compress(cv, words, chunk_counter, blen, fl)
+            bpos += blen
+            blocks_done += 1
+
+        if not is_last_chunk:
+            chunk_counter += 1
+            total_chunks = chunk_counter
+            new_cv = cv
+            while (total_chunks & 1) == 0:
+                left_cv = cv_stack.pop()
+                new_cv = _b3_compress(iv, left_cv + new_cv, 0, 64, _B3_PARENT)
+                total_chunks >>= 1
+            cv_stack.append(new_cv)
+        else:
+            # Final merge up to ROOT
+            cur_cv = cv
+            while len(cv_stack) > 1:
+                left_cv = cv_stack.pop()
+                cur_cv = _b3_compress(iv, left_cv + cur_cv, 0, 64, _B3_PARENT)
+            left_cv = cv_stack.pop()
+            root_cv = _b3_compress(iv, left_cv + cur_cv, 0, 64, _B3_PARENT | _B3_ROOT)
+            return pack8(*root_cv)
+
+        pos = chunk_end
+
+    raise RuntimeError("unreachable")
+
+
+# ---- LZ4 Raw Block Compressor & Self-Test Decompressor ----
+
+def lz4_compress_block(src: bytes) -> bytes:
+    """Fast hash-table LZ4 raw block compressor compatible with std/compress/lz4.asm."""
+    n = len(src)
+    if n == 0:
+        return b""
+    out = bytearray()
+    if n < 13:
+        # Emit all as a single literal-only sequence (n is 1..12 < 15)
+        out.append(n << 4)
+        out.extend(src)
+        return bytes(out)
+
+    # 14-bit hash table (16384 slots) mapping 4-byte sequence hash -> src index
+    hash_table = [-1] * 16384
+    mflimit = n - 12
+    matchlimit = n - 5
+    anchor = 0
+    ip = 0
+    mv = memoryview(src)
+
+    while ip <= mflimit:
+        # Find next match using 4-byte multiplicative hash
+        step = 1
+        search_match_nb = 1 << 6
+        found = False
+        ref = -1
+        while ip <= mflimit:
+            seq = (src[ip] | (src[ip + 1] << 8) | (src[ip + 2] << 16) | (src[ip + 3] << 24))
+            h = ((seq * 2654435761) & 0xFFFFFFFF) >> 18
+            ref = hash_table[h]
+            hash_table[h] = ip
+            if ref >= 0 and (ip - ref) <= 65535 and (
+                src[ref] == src[ip] and src[ref + 1] == src[ip + 1]
+                and src[ref + 2] == src[ip + 2] and src[ref + 3] == src[ip + 3]
+            ):
+                found = True
+                break
+            ip += step
+            search_match_nb += 1
+            step = search_match_nb >> 6
+
+        if not found:
+            break
+
+        # Extend match backwards if possible
+        while ip > anchor and ref > 0 and src[ip - 1] == src[ref - 1]:
+            ip -= 1
+            ref -= 1
+
+        # Count match length >= 4
+        mlen = 4
+        max_mlen = matchlimit - ip
+        # Fast chunked comparison for long zero/repeat runs
+        while mlen + 64 <= max_mlen and mv[ip + mlen:ip + mlen + 64] == mv[ref + mlen:ref + mlen + 64]:
+            mlen += 64
+        while mlen < max_mlen and src[ip + mlen] == src[ref + mlen]:
+            mlen += 1
+
+        lit_len = ip - anchor
+        m_extra = mlen - 4
+        tok_lit = lit_len if lit_len < 15 else 15
+        tok_mat = m_extra if m_extra < 15 else 15
+        out.append((tok_lit << 4) | tok_mat)
+
+        if lit_len >= 15:
+            rem = lit_len - 15
+            while rem >= 255:
+                out.append(255)
+                rem -= 255
+            out.append(rem)
+
+        if lit_len > 0:
+            out.extend(mv[anchor:ip])
+
+        offset = ip - ref
+        out.append(offset & 0xFF)
+        out.append((offset >> 8) & 0xFF)
+
+        if m_extra >= 15:
+            rem = m_extra - 15
+            while rem >= 255:
+                out.append(255)
+                rem -= 255
+            out.append(rem)
+
+        ip += mlen
+        anchor = ip
+
+        # Populate hash at ip - 2 for better chaining
+        if ip <= mflimit:
+            p2 = ip - 2
+            seq2 = (src[p2] | (src[p2 + 1] << 8) | (src[p2 + 2] << 16) | (src[p2 + 3] << 24))
+            hash_table[((seq2 * 2654435761) & 0xFFFFFFFF) >> 18] = p2
+
+    # Emit final literals
+    last_lit = n - anchor
+    if last_lit >= 15:
+        out.append(0xF0)
+        rem = last_lit - 15
+        while rem >= 255:
+            out.append(255)
+            rem -= 255
+        out.append(rem)
+    else:
+        out.append(last_lit << 4)
+    if last_lit > 0:
+        out.extend(mv[anchor:n])
+
+    return bytes(out)
+
+
+def lz4_decompress_block(src: bytes, raw_size: int) -> bytes:
+    """Reference LZ4 raw block decompressor for self-verification."""
+    if raw_size == 0:
+        return b""
+    out = bytearray()
+    pos = 0
+    slen = len(src)
+    while pos < slen:
+        tok = src[pos]
+        pos += 1
+        lit_len = tok >> 4
+        if lit_len == 15:
+            while True:
+                b = src[pos]
+                pos += 1
+                lit_len += b
+                if b != 255:
+                    break
+        out.extend(src[pos:pos + lit_len])
+        pos += lit_len
+        if pos >= slen:
+            break
+        offset = src[pos] | (src[pos + 1] << 8)
+        pos += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError(f"invalid LZ4 match offset {offset}")
+        m_len = (tok & 0xF) + 4
+        if (tok & 0xF) == 15:
+            while True:
+                b = src[pos]
+                pos += 1
+                m_len += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        if offset >= m_len:
+            out.extend(out[start:start + m_len])
+        else:
+            for i in range(m_len):
+                out.append(out[start + i])
+    if len(out) != raw_size:
+        raise ValueError(f"LZ4 decompressed size mismatch: got {len(out)}, expected {raw_size}")
+    return bytes(out)
+
+
+# ============================================================================
+# 2. RS2 Build 578 Flat Cache Readers & Decoders
+# ============================================================================
+
+def rs578_djb2(name: str) -> int:
+    """RS2 JS5 name hash (h = h * 31 + signed_byte), matching common/rs578_cache.hydro."""
+    h = 0
+    for b in name.encode("latin1"):
+        c = b if b < 128 else b - 256
+        h = ((h * 31) + c) & 0xFFFFFFFF
+    return h
+
+
+def rs578_hsl_to_argb(hsl: int) -> int:
+    """RS2 16-bit HSL -> ARGB8888 with 0.8 gamma lift, matching common/rs578_cache.hydro."""
+    h_i = (hsl >> 10) & 63
+    s_i = (hsl >> 7) & 7
+    l_i = hsl & 127
+
+    h = (h_i / 64.0) + 0.0078125
+    s = (s_i / 8.0) + 0.0625
+    l = l_i / 128.0
+
+    q = l * (1.0 + s) if l < 0.5 else (l + s) - (l * s)
+    p = 2.0 * l - q
+
+    def hue_to_rgb(t: float) -> float:
+        if t < 0.0:
+            t += 1.0
+        if t > 1.0:
+            t -= 1.0
+        if t < 0.16666667:
+            return p + (q - p) * 6.0 * t
+        if t < 0.5:
+            return q
+        if t < 0.66666667:
+            return p + (q - p) * (0.66666667 - t) * 6.0
+        return p
+
+    def gamma08(v: float) -> int:
+        if v <= 0.0:
+            return 0
+        if v >= 1.0:
+            return 255
+        iv = int((v ** 0.8) * 255.0 + 0.5)
+        return 0 if iv < 0 else (255 if iv > 255 else iv)
+
+    r = gamma08(hue_to_rgb(h + 0.33333334))
+    g = gamma08(hue_to_rgb(h))
+    b = gamma08(hue_to_rgb(h - 0.33333334))
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+
+def rs578_old18_tex_argb(tex_id: int) -> int:
+    """OLD18 textured face albedo fallback, matching common/rs578_cache.hydro."""
+    if tex_id in (1, 24):
+        return 0xFF4C7298
+    if tex_id in (2, 3, 6, 7, 11):
+        return 0xFF7C7972
+    if tex_id in (4, 5, 22, 35):
+        return 0xFF7B5B38
+    return 0xFF3E7828
+
+
+def js5_decompress(data: bytes) -> bytes:
+    """Decompress a JS5 container (uncompressed / bzip2-raw / gzip)."""
+    if len(data) < 5:
+        raise ValueError("JS5 container too short")
+    ctype = data[0]
+    clen = struct.unpack_from(">I", data, 1)[0]
+    if ctype == 0:
+        return data[5:5 + clen]
+    if len(data) < 9:
+        raise ValueError("JS5 compressed container too short")
+    ulen = struct.unpack_from(">I", data, 5)[0]
+    payload = data[9:9 + clen]
+    if ctype == 1:
+        dec = bz2.decompress(b"BZh1" + payload)
+    elif ctype == 2:
+        dec = gzip.decompress(payload)
+    else:
+        raise ValueError(f"unsupported JS5 compression type {ctype}")
+    if len(dec) != ulen:
+        raise ValueError(f"JS5 decompressed length mismatch: {len(dec)} != {ulen}")
+    return dec
+
+
+def xtea_decrypt_js5(data: bytes, key4: Sequence[int]) -> bytes:
+    """Decrypt a JS5 container in-place using big-endian 32-round XTEA."""
+    buf = bytearray(data)
+    if len(buf) < 5:
+        return bytes(buf)
+    ctype = buf[0]
+    if ctype > 2:
+        raise ValueError(f"invalid js5 compression type {ctype}")
+    clen = struct.unpack_from(">I", buf, 1)[0]
+    extra = 0 if ctype == 0 else 4
+    raw_span = clen + extra
+    enc_len = raw_span & ~7
+    if 5 + enc_len > len(buf):
+        raise ValueError(f"js5 xtea slice OOB: 5+{enc_len} > {len(buf)}")
+    k = [w & 0xFFFFFFFF for w in key4]
+    if not any(k) or enc_len == 0:
+        return bytes(buf)
+    delta = 0x9E3779B9
+    M32 = 0xFFFFFFFF
+    for off in range(5, 5 + enc_len, 8):
+        v0, v1 = struct.unpack_from(">II", buf, off)
+        s = (delta * 32) & M32
+        for _ in range(32):
+            v1 = (v1 - ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (s + k[(s >> 11) & 3]))) & M32
+            s = (s - delta) & M32
+            v0 = (v0 - ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (s + k[s & 3]))) & M32
+        struct.pack_into(">II", buf, off, v0, v1)
+    return bytes(buf)
+
+
+def parse_ref_table(ref: bytes) -> Tuple[List[int], Dict[int, int], Dict[int, List[int]]]:
+    """Parse a JS5 protocol 5/6 reference table -> (archive_ids, name_hash->arch_id, arch_id->file_ids)."""
+    proto = ref[0]
+    pos = 1 + (4 if proto >= 6 else 0)
+    flags = ref[pos]
+    pos += 1
+    has_names = bool(flags & 1)
+    has_wp = bool(flags & 2)
+    count = struct.unpack_from(">H", ref, pos)[0]
+    pos += 2
+
+    aids: List[int] = []
+    acc = 0
+    for _ in range(count):
+        acc += struct.unpack_from(">H", ref, pos)[0]
+        pos += 2
+        aids.append(acc)
+
+    names: Dict[int, int] = {}
+    if has_names:
+        for i in range(count):
+            nh = struct.unpack_from(">I", ref, pos)[0]
+            pos += 4
+            names[nh] = aids[i]
+
+    pos += count * 4  # CRC32
+    if has_wp:
+        pos += count * 64  # Whirlpool
+    pos += count * 4  # Versions
+
+    fcounts = [struct.unpack_from(">H", ref, pos + i * 2)[0] for i in range(count)]
+    pos += count * 2
+
+    fids: Dict[int, List[int]] = {}
+    for i in range(count):
+        fc = fcounts[i]
+        acc = 0
+        arr: List[int] = []
+        for _ in range(fc):
+            acc += struct.unpack_from(">H", ref, pos)[0]
+            pos += 2
+            arr.append(acc)
+        fids[aids[i]] = arr
+    return aids, names, fids
+
+
+def unpack_js5_archive(dec: bytes, fids: Sequence[int]) -> Dict[int, bytes]:
+    """Unpack a multi-file JS5 archive into {file_id: bytes}."""
+    fc = len(fids)
+    if fc == 0:
+        return {}
+    if fc == 1:
+        return {fids[0]: dec}
+    chunks = dec[-1]
+    footer_off = len(dec) - 1 - chunks * fc * 4
+    out = [bytearray() for _ in range(fc)]
+    pos = 0
+    for c in range(chunks):
+        acc = 0
+        for j in range(fc):
+            delta = struct.unpack_from(">i", dec, footer_off + (c * fc + j) * 4)[0]
+            acc += delta
+            out[j].extend(dec[pos:pos + acc])
+            pos += acc
+    return {fids[j]: bytes(out[j]) for j in range(fc)}
+
+
+# ---- Palette Decoder (idx 2/1 underlays + 2/4 overlays) ----
+
+def _parse_underlay_def(buf: bytes) -> int:
+    pos = 0
+    n = len(buf)
+    rgb = 0
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            if pos + 3 > n:
+                break
+            rgb = 0xFF000000 | (buf[pos] << 16) | (buf[pos + 1] << 8) | buf[pos + 2]
+            pos += 3
+        elif op in (2, 3):
+            pos += 2
+        elif op == 4:
+            pass
+        else:
+            break
+    return rgb
+
+
+def _parse_overlay_def(buf: bytes) -> int:
+    pos = 0
+    n = len(buf)
+    rgb = 0
+    sec_rgb = 0
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            if pos + 3 > n:
+                break
+            rgb = 0xFF000000 | (buf[pos] << 16) | (buf[pos + 1] << 8) | buf[pos + 2]
+            pos += 3
+        elif op in (2, 11, 14, 16):
+            pos += 1
+        elif op in (3, 9, 15):
+            pos += 2
+        elif op == 7:
+            if pos + 3 > n:
+                break
+            sec_rgb = 0xFF000000 | (buf[pos] << 16) | (buf[pos + 1] << 8) | buf[pos + 2]
+            pos += 3
+        elif op == 13:
+            pos += 3
+        elif op in (5, 8, 10, 12):
+            pass
+        else:
+            break
+    if rgb != 0 and rgb != 0xFFFF00FF:
+        return rgb
+    if sec_rgb != 0 and sec_rgb != 0xFFFF00FF:
+        return sec_rgb
+    return 0
+
+
+def build_palette_chunk(cache_dir: str) -> bytes:
+    """Build exact Rs578Palette struct (2060B, matching common/rs578_cache.hydro)."""
+    ref2 = js5_decompress(open(os.path.join(cache_dir, "255", "2.dat"), "rb").read())
+    _, _, fids2 = parse_ref_table(ref2)
+
+    underlay_rgb = [0] * 256
+    overlay_rgb = [0] * 256
+
+    ul_dec = js5_decompress(open(os.path.join(cache_dir, "2", "1.dat"), "rb").read())
+    ul_files = unpack_js5_archive(ul_dec, fids2[1])
+    ul_cnt = 0
+    for fid, fbuf in ul_files.items():
+        slot = fid + 1
+        if slot < 256:
+            underlay_rgb[slot] = _parse_underlay_def(fbuf)
+            ul_cnt += 1
+
+    ov_dec = js5_decompress(open(os.path.join(cache_dir, "2", "4.dat"), "rb").read())
+    ov_files = unpack_js5_archive(ov_dec, fids2[4])
+    ov_cnt = 0
+    for fid, fbuf in ov_files.items():
+        slot = fid + 1
+        if slot < 256:
+            overlay_rgb[slot] = _parse_overlay_def(fbuf)
+            ov_cnt += 1
+
+    # Exact common/rs578_cache.hydro Rs578Palette layout (2060 bytes):
+    #   underlay_rgb[256]u32, overlay_rgb[256]u32, underlay_count: u32,
+    #   overlay_count: u32, loaded: u8 = 1, _pad: [3]u8 = 0
+    return struct.pack(
+        "<256I256IIIB3B",
+        *underlay_rgb, *overlay_rgb, ul_cnt, ov_cnt, 1, 0, 0, 0,
+    )
+
+
+# ---- Terrain Map Decoder (idx 5, m<rx>_<ry>) ----
+
+def decode_map_4planes(raw: bytes):
+    """Decode m<rx>_<ry> into 4x4096 terrain arrays (idx = (y << 6) | x)."""
+    heights = [[0] * 4096 for _ in range(4)]
+    underlays = [bytearray(4096) for _ in range(4)]
+    overlays = [bytearray(4096) for _ in range(4)]
+    shapes = [bytearray(4096) for _ in range(4)]
+    rots = [bytearray(4096) for _ in range(4)]
+    flags = [bytearray(4096) for _ in range(4)]
+
+    pos = 0
+    n = len(raw)
+    for plane in range(4):
+        for x in range(64):
+            for y in range(64):
+                idx = (y << 6) | x
+                while True:
+                    if pos >= n:
+                        raise ValueError("truncated m<rx>_<ry> map stream")
+                    op = raw[pos]
+                    pos += 1
+                    if op == 0:
+                        if plane > 0:
+                            h = heights[plane - 1][idx] + 480
+                            heights[plane][idx] = max(-32768, min(32767, h))
+                        break
+                    elif op == 1:
+                        hval = raw[pos]
+                        pos += 1
+                        if hval == 1:
+                            hval = 0
+                        if plane == 0:
+                            heights[0][idx] = hval * 16
+                        else:
+                            h = heights[plane - 1][idx] + hval * 16
+                            heights[plane][idx] = max(-32768, min(32767, h))
+                        break
+                    elif op <= 49:
+                        ov_id = raw[pos]
+                        pos += 1
+                        m = op - 2
+                        overlays[plane][idx] = ov_id
+                        shapes[plane][idx] = m >> 2
+                        rots[plane][idx] = m & 3
+                    elif op <= 81:
+                        flags[plane][idx] = op - 49
+                    else:
+                        underlays[plane][idx] = op - 81
+
+    return heights, underlays, overlays, shapes, rots, flags
+
+
+def pack_region_map_chunk(heights, underlays, overlays, shapes, rots, flags) -> bytes:
+    """Pack 64x64x4 terrain arrays -> 114,688 bytes little-endian."""
+    parts = []
+    p_h = struct.Struct("<4096h").pack
+    for p in range(4):
+        parts.append(p_h(*heights[p]))
+    for arr in (underlays, overlays, shapes, rots, flags):
+        for p in range(4):
+            parts.append(bytes(arr[p]))
+    blob = b"".join(parts)
+    assert len(blob) == 114688
+    return blob
+
+
+# ---- Landscape Placement Decoder (idx 5, l<rx>_<ry>) ----
+
+def _read_smart_inc(buf: bytes, pos: int) -> Tuple[int, int]:
+    b = buf[pos]
+    if b < 128:
+        return b, pos + 1
+    v = (b << 8) | buf[pos + 1]
+    return v - 32768, pos + 2
+
+
+def decode_landscape_locs(buf: bytes) -> List[Tuple[int, int, int, int, int, int]]:
+    """Decode l<rx>_<ry> into list of (obj_id, lx, ly, plane, ltype, rot)."""
+    out: List[Tuple[int, int, int, int, int, int]] = []
+    pos = 0
+    n = len(buf)
+    obj_id = -1
+    while pos < n:
+        d_obj, pos = _read_smart_inc(buf, pos)
+        if d_obj == 0:
+            break
+        obj_id += d_obj
+        packed_pos = 0
+        while pos < n:
+            d_pos, pos = _read_smart_inc(buf, pos)
+            if d_pos == 0:
+                break
+            packed_pos += d_pos - 1
+            if pos >= n:
+                break
+            attrs = buf[pos]
+            pos += 1
+            ly = packed_pos & 63
+            lx = (packed_pos >> 6) & 63
+            plane = (packed_pos >> 12) & 3
+            ltype = (attrs >> 2) & 63
+            rot = attrs & 3
+            out.append((obj_id, lx, ly, plane, ltype, rot))
+    return out
+
+
+# ---- LocType Config Parser (idx 16) ----
+
+class LocDef:
+    __slots__ = (
+        "obj_id", "name", "size_x", "size_y", "clip_type", "blocks_proj",
+        "models_by_type", "models_default", "actions", "recol", "morph_default",
+    )
+
+    def __init__(self, obj_id: int):
+        self.obj_id = obj_id
+        self.name = ""
+        self.size_x = 1
+        self.size_y = 1
+        self.clip_type = 2
+        self.blocks_proj = True
+        self.models_by_type: Dict[int, int] = {}
+        self.models_default: List[int] = []
+        self.actions: List[str] = ["", "", "", "", ""]
+        self.recol: List[Tuple[int, int]] = []
+        self.morph_default: int = -1
+
+
+def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
+    d = LocDef(obj_id)
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                mid = struct.unpack_from(">H", buf, pos)[0]
+                pos += 2
+                shape = buf[pos]
+                pos += 1
+                if shape not in d.models_by_type:
+                    d.models_by_type[shape] = mid
+        elif op == 2:
+            end = buf.index(0, pos)
+            d.name = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op == 5:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                mid = struct.unpack_from(">H", buf, pos)[0]
+                pos += 2
+                d.models_default.append(mid)
+        elif op == 14:
+            d.size_x = buf[pos]
+            pos += 1
+        elif op == 15:
+            d.size_y = buf[pos]
+            pos += 1
+        elif op == 17:
+            d.clip_type = 0
+            d.blocks_proj = False
+        elif op == 18:
+            d.blocks_proj = False
+        elif op == 27:
+            d.clip_type = 1
+        elif 30 <= op < 35:
+            end = buf.index(0, pos)
+            d.actions[op - 30] = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op == 40:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                s, t = struct.unpack_from(">HH", buf, pos)
+                pos += 4
+                d.recol.append((s, t))
+        elif op == 41:
+            cnt = buf[pos]
+            pos += 1 + cnt * 4
+        elif op == 42:
+            cnt = buf[pos]
+            pos += 1 + cnt
+        elif op in (19, 28, 29, 39, 69, 75, 81, 101, 104, 178):
+            pos += 1
+        elif op in (21, 22, 23, 62, 64, 73, 74, 82, 88, 89, 90, 91, 94, 95, 96, 97, 98, 103, 105, 168, 169, 177):
+            pass
+        elif op in (24, 60, 65, 66, 67, 70, 71, 72, 93, 102, 107, 164, 165, 166, 167, 170, 171):
+            pos += 2
+        elif op == 77 or op == 92:
+            pos += 4  # varbit, varp
+            default_id = 0xFFFF
+            if op == 92:
+                default_id = struct.unpack_from(">H", buf, pos)[0]
+                pos += 2
+            cnt = buf[pos]
+            pos += 1
+            first_valid = -1
+            for _ in range(cnt + 1):
+                cid = struct.unpack_from(">H", buf, pos)[0]
+                pos += 2
+                if first_valid < 0 and cid != 0xFFFF:
+                    first_valid = cid
+            if default_id != 0xFFFF:
+                d.morph_default = default_id
+            elif first_valid >= 0:
+                d.morph_default = first_valid
+        elif op == 78:
+            pos += 3
+        elif op == 79:
+            pos += 5
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op in (99, 100):
+            pos += 3
+        elif op == 106:
+            cnt = buf[pos]
+            pos += 1 + cnt * 3
+        elif 150 <= op < 155:
+            pos = buf.index(0, pos) + 1
+        elif op == 160:
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op in (162, 163, 173):
+            pos += 4
+        elif op == 249:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                is_str = buf[pos]
+                pos += 4
+                if is_str == 1:
+                    pos = buf.index(0, pos) + 1
+                else:
+                    pos += 4
+        else:
+            raise ValueError(f"unknown Build 578 LocType op {op} in obj {obj_id}")
+    return d
+
+
+class LocCache:
+    """Lazy per-archive loader for Build 578 idx 16 LocType definitions."""
+
+    def __init__(self, cache_dir: str):
+        self.cache_dir = cache_dir
+        ref16 = js5_decompress(open(os.path.join(cache_dir, "255", "16.dat"), "rb").read())
+        _, _, self.fids16 = parse_ref_table(ref16)
+        self._arch_cache: Dict[int, Dict[int, LocDef]] = {}
+
+    def get(self, obj_id: int) -> Optional[LocDef]:
+        aid = obj_id >> 8
+        fid = obj_id & 0xFF
+        arch = self._arch_cache.get(aid)
+        if arch is None:
+            path = os.path.join(self.cache_dir, "16", f"{aid}.dat")
+            if not os.path.exists(path) or aid not in self.fids16:
+                self._arch_cache[aid] = {}
+                return None
+            dec = js5_decompress(open(path, "rb").read())
+            files = unpack_js5_archive(dec, self.fids16[aid])
+            arch = {f: parse_loc_def((aid << 8) | f, b) for f, b in files.items()}
+            self._arch_cache[aid] = arch
+        return arch.get(fid)
+
+    def resolve_effective(self, obj_id: int) -> Optional[LocDef]:
+        """Resolve LocDef, following op 77/92 default morph once if needed."""
+        d = self.get(obj_id)
+        if d is None:
+            return None
+        if not d.models_by_type and not d.models_default and d.morph_default >= 0:
+            child = self.get(d.morph_default)
+            if child is not None:
+                return child
+        return d
+
+    def resolve_model_id(self, d: LocDef, ltype: int) -> int:
+        if ltype in d.models_by_type and d.models_by_type[ltype] > 0:
+            return d.models_by_type[ltype]
+        if d.models_default:
+            for mid in d.models_default:
+                if mid > 0:
+                    return mid
+        for mid in d.models_by_type.values():
+            if mid > 0:
+                return mid
+        return 0
+
+
+# ---- Collision Grid Baker (matching engine/world/collision.hydro) ----
+
+def _clip_add_flag(grid: List[int], lx: int, ly: int, mask: int) -> None:
+    if 0 <= lx < 64 and 0 <= ly < 64:
+        grid[(lx << 6) | ly] |= mask
+
+
+def _clip_add_wall(grid: List[int], lx: int, ly: int, direction: int, blocks_proj: bool) -> None:
+    if not (0 <= lx < 64 and 0 <= ly < 64):
+        return
+    if direction == DIR_NORTH:
+        m0 = CLIP_WALL_NORTH | (CLIP_WALL_N_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_SOUTH | (CLIP_WALL_S_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx, ly + 1, m1)
+    elif direction == DIR_EAST:
+        m0 = CLIP_WALL_EAST | (CLIP_WALL_E_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_WEST | (CLIP_WALL_W_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx + 1, ly, m1)
+    elif direction == DIR_SOUTH:
+        m0 = CLIP_WALL_SOUTH | (CLIP_WALL_S_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_NORTH | (CLIP_WALL_N_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx, ly - 1, m1)
+    elif direction == DIR_WEST:
+        m0 = CLIP_WALL_WEST | (CLIP_WALL_W_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_EAST | (CLIP_WALL_E_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx - 1, ly, m1)
+    elif direction == DIR_NORTH_WEST:
+        m0 = CLIP_WALL_NORTH_WEST | (CLIP_WALL_NW_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_SOUTH_EAST | (CLIP_WALL_SE_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx - 1, ly + 1, m1)
+    elif direction == DIR_NORTH_EAST:
+        m0 = CLIP_WALL_NORTH_EAST | (CLIP_WALL_NE_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_SOUTH_WEST | (CLIP_WALL_SW_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx + 1, ly + 1, m1)
+    elif direction == DIR_SOUTH_EAST:
+        m0 = CLIP_WALL_SOUTH_EAST | (CLIP_WALL_SE_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_NORTH_WEST | (CLIP_WALL_NW_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx + 1, ly - 1, m1)
+    elif direction == DIR_SOUTH_WEST:
+        m0 = CLIP_WALL_SOUTH_WEST | (CLIP_WALL_SW_PROJ if blocks_proj else 0)
+        m1 = CLIP_WALL_NORTH_EAST | (CLIP_WALL_NE_PROJ if blocks_proj else 0)
+        _clip_add_flag(grid, lx, ly, m0)
+        _clip_add_flag(grid, lx - 1, ly - 1, m1)
+
+
+def bake_region_collision(
+    tile_flags,
+    locs: Sequence[Tuple[int, int, int, int, int, int]],
+    loc_cache: LocCache,
+) -> List[List[int]]:
+    """Bake 4x4096 collision grid indexed by ((lx & 63) << 6) | (ly & 63)."""
+    coll = [[0] * 4096 for _ in range(4)]
+
+    # 1. Terrain water/unwalkable flags with RS2 bridge rule
+    for p in range(4):
+        for lx in range(64):
+            for ly in range(64):
+                map_idx = (ly << 6) | lx
+                if (tile_flags[p][map_idx] & 1) != 0:
+                    eff_p = p
+                    if (tile_flags[1][map_idx] & 2) != 0:
+                        eff_p = p - 1
+                    if eff_p >= 0:
+                        coll[eff_p][(lx << 6) | ly] |= CLIP_GROUND
+
+    # 2. Landscape object collision (walls 0..3, solid 9..11, ground decor 22)
+    for obj_id, lx, ly, plane, ltype, rot in locs:
+        map_idx = (ly << 6) | lx
+        eff_p = plane
+        if (tile_flags[1][map_idx] & 2) != 0:
+            eff_p = plane - 1
+        if eff_p < 0 or eff_p >= 4:
+            continue
+
+        d = loc_cache.resolve_effective(obj_id)
+        if d is None or d.clip_type == 0:
+            continue
+
+        grid = coll[eff_p]
+        bp = d.blocks_proj
+
+        if ltype == 0:
+            # Straight wall: rot 0=W, 1=N, 2=E, 3=S
+            wdir = (DIR_WEST, DIR_NORTH, DIR_EAST, DIR_SOUTH)[rot & 3]
+            _clip_add_wall(grid, lx, ly, wdir, bp)
+        elif ltype in (1, 3):
+            # Corner pillar: rot 0=NW, 1=NE, 2=SE, 3=SW
+            wdir = (DIR_NORTH_WEST, DIR_NORTH_EAST, DIR_SOUTH_EAST, DIR_SOUTH_WEST)[rot & 3]
+            _clip_add_wall(grid, lx, ly, wdir, bp)
+        elif ltype == 2:
+            # L-shaped corner wall
+            pairs = (
+                (DIR_WEST, DIR_NORTH),
+                (DIR_NORTH, DIR_EAST),
+                (DIR_EAST, DIR_SOUTH),
+                (DIR_SOUTH, DIR_WEST),
+            )
+            d0, d1 = pairs[rot & 3]
+            _clip_add_wall(grid, lx, ly, d0, bp)
+            _clip_add_wall(grid, lx, ly, d1, bp)
+        elif ltype in (9, 10, 11):
+            # Solid object with rotated (size_x, size_y) footprint
+            sx, sy = (d.size_y, d.size_x) if (rot & 1) else (d.size_x, d.size_y)
+            mask = CLIP_LOC | (CLIP_LOC_PROJ if bp else 0)
+            for dx in range(sx):
+                for dy in range(sy):
+                    _clip_add_flag(grid, lx + dx, ly + dy, mask)
+        elif ltype == 22 and d.clip_type == 1:
+            _clip_add_flag(grid, lx, ly, CLIP_GROUND_DECOR)
+
+    return coll
+
+
+def pack_collision_chunk(coll: List[List[int]]) -> bytes:
+    p = struct.Struct("<4096I").pack
+    blob = b"".join(p(*coll[plane]) for plane in range(4))
+    assert len(blob) == 65536
+    return blob
+
+
+# ---- 3D Model Decoder (idx 7, NEW23 & OLD18, uncapped) ----
+
+def _get_smart_signed(buf: bytes, pos: int) -> Tuple[int, int]:
+    b0 = buf[pos]
+    if b0 < 128:
+        return b0 - 64, pos + 1
+    v = (b0 << 8) | buf[pos + 1]
+    return v - 49152, pos + 2
+
+
+def decode_model_raw(raw: bytes, model_id: int, recolors: Sequence[Tuple[int, int]] = ()) -> Optional[bytes]:
+    """Decode RS2 NEW23/OLD18 model into compact little-endian RPAK_TYPE_MODEL payload."""
+    raw_len = len(raw)
+    if raw_len < 18:
+        return None
+
+    is_new23 = (raw_len >= 23 and raw[raw_len - 2] == 255 and raw[raw_len - 1] == 255)
+    old18_has_types = False
+    f_type_off = 0
+    new23_has_tex = False
+    f_mat_off = 0
+
+    if is_new23:
+        ft = raw_len - 23
+        vc, fc = struct.unpack_from(">HH", raw, ft)
+        tc = raw[ft + 4]
+        flags = raw[ft + 5]
+        pri = raw[ft + 6]
+        alpha = raw[ft + 7]
+        tskin = raw[ft + 8]
+        tex = raw[ft + 9]
+        vskin = raw[ft + 10]
+        xlen, ylen, zlen, ilen, tlen = struct.unpack_from(">HHHHH", raw, ft + 11)
+        new23_has_tex = (tex == 1)
+
+        if vc == 0 or fc == 0:
+            return None
+
+        off = tc
+        v_flags_off = off
+        off += vc
+        if flags & 1:
+            off += fc
+        f_comp_off = off
+        off += fc
+        if pri == 255:
+            off += fc
+        if tskin == 1:
+            off += fc
+        if vskin == 1:
+            off += vc
+        if alpha == 1:
+            off += fc
+        f_idx_off = off
+        off += ilen
+        if tex == 1:
+            f_mat_off = off
+            off += fc * 2 + tlen
+        f_col_off = off
+        off += fc * 2
+        vx_off = off
+        off += xlen
+        vy_off = off
+        off += ylen
+        vz_off = off
+        off += zlen
+        if off > ft:
+            return None
+    else:
+        ft = raw_len - 18
+        vc, fc = struct.unpack_from(">HH", raw, ft)
+        tc = raw[ft + 4]
+        has_types = raw[ft + 5]
+        pri = raw[ft + 6]
+        alpha = raw[ft + 7]
+        tskin = raw[ft + 8]
+        vskin = raw[ft + 9]
+        xlen, ylen, zlen, ilen = struct.unpack_from(">HHHH", raw, ft + 10)
+
+        if vc == 0 or fc == 0:
+            return None
+
+        off = 0
+        v_flags_off = off
+        off += vc
+        f_comp_off = off
+        off += fc
+        if pri == 255:
+            off += fc
+        if tskin == 1:
+            off += fc
+        if has_types == 1:
+            old18_has_types = True
+            f_type_off = off
+            off += fc
+        if vskin == 1:
+            off += vc
+        if alpha == 1:
+            off += fc
+        f_idx_off = off
+        off += ilen
+        f_col_off = off
+        off += fc * 2
+        off += tc * 6
+        vx_off = off
+        off += xlen
+        vy_off = off
+        off += ylen
+        vz_off = off
+        off += zlen
+        if off > ft:
+            return None
+
+    # Decode vertices
+    x_pos, y_pos, z_pos = vx_off, vy_off, vz_off
+    cx = cy = cz = 0
+    vx = [0] * vc
+    vy = [0] * vc
+    vz = [0] * vc
+    for vi in range(vc):
+        vf = raw[v_flags_off + vi]
+        if vf & 1:
+            d, x_pos = _get_smart_signed(raw, x_pos)
+            cx += d
+        if vf & 2:
+            d, y_pos = _get_smart_signed(raw, y_pos)
+            cy += d
+        if vf & 4:
+            d, z_pos = _get_smart_signed(raw, z_pos)
+            cz += d
+        vx[vi] = max(-32768, min(32767, cx))
+        vy[vi] = max(-32768, min(32767, cy))
+        vz[vi] = max(-32768, min(32767, cz))
+
+    # Build sequential recolor map matching rs578_recolor_model
+    recol_list = list(recolors) if recolors else []
+
+    # Decode triangles & face colors
+    idx_pos = f_idx_off
+    a = b = c = last = 0
+    fa = [0] * fc
+    fb = [0] * fc
+    fc_arr = [0] * fc
+    face_argb = [0] * fc
+
+    for fi in range(fc):
+        t = raw[f_comp_off + fi]
+        if t == 1:
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            a = d + last
+            last = a
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            b = d + last
+            last = b
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            c = d + last
+            last = c
+        elif t == 2:
+            b = c
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            c = d + last
+            last = c
+        elif t == 3:
+            a = c
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            c = d + last
+            last = c
+        elif t == 4:
+            a, b = b, a
+            d, idx_pos = _get_smart_signed(raw, idx_pos)
+            c = d + last
+            last = c
+        else:
+            return None
+
+        if a < 0 or b < 0 or c < 0 or a >= vc or b >= vc or c >= vc:
+            return None
+
+        fa[fi] = a
+        fb[fi] = b
+        fc_arr[fi] = c
+
+        hsl = (raw[f_col_off + fi * 2] << 8) | raw[f_col_off + fi * 2 + 1]
+        is_old18_tex = False
+        if hsl == 65535:
+            argb = 0
+        elif new23_has_tex and hsl == 0 and ((raw[f_mat_off + fi * 2] << 8) | raw[f_mat_off + fi * 2 + 1]) != 65535:
+            argb = 0
+        elif old18_has_types and (raw[f_type_off + fi] & 2) != 0:
+            argb = rs578_old18_tex_argb(hsl)
+            is_old18_tex = True
+        else:
+            argb = rs578_hsl_to_argb(hsl)
+
+        if argb != 0 and recol_list and not is_old18_tex:
+            cur_hsl = hsl
+            for src_h, dst_h in recol_list:
+                if cur_hsl == src_h:
+                    cur_hsl = dst_h
+                    argb = rs578_hsl_to_argb(dst_h)
+        face_argb[fi] = argb
+
+    return b"".join((
+        struct.pack("<HHI", vc, fc, model_id),
+        struct.pack(f"<{vc}h", *vx),
+        struct.pack(f"<{vc}h", *vy),
+        struct.pack(f"<{vc}h", *vz),
+        struct.pack(f"<{fc}H", *fa),
+        struct.pack(f"<{fc}H", *fb),
+        struct.pack(f"<{fc}H", *fc_arr),
+        struct.pack(f"<{fc}I", *face_argb),
+    ))
+
+
+# ---- Sprite Decoder (idx 8) ----
+
+def decode_sprite_chunk(raw: bytes, frame_idx: int) -> bytes:
+    """Decode RS2 indexed sprite frame into compact RPAK_TYPE_SPRITE payload."""
+    raw_len = len(raw)
+    if raw_len < 7:
+        raise ValueError("truncated sprite")
+    n = struct.unpack_from(">H", raw, raw_len - 2)[0]
+    if n == 0 or frame_idx >= n or raw_len < 7 + n * 8:
+        raise ValueError(f"sprite frame {frame_idx} out of range (n={n})")
+    pos = raw_len - 7 - n * 8
+    max_w, max_h = struct.unpack_from(">HH", raw, pos)
+    pal_sz = raw[pos + 4] + 1
+    pal_bytes = (pal_sz - 1) * 3
+    pal_off = pos - pal_bytes
+    if pal_off < 0:
+        raise ValueError("sprite palette OOB")
+
+    pal = [0] * 256
+    for pi in range(1, pal_sz):
+        o = pal_off + (pi - 1) * 3
+        rgb = (raw[o] << 16) | (raw[o + 1] << 8) | raw[o + 2]
+        if rgb == 0:
+            rgb = 1
+        pal[pi] = 0xFF000000 | rgb
+
+    meta = pos + 5
+    p = 0
+    for fi in range(frame_idx + 1):
+        fl = raw[p]
+        p += 1
+        fw = struct.unpack_from(">H", raw, meta + n * 4 + fi * 2)[0]
+        fh = struct.unpack_from(">H", raw, meta + n * 6 + fi * 2)[0]
+        npix = fw * fh
+        has_alpha = bool(fl & 2)
+        need = npix * 2 if has_alpha else npix
+        if p + need > pal_off:
+            raise ValueError("sprite pixel stream OOB")
+        if fi == frame_idx:
+            off_x = struct.unpack_from(">H", raw, meta + fi * 2)[0]
+            off_y = struct.unpack_from(">H", raw, meta + n * 2 + fi * 2)[0]
+            col_major = bool(fl & 1)
+            pixels = [0] * npix
+            for y in range(fh):
+                for x in range(fw):
+                    idx = x * fh + y if col_major else y * fw + x
+                    cidx = raw[p + idx]
+                    if cidx == 0:
+                        argb = 0
+                    elif has_alpha:
+                        a = raw[p + npix + idx]
+                        argb = 0 if a == 0 else ((a << 24) | (pal[cidx] & 0x00FFFFFF))
+                    else:
+                        argb = pal[cidx]
+                    pixels[y * fw + x] = argb
+            # Match Rs578Sprite header byte-for-byte: loaded=1 at +14, _pad=0 at +15
+            hdr = struct.pack("<HHHHHHHBB", fw, fh, off_x, off_y, max_w, max_h, n, 1, 0)
+            return hdr + struct.pack(f"<{npix}I", *pixels)
+        p += need
+    raise ValueError("sprite decode failed")
+
+
+# ---- Font Decoder (idx 8 + idx 13) -> Exact Rs578Font (25,060B) ----
+
+def decode_font_chunk(cache_dir: str, font_id: int) -> bytes:
+    """Decode RS2 proportional bitmap font into exact Rs578Font struct (25,060B)."""
+    dec = js5_decompress(open(os.path.join(cache_dir, "8", f"{font_id}.dat"), "rb").read())
+    raw_len = len(dec)
+    n = struct.unpack_from(">H", dec, raw_len - 2)[0]
+    pos = raw_len - 7 - n * 8
+    max_h = struct.unpack_from(">H", dec, pos + 2)[0]
+    pal_sz = dec[pos + 4] + 1
+    pal_off = pos - (pal_sz - 1) * 3
+    meta = pos + 5
+
+    line_height = max_h if (0 < max_h <= 255) else 12
+    max_ascent = line_height
+    max_descent = 0
+    gw = [0] * 96
+    gh = [0] * 96
+    gx = [0] * 96
+    gy = [0] * 96
+    adv = [0] * 96
+    bits = bytearray(24576)
+
+    p = 0
+    for fi in range(min(n, 128)):
+        fl = dec[p]
+        p += 1
+        fw = struct.unpack_from(">H", dec, meta + n * 4 + fi * 2)[0]
+        fh = struct.unpack_from(">H", dec, meta + n * 6 + fi * 2)[0]
+        npix = fw * fh
+        has_alpha = bool(fl & 2)
+        need = npix * 2 if has_alpha else npix
+        if fi >= 32:
+            g = fi - 32
+            ox = min(127, struct.unpack_from(">H", dec, meta + fi * 2)[0])
+            oy = min(127, struct.unpack_from(">H", dec, meta + n * 2 + fi * 2)[0])
+            gx[g] = ox
+            gy[g] = oy
+            cw = min(16, fw)
+            ch = min(16, fh)
+            gw[g] = cw
+            gh[g] = ch
+            adv[g] = 4 if (fi == 32 and cw == 0) else (cw + 1)
+            col_major = bool(fl & 1)
+            base = g * 256
+            for y in range(ch):
+                for x in range(cw):
+                    idx = x * fh + y if col_major else y * fw + x
+                    cidx = dec[p + idx]
+                    if cidx != 0:
+                        cov = dec[p + npix + idx] if has_alpha else 255
+                        bits[base + y * 16 + x] = cov
+        p += need
+
+    # Optional proportional metrics from 13/<font_id>.dat
+    mpath = os.path.join(cache_dir, "13", f"{font_id}.dat")
+    if os.path.exists(mpath):
+        mdec = js5_decompress(open(mpath, "rb").read())
+        if len(mdec) >= 263 and mdec[0] == 0 and mdec[1] == 0:
+            for g in range(96):
+                adv[g] = mdec[g + 34]
+            line_height = mdec[258]
+            max_ascent = mdec[261]
+            max_descent = mdec[262]
+
+    blob = struct.pack(
+        "<BBBB96B96B96b96b96B",
+        1, line_height, max_ascent, max_descent,
+        *gw, *gh, *gx, *gy, *adv,
+    ) + bytes(bits)
+    assert len(blob) == 25060
+    return blob
+
+
+# ============================================================================
+# 3. Voidscape .rpak Archive Writer
+# ============================================================================
+
+def _fnv1a64(s: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in s:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+class RpakBuilder:
+    """Assembles a validated Voidscape .rpak archive with LZ4 + CRC32C + BLAKE3-256."""
+
+    def __init__(self) -> None:
+        self._chunks: List[Tuple[int, int, bytes, bytes, int, int]] = []
+        self._seen: set = set()
+
+    def add_chunk(self, chunk_type: int, chunk_id: int, raw: bytes, name: str = "") -> None:
+        key = (chunk_type, chunk_id)
+        if key in self._seen:
+            raise ValueError(f"duplicate .rpak chunk ({chunk_type}, {chunk_id})")
+        self._seen.add(key)
+        comp = lz4_compress_block(raw)
+        c32 = crc32c(comp)
+        nhash = _fnv1a64(name.encode("utf-8")) if name else 0
+        self._chunks.append((chunk_type, chunk_id, raw, comp, c32, nhash))
+
+    def chunk_counts_by_type(self) -> Dict[int, int]:
+        counts: Dict[int, int] = {}
+        for ctype, *_ in self._chunks:
+            counts[ctype] = counts.get(ctype, 0) + 1
+        return counts
+
+    def build(self) -> bytes:
+        # Sort TOC deterministically by (chunk_type, chunk_id)
+        chunks = sorted(self._chunks, key=lambda c: (c[0], c[1]))
+        n = len(chunks)
+        toc_offset = RPAK_HEADER_SIZE
+        data_offset = toc_offset + n * RPAK_TOC_ENTRY_SIZE
+
+        toc_parts: List[bytes] = []
+        data_parts: List[bytes] = []
+        cur_off = data_offset
+
+        for ctype, cid, raw, comp, c32, nhash in chunks:
+            toc_parts.append(struct.pack(
+                "<HHIQIIIIQQ",
+                ctype,
+                RPAK_FLAG_LZ4,
+                cid,
+                cur_off,
+                len(comp),
+                len(raw),
+                c32,
+                0,
+                nhash,
+                0,
+            ))
+            data_parts.append(comp)
+            cur_off += len(comp)
+
+        body = b"".join(toc_parts) + b"".join(data_parts)
+        total_bytes = RPAK_HEADER_SIZE + len(body)
+        root_digest = blake3_256(body)
+        assert len(root_digest) == 32
+
+        header = struct.pack(
+            "<IHHIIQQ32s",
+            RPAK_MAGIC,
+            RPAK_VERSION,
+            RPAK_FLAG_LZ4,
+            n,
+            toc_offset,
+            total_bytes,
+            0,
+            root_digest,
+        )
+        assert len(header) == RPAK_HEADER_SIZE
+        return header + body
+
+
+# ============================================================================
+# 4. Kahlua Lua 5.5 Region Interaction Scaffold Emitter
+# ============================================================================
+
+def _lua_escape(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def emit_kahlua_scaffold(
+    out_path: str,
+    region_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]],
+) -> None:
+    lines = [
+        "-- Auto-generated by tools/convert_cache.py — Kahlua Lua 5.5 region interaction scaffold",
+        "-- Lists every interactive LocType (named or actionable) placed in converted regions.",
+        "",
+        "local RegionLocs = {",
+    ]
+    for region_id in sorted(region_summaries.keys()):
+        rx, ry = region_id >> 8, region_id & 255
+        entries = region_summaries[region_id]
+        lines.append(f"  [{region_id}] = {{ -- region ({rx}, {ry}), {len(entries)} interactive loc types")
+        for obj_id in sorted(entries.keys()):
+            name, action0, cnt, (sx, sy, sp) = entries[obj_id]
+            lines.append(
+                f'    [{obj_id}] = {{ obj_id = {obj_id}, name = "{_lua_escape(name)}", '
+                f'action0 = "{_lua_escape(action0)}", count = {cnt}, '
+                f'sample = {{ x = {sx}, y = {sy}, plane = {sp} }} }},'
+            )
+        lines.append("  },")
+    lines.append("}")
+    lines.append("")
+    lines.append("return RegionLocs")
+    lines.append("")
+
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+# ============================================================================
+# 5. Main Conversion Pipeline
+# ============================================================================
+
+def pack_loc_defs_chunk(used_loc_defs: Dict[int, Tuple[LocDef, int]]) -> bytes:
+    """Pack RPAK_TYPE_LOC_DEFS: <u32 count> + count * 64-byte sorted records."""
+    sorted_ids = sorted(used_loc_defs.keys())
+    parts = [struct.pack("<I", len(sorted_ids))]
+    for obj_id in sorted_ids:
+        d, vmodel_id = used_loc_defs[obj_id]
+        name_b = d.name.encode("utf-8", errors="replace")[:31]
+        name_b = name_b + b"\x00" * (32 - len(name_b))
+        act0 = next((a for a in d.actions if a), "")
+        act0_b = act0.encode("utf-8", errors="replace")[:19]
+        act0_b = act0_b + b"\x00" * (20 - len(act0_b))
+        fl = (1 if d.blocks_proj else 0) | (2 if d.recol else 0) | (4 if act0 else 0)
+        parts.append(struct.pack(
+            "<IIBBBB32s20s",
+            obj_id,
+            vmodel_id,
+            d.size_x & 0xFF,
+            d.size_y & 0xFF,
+            d.clip_type & 0xFF,
+            fl,
+            name_b,
+            act0_b,
+        ))
+    return b"".join(parts)
+
+
+def convert_cache(
+    cache_dir: str,
+    xteas_path: str,
+    out_path: str,
+    region_ids: Sequence[int],
+    emit_kahlua_path: Optional[str] = None,
+) -> None:
+    t0 = time.monotonic()
+
+    # Load XTEAs indexed by mapsquare (region_id)
+    xteas: Dict[int, List[int]] = {}
+    if xteas_path and os.path.exists(xteas_path):
+        with open(xteas_path, "r", encoding="utf-8") as f:
+            for entry in json.load(f):
+                ms = entry.get("mapsquare")
+                key = entry.get("key")
+                if ms is not None and isinstance(key, list) and len(key) == 4:
+                    xteas[int(ms)] = [int(w) for w in key]
+
+    # Parse index 5 reference table (maps & landscapes)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+    loc_cache = LocCache(cache_dir)
+
+    pak = RpakBuilder()
+
+    # 1. Palette (RPAK_TYPE_PALETTE = 20, id = 0)
+    pal_blob = build_palette_chunk(cache_dir)
+    pak.add_chunk(RPAK_TYPE_PALETTE, 0, pal_blob, "palette")
+
+    # Track models to pack: vmodel_id -> (base_model_id, recolor_tuple)
+    models_to_pack: Dict[int, Tuple[int, Tuple[Tuple[int, int], ...]]] = {}
+    # Deduplication helper for synthetic recolored models when an obj_id uses multiple shapes
+    synth_key_to_vid: Dict[Tuple[int, Tuple[Tuple[int, int], ...]], int] = {}
+    used_synth_vids: set = set()
+    next_overflow_vid = 0x200000
+
+    # Seed core Build 1 models
+    for mid in CORE_MODEL_IDS:
+        recol = tuple(CORE_MODEL_RECOLORS.get(mid, ()))
+        models_to_pack[mid] = (mid, recol)
+
+    used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
+    kahlua_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]] = {}
+    raw_model_cache: Dict[int, Optional[bytes]] = {}
+    valid_base_model: Dict[int, bool] = {}
+
+    def get_raw_model(mid: int) -> Optional[bytes]:
+        if mid in raw_model_cache:
+            return raw_model_cache[mid]
+        mpath = os.path.join(cache_dir, "7", f"{mid}.dat")
+        if not os.path.exists(mpath):
+            raw_model_cache[mid] = None
+            return None
+        try:
+            raw_m = js5_decompress(open(mpath, "rb").read())
+        except Exception:
+            raw_m = None
+        raw_model_cache[mid] = raw_m
+        return raw_m
+
+    def is_valid_base_model(mid: int) -> bool:
+        v = valid_base_model.get(mid)
+        if v is not None:
+            return v
+        raw_m = get_raw_model(mid)
+        ok = (raw_m is not None and decode_model_raw(raw_m, mid) is not None)
+        valid_base_model[mid] = ok
+        return ok
+
+    # 2. Regions: Terrain Map (21), Collision (22), Landscape Locs (23)
+    for region_id in region_ids:
+        rx, ry = region_id >> 8, region_id & 255
+        m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
+        if m_aid is None:
+            print(f"[warn] region {region_id} (m{rx}_{ry}) not found in idx 5, skipping", file=sys.stderr)
+            continue
+
+        m_raw = js5_decompress(open(os.path.join(cache_dir, "5", f"{m_aid}.dat"), "rb").read())
+        heights, underlays, overlays, shapes, rots, tile_flags = decode_map_4planes(m_raw)
+        pak.add_chunk(
+            RPAK_TYPE_REGION_MAP,
+            region_id,
+            pack_region_map_chunk(heights, underlays, overlays, shapes, rots, tile_flags),
+            f"m{rx}_{ry}",
+        )
+
+        # Try loading l<rx>_<ry> (using XTEA key if present, or unencrypted fallback)
+        l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
+        locs: List[Tuple[int, int, int, int, int, int]] = []
+        has_landscape = False
+        if l_aid is not None:
+            l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
+            l_file = open(l_path, "rb").read()
+            key4 = xteas.get(region_id)
+            if key4 is not None:
+                l_file = xtea_decrypt_js5(l_file, key4)
+            try:
+                l_dec = js5_decompress(l_file)
+                locs = decode_landscape_locs(l_dec)
+                has_landscape = True
+            except Exception:
+                has_landscape = False
+
+        # Bake collision grid whenever we have landscape OR XTEA key (and terrain-only fallback otherwise)
+        coll = bake_region_collision(tile_flags, locs if has_landscape else (), loc_cache)
+        pak.add_chunk(
+            RPAK_TYPE_REGION_COLL,
+            region_id,
+            pack_collision_chunk(coll),
+            f"coll_{rx}_{ry}",
+        )
+
+        if region_id == 12850:
+            spawn_flags = coll[0][(22 << 6) | 18]
+            spawn_walkable = (spawn_flags & CLIP_WALK_BLOCKED) == 0
+            print(
+                f"[check] Lumbridge 12850 spawn tile (3222, 3218) = local (22, 18) p0: "
+                f"flags=0x{spawn_flags:08X} walkable={spawn_walkable}"
+            )
+
+        if has_landscape:
+            loc_records: List[bytes] = []
+            plane_counts = [0, 0, 0, 0]
+            reg_kahlua: Dict[int, Tuple[str, str, int, Tuple[int, int, int]]] = {}
+
+            for obj_id, lx, ly, plane, ltype, rot in locs:
+                d = loc_cache.resolve_effective(obj_id)
+                if d is None:
+                    continue
+                base_mid = loc_cache.resolve_model_id(d, ltype)
+                if base_mid <= 0 or not is_valid_base_model(base_mid):
+                    continue
+
+                if d.recol:
+                    recol_t = tuple(d.recol)
+                    skey = (base_mid, recol_t)
+                    vmodel_id = synth_key_to_vid.get(skey)
+                    if vmodel_id is None:
+                        pref = 0x100000 + obj_id
+                        if pref not in used_synth_vids:
+                            vmodel_id = pref
+                        else:
+                            vmodel_id = next_overflow_vid
+                            next_overflow_vid += 1
+                        used_synth_vids.add(vmodel_id)
+                        synth_key_to_vid[skey] = vmodel_id
+                        models_to_pack[vmodel_id] = (base_mid, recol_t)
+                else:
+                    vmodel_id = base_mid
+                    if vmodel_id not in models_to_pack:
+                        models_to_pack[vmodel_id] = (base_mid, ())
+
+                flags_byte = (rot & 3) | ((ltype & 31) << 2)
+                loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id, lx, ly, plane, flags_byte))
+                plane_counts[plane & 3] += 1
+
+                if obj_id not in used_loc_defs:
+                    used_loc_defs[obj_id] = (d, vmodel_id)
+
+                act0 = next((a for a in d.actions if a), "")
+                if d.name or act0:
+                    prev = reg_kahlua.get(obj_id)
+                    if prev is None:
+                        reg_kahlua[obj_id] = (d.name, act0, 1, (lx, ly, plane))
+                    else:
+                        reg_kahlua[obj_id] = (prev[0], prev[1], prev[2] + 1, prev[3])
+
+            locs_blob = struct.pack("<I", len(loc_records)) + b"".join(loc_records)
+            pak.add_chunk(RPAK_TYPE_REGION_LOCS, region_id, locs_blob, f"l{rx}_{ry}")
+            kahlua_summaries[region_id] = reg_kahlua
+            print(
+                f"[region] {region_id} ({rx}_{ry}): placements={len(loc_records)} "
+                f"(p0={plane_counts[0]}, p1={plane_counts[1]}, p2={plane_counts[2]}, p3={plane_counts[3]})"
+            )
+        else:
+            print(f"[region] {region_id} ({rx}_{ry}): terrain+coll only (l{rx}_{ry} encrypted without key)")
+
+    # 3. LocDefs (RPAK_TYPE_LOC_DEFS = 27, id = 0)
+    pak.add_chunk(RPAK_TYPE_LOC_DEFS, 0, pack_loc_defs_chunk(used_loc_defs), "loc_defs")
+
+    # 4. Models (RPAK_TYPE_MODEL = 24, id = vmodel_id)
+    packed_models = 0
+    skipped_models = 0
+    for vmodel_id in sorted(models_to_pack.keys()):
+        base_mid, recol_t = models_to_pack[vmodel_id]
+        raw_m = get_raw_model(base_mid)
+        if raw_m is None:
+            skipped_models += 1
+            continue
+        mesh_blob = decode_model_raw(raw_m, vmodel_id, recol_t)
+        if mesh_blob is None:
+            skipped_models += 1
+            continue
+        pak.add_chunk(RPAK_TYPE_MODEL, vmodel_id, mesh_blob, f"model_{vmodel_id}")
+        packed_models += 1
+
+    # 5. Build 1 UI Sprites (RPAK_TYPE_SPRITE = 25, id = (sprite_id << 8) | frame_idx)
+    sprite_raw_cache: Dict[int, bytes] = {}
+    for sid, fidx in BUILD1_SPRITES:
+        sraw = sprite_raw_cache.get(sid)
+        if sraw is None:
+            sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
+            sprite_raw_cache[sid] = sraw
+        sblob = decode_sprite_chunk(sraw, fidx)
+        pak.add_chunk(RPAK_TYPE_SPRITE, (sid << 8) | fidx, sblob, f"sprite_{sid}_{fidx}")
+
+    # 6. Build 1 Bitmap Fonts (RPAK_TYPE_FONT = 26, id = font_id)
+    for fid in BUILD1_FONTS:
+        fblob = decode_font_chunk(cache_dir, fid)
+        pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
+
+    # 7. Finalize & write .rpak
+    archive = pak.build()
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(archive)
+
+    if emit_kahlua_path:
+        emit_kahlua_scaffold(emit_kahlua_path, kahlua_summaries)
+
+    elapsed = time.monotonic() - t0
+    counts = pak.chunk_counts_by_type()
+    print(f"[ok] wrote {out_path} ({len(archive):,} bytes) in {elapsed:.2f}s")
+    print(f"[ok] total chunks: {sum(counts.values())} | models={packed_models} (skipped={skipped_models})")
+    type_names = {
+        RPAK_TYPE_PALETTE: "PALETTE(20)",
+        RPAK_TYPE_REGION_MAP: "REGION_MAP(21)",
+        RPAK_TYPE_REGION_COLL: "REGION_COLL(22)",
+        RPAK_TYPE_REGION_LOCS: "REGION_LOCS(23)",
+        RPAK_TYPE_MODEL: "MODEL(24)",
+        RPAK_TYPE_SPRITE: "SPRITE(25)",
+        RPAK_TYPE_FONT: "FONT(26)",
+        RPAK_TYPE_LOC_DEFS: "LOC_DEFS(27)",
+    }
+    for t in sorted(counts.keys()):
+        print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")
+    if emit_kahlua_path:
+        print(f"[ok] emitted Kahlua scaffold -> {emit_kahlua_path}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Convert RS2 Build 578 flat cache + xteas.json into Voidscape .rpak archive."
+    )
+    ap.add_argument("--cache", required=True, help="Path to Build 578 flat cache directory")
+    ap.add_argument("--xteas", required=True, help="Path to OpenRS2 xteas.json")
+    ap.add_argument("--out", default="build/voidscape-assets.rpak", help="Output .rpak path")
+    ap.add_argument(
+        "--regions",
+        default="12850,12338,13105,13106,12853",
+        help="Comma-separated region IDs (default: 12850,12338,13105,13106,12853)",
+    )
+    ap.add_argument("--emit-kahlua", default=None, help="Optional output path for Kahlua Lua 5.5 region scaffold")
+    args = ap.parse_args(argv)
+
+    region_ids = [int(x.strip()) for x in args.regions.split(",") if x.strip()]
+    convert_cache(args.cache, args.xteas, args.out, region_ids, args.emit_kahlua)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
