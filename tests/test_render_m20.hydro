@@ -1,0 +1,510 @@
+// tests/test_render_m20.hydro — Milestone M20 Build 578 3D Mesh Rasterizer, Palette Terrain & 3D Item Icon Test Suite
+// Proves:
+//   1. Standalone unit gates (always run, even without cache on disk):
+//      - Synthetic 3-vertex / 1-triangle Rs578Model rendered via render_rs578_model into 160x120 RenderTarget3D
+//        producing non-zero shaded color pixels AND exact pick_id hit in rt.pick
+//      - Synthetic model rendered via render_rs578_icon into 32x28 buffer (> 10 opaque pixels) + invalid dim rejection (0, 33)
+//      - render_terrain_visible_pal clean fallback when pal == nil
+//   2. Real Dec 21, 2009 Build 578 cache rendering gates (when /tmp/opencode/rs578/cache/255/5.dat exists):
+//      - Rs578AssetBank assets_load verifies loaded, cook, goblin, tree, rock, bronze/rune scimitars, all 6 icons (icon_flags == 63)
+//      - Real Lumbridge m50_50 terrain + real Cook (49838, 952t) + real Goblin (24458..24472) + real Bronze Scimitar (490)
+//        rendered into 320x240 RenderTarget3D with non-zero deterministic CRC32C and > 20 pick pixels for both Cook and Goblin
+//      - All 6 pre-rendered 32x28 3D item icons (995, 1321, 1333, 1944, 1927, 1933) blitted into 256x64 SwFb with deterministic CRC32C
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terrain
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/client/cache_assets.hydro.asm" as assets
+
+const UNIT_RT_W: u32 = 160
+const UNIT_RT_H: u32 = 120
+const UNIT_RT_PIXELS: usize = 19200
+const UNIT_RT_PLANE_STRIDE: usize = 81920
+const UNIT_RT_ALLOC_BYTES: usize = 262144
+
+const SCENE_RT_W: u32 = 320
+const SCENE_RT_H: u32 = 240
+const SCENE_RT_PIXELS: usize = 76800
+const SCENE_RT_PLANE_STRIDE: usize = 327680
+const SCENE_RT_ALLOC_BYTES: usize = 1048576
+
+const ICON_FB_W: u32 = 256
+const ICON_FB_H: u32 = 64
+const ICON_FB_BYTES: usize = 65536
+
+const MODEL_ALLOC_BYTES: usize = 32768
+const CHUNK_ALLOC_BYTES: usize = 65536
+
+region text
+
+	function init_rt(rt: *rast.RenderTarget3D, arena: *u8, w: u32, h: u32, plane_stride: usize)
+		local base: u64 = arena as u64
+		rt.color = base as *u32
+		rt.depth = (base + (plane_stride as u64)) as *f32
+		rt.pick = (base + ((plane_stride * 2) as u64)) as *u32
+		rt.width = w
+		rt.height = h
+		rt.stride_px = w
+		rt._pad = 0
+	end
+
+	function count_pick_hits(pick_buf: *const u32, count: usize, target_id: u32): u32
+		local hits: u32 = 0
+		local i: usize = 0
+		while i < count do
+			if pick_buf[i] == target_id then
+				hits += 1
+			end
+			i += 1
+		end
+		return hits
+	end
+
+	// =========================================================================
+	// Gate 1: Standalone Unit Gates (always run, even without cache on disk)
+	// =========================================================================
+	function test_standalone_unit(): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local model_mem: *u8 = vm.alloc_rw(MODEL_ALLOC_BYTES)
+		local rt_mem: *u8    = vm.alloc_rw(UNIT_RT_ALLOC_BYTES)
+		local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+		if (model_mem as u64) == 0 or (rt_mem as u64) == 0 or (chunk_mem as u64) == 0 then
+			if (model_mem as u64) ~= 0 then vm.free(model_mem, MODEL_ALLOC_BYTES) end
+			if (rt_mem as u64) ~= 0 then vm.free(rt_mem, UNIT_RT_ALLOC_BYTES) end
+			if (chunk_mem as u64) ~= 0 then vm.free(chunk_mem, CHUNK_ALLOC_BYTES) end
+			return 10
+		end
+
+		local rc: i64 = 0
+		smem.zero(model_mem, MODEL_ALLOC_BYTES)
+		local synth: *rs578.Rs578Model = (model_mem as u64) as *rs578.Rs578Model
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+
+		// 1a. Construct synthetic 3-vertex / 1-triangle Rs578Model facing +Z
+		// Winding in render_rs578_model is (A, C, B) with -vy reflection:
+		//   v0 = (-128,    0, 0) -> (-1.0, 0.0, 0.0)
+		//   v1 = ( 128,    0, 0) -> ( 1.0, 0.0, 0.0)
+		//   v2 = (   0, -256, 0) -> ( 0.0, 2.0, 0.0)
+		// With fa=0, fb=2, fc=1 => (A, C, B) = (v0, v1, v2) which is CCW facing +Z.
+		synth.vert_count = 3
+		synth.face_count = 1
+		synth.model_id = 1
+		synth.vx[0] = -128
+		synth.vy[0] = 0
+		synth.vz[0] = 0
+		synth.vx[1] = 128
+		synth.vy[1] = 0
+		synth.vz[1] = 0
+		synth.vx[2] = 0
+		synth.vy[2] = -256
+		synth.vz[2] = 0
+		synth.fa[0] = 0
+		synth.fb[0] = 2
+		synth.fc[0] = 1
+		synth.face_rgb[0] = 0xFFE05030
+
+		local rt: rast.RenderTarget3D
+		init_rt(&rt, rt_mem, UNIT_RT_W, UNIT_RT_H, UNIT_RT_PLANE_STRIDE)
+
+		local cam: cam_mod.OrbitCamera
+		cam_mod.camera_init(&cam, 32.0, 0.8, 32.0)
+		cam.dist = 10.0
+		cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+
+		local sky_col: u32 = 0xFF102030
+		rast.rt3d_clear(&rt, sky_col)
+
+		local synth_pick: u32 = rast.pick_pack(terrain.PICK_NPC, 42, 7)
+		local xf: rast.RsModelXform
+		xf.wx = 32.0
+		xf.wy = 0.0
+		xf.wz = 32.0
+		xf.yaw_rad = 0.0
+		xf.scale = 1.0
+		xf.pick_id = synth_pick
+		xf.tint_rgb = 0
+		xf.two_sided = 0
+		xf._pad[0] = 0
+		xf._pad[1] = 0
+		xf._pad[2] = 0
+
+		rast.render_rs578_model(&rt, &cam, synth, &xf)
+
+		local shaded_hits: u32 = 0
+		local pick_hits: u32 = 0
+		local pi: usize = 0
+		while pi < UNIT_RT_PIXELS do
+			if rt.pick[pi] == synth_pick then
+				pick_hits += 1
+				local col: u32 = rt.color[pi]
+				if (col >> 24) == 0xFF and (col & 0x00FFFFFF) ~= 0 then
+					shaded_hits += 1
+				end
+			end
+			pi += 1
+		end
+		if pick_hits == 0 or shaded_hits == 0 then
+			rc = 11
+		end
+
+		// 1b. Synthetic model via render_rs578_icon into 32x28 buffer (> 10 opaque pixels) + invalid dim rejection
+		if rc == 0 then
+			local icon_buf: [896]u32
+			if not rast.render_rs578_icon(synth, &icon_buf[0], assets.ASSET_ICON_W, assets.ASSET_ICON_H, 0.55, 0.35) then
+				rc = 12
+			else
+				local opaque_cnt: u32 = 0
+				local ii: usize = 0
+				while ii < assets.ASSET_ICON_PIXELS do
+					if (icon_buf[ii] >> 24) ~= 0 then
+						opaque_cnt += 1
+					end
+					ii += 1
+				end
+				if opaque_cnt <= 10 then
+					rc = 13
+				end
+			end
+
+			if rc == 0 then
+				if rast.render_rs578_icon(synth, &icon_buf[0], 0, 28, 0.55, 0.35) then
+					rc = 14
+				elseif rast.render_rs578_icon(synth, &icon_buf[0], 32, 0, 0.55, 0.35) then
+					rc = 15
+				elseif rast.render_rs578_icon(synth, &icon_buf[0], 33, 28, 0.55, 0.35) then
+					rc = 16
+				elseif rast.render_rs578_icon(synth, &icon_buf[0], 32, 33, 0.55, 0.35) then
+					rc = 17
+				end
+			end
+		end
+
+		// 1c. Verify render_terrain_visible_pal falls back cleanly when pal == nil
+		if rc == 0 then
+			terrain.terrain_generate_lumbridge(chunk)
+			local color_bytes: usize = UNIT_RT_PIXELS * 4
+
+			rast.rt3d_clear(&rt, sky_col)
+			rast.render_terrain_visible_pal(&rt, &cam, chunk, nil, 0)
+			local crc_nil: u32 = crc32c.hash(rt.color as *const u8, color_bytes)
+
+			local tile_hits: u32 = 0
+			local ti: usize = 0
+			while ti < UNIT_RT_PIXELS do
+				if (rt.pick[ti] >> 29) == terrain.PICK_TILE then
+					tile_hits += 1
+				end
+				ti += 1
+			end
+
+			rast.rt3d_clear(&rt, sky_col)
+			rast.render_terrain_visible(&rt, &cam, chunk, 0)
+			local crc_direct: u32 = crc32c.hash(rt.color as *const u8, color_bytes)
+
+			if tile_hits < 100 or crc_nil == 0 or crc_nil ~= crc_direct then
+				rc = 18
+			end
+		end
+
+		// 1d. Verify rast.terrain_surface_height split-quad interpolation midpoint & upper triangle
+		if rc == 0 then
+			smem.zero(chunk as *u8, sizeof(terrain.TerrainChunk))
+			chunk.tiles[(10 << 6) | 10].height_q8 = 0     // h00 = 0.0
+			chunk.tiles[(10 << 6) | 11].height_q8 = 256   // h10 = 1.0
+			chunk.tiles[(11 << 6) | 10].height_q8 = 512   // h01 = 2.0
+			chunk.tiles[(11 << 6) | 11].height_q8 = 1024  // h11 = 4.0
+			local h_mid: f32 = rast.terrain_surface_height(chunk, 10.5, 10.5)
+			local h_hi: f32  = rast.terrain_surface_height(chunk, 10.75, 10.75)
+			if h_mid < 1.49 or h_mid > 1.51 then
+				rc = 19
+			elseif h_hi < 2.74 or h_hi > 2.76 then
+				rc = 20
+			end
+		end
+
+		// 1e. Verify assets_load empty/invalid path returns false, and assets_blit_item_icon negative coords & slot_w <= 0
+		if rc == 0 then
+			local unit_bank_mem: *u8 = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
+			local unit_fb_mem: *u8   = vm.alloc_rw(ICON_FB_BYTES)
+			if (unit_bank_mem as u64) == 0 or (unit_fb_mem as u64) == 0 then
+				if (unit_bank_mem as u64) ~= 0 then vm.free(unit_bank_mem, assets.ASSET_BANK_ALLOC_BYTES) end
+				if (unit_fb_mem as u64) ~= 0 then vm.free(unit_fb_mem, ICON_FB_BYTES) end
+				rc = 21
+			else
+				local ubank: *assets.Rs578AssetBank = (unit_bank_mem as u64) as *assets.Rs578AssetBank
+				if assets.assets_load(ubank, "") then
+					rc = 22
+				elseif assets.assets_load(ubank, "/nonexistent/voidscape/rs578/cache") then
+					rc = 23
+				else
+					smem.zero(unit_bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+					smem.zero(unit_fb_mem, ICON_FB_BYTES)
+					ubank.loaded = 1
+					ubank.icon_flags = 1
+					local ip: usize = 0
+					while ip < assets.ASSET_ICON_PIXELS do
+						ubank.icon_coins[ip] = 0xFFFFD700
+						ip += 1
+					end
+					local ufb: swfb.SwFb
+					ufb.pixels = (unit_fb_mem as u64) as *u32
+					ufb.w = ICON_FB_W
+					ufb.h = ICON_FB_H
+					ufb.stride_px = ICON_FB_W
+					ufb._pad = 0
+
+					if not assets.assets_blit_item_icon(ubank, &ufb, 995, -8, -6, assets.assets_pack_wh(36, 36)) then
+						rc = 24
+					elseif assets.assets_blit_item_icon(ubank, &ufb, 995, 8, 8, assets.assets_pack_wh(0, 36)) then
+						rc = 25
+					elseif assets.assets_blit_item_icon(ubank, &ufb, 995, 8, 8, assets.assets_pack_wh(-4, 36)) then
+						rc = 26
+					elseif assets.assets_blit_item_icon(ubank, &ufb, 995, 8, 8, assets.assets_pack_wh(36, 0)) then
+						rc = 27
+					end
+				end
+				vm.free(unit_fb_mem, ICON_FB_BYTES)
+				vm.free(unit_bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+			end
+		end
+
+		vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+		vm.free(rt_mem, UNIT_RT_ALLOC_BYTES)
+		vm.free(model_mem, MODEL_ALLOC_BYTES)
+		return rc
+	end
+
+	// =========================================================================
+	// Helper: Render full Build 578 Lumbridge scene (terrain + Cook + Goblin + Bronze Scimitar)
+	// =========================================================================
+	function render_lumbridge_scene(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terrain.TerrainChunk, bank: *const assets.Rs578AssetBank, pick_cook: u32, pick_goblin: u32)
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return
+		end
+
+		rast.rt3d_clear(rt, 0xFF3A6298)
+		rast.render_terrain_visible_pal(rt, cam, chunk, &bank.palette, 0)
+
+		local xf: rast.RsModelXform
+		xf.yaw_rad = 0.0
+		xf.scale = 1.0
+		xf.tint_rgb = 0
+		xf.two_sided = 1
+		xf._pad[0] = 0
+		xf._pad[1] = 0
+		xf._pad[2] = 0
+
+		// Real Cook (49838, 952t) at (32.5, ground, 31.0)
+		local h_cook: f32 = rast.terrain_surface_height(chunk, 32.5, 31.0)
+		xf.wx = 32.5
+		xf.wy = h_cook
+		xf.wz = 31.0
+		xf.pick_id = pick_cook
+		rast.render_rs578_model(rt, cam, &bank.cook_model, &xf)
+
+		// Real Goblin (24458..24472 + 24441/24448, 6 parts) at (34.5, ground, 31.0)
+		local h_goblin: f32 = rast.terrain_surface_height(chunk, 34.5, 31.0)
+		xf.wx = 34.5
+		xf.wy = h_goblin
+		xf.wz = 31.0
+		xf.pick_id = pick_goblin
+		local gi: usize = 0
+		while gi < 6 do
+			rast.render_rs578_model(rt, cam, &bank.goblin_parts[gi], &xf)
+			gi += 1
+		end
+
+		// Real Bronze Scimitar (490) at (33.5, ground + 0.5, 31.5)
+		local h_scim: f32 = rast.terrain_surface_height(chunk, 33.5, 31.5)
+		xf.wx = 33.5
+		xf.wy = h_scim + 0.5
+		xf.wz = 31.5
+		xf.pick_id = rast.pick_pack(terrain.PICK_GROUND_ITEM, 1321, 0)
+		rast.render_rs578_model(rt, cam, &bank.scim_bronze, &xf)
+	end
+
+	// =========================================================================
+	// Helper: Blit all 6 pre-rendered 32x28 3D item icons into a 256x64 SwFb
+	// =========================================================================
+	function blit_all_six_icons(bank: *const assets.Rs578AssetBank, fb: *swfb.SwFb): bool
+		smem.zero(fb.pixels as *u8, ICON_FB_BYTES)
+		local slot_wh: u64 = assets.assets_pack_wh(36, 36)
+		if not assets.assets_blit_item_icon(bank, fb, 995,   8, 14, slot_wh) then
+			return false
+		end
+		if not assets.assets_blit_item_icon(bank, fb, 1321, 48, 14, slot_wh) then
+			return false
+		end
+		if not assets.assets_blit_item_icon(bank, fb, 1333, 88, 14, slot_wh) then
+			return false
+		end
+		if not assets.assets_blit_item_icon(bank, fb, 1944, 128, 14, slot_wh) then
+			return false
+		end
+		if not assets.assets_blit_item_icon(bank, fb, 1927, 168, 14, slot_wh) then
+			return false
+		end
+		if not assets.assets_blit_item_icon(bank, fb, 1933, 208, 14, slot_wh) then
+			return false
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Gate 2: Real Build 578 Cache Rendering Gates
+	// =========================================================================
+	function test_real_cache_render(cache_dir: *const u8): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local bank_mem: *u8  = vm.alloc_rw(assets.ASSET_BANK_ALLOC_BYTES)
+		local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+		local rt_mem: *u8    = vm.alloc_rw(SCENE_RT_ALLOC_BYTES)
+		local fb_mem: *u8    = vm.alloc_rw(ICON_FB_BYTES)
+
+		if (bank_mem as u64) == 0 or (chunk_mem as u64) == 0 or (rt_mem as u64) == 0 or (fb_mem as u64) == 0 then
+			if (bank_mem as u64) ~= 0 then vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES) end
+			if (chunk_mem as u64) ~= 0 then vm.free(chunk_mem, CHUNK_ALLOC_BYTES) end
+			if (rt_mem as u64) ~= 0 then vm.free(rt_mem, SCENE_RT_ALLOC_BYTES) end
+			if (fb_mem as u64) ~= 0 then vm.free(fb_mem, ICON_FB_BYTES) end
+			return 30
+		end
+
+		local bank: *assets.Rs578AssetBank = (bank_mem as u64) as *assets.Rs578AssetBank
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+		local rc: i64 = 0
+
+		// 2a. Load Build 578 asset bank & assert every asset flag
+		if not assets.assets_load(bank, cache_dir) then
+			rc = 31
+		elseif bank.loaded ~= 1 then
+			rc = 32
+		elseif bank.has_cook ~= 1 then
+			rc = 33
+		elseif bank.has_goblin ~= 1 then
+			rc = 34
+		elseif bank.has_tree ~= 1 then
+			rc = 35
+		elseif bank.has_rock ~= 1 then
+			rc = 36
+		elseif bank.has_bronze_scim ~= 1 then
+			rc = 37
+		elseif bank.has_rune_scim ~= 1 then
+			rc = 38
+		elseif bank.icon_flags ~= 63 then
+			rc = 39
+		end
+
+		// 2b. Load real Lumbridge m50_50 & render 320x240 scene twice for deterministic CRC32C + Cook/Goblin pick hits
+		if rc == 0 then
+			if not assets.assets_load_region(bank, 50, 50, chunk) then
+				rc = 40
+			end
+		end
+
+		if rc == 0 then
+			local rt: rast.RenderTarget3D
+			init_rt(&rt, rt_mem, SCENE_RT_W, SCENE_RT_H, SCENE_RT_PLANE_STRIDE)
+
+			local ground_y: f32 = rast.terrain_surface_height(chunk, 33.5, 31.0)
+			local cam: cam_mod.OrbitCamera
+			cam_mod.camera_init(&cam, 33.5, ground_y + 0.9, 31.0)
+			cam.dist = 10.0
+			cam.pitch_rad = 0.45
+			cam_mod.camera_update(&cam, SCENE_RT_W, SCENE_RT_H)
+
+			local pick_cook: u32   = rast.pick_pack(terrain.PICK_NPC, 1, 0)
+			local pick_goblin: u32 = rast.pick_pack(terrain.PICK_NPC, 0, 0)
+			local color_bytes: usize = SCENE_RT_PIXELS * 4
+
+			render_lumbridge_scene(&rt, &cam, chunk, bank, pick_cook, pick_goblin)
+			local crc1: u32 = crc32c.hash(rt.color as *const u8, color_bytes)
+			local cook_hits: u32 = count_pick_hits(rt.pick as *const u32, SCENE_RT_PIXELS, pick_cook)
+			local goblin_hits: u32 = count_pick_hits(rt.pick as *const u32, SCENE_RT_PIXELS, pick_goblin)
+
+			render_lumbridge_scene(&rt, &cam, chunk, bank, pick_cook, pick_goblin)
+			local crc2: u32 = crc32c.hash(rt.color as *const u8, color_bytes)
+
+			if crc1 == 0 or crc1 ~= crc2 then
+				rc = 41
+			elseif cook_hits <= 20 then
+				rc = 42
+			elseif goblin_hits <= 20 then
+				rc = 43
+			end
+		end
+
+		// 2c. Blit all 6 pre-rendered 32x28 3D item icons into 256x64 SwFb & assert deterministic non-zero CRC32C
+		if rc == 0 then
+			local fb: swfb.SwFb
+			fb.pixels = (fb_mem as u64) as *u32
+			fb.w = ICON_FB_W
+			fb.h = ICON_FB_H
+			fb.stride_px = ICON_FB_W
+			fb._pad = 0
+
+			if not blit_all_six_icons(bank, &fb) then
+				rc = 50
+			else
+				local icon_crc1: u32 = crc32c.hash(fb_mem as *const u8, ICON_FB_BYTES)
+				if not blit_all_six_icons(bank, &fb) then
+					rc = 51
+				else
+					local icon_crc2: u32 = crc32c.hash(fb_mem as *const u8, ICON_FB_BYTES)
+					if icon_crc1 == 0 or icon_crc1 ~= icon_crc2 then
+						rc = 52
+					end
+				end
+			end
+		end
+
+		vm.free(fb_mem, ICON_FB_BYTES)
+		vm.free(rt_mem, SCENE_RT_ALLOC_BYTES)
+		vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+		vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
+		return rc
+	end
+
+	export function run_test(): i64
+		local fp_guard: f64 = 1.0
+		if fp_guard < 0.0 then
+			return 1
+		end
+
+		local rc: i64 = test_standalone_unit()
+		if rc ~= 0 then
+			return rc
+		end
+
+		local probe_fd: i64 = osfs.open_ro("/tmp/opencode/rs578/cache/255/5.dat")
+		if probe_fd >= 0 then
+			local _ = osfs.close(probe_fd)
+			rc = test_real_cache_render("/tmp/opencode/rs578/cache")
+			if rc ~= 0 then
+				return rc
+			end
+			local msg_full: *const u8 = "[PASS] test_render_m20 (Build 578 3D mesh rasterizer, Cook 952t/Goblin pick, real palette terrain, 6x 3D item icons)\n"
+			osfs.write(1, msg_full, sstr.len(msg_full))
+			return 0
+		end
+
+		local msg_unit: *const u8 = "[PASS] test_render_m20 (standalone 3D mesh rasterizer/icon/fallback unit; /tmp/opencode/rs578/cache absent)\n"
+		osfs.write(1, msg_unit, sstr.len(msg_unit))
+		return 0
+	end
+
+end
