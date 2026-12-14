@@ -785,6 +785,26 @@ region text
         local bg_wh: u64 = ((cw as u32) as u64) | (((bg_h as u32) as u64) << 32)
         vpak_scene.vpak_blit_big_scaled(sfb, bg_xy, bg_wh, &vsc.sp_chatbox_bg)
 
+        // Carved stone chatbox frame: top lip (1039), left/right trims (1120), bottom tab tray (1018)
+        if vsc.sp_chat_top.loaded ~= 0 then
+            local top_xy: u64 = (((cx - 3) as u32) as u64) | ((((cy - 4) as u32) as u64) << 32)
+            local top_wh: u64 = (((cw + 6) as u32) as u64) | ((4 as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, top_xy, top_wh, &vsc.sp_chat_top)
+        end
+        if vsc.sp_chat_side.loaded ~= 0 then
+            local ls_xy: u64 = (((cx - 3) as u32) as u64) | (((cy as u32) as u64) << 32)
+            local rs_xy: u64 = (((cx + cw) as u32) as u64) | (((cy as u32) as u64) << 32)
+            local s_wh: u64 = (3 as u64) | (((bg_h as u32) as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, ls_xy, s_wh, &vsc.sp_chat_side)
+            vpak_scene.vpak_blit_big_scaled(sfb, rs_xy, s_wh, &vsc.sp_chat_side)
+        end
+        local bar_y: i32 = cy + ch - 22
+        if vsc.sp_chat_tray.loaded ~= 0 then
+            local tr_xy: u64 = (((cx - 3) as u32) as u64) | ((((bar_y - 1) as u32) as u64) << 32)
+            local tr_wh: u64 = (((cw + 6) as u32) as u64) | ((24 as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, tr_xy, tr_wh, &vsc.sp_chat_tray)
+        end
+
         // Authentic mixed-case RS2 text using crisp shadowless dark ink on parchment
         local tx: i32 = cx + 12
         assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 12, "Welcome to Voidscape.", 0xFF000000)
@@ -804,7 +824,6 @@ region text
         end
 
         // Bottom bar: 6 real chat tab buttons (1019) + 1 Report Abuse button (1024)
-        local bar_y: i32 = cy + ch - 22
         local rep_w: i32 = (cw * 22) / 100
         if rep_w < 72 then
             rep_w = 72
@@ -1088,6 +1107,23 @@ region text
                 local wm_x: i32 = wm_cx - ((vsc.sp_worldmap_orb.w as i32) / 2)
                 local wm_y: i32 = wm_cy - ((vsc.sp_worldmap_orb.h as i32) / 2)
                 vpak_scene.vpak_blit_big(&sfb, wm_x, wm_y, &vsc.sp_worldmap_orb)
+                vpak_scene.vpak_blit_big(&sfb, wm_cx - 21, wm_cy - 21, &vsc.sp_compass_bezel)
+
+                // Top-right minimap stone buttons: Help (2198), Logout (2201), and XP Counter pill (2204)
+                if vsc.sp_btn_help.loaded ~= 0 then
+                    vpak_scene.vpak_blit_big(&sfb, mm_cx + mm_r - 32, (hud.minimap_y as i32) - 4, &vsc.sp_btn_help)
+                end
+                if vsc.sp_btn_logout.loaded ~= 0 then
+                    vpak_scene.vpak_blit_big(&sfb, mm_cx + mm_r - 8, (hud.minimap_y as i32) - 4, &vsc.sp_btn_logout)
+                end
+                if vsc.sp_xp_pill.loaded ~= 0 then
+                    local xpx: i32 = mm_cx - 26
+                    local xpy: i32 = mm_cy + mm_r + 6
+                    if xpx >= 2 and xpy + 20 < (sfb.h as i32) then
+                        vpak_scene.vpak_blit_big(&sfb, xpx, xpy, &vsc.sp_xp_pill)
+                        hud_text(&sfb, bank, xpx + 20, xpy + 4, "XP", 0xFFFFE8A0)
+                    end
+                end
             elseif has_hud_sprites then
                 local comp_r: i32 = mm_r / 5
                 if comp_r < 6 then
@@ -1142,7 +1178,40 @@ region text
                     fb.draw_rect_filled(&sfb, px, sp_y, pw, sp_h, 0xFF2B241B)
                     local sp_xy: u64 = ((px as u32) as u64) | (((sp_y as u32) as u64) << 32)
                     local sp_wh: u64 = ((pw as u32) as u64) | (((sp_h as u32) as u64) << 32)
-                    vpak_scene.vpak_blit_big_scaled(&sfb, sp_xy, sp_wh, &vsc.sp_sidepanel_bg)
+                    if vsc.sp_sidepanel_opaque.loaded ~= 0 then
+                        vpak_scene.vpak_blit_big_scaled(&sfb, sp_xy, sp_wh, &vsc.sp_sidepanel_opaque)
+                    else
+                        vpak_scene.vpak_blit_big_scaled(&sfb, sp_xy, sp_wh, &vsc.sp_sidepanel_bg)
+                    end
+                    // Modular carved fluted stone side columns flanking the content area cleanly at any resolution
+                    local col_w: i32 = pw / 14
+                    if col_w < 10 then col_w = 10 end
+                    if col_w > 18 then col_w = 18 end
+                    if vsc.sp_pillar_lt.loaded ~= 0 and vsc.sp_pillar_lb.loaded ~= 0 then
+                        local h_top: i32 = (sp_h * 133) / 261
+                        local h_bot: i32 = sp_h - h_top
+                        local lx_col: i32 = px - (col_w - 6)
+                        local lt_xy: u64 = ((lx_col as u32) as u64) | (((sp_y as u32) as u64) << 32)
+                        local lt_wh: u64 = ((col_w as u32) as u64) | (((h_top as u32) as u64) << 32)
+                        vpak_scene.vpak_blit_big_scaled(&sfb, lt_xy, lt_wh, &vsc.sp_pillar_lt)
+                        if h_bot > 0 then
+                            local lb_xy: u64 = ((lx_col as u32) as u64) | ((((sp_y + h_top) as u32) as u64) << 32)
+                            local lb_wh: u64 = ((col_w as u32) as u64) | (((h_bot as u32) as u64) << 32)
+                            vpak_scene.vpak_blit_big_scaled(&sfb, lb_xy, lb_wh, &vsc.sp_pillar_lb)
+                        end
+                    end
+                    if vsc.sp_pillar_r.loaded ~= 0 then
+                        local rx_col: i32 = px + pw - 6
+                        local rc_w: i32 = col_w
+                        if rx_col + rc_w > (sfb.w as i32) then
+                            rc_w = (sfb.w as i32) - rx_col
+                        end
+                        if rc_w > 4 then
+                            local rp_xy: u64 = ((rx_col as u32) as u64) | (((sp_y as u32) as u64) << 32)
+                            local rp_wh: u64 = ((rc_w as u32) as u64) | (((sp_h as u32) as u64) << 32)
+                            vpak_scene.vpak_blit_big_scaled(&sfb, rp_xy, rp_wh, &vsc.sp_pillar_r)
+                        end
+                    end
                 end
             end
             local tab_w: i32 = (pw - 8) / 7
@@ -1164,6 +1233,9 @@ region text
                         fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF2B241C)
                         if (ti as u32) == active_tab then
                             assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_top, &bank.sp_tab_active, top_xy, tab_wh)
+                            if has_chrome and vsc.sp_tab_gold.loaded ~= 0 then
+                                vpak_scene.vpak_blit_big_scaled(&sfb, top_xy, tab_wh, &vsc.sp_tab_gold)
+                            end
                         else
                             assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_top, &bank.sp_tab_inactive, top_xy, tab_wh)
                         end
@@ -1173,6 +1245,9 @@ region text
                         fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, 0xFF2B241C)
                         if bot_idx == active_tab then
                             assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_bot, &bank.sp_tab_active, bot_xy, tab_wh)
+                            if has_chrome and vsc.sp_tab_gold.loaded ~= 0 then
+                                vpak_scene.vpak_blit_big_scaled(&sfb, bot_xy, tab_wh, &vsc.sp_tab_gold)
+                            end
                         else
                             assets.assets_blit_sprite_clipped(&sfb, tcx, tcy_bot, &bank.sp_tab_inactive, bot_xy, tab_wh)
                         end

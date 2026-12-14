@@ -111,7 +111,7 @@ CORE_MODEL_RECOLORS: Dict[int, Sequence[Tuple[int, int]]] = {
     3081: WIND_STRIKE_RECOLORS,
 }
 
-# All 69 Build 1 UI sprites (55 HUD/tab/skill + 14 Build 578 UI chrome): (sprite_id, frame_idx)
+# All 82 Build 1 UI sprites (55 HUD/tab/skill + 14 Build 578 UI chrome + 13 modular carved-stone backing): (sprite_id, frame_idx)
 BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (169, 0),
     (1207, 0),
@@ -137,6 +137,20 @@ BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (1186, 0),
     (1776, 0),
     (300, 0), (300, 1), (300, 2), (300, 3), (300, 4), (300, 5),
+    # 13 Build 578 modular carved-stone UI backing pieces (Interface 548 & 746)
+    (1031, 0),
+    (1033, 0),
+    (1034, 0),
+    (1035, 0),
+    (1838, 0),
+    (1839, 0),
+    (1840, 0),
+    (1018, 0),
+    (1039, 0),
+    (1120, 0),
+    (2198, 0),
+    (2201, 0),
+    (2204, 0),
 )
 
 BUILD1_FONTS = (495, 496)

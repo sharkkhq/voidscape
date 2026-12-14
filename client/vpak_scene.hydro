@@ -74,13 +74,25 @@ export struct VpakScene
 	sp_chatbox_bg:    VpakBigSprite
 	sp_chat_tab:      VpakBigSprite
 	sp_report_btn:    VpakBigSprite
-	sp_worldmap_orb:  VpakBigSprite
-	sp_mapdots:       [6]VpakBigSprite
-	has_chrome:       u8
-	_pad1:            [7]u8
-	vscratch:         *u8
+	sp_worldmap_orb:     VpakBigSprite
+	sp_mapdots:          [6]VpakBigSprite
+	sp_sidepanel_opaque: VpakBigSprite
+	sp_pillar_lt:        VpakBigSprite
+	sp_pillar_lb:        VpakBigSprite
+	sp_pillar_r:         VpakBigSprite
+	sp_tab_gold:         VpakBigSprite
+	sp_chat_tray:        VpakBigSprite
+	sp_chat_top:         VpakBigSprite
+	sp_chat_side:        VpakBigSprite
+	sp_btn_help:         VpakBigSprite
+	sp_btn_logout:       VpakBigSprite
+	sp_xp_pill:          VpakBigSprite
+	has_chrome:          u8
+	_pad1:               [7]u8
+	vscratch:            *u8
 end
-const assert(sizeof(VpakScene) == 520)
+const assert(sizeof(VpakScene) == 784)
+const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
 const assert(offsetof(VpakScene, region_id) == 32)
@@ -114,8 +126,20 @@ const assert(offsetof(VpakScene, sp_chat_tab) == 288)
 const assert(offsetof(VpakScene, sp_report_btn) == 312)
 const assert(offsetof(VpakScene, sp_worldmap_orb) == 336)
 const assert(offsetof(VpakScene, sp_mapdots) == 360)
-const assert(offsetof(VpakScene, has_chrome) == 504)
-const assert(offsetof(VpakScene, _pad1) == 505)
+const assert(offsetof(VpakScene, sp_sidepanel_opaque) == 504)
+const assert(offsetof(VpakScene, sp_pillar_lt) == 528)
+const assert(offsetof(VpakScene, sp_pillar_lb) == 552)
+const assert(offsetof(VpakScene, sp_pillar_r) == 576)
+const assert(offsetof(VpakScene, sp_tab_gold) == 600)
+const assert(offsetof(VpakScene, sp_chat_tray) == 624)
+const assert(offsetof(VpakScene, sp_chat_top) == 648)
+const assert(offsetof(VpakScene, sp_chat_side) == 672)
+const assert(offsetof(VpakScene, sp_btn_help) == 696)
+const assert(offsetof(VpakScene, sp_btn_logout) == 720)
+const assert(offsetof(VpakScene, sp_xp_pill) == 744)
+const assert(offsetof(VpakScene, has_chrome) == 768)
+const assert(offsetof(VpakScene, _pad1) == 769)
+const assert(offsetof(VpakScene, vscratch) == 776)
 
 region text
 
@@ -525,6 +549,18 @@ region text
 		if chrome_ok then
 			sc.has_chrome = 1
 		end
+		// Load Build 578 modular carved-stone UI backing pieces (gracefully optional for older archives)
+		local _stone_ok: bool = load_big_sprite(&sc.arc, 1031, 0, &sc.sp_sidepanel_opaque)
+		_stone_ok = load_big_sprite(&sc.arc, 1033, 0, &sc.sp_pillar_lt)
+		_stone_ok = load_big_sprite(&sc.arc, 1034, 0, &sc.sp_pillar_lb)
+		_stone_ok = load_big_sprite(&sc.arc, 1035, 0, &sc.sp_pillar_r)
+		_stone_ok = load_big_sprite(&sc.arc, 1840, 0, &sc.sp_tab_gold)
+		_stone_ok = load_big_sprite(&sc.arc, 1018, 0, &sc.sp_chat_tray)
+		_stone_ok = load_big_sprite(&sc.arc, 1039, 0, &sc.sp_chat_top)
+		_stone_ok = load_big_sprite(&sc.arc, 1120, 0, &sc.sp_chat_side)
+		_stone_ok = load_big_sprite(&sc.arc, 2198, 0, &sc.sp_btn_help)
+		_stone_ok = load_big_sprite(&sc.arc, 2201, 0, &sc.sp_btn_logout)
+		_stone_ok = load_big_sprite(&sc.arc, 2204, 0, &sc.sp_xp_pill)
 		sc.vscratch = vm.alloc_rw(20480)
 
 		return true
@@ -551,6 +587,17 @@ region text
 			free_big_sprite(&sc.sp_mapdots[di])
 			di += 1
 		end
+		free_big_sprite(&sc.sp_sidepanel_opaque)
+		free_big_sprite(&sc.sp_pillar_lt)
+		free_big_sprite(&sc.sp_pillar_lb)
+		free_big_sprite(&sc.sp_pillar_r)
+		free_big_sprite(&sc.sp_tab_gold)
+		free_big_sprite(&sc.sp_chat_tray)
+		free_big_sprite(&sc.sp_chat_top)
+		free_big_sprite(&sc.sp_chat_side)
+		free_big_sprite(&sc.sp_btn_help)
+		free_big_sprite(&sc.sp_btn_logout)
+		free_big_sprite(&sc.sp_xp_pill)
 		if sc.defs_raw ~= (0 as *u8) and sc.defs_alloc > 0 then
 			vm.free(sc.defs_raw, sc.defs_alloc)
 		end
