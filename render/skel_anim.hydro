@@ -377,9 +377,15 @@ region text
 			return false
 		end
 
+		if anim.base_id ~= base.base_id then
+			return false
+		end
 		local vc: usize = rest.vert_count as usize
 		if vc > SKEL_MAX_VERTS then
 			vc = SKEL_MAX_VERTS
+		end
+		if (csr.vert_count as usize) ~= vc then
+			return false
 		end
 
 		// Copy rest vertices into i32 scratch channels
@@ -435,23 +441,25 @@ region text
 							local g: usize = base_raw[group_ids_off + gh + r] as usize
 							local vh: usize = csr.group_head[g] as usize
 							local vn: usize = csr.group_count[g] as usize
-							local j: usize = 0
-							while j < vn do
-								local vi: usize = csr.group_verts[vh + j] as usize
-								if vi < vc then
-									sx += out_pose[vi] as i64
-									sy += out_pose[1024 + vi] as i64
-									sz += out_pose[2048 + vi] as i64
-									cnt += 1
+							if (vh + vn) <= SKEL_MAX_VERTS then
+								local j: usize = 0
+								while j < vn do
+									local vi: usize = csr.group_verts[vh + j] as usize
+									if vi < vc then
+										sx += out_pose[vi] as i64
+										sy += out_pose[1024 + vi] as i64
+										sz += out_pose[2048 + vi] as i64
+										cnt += 1
+									end
+									j += 1
 								end
-								j += 1
 							end
 							r += 1
 						end
 						if cnt > 0 then
-							ox = ((sx / cnt) as i32) + dx
-							oy = ((sy / cnt) as i32) + dy
-							oz = ((sz / cnt) as i32) + dz
+							ox = ((sx / cnt) + (dx as i64)) as i32
+							oy = ((sy / cnt) + (dy as i64)) as i32
+							oz = ((sz / cnt) + (dz as i64)) as i32
 						else
 							ox = dx
 							oy = dy
@@ -465,15 +473,17 @@ region text
 								local g: usize = base_raw[group_ids_off + gh + r] as usize
 								local vh: usize = csr.group_head[g] as usize
 								local vn: usize = csr.group_count[g] as usize
-								local j: usize = 0
-								while j < vn do
-									local vi: usize = csr.group_verts[vh + j] as usize
-									if vi < vc then
-										out_pose[vi] += dx
-										out_pose[1024 + vi] += dy
-										out_pose[2048 + vi] += dz
+								if (vh + vn) <= SKEL_MAX_VERTS then
+									local j: usize = 0
+									while j < vn do
+										local vi: usize = csr.group_verts[vh + j] as usize
+										if vi < vc then
+											out_pose[vi] = ((out_pose[vi] as i64) + (dx as i64)) as i32
+											out_pose[1024 + vi] = ((out_pose[1024 + vi] as i64) + (dy as i64)) as i32
+											out_pose[2048 + vi] = ((out_pose[2048 + vi] as i64) + (dz as i64)) as i32
+										end
+										j += 1
 									end
-									j += 1
 								end
 								r += 1
 							end
@@ -508,36 +518,38 @@ region text
 								local g: usize = base_raw[group_ids_off + gh + r] as usize
 								local vh: usize = csr.group_head[g] as usize
 								local vn: usize = csr.group_count[g] as usize
-								local j: usize = 0
-								while j < vn do
-									local vi: usize = csr.group_verts[vh + j] as usize
-									if vi < vc then
-										local x: i64 = (out_pose[vi] - ox) as i64
-										local y: i64 = (out_pose[1024 + vi] - oy) as i64
-										local z: i64 = (out_pose[2048 + vi] - oz) as i64
-										if dz ~= 0 then
-											local nx: i64 = (y * sz_r + x * cz_r) >> 14
-											local ny: i64 = (y * cz_r - x * sz_r) >> 14
-											x = nx
-											y = ny
+								if (vh + vn) <= SKEL_MAX_VERTS then
+									local j: usize = 0
+									while j < vn do
+										local vi: usize = csr.group_verts[vh + j] as usize
+										if vi < vc then
+											local x: i64 = (out_pose[vi] as i64) - (ox as i64)
+											local y: i64 = (out_pose[1024 + vi] as i64) - (oy as i64)
+											local z: i64 = (out_pose[2048 + vi] as i64) - (oz as i64)
+											if dz ~= 0 then
+												local nx: i64 = (y * sz_r + x * cz_r) >> 14
+												local ny: i64 = (y * cz_r - x * sz_r) >> 14
+												x = nx
+												y = ny
+											end
+											if dx ~= 0 then
+												local ny: i64 = (y * cx_r - z * sx_r) >> 14
+												local nz: i64 = (y * sx_r + z * cx_r) >> 14
+												y = ny
+												z = nz
+											end
+											if dy ~= 0 then
+												local nx: i64 = (z * sy_r + x * cy_r) >> 14
+												local nz: i64 = (z * cy_r - x * sy_r) >> 14
+												x = nx
+												z = nz
+											end
+											out_pose[vi] = (x + (ox as i64)) as i32
+											out_pose[1024 + vi] = (y + (oy as i64)) as i32
+											out_pose[2048 + vi] = (z + (oz as i64)) as i32
 										end
-										if dx ~= 0 then
-											local ny: i64 = (y * cx_r - z * sx_r) >> 14
-											local nz: i64 = (y * sx_r + z * cx_r) >> 14
-											y = ny
-											z = nz
-										end
-										if dy ~= 0 then
-											local nx: i64 = (z * sy_r + x * cy_r) >> 14
-											local nz: i64 = (z * cy_r - x * sy_r) >> 14
-											x = nx
-											z = nz
-										end
-										out_pose[vi] = (x as i32) + ox
-										out_pose[1024 + vi] = (y as i32) + oy
-										out_pose[2048 + vi] = (z as i32) + oz
+										j += 1
 									end
-									j += 1
 								end
 								r += 1
 							end
@@ -553,18 +565,26 @@ region text
 								local g: usize = base_raw[group_ids_off + gh + r] as usize
 								local vh: usize = csr.group_head[g] as usize
 								local vn: usize = csr.group_count[g] as usize
-								local j: usize = 0
-								while j < vn do
-									local vi: usize = csr.group_verts[vh + j] as usize
-									if vi < vc then
-										local rx: i64 = (out_pose[vi] - ox) as i64
-										local ry: i64 = (out_pose[1024 + vi] - oy) as i64
-										local rz: i64 = (out_pose[2048 + vi] - oz) as i64
-										out_pose[vi] = (((rx * sdx) / 128) as i32) + ox
-										out_pose[1024 + vi] = (((ry * sdy) / 128) as i32) + oy
-										out_pose[2048 + vi] = (((rz * sdz) / 128) as i32) + oz
+								if (vh + vn) <= SKEL_MAX_VERTS then
+									local j: usize = 0
+									while j < vn do
+										local vi: usize = csr.group_verts[vh + j] as usize
+										if vi < vc then
+											local rx: i64 = (out_pose[vi] as i64) - (ox as i64)
+											local ry: i64 = (out_pose[1024 + vi] as i64) - (oy as i64)
+											local rz: i64 = (out_pose[2048 + vi] as i64) - (oz as i64)
+											local sx2: i64 = ((rx * sdx) >> 7) + (ox as i64)
+											local sy2: i64 = ((ry * sdy) >> 7) + (oy as i64)
+											local sz2: i64 = ((rz * sdz) >> 7) + (oz as i64)
+											if sx2 > 262144 then sx2 = 262144 elseif sx2 < -262144 then sx2 = -262144 end
+											if sy2 > 262144 then sy2 = 262144 elseif sy2 < -262144 then sy2 = -262144 end
+											if sz2 > 262144 then sz2 = 262144 elseif sz2 < -262144 then sz2 = -262144 end
+											out_pose[vi] = sx2 as i32
+											out_pose[1024 + vi] = sy2 as i32
+											out_pose[2048 + vi] = sz2 as i32
+										end
+										j += 1
 									end
-									j += 1
 								end
 								r += 1
 							end

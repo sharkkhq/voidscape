@@ -1710,7 +1710,7 @@ region text
 		elseif actor_kind == VPAK_ACTOR_GOBLIN then
 			csr = sc.csr_goblin as *const skel.SkelMeshCsr
 		end
-		if sbase.loaded == 0 or csr == (0 as *const skel.SkelMeshCsr) then
+		if sbase.loaded == 0 or an.base_id ~= sbase.base_id or csr == (0 as *const skel.SkelMeshCsr) then
 			rast.render_rs578_model(rt, cam, base, xf)
 			return
 		end

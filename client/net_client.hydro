@@ -58,7 +58,7 @@ const assert(offsetof(NetEntity, curr_x) == 12)
 const assert(offsetof(NetEntity, curr_y) == 14)
 const assert(offsetof(NetEntity, step_tick_ns) == 16)
 
-// ---- NetClient (3760 bytes, C-aligned; caller allocates via vm.alloc_rw(8192)) ----
+// ---- NetClient (3784 bytes, C-aligned; caller allocates via vm.alloc_rw(8192)) ----
 
 export struct NetClient
 	fd:               i64
@@ -126,8 +126,11 @@ export struct NetClient
 	hitsplat_until_ns: u64
 	hitsplat_x:        f32
 	hitsplat_z:        f32
+	local_appearance:  [16]u8
+	appearance_dirty:  u8
+	_app_pad:          [7]u8
 end
-const assert(sizeof(NetClient) == 3760)
+const assert(sizeof(NetClient) == 3784)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
 const assert(offsetof(NetClient, connected) == 8)
@@ -160,6 +163,9 @@ const assert(offsetof(NetClient, bank_amt) == 3600)
 const assert(offsetof(NetClient, cook_stage) == 3728)
 const assert(offsetof(NetClient, hitsplat_dmg) == 3732)
 const assert(offsetof(NetClient, hitsplat_until_ns) == 3744)
+const assert(offsetof(NetClient, local_appearance) == 3760)
+const assert(offsetof(NetClient, appearance_dirty) == 3776)
+const assert(offsetof(NetClient, _app_pad) == 3777)
 
 region text
 
@@ -500,6 +506,8 @@ region text
 		smem.zero(&nc.equip_amt[0] as *u8, 11 * 4)
 		smem.zero(&nc.bank_id[0] as *u8, 32 * 4)
 		smem.zero(&nc.bank_amt[0] as *u8, 32 * 4)
+		smem.zero(&nc.local_appearance[0] as *u8, 16)
+		nc.appearance_dirty = 0
 	end
 
 	// Phase 1 of Noise_XX connection: opens TCP, initializes Noise_XX initiator state in `st`,
@@ -899,6 +907,17 @@ region text
 		return true
 	end
 
+	export function net_client_send_appearance(nc: *NetClient, app_16: *const u8): bool
+		if nc == (0 as *NetClient) or app_16 == (0 as *const u8) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if not send_noise_pkt(nc, proto.C2S_SET_APPEARANCE, app_16, 16) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
 	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
 	// Returns number of packets processed (>= 0), or -1 on disconnect / protocol error.
 	export function net_client_poll(nc: *NetClient, now_ns: u64): i32
@@ -972,6 +991,9 @@ region text
 				nc.logged_in = 1
 				nc.local_pid = pid
 				nc.pray_active_mask = 0
+				smem.zero(&nc.local_appearance[0], 16)
+				nc.local_appearance[2] = 1
+				nc.appearance_dirty = 0
 				smem.zero(&nc.inv_id[0] as *u8, 28 * 4)
 				smem.zero(&nc.inv_amt[0] as *u8, 28 * 4)
 				smem.zero(&nc.equip_id[0] as *u8, 11 * 4)
@@ -1261,6 +1283,20 @@ region text
 					end
 				end
 				nc.hit_count += 1
+			elseif hdr.opcode == proto.S2C_PLAYER_APPEARANCE then
+				if hdr.length ~= 20 then
+					net_client_disconnect(nc)
+					return -1
+				end
+				local pid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+				if nc.logged_in ~= 0 and pid == nc.local_pid then
+					local ai: usize = 0
+					while ai < 16 do
+						nc.local_appearance[ai] = pt[poff + 4 + ai]
+						ai += 1
+					end
+					nc.appearance_dirty = 1
+				end
 			end
 
 			processed += 1

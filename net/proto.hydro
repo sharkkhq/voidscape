@@ -19,21 +19,23 @@ export const C2S_BANK_OP: u16      = 0x000B
 export const C2S_GE_OFFER: u16     = 0x000C
 export const C2S_SKILL_ACTION: u16 = 0x000D
 export const C2S_CAST_SPELL: u16   = 0x000E
+export const C2S_SET_APPEARANCE: u16 = 0x000F
 
 // ---- Server -> Client State Opcodes (S2C_*) ----
 
-export const S2C_PONG: u16           = 0x0100
-export const S2C_LOGIN_OK: u16       = 0x0101
-export const S2C_REBUILD_NORMAL: u16 = 0x0102
-export const S2C_GPI_SYNC: u16       = 0x0103
-export const S2C_GNI_SYNC: u16       = 0x0104
-export const S2C_SKILL_UPDATE: u16   = 0x0105
-export const S2C_CHAT_MSG: u16       = 0x0106
-export const S2C_ORBS_UPDATE: u16    = 0x0107
-export const S2C_VARP_UPDATE: u16    = 0x0108
-export const S2C_CONTAINER_SLOT: u16 = 0x0109
-export const S2C_QUEST_MSG: u16      = 0x010A
-export const S2C_COMBAT_HIT: u16     = 0x010B
+export const S2C_PONG: u16              = 0x0100
+export const S2C_LOGIN_OK: u16          = 0x0101
+export const S2C_REBUILD_NORMAL: u16    = 0x0102
+export const S2C_GPI_SYNC: u16          = 0x0103
+export const S2C_GNI_SYNC: u16          = 0x0104
+export const S2C_SKILL_UPDATE: u16      = 0x0105
+export const S2C_CHAT_MSG: u16          = 0x0106
+export const S2C_ORBS_UPDATE: u16       = 0x0107
+export const S2C_VARP_UPDATE: u16       = 0x0108
+export const S2C_CONTAINER_SLOT: u16    = 0x0109
+export const S2C_QUEST_MSG: u16         = 0x010A
+export const S2C_COMBAT_HIT: u16        = 0x010B
+export const S2C_PLAYER_APPEARANCE: u16 = 0x010C
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -262,6 +264,24 @@ const assert(offsetof(PktCombatHit, target_idx) == 1)
 const assert(offsetof(PktCombatHit, dmg) == 2)
 const assert(offsetof(PktCombatHit, target_hp) == 4)
 const assert(offsetof(PktCombatHit, _pad) == 6)
+
+export struct PktSetAppearance, packed
+	app: [16]u8
+end
+const assert(sizeof(PktSetAppearance) == 16)
+const assert(alignof(PktSetAppearance) == 1)
+const assert(offsetof(PktSetAppearance, app) == 0)
+
+export struct PktPlayerAppearance, packed
+	player_idx: u16
+	_pad0:      u16
+	app:        [16]u8
+end
+const assert(sizeof(PktPlayerAppearance) == 20)
+const assert(alignof(PktPlayerAppearance) == 1)
+const assert(offsetof(PktPlayerAppearance, player_idx) == 0)
+const assert(offsetof(PktPlayerAppearance, _pad0) == 2)
+const assert(offsetof(PktPlayerAppearance, app) == 4)
 
 // ---- Wire Framing & Noise AEAD Record Codec ----
 

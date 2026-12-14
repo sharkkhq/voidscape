@@ -120,8 +120,9 @@ export struct PlayerSim
 	veng_ready_tick: u32
 	veng_armed:      u8
 	_m18_pad:        [3]u8
+	appearance:      [16]u8
 end
-const assert(sizeof(PlayerSim) == 9336)
+const assert(sizeof(PlayerSim) == 9352)
 const assert(alignof(PlayerSim) == 8)
 const assert(offsetof(PlayerSim, active) == 0)
 const assert(offsetof(PlayerSim, attack_cd) == 1)
@@ -145,6 +146,7 @@ const assert(offsetof(PlayerSim, varps) == 880)
 const assert(offsetof(PlayerSim, veng_ready_tick) == 9328)
 const assert(offsetof(PlayerSim, veng_armed) == 9332)
 const assert(offsetof(PlayerSim, _m18_pad) == 9333)
+const assert(offsetof(PlayerSim, appearance) == 9336)
 
 export struct NpcSim
 	active:     u8
@@ -179,7 +181,7 @@ export struct SimWorld
 	players:          [16]PlayerSim
 	content:          *const content.ContentStore
 end
-const assert(sizeof(SimWorld) == 152808)
+const assert(sizeof(SimWorld) == 153064)
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
 const assert(offsetof(SimWorld, tick_count) == 0)
@@ -189,7 +191,7 @@ const assert(offsetof(SimWorld, jad) == 3096)
 const assert(offsetof(SimWorld, npcs) == 3104)
 const assert(offsetof(SimWorld, npc_freeze_until) == 3360)
 const assert(offsetof(SimWorld, players) == 3424)
-const assert(offsetof(SimWorld, content) == 152800)
+const assert(offsetof(SimWorld, content) == 153056)
 
 region text
 
@@ -367,6 +369,65 @@ region text
 		fp._pad[4] = 0
 	end
 
+	// Resets a 16-byte appearance block to default Bob (male, beard_idx = 1, customized = 0).
+	function reset_default_appearance(dst: *u8)
+		local i: usize = 0
+		while i < 16 do
+			dst[i] = 0
+			i += 1
+		end
+		dst[2] = 1
+	end
+
+	// Sanitizes a 16-byte appearance block into canonical 2009 bounds and marks customized = 1.
+	function sanitize_appearance(dst: *u8, src: *const u8)
+		local gender: u8 = src[0]
+		if gender > 1 then gender = 0 end
+		local hair: u8 = src[1]
+		if hair > 7 then hair = 0 end
+		local beard: u8 = src[2]
+		if gender ~= 0 or beard > 5 then
+			beard = 0
+		end
+		local torso: u8 = src[3]
+		if torso > 5 then torso = 0 end
+		local arms: u8 = src[4]
+		if (gender ~= 0 and arms > 4) or arms > 5 then arms = 0 end
+		local hands: u8 = src[5]
+		if hands > 1 then hands = 0 end
+		local legs: u8 = src[6]
+		if legs > 5 then legs = 0 end
+		local feet: u8 = src[7]
+		if feet > 1 then feet = 0 end
+		local col_hair: u8 = src[8]
+		if col_hair > 11 then col_hair = 0 end
+		local col_torso: u8 = src[9]
+		if col_torso > 11 then col_torso = 0 end
+		local col_legs: u8 = src[10]
+		if col_legs > 11 then col_legs = 0 end
+		local col_feet: u8 = src[11]
+		if col_feet > 7 then col_feet = 0 end
+		local col_skin: u8 = src[12]
+		if col_skin > 7 then col_skin = 0 end
+
+		dst[0] = gender
+		dst[1] = hair
+		dst[2] = beard
+		dst[3] = torso
+		dst[4] = arms
+		dst[5] = hands
+		dst[6] = legs
+		dst[7] = feet
+		dst[8] = col_hair
+		dst[9] = col_torso
+		dst[10] = col_legs
+		dst[11] = col_feet
+		dst[12] = col_skin
+		dst[13] = 1
+		dst[14] = 0
+		dst[15] = 0
+	end
+
 	// Initializes SimWorld: zeroes state, initializes GE book, Jad state, and spawns Goblin (slot 0) + Cook (slot 1).
 	export function sim_init(s: *SimWorld)
 		if s == (0 as *SimWorld) then
@@ -446,6 +507,7 @@ region text
 			s.players[pi]._m18_pad[0] = 0
 			s.players[pi]._m18_pad[1] = 0
 			s.players[pi]._m18_pad[2] = 0
+			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
 		end
 	end
@@ -515,6 +577,7 @@ region text
 		p._m18_pad[0] = 0
 		p._m18_pad[1] = 0
 		p._m18_pad[2] = 0
+		reset_default_appearance(&p.appearance[0])
 
 		local fi: u32 = 0
 		while fi < SIM_FARM_PATCHES do
@@ -621,6 +684,12 @@ region text
 			out_blob.bank_item_id[bi as usize] = p.bank_slots[bi as usize].item_id
 			out_blob.bank_amount[bi as usize] = p.bank_slots[bi as usize].amount
 			bi += 1
+		end
+
+		local ai: usize = 0
+		while ai < 16 do
+			out_blob.appearance[ai] = p.appearance[ai]
+			ai += 1
 		end
 
 		out_blob.crc32c = 0
@@ -802,6 +871,27 @@ region text
 			bi += 1
 		end
 
+		if blob.appearance[13] ~= 0 then
+			sanitize_appearance(&p.appearance[0], &blob.appearance[0])
+		else
+			reset_default_appearance(&p.appearance[0])
+		end
+
+		return true
+	end
+
+	// Sanitizes and stores a 16-byte appearance block for active player `pid` (sets customized = 1).
+	export function sim_player_set_appearance(s: *SimWorld, pid: u32, app_16: *const u8): bool
+		if s == (0 as *SimWorld) or app_16 == (0 as *const u8) then
+			return false
+		end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		sanitize_appearance(&s.players[pid].appearance[0], app_16)
 		return true
 	end
 
@@ -818,6 +908,7 @@ region text
 		s.players[pid].pray.active_mask = 0
 		s.players[pid].veng_ready_tick = 0
 		s.players[pid].veng_armed = 0
+		reset_default_appearance(&s.players[pid].appearance[0])
 	end
 
 	// Awards XP to skill_id, saturating at 200,000,000, recalculating base_lvl and bumping cur_lvl.

@@ -6,15 +6,17 @@ import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/cache_assets.hydro.asm" as assets
 
-export const MODAL_NONE: u8     = 0
-export const MODAL_DIALOGUE: u8 = 1
-export const MODAL_BANK: u8     = 2
-export const MODAL_GE: u8       = 3
+export const MODAL_NONE: u8        = 0
+export const MODAL_DIALOGUE: u8    = 1
+export const MODAL_BANK: u8        = 2
+export const MODAL_GE: u8          = 3
+export const MODAL_CHAR_CREATE: u8 = 4
 
-export const UI_ACT_NONE: u32           = 0
-export const UI_ACT_LOGOUT: u32         = 1
-export const UI_ACT_CAST_SPELL_VFX: u32 = 2
-export const UI_ACT_EMOTE: u32          = 3
+export const UI_ACT_NONE: u32             = 0
+export const UI_ACT_LOGOUT: u32           = 1
+export const UI_ACT_CAST_SPELL_VFX: u32   = 2
+export const UI_ACT_EMOTE: u32            = 3
+export const UI_ACT_OPEN_CHAR_CREATE: u32 = 4
 
 export struct UiState
 	modal_kind:      u8
@@ -678,9 +680,11 @@ region text
 			else
 				ui_text(fb, bank, r.x + 10, aty, "Audio: On", COL_TEXT_GREEN)
 			end
-			ui_text(fb, bank, r.x + 4, r.y + 52, "F6-F9: Region", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 68, "B: Bank", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 4, r.y + 84, "G: Grand Exchange", COL_TEXT_WHITE)
+			draw_btn(fb, r.x + 4, r.y + 50, r.w - 8, 24, COL_BTN_CYAN)
+			ui_text(fb, bank, r.x + 10, r.y + 50 + (24 - th) / 2, "Change Look (C)", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 82, "F6-F9: Region", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 98, "B: Bank", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 4, r.y + 114, "G: Grand Exchange", COL_TEXT_WHITE)
 		when 12 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Emotes", COL_TEXT_ORANGE)
 			local last_em: u8 = 0
@@ -841,6 +845,8 @@ region text
 				else
 					ui.music_muted = 1
 				end
+			elseif pt_in_rect(mx, my, r.x + 4, r.y + 50, r.w - 8, 24) then
+				return UI_ACT_OPEN_CHAR_CREATE
 			end
 			return UI_ACT_NONE
 		when 12 then

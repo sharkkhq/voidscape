@@ -1,0 +1,1153 @@
+// client/char_create.hydro — Voidscape Build 578 Character Creation & Live Appearance Customization
+// Authentic 64-model Male & Female IdentiKit catalog, 5-zone lightness-preserving RS2 recoloring,
+// live 192x240 offscreen skeletal 3D preview, and Build 578 stone/parchment modal UI.
+// Portable across sysv_x64, aapcs64, darwin_a64, darwin_x64, win64_x64, win64_a64.
+
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/render/skel_anim.hydro.asm" as skel
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
+
+// ---- 1. CharAppearance (16 bytes, matches C2S_SET_APPEARANCE wire bytes 1:1) ----
+
+export struct CharAppearance
+	gender:     u8   // 0=Male, 1=Female
+	hair_idx:   u8   // 0..7
+	beard_idx:  u8   // 0..5 (Male: 0=None, 1..5=Beards; Female: always 0)
+	torso_idx:  u8   // 0..5
+	arms_idx:   u8   // 0..5 (Male) / 0..4 (Female)
+	hands_idx:  u8   // 0..1
+	legs_idx:   u8   // 0..5
+	feet_idx:   u8   // 0..1
+	col_hair:   u8   // 0..11
+	col_torso:  u8   // 0..11
+	col_legs:   u8   // 0..11
+	col_feet:   u8   // 0..7
+	col_skin:   u8   // 0..7
+	customized: u8   // 0=default Bob, 1=customized
+	_pad:       [2]u8
+end
+const assert(sizeof(CharAppearance) == 16)
+const assert(alignof(CharAppearance) == 1)
+const assert(offsetof(CharAppearance, gender) == 0)
+const assert(offsetof(CharAppearance, hair_idx) == 1)
+const assert(offsetof(CharAppearance, beard_idx) == 2)
+const assert(offsetof(CharAppearance, torso_idx) == 3)
+const assert(offsetof(CharAppearance, arms_idx) == 4)
+const assert(offsetof(CharAppearance, hands_idx) == 5)
+const assert(offsetof(CharAppearance, legs_idx) == 6)
+const assert(offsetof(CharAppearance, feet_idx) == 7)
+const assert(offsetof(CharAppearance, col_hair) == 8)
+const assert(offsetof(CharAppearance, col_torso) == 9)
+const assert(offsetof(CharAppearance, col_legs) == 10)
+const assert(offsetof(CharAppearance, col_feet) == 11)
+const assert(offsetof(CharAppearance, col_skin) == 12)
+const assert(offsetof(CharAppearance, customized) == 13)
+const assert(offsetof(CharAppearance, _pad) == 14)
+
+// ---- 2. Offscreen 3D Preview Buffer ----
+
+export const CHAR_PREV_W: u32 = 192
+export const CHAR_PREV_H: u32 = 240
+
+const CHAR_PREV_PIXELS: usize      = 46080  // 192 * 240
+const CHAR_PREV_PLANE_BYTES: usize = 184320 // 46080 * 4
+const CHAR_PREV_ALLOC_BYTES: usize = 552960 // 3 * 184320 (exact multiple of 4096)
+const assert(CHAR_PREV_ALLOC_BYTES == (135 * 4096))
+
+export struct CharPreviewBuf
+	color:          *u32
+	depth:          *f32
+	pick:           *u32
+	alloc_bytes:    usize
+	yaw_rad:        f32
+	anim_slot:      u8
+	auto_spin:      u8
+	_pad:           [2]u8
+	emote_until_ns: u64
+end
+const assert(sizeof(CharPreviewBuf) == 48)
+const assert(alignof(CharPreviewBuf) == 8)
+const assert(offsetof(CharPreviewBuf, color) == 0)
+const assert(offsetof(CharPreviewBuf, depth) == 8)
+const assert(offsetof(CharPreviewBuf, pick) == 16)
+const assert(offsetof(CharPreviewBuf, alloc_bytes) == 24)
+const assert(offsetof(CharPreviewBuf, yaw_rad) == 32)
+const assert(offsetof(CharPreviewBuf, anim_slot) == 36)
+const assert(offsetof(CharPreviewBuf, auto_spin) == 37)
+const assert(offsetof(CharPreviewBuf, _pad) == 38)
+const assert(offsetof(CharPreviewBuf, emote_until_ns) == 40)
+
+// ---- 3. Modal Action Codes & Layout Constants ----
+
+export const CHAR_ACT_NONE: u32    = 0
+export const CHAR_ACT_CHANGED: u32 = 1
+export const CHAR_ACT_CONFIRM: u32 = 2
+export const CHAR_ACT_CANCEL: u32  = 3
+
+const REBUILD_SCRATCH_BYTES: usize = 65536
+const SCRATCH_MODEL_OFF: usize     = 0     // 32768 B for tmp Rs578Model
+const SCRATCH_CHUNK_OFF: usize     = 32768 // 28672 B for MODEL(24) raw extract
+const SCRATCH_CHUNK_CAP: usize     = 28672
+const SCRATCH_VSKIN_M_OFF: usize   = 61440 // 1024 B merged vskin labels
+const SCRATCH_VSKIN_P_OFF: usize   = 62464 // 2048 B per-part VSKIN(30) chunk
+const SCRATCH_VSKIN_P_CAP: usize   = 2048
+const VPAK_TMP_MODEL_BYTES: usize  = 32768
+const VPAK_CSR_BYTES: usize        = 4096
+const assert(sizeof(rs578.Rs578Model) <= VPAK_TMP_MODEL_BYTES)
+const assert(sizeof(skel.SkelMeshCsr) <= VPAK_CSR_BYTES)
+const assert((SCRATCH_VSKIN_P_OFF + SCRATCH_VSKIN_P_CAP) <= REBUILD_SCRATCH_BYTES)
+
+const MODAL_W: i32 = 560
+const MODAL_H: i32 = 370
+
+// ---- RS2 Build 578 Stone & Parchment Palette ----
+const COL_PANEL_BG:    u32 = 0xFF2B241C
+const COL_PANEL_MID:   u32 = 0xFF3E3529
+const COL_BTN_BG:      u32 = 0xFF4A3F31
+const COL_BTN_ACTIVE:  u32 = 0xFF8E3B2E
+const COL_BTN_CYAN:    u32 = 0xFF1F5D6B
+const COL_BTN_CRIMSON: u32 = 0xFF8E2424
+const COL_BORDER:      u32 = 0xFF6B5D4A
+const COL_BORDER_HI:   u32 = 0xFF9C8A6B
+const COL_SLOT_BG:     u32 = 0xFF332B21
+const COL_TEXT_GOLD:   u32 = 0xFFFFD866
+const COL_TEXT_WHITE:  u32 = 0xFFF2ECE0
+const COL_TEXT_MUTED:  u32 = 0xFFB8AD9B
+const COL_PREV_BG:     u32 = 0xFF28221A
+const COL_PEDESTAL_IN: u32 = 0xFF3A3126
+const COL_PEDESTAL_RM: u32 = 0xFF5A4C3B
+
+region text
+
+	function _win64_abi_volatile_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function ptr_add(p: *u8, off: usize): *u8
+		return ((p as u64) + (off as u64)) as *u8
+	end
+
+	function rd_le16(p: *const u8, off: usize): u16
+		local lo: u16 = p[off] as u16
+		local hi: u16 = p[off + 1] as u16
+		return lo | (hi << 8)
+	end
+
+	function pt_in_rect(mx: i32, my: i32, rx: i32, ry: i32, rw: i32, rh: i32): bool
+		return mx >= rx and mx < rx + rw and my >= ry and my < ry + rh
+	end
+
+	function modal_origin_x(hud: *const swfb.HudLayout): i32
+		local vw: i32 = 800
+		if hud ~= nil and hud.viewport_w > 0 then
+			vw = hud.viewport_w as i32
+		end
+		local x: i32 = (vw - MODAL_W) / 2
+		if x < 4 then
+			x = 4
+		end
+		return x
+	end
+
+	function modal_origin_y(hud: *const swfb.HudLayout): i32
+		local vh: i32 = 600
+		if hud ~= nil and hud.viewport_h > 0 then
+			vh = hud.viewport_h as i32
+		end
+		local y: i32 = (vh - MODAL_H) / 2
+		if y < 4 then
+			y = 4
+		end
+		return y
+	end
+
+	// ---- Appearance Default, Sanitize, Randomize ----
+
+	export function char_appearance_default(app: *CharAppearance)
+		if app == nil then
+			return
+		end
+		app.gender     = 0
+		app.hair_idx   = 0
+		app.beard_idx  = 1
+		app.torso_idx  = 0
+		app.arms_idx   = 0
+		app.hands_idx  = 0
+		app.legs_idx   = 0
+		app.feet_idx   = 0
+		app.col_hair   = 0
+		app.col_torso  = 0
+		app.col_legs   = 0
+		app.col_feet   = 0
+		app.col_skin   = 0
+		app.customized = 0
+		app._pad[0]    = 0
+		app._pad[1]    = 0
+	end
+
+	export function char_appearance_sanitize(app: *CharAppearance)
+		if app == nil then
+			return
+		end
+		if app.gender > 1 then
+			app.gender = 0
+		end
+		if app.hair_idx > 7 then
+			app.hair_idx = 0
+		end
+		if app.gender == 1 then
+			app.beard_idx = 0
+		elseif app.beard_idx > 5 then
+			app.beard_idx = 0
+		end
+		if app.torso_idx > 5 then
+			app.torso_idx = 0
+		end
+		local max_arms: u8 = 5
+		if app.gender == 1 then
+			max_arms = 4
+		end
+		if app.arms_idx > max_arms then
+			app.arms_idx = 0
+		end
+		if app.hands_idx > 1 then
+			app.hands_idx = 0
+		end
+		if app.legs_idx > 5 then
+			app.legs_idx = 0
+		end
+		if app.feet_idx > 1 then
+			app.feet_idx = 0
+		end
+		if app.col_hair > 11 then
+			app.col_hair = 0
+		end
+		if app.col_torso > 11 then
+			app.col_torso = 0
+		end
+		if app.col_legs > 11 then
+			app.col_legs = 0
+		end
+		if app.col_feet > 7 then
+			app.col_feet = 0
+		end
+		if app.col_skin > 7 then
+			app.col_skin = 0
+		end
+		if app.customized > 1 then
+			app.customized = 1
+		end
+		app._pad[0] = 0
+		app._pad[1] = 0
+	end
+
+	function lcg_next(s: u64): u64
+		return s * 6364136223846793005 + 1442695040888963407
+	end
+
+	export function char_appearance_randomize(app: *CharAppearance, seed: u64)
+		if app == nil then
+			return
+		end
+		local s: u64 = seed ^ 0x517CC1B727220A95
+		s = lcg_next(s); app.gender    = ((s >> 33) % 2) as u8
+		s = lcg_next(s); app.hair_idx  = ((s >> 33) % 8) as u8
+		s = lcg_next(s); app.beard_idx = ((s >> 33) % 6) as u8
+		s = lcg_next(s); app.torso_idx = ((s >> 33) % 6) as u8
+		s = lcg_next(s)
+		if app.gender == 1 then
+			app.arms_idx = ((s >> 33) % 5) as u8
+		else
+			app.arms_idx = ((s >> 33) % 6) as u8
+		end
+		s = lcg_next(s); app.hands_idx = ((s >> 33) % 2) as u8
+		s = lcg_next(s); app.legs_idx  = ((s >> 33) % 6) as u8
+		s = lcg_next(s); app.feet_idx  = ((s >> 33) % 2) as u8
+		s = lcg_next(s); app.col_hair  = ((s >> 33) % 12) as u8
+		s = lcg_next(s); app.col_torso = ((s >> 33) % 12) as u8
+		s = lcg_next(s); app.col_legs  = ((s >> 33) % 12) as u8
+		s = lcg_next(s); app.col_feet  = ((s >> 33) % 8) as u8
+		s = lcg_next(s); app.col_skin  = ((s >> 33) % 8) as u8
+		app.customized = 1
+		char_appearance_sanitize(app)
+	end
+
+	// ---- Exact Verified Build 578 IdentiKit Catalog (64 Models) ----
+
+	function male_model_id(slot: u32, idx: u8): u32
+		if slot == 0 then
+			// Hair (8): 230, 210, 214, 217, 223, 215, 235, 206
+			if idx == 0 then return 230
+			elseif idx == 1 then return 210
+			elseif idx == 2 then return 214
+			elseif idx == 3 then return 217
+			elseif idx == 4 then return 223
+			elseif idx == 5 then return 215
+			elseif idx == 6 then return 235
+			else return 206 end
+		elseif slot == 1 then
+			// Beard (6): 0, 249, 250, 251, 247, 246
+			if idx == 0 then return 0
+			elseif idx == 1 then return 249
+			elseif idx == 2 then return 250
+			elseif idx == 3 then return 251
+			elseif idx == 4 then return 247
+			else return 246 end
+		elseif slot == 2 then
+			// Torso (6): 292, 310, 40202, 900101, 900102, 900103
+			if idx == 0 then return 292
+			elseif idx == 1 then return 310
+			elseif idx == 2 then return 40202
+			elseif idx == 3 then return 900101
+			elseif idx == 4 then return 900102
+			else return 900103 end
+		elseif slot == 3 then
+			// Arms (6): 151, 167, 170, 162, 163, 158
+			if idx == 0 then return 151
+			elseif idx == 1 then return 167
+			elseif idx == 2 then return 170
+			elseif idx == 3 then return 162
+			elseif idx == 4 then return 163
+			else return 158 end
+		elseif slot == 4 then
+			// Hands (2): 176, 10218
+			if idx == 0 then return 176 else return 10218 end
+		elseif slot == 5 then
+			// Legs (6): 40250, 40252, 40265, 40257, 275, 40251
+			if idx == 0 then return 40250
+			elseif idx == 1 then return 40252
+			elseif idx == 2 then return 40265
+			elseif idx == 3 then return 40257
+			elseif idx == 4 then return 275
+			else return 40251 end
+		else
+			// Feet (2): 181, 183
+			if idx == 0 then return 181 else return 183 end
+		end
+	end
+
+	function female_model_id(slot: u32, idx: u8): u32
+		if slot == 0 then
+			// Hair (8): 403, 378, 387, 390, 393, 399, 391, 408
+			if idx == 0 then return 403
+			elseif idx == 1 then return 378
+			elseif idx == 2 then return 387
+			elseif idx == 3 then return 390
+			elseif idx == 4 then return 393
+			elseif idx == 5 then return 399
+			elseif idx == 6 then return 391
+			else return 408 end
+		elseif slot == 1 then
+			// Beard: always skip
+			return 0
+		elseif slot == 2 then
+			// Torso (6): 456, 469, 470, 471, 40419, 27673
+			if idx == 0 then return 456
+			elseif idx == 1 then return 469
+			elseif idx == 2 then return 470
+			elseif idx == 3 then return 471
+			elseif idx == 4 then return 40419
+			else return 27673 end
+		elseif slot == 3 then
+			// Arms (5): 332, 40401, 346, 348, 343
+			if idx == 0 then return 332
+			elseif idx == 1 then return 40401
+			elseif idx == 2 then return 346
+			elseif idx == 3 then return 348
+			else return 343 end
+		elseif slot == 4 then
+			// Hands (2): 353, 10706
+			if idx == 0 then return 353 else return 10706 end
+		elseif slot == 5 then
+			// Legs (6): 40489, 433, 40488, 428, 421, 438
+			if idx == 0 then return 40489
+			elseif idx == 1 then return 433
+			elseif idx == 2 then return 40488
+			elseif idx == 3 then return 428
+			elseif idx == 4 then return 421
+			else return 438 end
+		else
+			// Feet (2): 358, 360
+			if idx == 0 then return 358 else return 360 end
+		end
+	end
+
+	function part_model_id(app: *const CharAppearance, slot: u32): u32
+		local idx: u8 = 0
+		if slot == 0 then idx = app.hair_idx
+		elseif slot == 1 then idx = app.beard_idx
+		elseif slot == 2 then idx = app.torso_idx
+		elseif slot == 3 then idx = app.arms_idx
+		elseif slot == 4 then idx = app.hands_idx
+		elseif slot == 5 then idx = app.legs_idx
+		else idx = app.feet_idx end
+		if app.gender == 1 then
+			return female_model_id(slot, idx)
+		end
+		return male_model_id(slot, idx)
+	end
+
+	// ---- 5-Zone RS2 Color Palettes (0 = Original untouched) ----
+
+	function palette_hair(idx: u8): u32
+		if idx == 0 then return 0
+		elseif idx == 1 then return 0xFF6B4423  // Chestnut
+		elseif idx == 2 then return 0xFFE2C258  // Blonde
+		elseif idx == 3 then return 0xFF242228  // Raven
+		elseif idx == 4 then return 0xFFB84A24  // Ginger
+		elseif idx == 5 then return 0xFFC8CCD2  // Silver
+		elseif idx == 6 then return 0xFF9E2424  // Crimson
+		elseif idx == 7 then return 0xFF2B7A3B  // Emerald
+		elseif idx == 8 then return 0xFF28549C  // Royal Blue
+		elseif idx == 9 then return 0xFF6A3A8C  // Violet
+		elseif idx == 10 then return 0xFFECEAE4 // White
+		else return 0xFF3E2818 end              // Dark Brown
+	end
+
+	function palette_torso(idx: u8): u32
+		if idx == 0 then return 0
+		elseif idx == 1 then return 0xFF386E2E  // Forest Green
+		elseif idx == 2 then return 0xFF264B82  // Navy
+		elseif idx == 3 then return 0xFF8E2828  // Crimson
+		elseif idx == 4 then return 0xFFC8A030  // Gold
+		elseif idx == 5 then return 0xFF38383E  // Charcoal
+		elseif idx == 6 then return 0xFFDDD6C2  // Ivory
+		elseif idx == 7 then return 0xFF22747A  // Teal
+		elseif idx == 8 then return 0xFF6B2D6E  // Plum
+		elseif idx == 9 then return 0xFF9E4C24  // Rust
+		elseif idx == 10 then return 0xFF4E8EC8 // Sky
+		else return 0xFF7A7234 end              // Olive
+	end
+
+	function palette_legs(idx: u8): u32
+		if idx == 0 then return 0
+		elseif idx == 1 then return 0xFF2A5826  // Dark Forest
+		elseif idx == 2 then return 0xFF2C4E7C  // Denim
+		elseif idx == 3 then return 0xFF34343C  // Charcoal
+		elseif idx == 4 then return 0xFFB09E74  // Khaki
+		elseif idx == 5 then return 0xFF74242C  // Burgundy
+		elseif idx == 6 then return 0xFF5E4228  // Brown
+		elseif idx == 7 then return 0xFF5A6470  // Slate
+		elseif idx == 8 then return 0xFFD6CEB8  // Cream
+		elseif idx == 9 then return 0xFF1E3254  // Navy
+		elseif idx == 10 then return 0xFF64622E // Olive
+		else return 0xFF222226 end              // Black
+	end
+
+	function palette_feet(idx: u8): u32
+		if idx == 0 then return 0
+		elseif idx == 1 then return 0xFF46301E  // Dark Leather
+		elseif idx == 2 then return 0xFF8C663C  // Tan
+		elseif idx == 3 then return 0xFF222228  // Black
+		elseif idx == 4 then return 0xFF78808A  // Steel
+		elseif idx == 5 then return 0xFF7A2424  // Crimson
+		elseif idx == 6 then return 0xFF2B542A  // Forest
+		else return 0xFFB8A27A end              // Sand
+	end
+
+	function palette_skin(idx: u8): u32
+		if idx == 0 then return 0
+		elseif idx == 1 then return 0xFFF2CCB0  // Fair
+		elseif idx == 2 then return 0xFFE4B28C  // Warm
+		elseif idx == 3 then return 0xFFC89064  // Tan
+		elseif idx == 4 then return 0xFFA46E46  // Bronze
+		elseif idx == 5 then return 0xFF744A2E  // Deep
+		elseif idx == 6 then return 0xFF523420  // Rich
+		else return 0xFFF4DED0 end              // Pale
+	end
+
+	function recolor_argb(src: u32, target: u32): u32
+		if target == 0 then
+			return src
+		end
+		local a: u32 = src & 0xFF000000
+		local r: u32 = (src >> 16) & 0xFF
+		local g: u32 = (src >> 8) & 0xFF
+		local b: u32 = src & 0xFF
+		local lum: u32 = (r * 77 + g * 150 + b * 29) >> 8
+		local scale: u32 = (lum * 256) / 140
+		local tr: u32 = (target >> 16) & 0xFF
+		local tg: u32 = (target >> 8) & 0xFF
+		local tb: u32 = target & 0xFF
+		local nr: u32 = (tr * scale) >> 8
+		local ng: u32 = (tg * scale) >> 8
+		local nb: u32 = (tb * scale) >> 8
+		if nr > 255 then nr = 255 end
+		if ng > 255 then ng = 255 end
+		if nb > 255 then nb = 255 end
+		return a | (nr << 16) | (ng << 8) | nb
+	end
+
+	function recolor_part_face(slot: u32, src: u32, app: *const CharAppearance): u32
+		local r: u32 = (src >> 16) & 0xFF
+		local g: u32 = (src >> 8) & 0xFF
+		local b: u32 = src & 0xFF
+		local lum: u32 = (r * 77 + g * 150 + b * 29) >> 8
+		local is_skin: bool = (r > 135 and g > 80 and r > (b + 22) and r >= g)
+		local target: u32 = 0
+		if slot == 0 or slot == 1 then
+			if is_skin then
+				target = palette_skin(app.col_skin)
+			elseif lum >= 42 then
+				target = palette_hair(app.col_hair)
+			end
+		elseif slot == 2 or slot == 3 then
+			if is_skin then
+				target = palette_skin(app.col_skin)
+			else
+				target = palette_torso(app.col_torso)
+			end
+		elseif slot == 4 then
+			if is_skin then
+				target = palette_skin(app.col_skin)
+			end
+		elseif slot == 5 then
+			local is_belt: bool = lum < 60 and r > g + 8 and r > b + 8
+			if not is_belt then
+				target = palette_legs(app.col_legs)
+			end
+		else
+			target = palette_feet(app.col_feet)
+		end
+		return recolor_argb(src, target)
+	end
+
+	// ---- Player Mesh Rebuild (7 IdentiKit Parts + VSKIN CSR) ----
+
+	export function char_rebuild_player_mesh(sc: *vpak_scene.VpakScene, app: *const CharAppearance): bool
+		if sc == nil or app == nil or sc.loaded == 0 then
+			return false
+		end
+		local scratch: *u8 = vm.alloc_rw(REBUILD_SCRATCH_BYTES)
+		if scratch == (0 as *u8) then
+			return false
+		end
+		local stage_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
+		if stage_mem == (0 as *u8) then
+			vm.free(scratch, REBUILD_SCRATCH_BYTES)
+			return false
+		end
+
+		local tmp_m: *rs578.Rs578Model = (ptr_add(scratch, SCRATCH_MODEL_OFF) as u64) as *rs578.Rs578Model
+		local chunk_buf: *u8 = ptr_add(scratch, SCRATCH_CHUNK_OFF)
+		local vskin_merged: *u8 = ptr_add(scratch, SCRATCH_VSKIN_M_OFF)
+		local vskin_part: *u8 = ptr_add(scratch, SCRATCH_VSKIN_P_OFF)
+
+		local a: CharAppearance
+		smem.copy((&a) as *u8, app as *const u8, sizeof(CharAppearance))
+		char_appearance_sanitize(&a)
+
+		local dst: *rs578.Rs578Model = (stage_mem as u64) as *rs578.Rs578Model
+		smem.zero(dst as *u8, sizeof(rs578.Rs578Model))
+		local vm_i: usize = 0
+		while vm_i < 1024 do
+			vskin_merged[vm_i] = 255
+			vm_i += 1
+		end
+
+		local dst_vc: u32 = 0
+		local dst_fc: u32 = 0
+		local slot: u32 = 0
+		while slot < 7 do
+			local mid: u32 = part_model_id(&a, slot)
+			if mid ~= 0 then
+				if vpak_scene.vpak_unpack_model(&sc.arc, mid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP) then
+					local has_vskin: bool = false
+					local svc: u32 = 0
+					local got_vs: isize = vpak.vpak_extract_chunk(&sc.arc, rpak.RPAK_TYPE_VSKIN, mid, vskin_part, SCRATCH_VSKIN_P_CAP)
+					if got_vs >= 4 then
+						svc = rd_le16(vskin_part as *const u8, 0) as u32
+						if svc > 0 and (4 + (svc as usize)) <= (got_vs as usize) then
+							has_vskin = true
+						end
+					end
+
+					local add_vc: u32 = tmp_m.vert_count as u32
+					if dst_vc + add_vc > rs578.RS578_MAX_VERTS then
+						add_vc = rs578.RS578_MAX_VERTS - dst_vc
+					end
+
+					local vi: u32 = 0
+					while vi < add_vc do
+						local dvi: usize = (dst_vc + vi) as usize
+						local svi: usize = vi as usize
+						dst.vx[dvi] = tmp_m.vx[svi]
+						dst.vy[dvi] = tmp_m.vy[svi]
+						dst.vz[dvi] = tmp_m.vz[svi]
+						if has_vskin and vi < svc then
+							vskin_merged[dvi] = vskin_part[4 + svi]
+						else
+							vskin_merged[dvi] = 255
+						end
+						vi += 1
+					end
+
+					local pfc: u32 = tmp_m.face_count as u32
+					local fi: u32 = 0
+					while fi < pfc and dst_fc < rs578.RS578_MAX_FACES do
+						local sfi: usize = fi as usize
+						local fa: u32 = tmp_m.fa[sfi] as u32
+						local fb: u32 = tmp_m.fb[sfi] as u32
+						local fc: u32 = tmp_m.fc[sfi] as u32
+						if fa < add_vc and fb < add_vc and fc < add_vc then
+							local dfi: usize = dst_fc as usize
+							dst.fa[dfi] = (dst_vc + fa) as u16
+							dst.fb[dfi] = (dst_vc + fb) as u16
+							dst.fc[dfi] = (dst_vc + fc) as u16
+							dst.face_rgb[dfi] = recolor_part_face(slot, tmp_m.face_rgb[sfi], &a)
+							dst_fc += 1
+						end
+						fi += 1
+					end
+
+					dst_vc += add_vc
+				end
+			end
+			slot += 1
+		end
+
+		dst.vert_count = dst_vc as u16
+		dst.face_count = dst_fc as u16
+		dst.model_id = 900001
+
+		local ok: bool = false
+		if dst_vc > 0 and dst_fc > 0 then
+			if sc.player_merged == nil then
+				local pm_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
+				if pm_mem ~= (0 as *u8) then
+					sc.player_merged = (pm_mem as u64) as *rs578.Rs578Model
+				end
+			end
+			if sc.csr_player == nil then
+				local csr_mem: *u8 = vm.alloc_rw(VPAK_CSR_BYTES)
+				if csr_mem ~= (0 as *u8) then
+					sc.csr_player = (csr_mem as u64) as *skel.SkelMeshCsr
+				end
+			end
+			if sc.player_merged ~= nil and sc.csr_player ~= nil then
+				smem.copy(sc.player_merged as *u8, dst as *const u8, sizeof(rs578.Rs578Model))
+				skel.skel_build_csr(vskin_merged as *const u8, dst_vc as u16, sc.csr_player)
+				sc.player_prev_vc = 0
+				ok = true
+			end
+		end
+
+		vm.free(stage_mem, VPAK_TMP_MODEL_BYTES)
+		vm.free(scratch, REBUILD_SCRATCH_BYTES)
+		return ok
+	end
+
+	// ---- Offscreen 192x240 Live 3D Character Preview ----
+
+	export function char_preview_init(pv: *CharPreviewBuf): bool
+		if pv == nil then
+			return false
+		end
+		smem.zero(pv as *u8, sizeof(CharPreviewBuf))
+		local mem: *u8 = vm.alloc_rw(CHAR_PREV_ALLOC_BYTES)
+		if mem == (0 as *u8) then
+			return false
+		end
+		pv.color          = (mem as u64) as *u32
+		pv.depth          = ((mem as u64) + (CHAR_PREV_PLANE_BYTES as u64)) as *f32
+		pv.pick           = ((mem as u64) + ((CHAR_PREV_PLANE_BYTES * 2) as u64)) as *u32
+		pv.alloc_bytes    = CHAR_PREV_ALLOC_BYTES
+		pv.yaw_rad        = 3.49
+		pv.anim_slot      = vpak_scene.VPAK_ANIM_PLAYER_STAND as u8
+		pv.auto_spin      = 1
+		pv.emote_until_ns = 0
+		return true
+	end
+
+	export function char_preview_free(pv: *CharPreviewBuf)
+		if pv == nil then
+			return
+		end
+		if pv.color ~= nil and pv.alloc_bytes > 0 then
+			vm.free(pv.color as *u8, pv.alloc_bytes)
+		end
+		smem.zero(pv as *u8, sizeof(CharPreviewBuf))
+	end
+
+	function draw_preview_backdrop(color: *u32, depth: *f32, pick: *u32)
+		local i: usize = 0
+		while i < CHAR_PREV_PIXELS do
+			color[i] = COL_PREV_BG
+			depth[i] = 1.0
+			pick[i]  = 0
+			i += 1
+		end
+		// Subtle stone pedestal oval beneath character's feet (cx=96, cy=204, rx=58, ry=15)
+		local cy: i32 = 204
+		local cx: i32 = 96
+		local y: i32 = 188
+		while y <= 220 do
+			local dy: i32 = y - cy
+			local row: usize = (y as usize) * (CHAR_PREV_W as usize)
+			local x: i32 = 36
+			while x <= 156 do
+				local dx: i32 = x - cx
+				// Normalized ellipse distance: (dx*dx)*225 + (dy*dy)*3364 <= 3364*225 (756900)
+				local d2: i32 = dx * dx * 225 + dy * dy * 3364
+				if d2 <= 756900 then
+					if d2 >= 635000 then
+						color[row + (x as usize)] = COL_PEDESTAL_RM
+					else
+						color[row + (x as usize)] = COL_PEDESTAL_IN
+					end
+				end
+				x += 1
+			end
+			y += 1
+		end
+	end
+
+	export function char_preview_render(pv: *CharPreviewBuf, sc: *const vpak_scene.VpakScene, now_ns: u64)
+		if pv == nil or pv.color == nil or pv.depth == nil or pv.pick == nil then
+			return
+		end
+		if pv.auto_spin ~= 0 then
+			pv.yaw_rad += 0.015
+			if pv.yaw_rad > 6.28318530 then
+				pv.yaw_rad -= 6.28318530
+			end
+		end
+
+		draw_preview_backdrop(pv.color, pv.depth, pv.pick)
+
+		if sc == nil or sc.loaded == 0 or sc.player_merged == nil then
+			return
+		end
+
+		local rt: rast.RenderTarget3D
+		rt.color     = pv.color
+		rt.depth     = pv.depth
+		rt.pick      = pv.pick
+		rt.width     = CHAR_PREV_W
+		rt.height    = CHAR_PREV_H
+		rt.stride_px = CHAR_PREV_W
+		rt._pad      = 0
+
+		local cam: cam_mod.OrbitCamera
+		cam_mod.camera_init(&cam, 0.0, 0.85, 0.0)
+		cam.dist      = 3.2
+		cam.pitch_rad = 0.22
+		cam.yaw_rad   = 0.0
+		cam_mod.camera_update(&cam, CHAR_PREV_W, CHAR_PREV_H)
+
+		local slot: u32 = vpak_scene.VPAK_ANIM_PLAYER_STAND
+		if now_ns < pv.emote_until_ns then
+			slot = vpak_scene.VPAK_ANIM_EMOTE_WAVE
+		end
+		local t_ms: u32 = ((now_ns / 1000000) & 0xFFFFFFFF) as u32
+		local akey: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, 0, 0, t_ms)
+
+		local xf: rast.RsModelXform
+		xf.wx        = 0.0
+		xf.wy        = 0.0
+		xf.wz        = 0.0
+		xf.yaw_rad   = pv.yaw_rad
+		xf.scale     = 1.0
+		xf.pick_id   = 0
+		xf.tint_rgb  = 0
+		xf.two_sided = 1
+		xf._pad[0]   = 0
+		xf._pad[1]   = 0
+		xf._pad[2]   = 0
+
+		vpak_scene.vpak_render_anim(&rt, &cam, sc, sc.player_merged, akey, &xf)
+	end
+
+	// ---- UI Drawing Helpers ----
+
+	function draw_btn(fb: *swfb.SwFb, x: i32, y: i32, w: i32, h: i32, bg: u32)
+		swfb.draw_rect_filled(fb, x, y, w, h, bg)
+		swfb.draw_rect_outline(fb, x, y, w, h, COL_BORDER_HI)
+	end
+
+	function ui_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+			assets.assets_draw_text(fb, &bank.font_p12, x, y, s, rgba)
+		else
+			swfb.draw_text_5x7(fb, x, y, s, rgba)
+		end
+	end
+
+	function ui_text_bold(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+			assets.assets_draw_text(fb, &bank.font_b12, x, y, s, rgba)
+		else
+			swfb.draw_text_5x7(fb, x, y, s, rgba)
+		end
+	end
+
+	function ui_u32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+			assets.assets_draw_u32(fb, &bank.font_p12, x, y, val, rgba)
+		else
+			swfb.draw_u32_5x7(fb, x, y, val, rgba)
+		end
+	end
+
+	function blit_preview(fb: *swfb.SwFb, pv: *const CharPreviewBuf, dx: i32, dy: i32)
+		if fb == nil or fb.pixels == nil or fb.stride_px < fb.w or pv == nil or pv.color == nil then
+			return
+		end
+		local fbw: i32 = fb.w as i32
+		local fbh: i32 = fb.h as i32
+		local stride: usize = fb.stride_px as usize
+		local src: *const u32 = pv.color as *const u32
+		local dst: *u32 = fb.pixels
+		local sy: i32 = 0
+		while sy < (CHAR_PREV_H as i32) do
+			local py: i32 = dy + sy
+			if py >= 0 and py < fbh then
+				local src_row: usize = (sy as usize) * (CHAR_PREV_W as usize)
+				local dst_row: usize = (py as usize) * stride
+				local sx: i32 = 0
+				while sx < (CHAR_PREV_W as i32) do
+					local px: i32 = dx + sx
+					if px >= 0 and px < fbw then
+						dst[dst_row + (px as usize)] = src[src_row + (sx as usize)]
+					end
+					sx += 1
+				end
+			end
+			sy += 1
+		end
+	end
+
+	function style_count(gender: u8, row: u32): u8
+		if row == 0 then return 8
+		elseif row == 1 then
+			if gender == 1 then return 1 else return 6 end
+		elseif row == 2 then return 6
+		elseif row == 3 then
+			if gender == 1 then return 5 else return 6 end
+		elseif row == 4 then return 2
+		elseif row == 5 then return 6
+		else return 2 end
+	end
+
+	function style_value(app: *const CharAppearance, row: u32): u8
+		if row == 0 then return app.hair_idx
+		elseif row == 1 then return app.beard_idx
+		elseif row == 2 then return app.torso_idx
+		elseif row == 3 then return app.arms_idx
+		elseif row == 4 then return app.hands_idx
+		elseif row == 5 then return app.legs_idx
+		else return app.feet_idx end
+	end
+
+	function style_set(app: *CharAppearance, row: u32, val: u8)
+		if row == 0 then app.hair_idx = val
+		elseif row == 1 then app.beard_idx = val
+		elseif row == 2 then app.torso_idx = val
+		elseif row == 3 then app.arms_idx = val
+		elseif row == 4 then app.hands_idx = val
+		elseif row == 5 then app.legs_idx = val
+		else app.feet_idx = val end
+	end
+
+	function style_label(row: u32): *const u8
+		if row == 0 then return "Hair"
+		elseif row == 1 then return "Beard"
+		elseif row == 2 then return "Torso"
+		elseif row == 3 then return "Arms"
+		elseif row == 4 then return "Hands"
+		elseif row == 5 then return "Legs"
+		else return "Boots" end
+	end
+
+	function color_count(row: u32): u8
+		if row <= 2 then return 12 else return 8 end
+	end
+
+	function color_value(app: *const CharAppearance, row: u32): u8
+		if row == 0 then return app.col_hair
+		elseif row == 1 then return app.col_torso
+		elseif row == 2 then return app.col_legs
+		elseif row == 3 then return app.col_feet
+		else return app.col_skin end
+	end
+
+	function color_set(app: *CharAppearance, row: u32, val: u8)
+		if row == 0 then app.col_hair = val
+		elseif row == 1 then app.col_torso = val
+		elseif row == 2 then app.col_legs = val
+		elseif row == 3 then app.col_feet = val
+		else app.col_skin = val end
+	end
+
+	function color_swatch(row: u32, idx: u8): u32
+		if row == 0 then return palette_hair(idx)
+		elseif row == 1 then return palette_torso(idx)
+		elseif row == 2 then return palette_legs(idx)
+		elseif row == 3 then return palette_feet(idx)
+		else return palette_skin(idx) end
+	end
+
+	function color_label(row: u32): *const u8
+		if row == 0 then return "Hair"
+		elseif row == 1 then return "Torso"
+		elseif row == 2 then return "Legs"
+		elseif row == 3 then return "Boots"
+		else return "Skin" end
+	end
+
+	function draw_style_row(sfb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, app: *const CharAppearance, sx: i32, ry: i32, row: u32)
+		local disabled: bool = (row == 1 and app.gender == 1)
+		local lbl_col: u32 = COL_TEXT_WHITE
+		if disabled then
+			lbl_col = COL_TEXT_MUTED
+		end
+		ui_text(sfb, bank, sx, ry + 6, style_label(row), lbl_col)
+
+		local btn_col: u32 = COL_BTN_BG
+		if disabled then
+			btn_col = COL_SLOT_BG
+		end
+		draw_btn(sfb, sx + 54, ry, 24, 24, btn_col)
+		ui_text_bold(sfb, bank, sx + 62, ry + 6, "<", lbl_col)
+
+		swfb.draw_rect_filled(sfb, sx + 80, ry, 54, 24, COL_SLOT_BG)
+		swfb.draw_rect_outline(sfb, sx + 80, ry, 54, 24, COL_BORDER)
+		if disabled then
+			ui_text(sfb, bank, sx + 104, ry + 6, "-", COL_TEXT_MUTED)
+		else
+			local cur: u32 = (style_value(app, row) as u32) + 1
+			local cnt: u32 = style_count(app.gender, row) as u32
+			ui_u32(sfb, bank, sx + 92, ry + 6, cur, COL_TEXT_GOLD)
+			ui_text(sfb, bank, sx + 104, ry + 6, "/", COL_TEXT_MUTED)
+			ui_u32(sfb, bank, sx + 114, ry + 6, cnt, COL_TEXT_WHITE)
+		end
+
+		draw_btn(sfb, sx + 136, ry, 24, 24, btn_col)
+		ui_text_bold(sfb, bank, sx + 144, ry + 6, ">", lbl_col)
+	end
+
+	function draw_color_row(sfb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, app: *const CharAppearance, cx: i32, ry: i32, row: u32)
+		ui_text(sfb, bank, cx, ry + 6, color_label(row), COL_TEXT_WHITE)
+		draw_btn(sfb, cx + 46, ry, 24, 24, COL_BTN_BG)
+		ui_text_bold(sfb, bank, cx + 54, ry + 6, "<", COL_TEXT_WHITE)
+
+		local cidx: u8 = color_value(app, row)
+		local sw: u32 = color_swatch(row, cidx)
+		if sw == 0 then
+			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, COL_SLOT_BG)
+			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER)
+			ui_text(sfb, bank, cx + 82, ry + 6, "Orig", COL_TEXT_MUTED)
+		else
+			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, sw)
+			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER_HI)
+		end
+
+		draw_btn(sfb, cx + 122, ry, 24, 24, COL_BTN_BG)
+		ui_text_bold(sfb, bank, cx + 130, ry + 6, ">", COL_TEXT_WHITE)
+	end
+
+	// ---- 5. Build 578 Character Creation Modal Draw & Click ----
+
+	export function char_create_draw(sfb: *swfb.SwFb, hud: *const swfb.HudLayout, bank: *const assets.Rs578AssetBank, pv: *const CharPreviewBuf, app: *const CharAppearance)
+		if sfb == nil or app == nil then
+			return
+		end
+		local mx0: i32 = modal_origin_x(hud)
+		local my0: i32 = modal_origin_y(hud)
+
+		// Outer stone modal frame + double gold/stone border
+		swfb.draw_rect_filled(sfb, mx0, my0, MODAL_W, MODAL_H, COL_PANEL_BG)
+		swfb.draw_rect_outline(sfb, mx0, my0, MODAL_W, MODAL_H, COL_TEXT_GOLD)
+		swfb.draw_rect_outline(sfb, mx0 + 1, my0 + 1, MODAL_W - 2, MODAL_H - 2, COL_BORDER)
+
+		// Title bar
+		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 2, MODAL_W - 4, 26, COL_PANEL_MID)
+		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 28, MODAL_W - 4, 1, COL_BORDER_HI)
+		ui_text_bold(sfb, bank, mx0 + 16, my0 + 8, "CHARACTER DESIGN", COL_TEXT_GOLD)
+
+		// Close [X]
+		draw_btn(sfb, mx0 + MODAL_W - 26, my0 + 4, 22, 20, COL_BTN_CRIMSON)
+		ui_text_bold(sfb, bank, mx0 + MODAL_W - 19, my0 + 8, "X", COL_TEXT_WHITE)
+
+		// Left column: 192x240 3D preview viewport
+		swfb.draw_rect_outline(sfb, mx0 + 15, my0 + 35, (CHAR_PREV_W as i32) + 2, (CHAR_PREV_H as i32) + 2, COL_BORDER_HI)
+		if pv ~= nil and pv.color ~= nil then
+			blit_preview(sfb, pv, mx0 + 16, my0 + 36)
+		else
+			swfb.draw_rect_filled(sfb, mx0 + 16, my0 + 36, CHAR_PREV_W as i32, CHAR_PREV_H as i32, COL_PREV_BG)
+		end
+
+		// Preview controls: [ < ] [ Wave ] [ > ]
+		draw_btn(sfb, mx0 + 16, my0 + 284, 52, 24, COL_BTN_BG)
+		ui_text_bold(sfb, bank, mx0 + 38, my0 + 290, "<", COL_TEXT_WHITE)
+		draw_btn(sfb, mx0 + 74, my0 + 284, 76, 24, COL_BTN_BG)
+		ui_text_bold(sfb, bank, mx0 + 96, my0 + 290, "Wave", COL_TEXT_GOLD)
+		draw_btn(sfb, mx0 + 156, my0 + 284, 52, 24, COL_BTN_BG)
+		ui_text_bold(sfb, bank, mx0 + 178, my0 + 290, ">", COL_TEXT_WHITE)
+
+		// Right column: Gender toggle
+		local male_bg: u32 = COL_BTN_BG
+		local fem_bg: u32 = COL_BTN_BG
+		if app.gender == 0 then
+			male_bg = COL_BTN_ACTIVE
+		else
+			fem_bg = COL_BTN_ACTIVE
+		end
+		draw_btn(sfb, mx0 + 224, my0 + 36, 156, 26, male_bg)
+		ui_text_bold(sfb, bank, mx0 + 286, my0 + 43, "Male", COL_TEXT_WHITE)
+		draw_btn(sfb, mx0 + 388, my0 + 36, 156, 26, fem_bg)
+		ui_text_bold(sfb, bank, mx0 + 444, my0 + 43, "Female", COL_TEXT_WHITE)
+
+		// Sub-columns: Styles (left) + Colors (right)
+		local sx: i32 = mx0 + 224
+		local cx: i32 = mx0 + 396
+		ui_text_bold(sfb, bank, sx, my0 + 72, "STYLES", COL_TEXT_GOLD)
+		ui_text_bold(sfb, bank, cx, my0 + 72, "COLORS", COL_TEXT_GOLD)
+
+		local srow: u32 = 0
+		while srow < 7 do
+			draw_style_row(sfb, bank, app, sx, my0 + 90 + (srow as i32) * 31, srow)
+			srow += 1
+		end
+
+		local crow: u32 = 0
+		while crow < 5 do
+			draw_color_row(sfb, bank, app, cx, my0 + 90 + (crow as i32) * 31, crow)
+			crow += 1
+		end
+
+		// Bottom bar divider & actions
+		swfb.draw_rect_filled(sfb, mx0 + 16, my0 + 315, MODAL_W - 32, 1, COL_BORDER)
+		draw_btn(sfb, mx0 + 16, my0 + 324, 192, 30, COL_BTN_CYAN)
+		ui_text_bold(sfb, bank, mx0 + 74, my0 + 333, "Randomize", COL_TEXT_WHITE)
+
+		draw_btn(sfb, mx0 + 224, my0 + 324, 320, 30, COL_BTN_CRIMSON)
+		ui_text_bold(sfb, bank, mx0 + 336, my0 + 333, "Confirm Look", COL_TEXT_GOLD)
+	end
+
+	export function char_create_click(hud: *const swfb.HudLayout, mouse_xy: u64, pv: *CharPreviewBuf, app: *CharAppearance, now_ns: u64): u32
+		if app == nil then
+			return CHAR_ACT_NONE
+		end
+		char_appearance_sanitize(app)
+		local mx: i32 = (mouse_xy & 0xFFFFFFFF) as i32
+		local my: i32 = (mouse_xy >> 32) as i32
+		local mx0: i32 = modal_origin_x(hud)
+		local my0: i32 = modal_origin_y(hud)
+
+		// Close [X]
+		if pt_in_rect(mx, my, mx0 + MODAL_W - 26, my0 + 4, 22, 20) then
+			return CHAR_ACT_CANCEL
+		end
+
+		// Preview controls: [ < ] [ Wave ] [ > ]
+		if pv ~= nil then
+			if pt_in_rect(mx, my, mx0 + 16, my0 + 284, 52, 24) then
+				pv.auto_spin = 0
+				pv.yaw_rad -= 0.45
+				if pv.yaw_rad < 0.0 then
+					pv.yaw_rad += 6.28318530
+				end
+				return CHAR_ACT_NONE
+			elseif pt_in_rect(mx, my, mx0 + 74, my0 + 284, 76, 24) then
+				pv.emote_until_ns = now_ns + 2400000000
+				return CHAR_ACT_NONE
+			elseif pt_in_rect(mx, my, mx0 + 156, my0 + 284, 52, 24) then
+				pv.auto_spin = 0
+				pv.yaw_rad += 0.45
+				if pv.yaw_rad > 6.28318530 then
+					pv.yaw_rad -= 6.28318530
+				end
+				return CHAR_ACT_NONE
+			end
+		end
+
+		// Gender toggle: [ Male ] [ Female ]
+		if pt_in_rect(mx, my, mx0 + 224, my0 + 36, 156, 26) then
+			if app.gender ~= 0 then
+				app.gender = 0
+				app.customized = 1
+				char_appearance_sanitize(app)
+				return CHAR_ACT_CHANGED
+			end
+			return CHAR_ACT_NONE
+		elseif pt_in_rect(mx, my, mx0 + 388, my0 + 36, 156, 26) then
+			if app.gender ~= 1 then
+				app.gender = 1
+				app.customized = 1
+				char_appearance_sanitize(app)
+				return CHAR_ACT_CHANGED
+			end
+			return CHAR_ACT_NONE
+		end
+
+		// Style selectors (7 rows)
+		local sx: i32 = mx0 + 224
+		local srow: u32 = 0
+		while srow < 7 do
+			local ry: i32 = my0 + 90 + (srow as i32) * 31
+			if not (srow == 1 and app.gender == 1) then
+				local cnt: u8 = style_count(app.gender, srow)
+				local cur: u8 = style_value(app, srow)
+				if pt_in_rect(mx, my, sx + 54, ry, 24, 24) then
+					local nxt: u8 = ((cur + cnt - 1) % cnt) as u8
+					style_set(app, srow, nxt)
+					app.customized = 1
+					return CHAR_ACT_CHANGED
+				elseif pt_in_rect(mx, my, sx + 136, ry, 24, 24) then
+					local nxt: u8 = ((cur + 1) % cnt) as u8
+					style_set(app, srow, nxt)
+					app.customized = 1
+					return CHAR_ACT_CHANGED
+				end
+			end
+			srow += 1
+		end
+
+		// Color swatch selectors (5 rows)
+		local cx: i32 = mx0 + 396
+		local crow: u32 = 0
+		while crow < 5 do
+			local ry: i32 = my0 + 90 + (crow as i32) * 31
+			local cnt: u8 = color_count(crow)
+			local cur: u8 = color_value(app, crow)
+			if pt_in_rect(mx, my, cx + 46, ry, 24, 24) then
+				local nxt: u8 = ((cur + cnt - 1) % cnt) as u8
+				color_set(app, crow, nxt)
+				app.customized = 1
+				return CHAR_ACT_CHANGED
+			elseif pt_in_rect(mx, my, cx + 122, ry, 24, 24) then
+				local nxt: u8 = ((cur + 1) % cnt) as u8
+				color_set(app, crow, nxt)
+				app.customized = 1
+				return CHAR_ACT_CHANGED
+			end
+			crow += 1
+		end
+
+		// Bottom bar: [ Randomize ] & [ Confirm Look ]
+		if pt_in_rect(mx, my, mx0 + 16, my0 + 324, 192, 30) then
+			char_appearance_randomize(app, now_ns ^ 0x9E3779B97F4A7C15)
+			return CHAR_ACT_CHANGED
+		elseif pt_in_rect(mx, my, mx0 + 224, my0 + 324, 320, 30) then
+			app.customized = 1
+			char_appearance_sanitize(app)
+			return CHAR_ACT_CONFIRM
+		end
+
+		return CHAR_ACT_NONE
+	end
+
+end

@@ -394,6 +394,20 @@ region text
 		return send_noise_pkt(r, slot, slot_idx, proto.S2C_COMBAT_HIT, &buf[0], 8)
 	end
 
+	function send_player_appearance(r: *Reactor, slot: *ConnSlot, slot_idx: u32, player_idx: u16, app: *const u8): bool
+		local buf: [20]u8
+		buf[0] = (player_idx & 0xFF) as u8
+		buf[1] = ((player_idx >> 8) & 0xFF) as u8
+		buf[2] = 0
+		buf[3] = 0
+		local ai: usize = 0
+		while ai < 16 do
+			buf[4 + ai] = app[ai]
+			ai += 1
+		end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_PLAYER_APPEARANCE, &buf[0], 20)
+	end
+
 	function rx_consume(slot: *ConnSlot, n: usize)
 		local n32: u32 = n as u32
 		if n32 >= slot.rx_len then
@@ -673,6 +687,25 @@ region text
 			if not send_login_gameplay_snapshot(r, slot, slot_idx, &r.sim.players[pid as usize]) then
 				burst_ok = false
 			end
+			if burst_ok and pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[pid as usize].appearance[13] ~= 0 then
+				if not send_player_appearance(r, slot, slot_idx, pid as u16, &r.sim.players[pid as usize].appearance[0]) then
+					burst_ok = false
+				end
+			end
+			if burst_ok then
+				local ci: u32 = 0
+				while ci < MAX_CONNS and burst_ok do
+					if ci ~= slot_idx and r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+						local cpid: u32 = r.conns[ci as usize].pid
+						if cpid < gameplay.SIM_MAX_PLAYERS and r.sim.players[cpid as usize].appearance[13] ~= 0 then
+							if not send_player_appearance(r, slot, slot_idx, cpid as u16, &r.sim.players[cpid as usize].appearance[0]) then
+								burst_ok = false
+							end
+						end
+					end
+					ci += 1
+				end
+			end
 		end
 
 		if not burst_ok then
@@ -688,6 +721,20 @@ region text
 		slot.known_players = new_pmask
 		slot.known_npcs = new_nmask
 		slot.state = CONN_IN_WORLD
+
+		if r.sim ~= (0 as *gameplay.SimWorld) and pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[pid as usize].appearance[13] ~= 0 then
+			local ci: u32 = 0
+			while ci < MAX_CONNS do
+				if ci ~= slot_idx and r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+					local cslot: *ConnSlot = &r.conns[ci as usize]
+					if not send_player_appearance(r, cslot, ci, pid as u16, &r.sim.players[pid as usize].appearance[0]) then
+						conn_close(r, ci)
+					end
+				end
+				ci += 1
+			end
+		end
+
 		return 1
 	end
 
@@ -1043,6 +1090,34 @@ region text
 		return 1
 	end
 
+	function handle_set_appearance(r: *Reactor, slot: *ConnSlot, slot_idx: u32, rx_pt: *const u8, poff: usize): i32
+		if r.sim == (0 as *gameplay.SimWorld) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 1
+		end
+		local app_ptr: *const u8 = ((rx_pt as u64) + (poff as u64)) as *const u8
+		if not gameplay.sim_player_set_appearance(r.sim, slot.pid, app_ptr) then
+			return 1
+		end
+		// Appearance persists atomically alongside GE escrow refund in conn_close/shutdown (avoids per-packet fsync DoS)
+		local pid_u16: u16 = slot.pid as u16
+		local sanitized: *const u8 = &r.sim.players[slot.pid as usize].appearance[0]
+		local ci: u32 = 0
+		while ci < MAX_CONNS do
+			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+				local cslot: *ConnSlot = &r.conns[ci as usize]
+				if not send_player_appearance(r, cslot, ci, pid_u16, sanitized) then
+					if ci == slot_idx then
+						return -1
+					else
+						conn_close(r, ci)
+					end
+				end
+			end
+			ci += 1
+		end
+		return 1
+	end
+
 	// Processes one complete buffered message/frame for slot `idx`.
 	// Returns: 1 = consumed a frame (may have more), 0 = need more bytes, -1 = disconnect.
 	function process_one_frame(r: *Reactor, idx: u32, now_ns: u64): i32
@@ -1223,6 +1298,11 @@ region text
 				local spell_id: u16   = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local target_idx: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
 				return handle_cast_spell(r, slot, idx, spell_id, target_idx)
+			elseif hdr.opcode == proto.C2S_SET_APPEARANCE then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 16 then
+					return -1
+				end
+				return handle_set_appearance(r, slot, idx, &rx_pt[0], poff)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
