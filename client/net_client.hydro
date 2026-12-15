@@ -192,10 +192,11 @@ export struct NetClient
 	pend_tx_id:            u32
 	_seq_pad:              u32
 	ground_items:          [64]NetGroundItem
-	xp_drop_skill:         u8
+	xp_drop_skill:         [4]u8
+	xp_drop_head:          u8
 	_xpad0:                [3]u8
-	xp_drop_amt:           u32
-	xp_drop_start_ns:      u64
+	xp_drop_amt:           [4]u32
+	xp_drop_start_ns:      [4]u64
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -572,9 +573,14 @@ region text
 		smem.zero(&nc.chat_msgs[0], 384)
 		smem.zero(&nc.loc_changes[0] as *u8, sizeof(proto.PktLocChange) * (NET_LOC_RING_CAP as usize))
 		smem.zero(&nc.rx_pt[0], proto.NOISE_MAX_FRAME_CT)
-		nc.xp_drop_skill = 0
-		nc.xp_drop_amt = 0
-		nc.xp_drop_start_ns = 0
+		nc.xp_drop_head = 0
+		local xdi: usize = 0
+		while xdi < 4 do
+			nc.xp_drop_skill[xdi] = 0
+			nc.xp_drop_amt[xdi] = 0
+			nc.xp_drop_start_ns[xdi] = 0
+			xdi += 1
+		end
 	end
 
 	// Disconnects from server, sends C2S_LOGOUT best-effort, scrubs Noise ciphers, and closes socket.
@@ -1390,6 +1396,10 @@ region text
 					if nc.pray_cur == 0 then
 						nc.pray_active_mask = 0
 					end
+					if nc.hp_cur > 0 and nc.local_player.anim_kind == 2 then
+						nc.local_player.anim_kind = 0
+						nc.local_player.anim_start_ns = 0
+					end
 				elseif hdr.opcode == proto.S2C_GPI_SYNC then
 					local self_d: sync.PlayerSyncDelta
 					local others: [16]sync.PlayerSyncDelta
@@ -1400,6 +1410,12 @@ region text
 					end
 					nc.local_player.active = 1
 					nc.local_player.entity_id = self_d.player_idx
+					if self_d.move_kind == sync.MOVE_TELE then
+						nc.local_player.anim_kind = 0
+						nc.local_player.anim_start_ns = 0
+						nc.local_player.hit_active = 0
+						nc.local_player.hit_until_ns = 0
+					end
 					apply_player_move(&nc.local_player, &self_d, now_ns)
 
 					local seen: [16]u8
@@ -1522,6 +1538,12 @@ region text
 								return -1
 							end
 							nc.npcs[slot as usize].npc_type = nd.npc_type
+							if nd.move_kind == sync.MOVE_TELE then
+								nc.npcs[slot as usize].anim_kind = 0
+								nc.npcs[slot as usize].anim_start_ns = 0
+								nc.npcs[slot as usize].hit_active = 0
+								nc.npcs[slot as usize].hit_until_ns = 0
+							end
 							apply_npc_move(&nc.npcs[slot as usize], nd, now_ns)
 							seen[slot as usize] = 1
 						end
@@ -1583,9 +1605,11 @@ region text
 					if sid < 24 then
 						local old_xp: u32 = nc.skill_xp[sid as usize]
 						if sxp > old_xp and nc.gpi_count > 0 then
-							nc.xp_drop_skill = sid
-							nc.xp_drop_amt = sxp - old_xp
-							nc.xp_drop_start_ns = now_ns
+							local xslot: usize = (nc.xp_drop_head & 3) as usize
+							nc.xp_drop_skill[xslot] = sid
+							nc.xp_drop_amt[xslot] = sxp - old_xp
+							nc.xp_drop_start_ns[xslot] = now_ns
+							nc.xp_drop_head = (nc.xp_drop_head + 1) & 3
 						end
 						nc.skill_lvl[sid as usize] = slvl
 						nc.skill_xp[sid as usize] = sxp
@@ -1670,13 +1694,13 @@ region text
 							end
 						end
 					elseif tkind == 0 then
-						nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
-						nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
 						if hp_max_b == 0 and nc.hp_max > 0 then
 							hp_max = nc.hp_max as u16
 						end
-						nc.hitsplat_hp_max = hp_max
 						if tidx == (nc.local_pid as u8) or tidx == 0 then
+							nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
+							nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
+							nc.hitsplat_hp_max = hp_max
 							nc.local_player.hit_dmg = hit_dmg
 							nc.local_player.hit_hp = hit_hp
 							nc.local_player.hit_max = hp_max
@@ -1686,6 +1710,8 @@ region text
 								nc.local_player.anim_kind = 2
 								nc.local_player.anim_start_ns = now_ns
 							end
+						else
+							nc.hitsplat_active = 0
 						end
 						if (src_pk & 0x80) ~= 0 then
 							local atk_id: u16 = (src_pk & 0x3F) as u16

@@ -1462,7 +1462,7 @@ region text
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or item_id == 0 then
 			return 0
 		end
-		if s.players[pid].active == 0 then
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 then
 			return 0
 		end
 		if w ~= (0 as *world.WorldState) and (w.players[pid].active == 0 or w.players[pid].hp_cur == 0) then

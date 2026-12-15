@@ -2109,17 +2109,21 @@ region text
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
 					return -1
 				end
-				slot.pend_kind = 0
-				slot.bank_open = 0
-				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
-					r.sim.players[slot.pid as usize].target_npc = 0
-				end
 				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
 				local rc: u8  = rx_pt[poff + 4] & 1
 				local seq: u8 = rx_pt[poff + 5]
 				if seq ~= 0 then
 					slot.staged_walk_seq = seq
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
+					slot.latched_kind = LATCH_NONE
+					return 1
+				end
+				slot.pend_kind = 0
+				slot.bank_open = 0
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					r.sim.players[slot.pid as usize].target_npc = 0
 				end
 				// Last-write-wins intent latch: guarantees <= 1 BFS/player/tick AND zero silently dropped clicks at any CPS!
 				if dx < 64 and dy < 64 then
@@ -2142,6 +2146,10 @@ region text
 				local seq: u8      = rx_pt[poff + 3]
 				if seq ~= 0 then
 					slot.staged_walk_seq = seq
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
+					slot.latched_kind = LATCH_NONE
+					return 1
 				end
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					// Never drop the player's latest intent under spam-click: latch for next tick!
@@ -2173,6 +2181,10 @@ region text
 				if seq ~= 0 then
 					slot.staged_walk_seq = seq
 				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
+					slot.latched_kind = LATCH_NONE
+					return 1
+				end
 				if lx >= 64 or ly >= 64 then
 					return 1
 				end
@@ -2194,13 +2206,17 @@ region text
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
 				end
-				slot.pend_kind = 0
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local run_ov: u8   = rx_pt[poff + 2] & 3
 				local seq: u8      = rx_pt[poff + 3]
 				if seq ~= 0 then
 					slot.staged_walk_seq = seq
 				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
+					slot.latched_kind = LATCH_NONE
+					return 1
+				end
+				slot.pend_kind = 0
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					slot.latched_kind = LATCH_ATTACK_NPC
 					slot.latched_opt  = run_ov
@@ -2265,6 +2281,13 @@ region text
 				local skill_kind: u8 = rx_pt[poff + 0]
 				local node_tier: u8  = rx_pt[poff + 1]
 				local aux_flag: u16  = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				// When real Lumbridge collision is loaded, raw C2S_SKILL_ACTION only accepts COMBAT_OPT;
+				// trees/range/furnace MUST go through proximity-checked C2S_INTERACT_LOC -> dispatch_region_loc_action.
+				if skill_kind ~= gameplay.SKILL_ACT_COMBAT_OPT and r.world ~= (0 as *world.WorldState)
+					and r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50
+					and r.world.grids[0].flags[(36 << 6) | 35] ~= 0 then
+					return 1
+				end
 				slot.pend_kind = 0
 				return handle_skill_action(r, slot, idx, skill_kind, node_tier, aux_flag)
 			elseif hdr.opcode == proto.C2S_CAST_SPELL then
@@ -2298,6 +2321,10 @@ region text
 				local seq: u8     = rx_pt[poff + 6]
 				if seq ~= 0 then
 					slot.staged_walk_seq = seq
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
+					slot.latched_kind = LATCH_NONE
+					return 1
 				end
 				slot.latched_kind = LATCH_NONE
 				apply_run_override(r.world, slot.pid, run_ov)
@@ -2673,7 +2700,10 @@ region text
 				if lslot.state == CONN_IN_WORLD and lslot.pid ~= 0 and lslot.latched_kind ~= LATCH_NONE then
 					local lk: u8 = lslot.latched_kind
 					lslot.latched_kind = LATCH_NONE
-					if lk == LATCH_WALK then
+					local is_dying: bool = r.sim ~= (0 as *gameplay.SimWorld) and lslot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[lslot.pid as usize].dying_ticks > 0
+					if is_dying then
+						lslot.pend_kind = 0
+					elseif lk == LATCH_WALK then
 						world.world_queue_walk(r.world, lslot.pid, lslot.latched_x, lslot.latched_y, lslot.latched_opt)
 					elseif lk == LATCH_INTERACT_NPC then
 						local lrun: u8 = (lslot.latched_meta & 3) as u8
@@ -2714,7 +2744,9 @@ region text
 				if r.conns[pi_arr as usize].state == CONN_IN_WORLD and r.conns[pi_arr as usize].pid ~= 0 and r.conns[pi_arr as usize].pend_kind ~= 0 then
 					local aslot: *ConnSlot = &r.conns[pi_arr as usize]
 					local apid: u32 = aslot.pid
-					if aslot.pend_kind == 1 then
+					if r.sim ~= (0 as *gameplay.SimWorld) and apid < gameplay.SIM_MAX_PLAYERS and r.sim.players[apid as usize].dying_ticks > 0 then
+						aslot.pend_kind = 0
+					elseif aslot.pend_kind == 1 then
 						if world.world_can_interact_npc(r.world, apid, aslot.pend_id) then
 							local nid_u: u16 = aslot.pend_id as u16
 							local nop_u: u8  = aslot.pend_opt

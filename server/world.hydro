@@ -618,19 +618,21 @@ region text
 						end
 					end
 					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
-						local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
-						local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
-						local out_xy: u32 = 0
-						local ng: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
-						if pathfind.npc_dumb_step(ng, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
-							local nx: u32 = pathfind.unpack_x(out_xy)
-							local ny: u32 = pathfind.unpack_y(out_xy)
-							local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
-							local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
-							w.npcs[ni].dir1 = dir_from_delta(dx, dy)
-							w.npcs[ni].move_kind = sync.MOVE_WALK
-							w.npcs[ni].x = nx as u16
-							w.npcs[ni].y = ny as u16
+						if not world_can_interact_npc(w, tpid, ni) then
+							local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
+							local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
+							local out_xy: u32 = 0
+							local ng: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+							if pathfind.npc_dumb_step(ng, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
+								local nx: u32 = pathfind.unpack_x(out_xy)
+								local ny: u32 = pathfind.unpack_y(out_xy)
+								local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
+								local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
+								w.npcs[ni].dir1 = dir_from_delta(dx, dy)
+								w.npcs[ni].move_kind = sync.MOVE_WALK
+								w.npcs[ni].x = nx as u16
+								w.npcs[ni].y = ny as u16
+							end
 						end
 					elseif w.npcs[ni].wander_r > 0 then
 						// Deterministic natural RS2 idle wander (~1-in-8 ticks) within wander_r of spawn tile

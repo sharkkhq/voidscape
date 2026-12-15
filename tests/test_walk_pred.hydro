@@ -434,6 +434,114 @@ region text
 		local e7z: f32 = mout.z - 44.5
 		if e7x * e7x + e7z * e7z > 0.01 then return 103 end
 
+		// =====================================================================
+		// GATE 8: Combat Stance (Aggressive -> Strength XP + 4/3 HP XP) + NPC Retaliation
+		//         + 3-Tick Dying State + Floor Bones Drop + Pickup!
+		// =====================================================================
+		// Switch to Aggressive stance (style=1, auto_retaliate=1)
+		if not netc.net_client_send_skill_action(c, gameplay.SKILL_ACT_COMBAT_OPT, 1, 1) then return 110 end
+		t += 10_000_000
+		pump_once(c, r, t)
+		if sim.players[pid_cur].combat_style ~= 1 then return 111 end
+
+		// Spawn fresh Goblin at (21, 44) adjacent to player at (20, 44) with 4 HP & max_hit=1
+		w.npcs[0].active = 1; w.npcs[0].x = 21; w.npcs[0].y = 44; w.npcs[0].spawn_x = 21; w.npcs[0].spawn_y = 44
+		w.npcs[0].plane = 0; w.npcs[0].npc_type = 100; w.npcs[0].target_player = 0; w.npcs[0].flags = 0
+		w.npc_freeze_until[0] = 0
+		sim.npcs[0].active = 1; sim.npcs[0].alive = 1; sim.npcs[0].hp_cur = 4; sim.npcs[0].hp_max = 4; sim.npcs[0].def_lvl = 1
+		sim.npcs[0].max_hit = 1; sim.npcs[0].attackable = 1; sim.npcs[0].attack_cd = 0; sim.npcs[0].dying_ticks = 0
+		local str_xp_0: u32 = sim.players[pid_cur].xp[2]
+		local hp_xp_0: u32  = sim.players[pid_cur].xp[3]
+		w.players[pid_cur].hp_cur = 50
+		w.players[pid_cur].hp_max = 50
+
+		if not netc.net_client_send_attack_npc_run(c, 0, proto.RUN_OVERRIDE_RUN) then return 112 end
+		t += 10_000_000
+		pump_once(c, r, t)
+		if c.connected == 0 then return 121 end
+		if sim.players[pid_cur].target_npc ~= 1 then return 122 end
+		local saw_dying: bool = false
+		local saw_retal: bool = false
+		local ktick: u32 = 0
+		while ktick < 90 do
+			t += TICK_NS
+			if (ktick & 7) == 7 then
+				netc.net_client_send_ping(c)
+			end
+			pump_once(c, r, t)
+			if c.connected == 0 then return (130 + ktick) as i64 end
+			if sim.npcs[0].dying_ticks > 0 then
+				// During dying_ticks, NPC MUST remain alive & active for 1.8s death anim!
+				if sim.npcs[0].alive == 0 or w.npcs[0].active == 0 then return 113 end
+				saw_dying = true
+			end
+			if c.local_player.hit_active ~= 0 then
+				saw_retal = true
+			end
+			if sim.npcs[0].alive == 0 then
+				break
+			end
+			ktick += 1
+		end
+		if c.connected == 0 then return 123 end
+		if sim.npcs[0].hp_cur > 0 then return 124 end
+		if sim.npcs[0].alive ~= 0 then return 125 end
+		if w.npcs[0].active ~= 0 then return 114 end
+		if not saw_dying then return 115 end
+		if not saw_retal then return 116 end
+		// Aggressive stance MUST have awarded Strength XP (skill 2) & Hitpoints XP (skill 3) + BOTH in XP drop ring!
+		if sim.players[pid_cur].xp[2] <= str_xp_0 or sim.players[pid_cur].xp[3] <= hp_xp_0 then return 117 end
+		local saw_str_drop: bool = false
+		local saw_hp_drop: bool  = false
+		local xdi: usize = 0
+		while xdi < 4 do
+			if c.xp_drop_amt[xdi] > 0 and c.xp_drop_skill[xdi] == 2 then saw_str_drop = true end
+			if c.xp_drop_amt[xdi] > 0 and c.xp_drop_skill[xdi] == 3 then saw_hp_drop = true end
+			xdi += 1
+		end
+		if not saw_str_drop or not saw_hp_drop then return 118 end
+		// Bones (item 526) MUST have dropped onto the floor at (21, 44) and synced to NetClient!
+		local found_bones_gi: i32 = -1
+		local gi_s: u32 = 0
+		while gi_s < netc.MAX_NET_GROUND_ITEMS do
+			if c.ground_items[gi_s as usize].active ~= 0 and c.ground_items[gi_s as usize].item_id == 526 and c.ground_items[gi_s as usize].x == 21 and c.ground_items[gi_s as usize].y == 44 then
+				found_bones_gi = gi_s as i32
+				break
+			end
+			gi_s += 1
+		end
+		if found_bones_gi < 0 then return 119 end
+
+		// =====================================================================
+		// GATE 9: Player Death (3-tick dying, movement blocked!) -> Respawn Full HP & Clean Anim!
+		// =====================================================================
+		w.npcs[0].active = 1; w.npcs[0].x = 21; w.npcs[0].y = 44; w.npcs[0].target_player = pid_cur as u16
+		sim.npcs[0].active = 1; sim.npcs[0].alive = 1; sim.npcs[0].hp_cur = 99; sim.npcs[0].hp_max = 99
+		sim.npcs[0].def_lvl = 99; sim.npcs[0].max_hit = 20; sim.npcs[0].attack_cd = 1; sim.npcs[0].dying_ticks = 0
+		sim.players[pid_cur].target_npc = 0
+		sim.players[pid_cur].auto_ret_off = 1
+		w.players[pid_cur].hp_cur = 1
+		local saw_p_dying: bool = false
+		local saw_p_resp: bool = false
+		local ptick: u32 = 0
+		while ptick < 40 do
+			t += TICK_NS
+			pump_once(c, r, t)
+			if sim.players[pid_cur].dying_ticks > 0 then
+				saw_p_dying = true
+				// Try to walk away while dying -> MUST be ignored by server!
+				local _w_ign: bool = netc.net_client_send_walk(c, 15, 44, 1)
+				if w.players[pid_cur].x ~= 20 or w.players[pid_cur].y ~= 44 then return 126 end
+			end
+			if saw_p_dying and sim.players[pid_cur].dying_ticks == 0 and w.players[pid_cur].hp_cur == w.players[pid_cur].hp_max and w.players[pid_cur].x == 32 and w.players[pid_cur].y == 32 then
+				if c.local_player.anim_kind ~= 0 or c.local_player.hit_active ~= 0 then return 127 end
+				saw_p_resp = true
+				break
+			end
+			ptick += 1
+		end
+		if not saw_p_dying or not saw_p_resp then return 120 end
+
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)
 		world.world_free_doors(w)
@@ -444,7 +552,7 @@ region text
 		vm.free(smem_p, SIM_ALLOC_BYTES)
 		vm.free(wmem, world.WORLD_ALLOC_BYTES)
 
-		write_msg("[PASS] test_walk_pred (0ms run/odd-step, 20-click LWW+C0, stale MOVE_NONE, door slam, 0ms door/NPC chase, 300-click 254-window)\n")
+		write_msg("[PASS] test_walk_pred (9 gates: 0ms run/odd-step, 20+300-click LWW+254w, door slam, stance XP, NPC retal/death/drops, player respawn)\n")
 		return 0
 	end
 
