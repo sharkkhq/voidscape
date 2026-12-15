@@ -15,6 +15,7 @@ import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
+import "build/gen/engine/sim/combat.hydro.asm" as combat
 import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
@@ -525,6 +526,17 @@ region text
 		return true
 	end
 
+	function send_full_equip(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ps: *const gameplay.PlayerSim): bool
+		local i: u32 = 0
+		while i < cont.EQUIP_SLOTS do
+			if not send_container_slot(r, slot_idx, gameplay.CONT_EQUIP, i as u8, ps.equip_slots[i as usize].item_id, ps.equip_slots[i as usize].amount) then
+				return false
+			end
+			i += 1
+		end
+		return true
+	end
+
 	function send_full_bank(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ps: *const gameplay.PlayerSim): bool
 		local i: u32 = 0
 		while i < gameplay.SIM_BANK_SLOTS do
@@ -536,7 +548,86 @@ region text
 		return true
 	end
 
-	function send_login_gameplay_snapshot(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ps: *const gameplay.PlayerSim): bool
+	function flush_combat_varps(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pid: u32): bool
+		if r.sim == (0 as *gameplay.SimWorld) or pid == 0 or pid >= gameplay.SIM_MAX_PLAYERS then
+			return true
+		end
+		local p: *const gameplay.PlayerSim = &r.sim.players[pid as usize]
+		local auto_ret_on: u32 = 0
+		if p.auto_ret_off == 0 then
+			auto_ret_on = 1
+		end
+		local style_val: u32 = ((p.combat_style as u32) & 7) | (auto_ret_on << 4) | (((p.spec_armed & 1) as u32) << 5) | (((p.autocast_def & 1) as u32) << 6)
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_COMBAT_STYLE, style_val) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_SPEC_ENERGY, (p.spec_energy as u32) / 10) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_PRAYER_MASK, p.pray.active_mask) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_AUTOCAST_SPELL, p.autocast_spell as u32) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_COMBAT_LEVEL, gameplay.sim_player_combat_level(p)) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_PRAYER_BOOK, p.prayer_book as u32) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_SPELLBOOK, p.spellbook as u32) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_QUICK_PRAYER_MASK, p.quick_pray_mask) then
+			return false
+		end
+		r.sim.dirty_combat_varps[pid as usize] = 0
+		return true
+	end
+
+	function broadcast_proj_events(r: *Reactor)
+		if r.sim == (0 as *gameplay.SimWorld) or r.sim.proj_count == 0 then
+			return
+		end
+		local count: u32 = r.sim.proj_count
+		if count > 32 then
+			count = 32
+		end
+		r.sim.proj_count = 0
+		local pi: u32 = 0
+		while pi < count do
+			local ev: *const gameplay.SimProjEvent = &r.sim.proj_events[pi as usize]
+			local pkt: proto.PktProjectile
+			pkt.proj_kind = ev.proj_kind
+			pkt.src_kind  = ev.src_kind
+			pkt.src_idx   = ev.src_idx
+			pkt.dst_kind  = ev.dst_kind
+			pkt.dst_idx   = ev.dst_idx
+			pkt.src_x     = ev.src_x
+			pkt.src_y     = ev.src_y
+			pkt.dst_x     = ev.dst_x
+			pkt.dst_y     = ev.dst_y
+			pkt.flags     = ev.flags
+			local pbuf: [16]u8
+			local plen: usize = proto.encode_projectile(&pbuf[0], 16, &pkt)
+			if plen == 16 then
+				local ci: u32 = 0
+				while ci < MAX_CONNS do
+					if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+						local cslot: *ConnSlot = &r.conns[ci as usize]
+						if not send_noise_pkt(r, cslot, ci, proto.S2C_PROJECTILE, &pbuf[0], plen) then
+							conn_close(r, ci)
+						end
+					end
+					ci += 1
+				end
+			end
+			pi += 1
+		end
+	end
+
+	function send_login_gameplay_snapshot(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pid: u32, ps: *const gameplay.PlayerSim): bool
 		local si: u32 = 0
 		while si < 24 do
 			if not send_skill_update(r, slot, slot_idx, si as u8, ps.base_lvl[si as usize], ps.xp[si as usize]) then
@@ -547,6 +638,10 @@ region text
 
 		local cook_val: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
 		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_COOKS_ASSISTANT as u16, cook_val) then
+			return false
+		end
+
+		if not flush_combat_varps(r, slot, slot_idx, pid) then
 			return false
 		end
 
@@ -663,6 +758,46 @@ region text
 
 	function send_combat_hit_ex(r: *Reactor, slot_idx: u32, hit: *const gameplay.CombatHitEvent): bool
 		local slot: *ConnSlot = &r.conns[slot_idx as usize]
+		if hit.hit_type >= 2 then
+			local pkt: proto.PktCombatHitEx
+			pkt.target_kind = hit.target_kind
+			pkt.hit_type    = hit.hit_type
+			pkt.target_idx  = hit.target_idx as u16
+			pkt.dmg         = hit.dmg
+			pkt.target_hp   = hit.target_hp
+			pkt.hp_max      = hit.hp_max
+			if pkt.hp_max == 0 then
+				if hit.target_kind == 1 then
+					if r.sim ~= (0 as *gameplay.SimWorld) and (hit.target_idx as u32) < gameplay.SIM_MAX_NPCS then
+						local hm: u16 = r.sim.npcs[hit.target_idx as usize].hp_max
+						if hm > 0 then pkt.hp_max = hm else pkt.hp_max = 10 end
+					else
+						pkt.hp_max = 10
+					end
+				else
+					if r.world ~= (0 as *world.WorldState) and (hit.target_idx as u32) < world.MAX_PLAYERS then
+						local pm: u8 = r.world.players[hit.target_idx as usize].hp_max
+						if pm > 0 then pkt.hp_max = pm as u16 else pkt.hp_max = 10 end
+					else
+						pkt.hp_max = 10
+					end
+				end
+			end
+			if hit.hit_type == (combat.HIT_TYPE_POISON as u8) or hit.hit_type == (combat.HIT_TYPE_DISEASE as u8) or hit.hit_type == (combat.HIT_TYPE_RECOIL as u8) then
+				pkt.attacker_pk = 0x4000
+			elseif hit.target_kind == 0 then
+				pkt.attacker_pk = 0x8000 | (hit.attacker_pid & 0x3FFF)
+			else
+				pkt.attacker_pk = hit.attacker_pid & 0x3FFF
+			end
+			local ebuf: [12]u8
+			local elen: usize = proto.encode_combat_hit_ex(&ebuf[0], 12, &pkt)
+			if elen ~= 12 then
+				return false
+			end
+			return send_noise_pkt(r, slot, slot_idx, proto.S2C_COMBAT_HIT_EX, &ebuf[0], 12)
+		end
+
 		local buf: [8]u8
 		buf[0] = hit.target_kind
 		buf[1] = hit.target_idx
@@ -1104,7 +1239,7 @@ region text
 		end
 
 		if burst_ok and r.sim ~= (0 as *gameplay.SimWorld) then
-			if not send_login_gameplay_snapshot(r, slot, slot_idx, &r.sim.players[pid as usize]) then
+			if not send_login_gameplay_snapshot(r, slot, slot_idx, pid, &r.sim.players[pid as usize]) then
 				burst_ok = false
 			end
 			if burst_ok and pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[pid as usize].appearance[13] ~= 0 then
@@ -1609,7 +1744,17 @@ region text
 		elseif ares.effect == region_vm.REGION_EFFECT_RECHARGE_PRAYER then
 			// Verify proximity to Lumbridge Church Altar (43, 6, p0)
 			if p.plane == 0 and abs_diff_u32(p.x as u32, 43) <= 4 and abs_diff_u32(p.y as u32, 6) <= 4 then
-				p.pray_cur = p.pray_max
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_recharge_prayer(r.sim, r.world, slot.pid)
+				else
+					p.pray_cur = p.pray_max
+				end
+				if not send_player_orbs(r, slot, slot_idx, r.world, slot.pid) then
+					return -1
+				end
+				if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
 				if ares.msg[0] ~= 0 then
 					if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
 						return -1
@@ -1713,6 +1858,11 @@ region text
 						return -1
 					end
 				end
+				if skill_kind == gameplay.SKILL_ACT_COMBAT_OPT or r.sim.dirty_combat_varps[slot.pid as usize] ~= 0 then
+					if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
+						return -1
+					end
+				end
 			end
 		end
 		return 1
@@ -1787,6 +1937,9 @@ region text
 			hit.target_idx = 0
 			hit.dmg = 0
 			hit.target_hp = 0
+			hit.hit_type = 0
+			hit.flags = 0
+			hit.hp_max = 0
 			if gameplay.sim_handle_cast_spell(r.sim, r.world, slot.pid, spell_id, target_idx, &hit) then
 				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
 					return -1
@@ -1796,7 +1949,26 @@ region text
 						return -1
 					end
 				end
-				if spell_id ~= skilling.SPELL_VENGEANCE then
+				if r.world ~= (0 as *world.WorldState) then
+					if not send_player_orbs(r, slot, slot_idx, r.world, slot.pid) then
+						return -1
+					end
+				end
+				if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+				broadcast_proj_events(r)
+				if spell_id == skilling.SPELL_HOME_TELEPORT or spell_id == skilling.SPELL_LUMBRIDGE_TELE then
+					local tbit: u16 = ((1 as u32) << (slot.pid & 15)) as u16
+					local ti_m: u32 = 0
+					while ti_m < MAX_CONNS do
+						if r.conns[ti_m as usize].state == CONN_IN_WORLD then
+							r.conns[ti_m as usize].known_players = r.conns[ti_m as usize].known_players & (tbit ^ 0xFFFF)
+						end
+						ti_m += 1
+					end
+				end
+				if hit.hit_type ~= 255 and spell_id ~= skilling.SPELL_VENGEANCE and spell_id ~= skilling.SPELL_HOME_TELEPORT and spell_id ~= skilling.SPELL_LUMBRIDGE_TELE then
 					local sync_buf: [480]u8
 					local ci: u32 = 0
 					while ci < MAX_CONNS do
@@ -1963,6 +2135,9 @@ region text
 				end
 				gbi += 1
 			end
+		end
+		if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
+			return -1
 		end
 		return 1
 	end
@@ -2250,6 +2425,9 @@ region text
 				local pidx: u32 = rx_pt[poff + 1] as u32
 				if r.sim ~= (0 as *gameplay.SimWorld) then
 					gameplay.sim_handle_toggle_prayer(r.sim, slot.pid, book, pidx)
+					if not flush_combat_varps(r, slot, idx, slot.pid) then
+						return -1
+					end
 				end
 				return 1
 			elseif hdr.opcode == proto.C2S_EQUIP_ITEM then
@@ -2278,6 +2456,9 @@ region text
 							if not send_container_slot(r, idx, gameplay.CONT_EQUIP, 3, ps.equip_slots[3].item_id, ps.equip_slots[3].amount) then
 								return -1
 							end
+						end
+						if not flush_combat_varps(r, slot, idx, slot.pid) then
+							return -1
 						end
 					end
 				end
@@ -2350,6 +2531,39 @@ region text
 				slot.latched_kind = LATCH_NONE
 				apply_run_override(r.world, slot.pid, run_ov)
 				return handle_take_ground_item(r, slot, idx, gi_idx)
+			elseif hdr.opcode == proto.C2S_COMBAT_CMD then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
+					return -1
+				end
+				local cmd: proto.PktCombatCmd
+				local cmd_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				if not proto.decode_combat_cmd(cmd_ptr, hdr.length as usize, &cmd) then
+					return -1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local prev_inv_rev: u32 = ps.inv.revision
+					if gameplay.sim_handle_combat_cmd(r.sim, r.world, slot.pid, cmd.cmd_kind, cmd.arg0 as u16, cmd.arg1) then
+						if not flush_skill_updates(r, slot, idx, slot.pid) then
+							return -1
+						end
+						if ps.inv.revision ~= prev_inv_rev then
+							if not send_full_inv(r, slot, idx, ps) then
+								return -1
+							end
+						end
+						if r.world ~= (0 as *world.WorldState) then
+							if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
+								return -1
+							end
+						end
+						if not flush_combat_varps(r, slot, idx, slot.pid) then
+							return -1
+						end
+						broadcast_proj_events(r)
+					end
+				end
+				return 1
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -2754,7 +2968,7 @@ region text
 					if r.sim.players[ap_i as usize].active ~= 0 and r.sim.players[ap_i as usize].target_npc > 0 and r.world.players[ap_i as usize].active ~= 0 then
 						local tn_i: u32 = (r.sim.players[ap_i as usize].target_npc - 1) as u32
 						if tn_i < world.MAX_NPCS and r.world.npcs[tn_i as usize].active ~= 0 and r.world.players[ap_i as usize].plane == r.world.npcs[tn_i as usize].plane then
-							if world.world_can_interact_npc(r.world, ap_i, tn_i) then
+							if gameplay.sim_can_attack_npc(r.sim, r.world, ap_i, tn_i) then
 								r.world.players[ap_i as usize].steps.count = 0
 								r.world.players[ap_i as usize].steps.head  = 0
 							else
@@ -2769,7 +2983,7 @@ region text
 									hits_npc = true
 								end
 								if hits_npc then
-									world.world_queue_walk_to_npc(r.world, ap_i, tn_i)
+									world.world_queue_walk_to_npc_range(r.world, ap_i, tn_i, gameplay.sim_player_attack_range(&r.sim.players[ap_i as usize]))
 								end
 							end
 						end
@@ -2887,16 +3101,19 @@ region text
 				end
 				pi_arr += 1
 			end
-			local hits: [16]gameplay.CombatHitEvent
+			local hits: [64]gameplay.CombatHitEvent
 			local hit_count: u32 = 0
 			local prev_inv_rev: [16]u32
+			local prev_equip_rev: [16]u32
 			if r.sim ~= (0 as *gameplay.SimWorld) then
 				local pi: u32 = 0
 				while pi < gameplay.SIM_MAX_PLAYERS do
 					prev_inv_rev[pi as usize] = r.sim.players[pi as usize].inv.revision
+					prev_equip_rev[pi as usize] = r.sim.players[pi as usize].equip.revision
 					pi += 1
 				end
-				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 16)
+				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 64)
+				broadcast_proj_events(r)
 			end
 			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
 				handle_hot_reload(r)
@@ -2995,6 +3212,16 @@ region text
 						end
 						if ok and r.sim.players[slot.pid as usize].inv.revision ~= prev_inv_rev[slot.pid as usize] then
 							if not send_full_inv(r, slot, i, &r.sim.players[slot.pid as usize]) then
+								ok = false
+							end
+						end
+						if ok and r.sim.players[slot.pid as usize].equip.revision ~= prev_equip_rev[slot.pid as usize] then
+							if not send_full_equip(r, slot, i, &r.sim.players[slot.pid as usize]) then
+								ok = false
+							end
+						end
+						if ok and (r.sim.dirty_combat_varps[slot.pid as usize] ~= 0 or (resp_mask & pbit_r) ~= 0) then
+							if not flush_combat_varps(r, slot, i, slot.pid) then
 								ok = false
 							end
 						end

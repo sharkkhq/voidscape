@@ -40,14 +40,43 @@ export const ITEM_BUCKET_OF_MILK: u32  = 1927
 export const ITEM_POT_OF_FLOUR: u32    = 1933
 export const ITEM_BONES: u32           = 526
 export const ITEM_RING_OF_FORGING: u32 = 2568
+export const ITEM_RING_OF_RECOIL: u32  = 2550
+export const ITEM_SHRIMPS: u32         = 315
+export const ITEM_SALMON: u32          = 329
+export const ITEM_TROUT: u32           = 333
+export const ITEM_SWORDFISH: u32       = 373
 export const ITEM_LOBSTER: u32         = 379
+export const ITEM_SHARK: u32           = 385
+export const ITEM_KARAMBWAN: u32       = 3144
 export const ITEM_ROCKTAIL: u32        = 15272
 export const ITEM_BREAD: u32           = 2309
 export const ITEM_CAKE: u32            = 1891
+export const ITEM_CAKE_2_3: u32        = 1893
+export const ITEM_CAKE_SLICE: u32      = 1895
+export const ITEM_VIAL: u32            = 229
 export const ITEM_DRAGON_BONES: u32    = 536
 export const ITEM_LOGS: u32            = 1511
 export const ITEM_ABYSSAL_WHIP: u32    = 4151
 export const ITEM_DRAGON_CLAWS: u32    = 14484
+export const ITEM_DRAGON_DAGGER: u32   = 1215
+export const ITEM_DRAGON_DAGGER_P: u32 = 5698
+export const ITEM_MAGIC_SHORTBOW: u32  = 861
+export const ITEM_RUNE_CROSSBOW: u32   = 9185
+export const ITEM_AVAS_ACCUM: u32      = 10499
+export const ITEM_SLAYER_HELM: u32     = 13263
+export const ITEM_SALVE_AMULET: u32    = 4081
+export const ITEM_SALVE_AMULET_E: u32  = 10588
+
+// ---- Combat Command Kinds (mirroring net/proto.hydro) ----
+
+export const COMBAT_CMD_STYLE: u8        = 1
+export const COMBAT_CMD_AUTO_RET: u8     = 2
+export const COMBAT_CMD_SPEC_TOGGLE: u8  = 3
+export const COMBAT_CMD_AUTOCAST: u8     = 4
+export const COMBAT_CMD_QUICK_PRAYER: u8 = 5
+export const COMBAT_CMD_PRAYER_BOOK: u8  = 6
+export const COMBAT_CMD_SPELLBOOK: u8    = 7
+export const COMBAT_CMD_HIGH_ALCH: u8    = 8
 
 // ---- Item Action Kinds (mirroring net/proto.hydro) ----
 
@@ -76,6 +105,7 @@ const SKILL_ATTACK: u32      = 0
 const SKILL_DEFENCE: u32     = 1
 const SKILL_STRENGTH: u32    = 2
 const SKILL_HITPOINTS: u32   = 3
+const SKILL_RANGED: u32      = 4
 const SKILL_PRAYER: u32      = 5
 const SKILL_MAGIC: u32       = 6
 const SKILL_COOKING: u32     = 7
@@ -84,6 +114,7 @@ const SKILL_FISHING: u32     = 10
 const SKILL_FIREMAKING: u32  = 11
 const SKILL_SMITHING: u32    = 13
 const SKILL_MINING: u32      = 14
+const SKILL_SUMMONING: u32   = 23
 
 // ---- Equipment Slot Indices ----
 
@@ -119,43 +150,117 @@ export struct CombatHitEvent
 	target_idx:   u8
 	dmg:          u16
 	target_hp:    u16
+	hit_type:     u8
+	flags:        u8
+	hp_max:       u16
 end
-const assert(sizeof(CombatHitEvent) == 8)
+const assert(sizeof(CombatHitEvent) == 12)
 const assert(alignof(CombatHitEvent) == 2)
 const assert(offsetof(CombatHitEvent, attacker_pid) == 0)
 const assert(offsetof(CombatHitEvent, target_kind) == 2)
 const assert(offsetof(CombatHitEvent, target_idx) == 3)
 const assert(offsetof(CombatHitEvent, dmg) == 4)
 const assert(offsetof(CombatHitEvent, target_hp) == 6)
+const assert(offsetof(CombatHitEvent, hit_type) == 8)
+const assert(offsetof(CombatHitEvent, flags) == 9)
+const assert(offsetof(CombatHitEvent, hp_max) == 10)
+
+export struct SimProjEvent
+	proj_kind: u16
+	src_kind:  u8
+	src_idx:   u8
+	dst_kind:  u8
+	dst_idx:   u8
+	src_x:     u16
+	src_y:     u16
+	dst_x:     u16
+	dst_y:     u16
+	flags:     u16
+end
+const assert(sizeof(SimProjEvent) == 16)
+const assert(alignof(SimProjEvent) == 2)
+const assert(offsetof(SimProjEvent, proj_kind) == 0)
+const assert(offsetof(SimProjEvent, src_kind) == 2)
+const assert(offsetof(SimProjEvent, src_idx) == 3)
+const assert(offsetof(SimProjEvent, dst_kind) == 4)
+const assert(offsetof(SimProjEvent, dst_idx) == 5)
+const assert(offsetof(SimProjEvent, src_x) == 6)
+const assert(offsetof(SimProjEvent, src_y) == 8)
+const assert(offsetof(SimProjEvent, dst_x) == 10)
+const assert(offsetof(SimProjEvent, dst_y) == 12)
+const assert(offsetof(SimProjEvent, flags) == 14)
+
+export struct EquipBonuses
+	stab_atk:      i32
+	slash_atk:     i32
+	crush_atk:     i32
+	magic_atk:     i32
+	ranged_atk:    i32
+	stab_def:      i32
+	slash_def:     i32
+	crush_def:     i32
+	magic_def:     i32
+	ranged_def:    i32
+	melee_str:     i32
+	ranged_str:    i32
+	prayer_bonus:  i32
+	magic_dmg_pct: u32
+end
+const assert(sizeof(EquipBonuses) == 56)
+const assert(alignof(EquipBonuses) == 4)
+
+struct HitSink
+	buf:   *CombatHitEvent
+	count: u32
+	cap:   u32
+end
 
 export struct PlayerSim
-	active:       u8
-	attack_cd:    u8
-	pvp_ep:       u8
-	prayer_book:  u8
-	target_npc:   u16
-	quest_points: u16
-	combat_rng:   u64
-	xp:           [24]u32
-	cur_lvl:      [24]u8
-	base_lvl:     [24]u8
-	inv:          container.Container
-	inv_slots:    [28]container.ItemSlot
-	equip:        container.Container
-	equip_slots:  [11]container.ItemSlot
-	bank:         container.Container
-	bank_slots:   [32]container.ItemSlot
-	pray:         prayer.PrayerState
+	active:          u8
+	attack_cd:       u8
+	pvp_ep:          u8
+	prayer_book:     u8
+	target_npc:      u16
+	quest_points:    u16
+	combat_rng:      u64
+	xp:              [24]u32
+	cur_lvl:         [24]u8
+	base_lvl:        [24]u8
+	inv:             container.Container
+	inv_slots:       [28]container.ItemSlot
+	equip:           container.Container
+	equip_slots:     [11]container.ItemSlot
+	bank:            container.Container
+	bank_slots:      [32]container.ItemSlot
+	pray:            prayer.PrayerState
 	farm:            [4]farming.FarmPatch
 	varps:           varp.VarpStore
-	veng_ready_tick:  u32
-	veng_armed:       u8
-	combat_style:     u8 // 0=Accurate (Attack), 1=Aggressive (Strength), 2=Defensive (Defence)
-	dying_ticks:      u8 // >0 while player death anim plays (only armed on NPC kill!)
-	auto_ret_off:     u8 // 0=Auto-Retaliate On, 1=Off
-	appearance:       [16]u8
+	veng_ready_tick: u32
+	veng_armed:      u8
+	combat_style:    u8 // 0..3 per weapon category
+	dying_ticks:     u8 // >0 while player death anim plays (only armed on NPC kill!)
+	auto_ret_off:    u8 // 0=Auto-Retaliate On, 1=Off
+	appearance:      [16]u8
+	spec_energy:     u16
+	autocast_spell:  u16
+	pending_spell:   u16
+	spec_armed:      u8
+	spec_regen_cd:   u8
+	quick_pray_mask: u32
+	autocast_def:    u8
+	spellbook:       u8
+	food_cd:         u8
+	potion_cd:       u8
+	poison_dmg:      u8
+	poison_cd:       u8
+	poison_hits:     u8
+	recoil_charges:  u8
+	regen_cd:        u8
+	combat_timer:    u8
+	quick_pray_on:   u8
+	_ps_pad:         u8
 end
-const assert(sizeof(PlayerSim) == 9352)
+const assert(sizeof(PlayerSim) == 9376)
 const assert(alignof(PlayerSim) == 8)
 const assert(offsetof(PlayerSim, active) == 0)
 const assert(offsetof(PlayerSim, attack_cd) == 1)
@@ -180,6 +285,8 @@ const assert(offsetof(PlayerSim, veng_ready_tick) == 9328)
 const assert(offsetof(PlayerSim, veng_armed) == 9332)
 const assert(offsetof(PlayerSim, combat_style) == 9333)
 const assert(offsetof(PlayerSim, appearance) == 9336)
+const assert(offsetof(PlayerSim, spec_energy) == 9352)
+const assert(offsetof(PlayerSim, quick_pray_mask) == 9360)
 
 export struct NpcSim
 	active:      u8
@@ -193,8 +300,12 @@ export struct NpcSim
 	attackable:  u8
 	attack_cd:   u8
 	dying_ticks: u8
+	atk_style:   u8
+	atk_speed:   u8
+	atk_range:   u8
+	magic_def:   u8
 end
-const assert(sizeof(NpcSim) == 16)
+const assert(sizeof(NpcSim) == 20)
 const assert(alignof(NpcSim) == 2)
 const assert(offsetof(NpcSim, active) == 0)
 const assert(offsetof(NpcSim, alive) == 1)
@@ -205,21 +316,26 @@ const assert(offsetof(NpcSim, def_lvl) == 8)
 const assert(offsetof(NpcSim, respawn_cd) == 10)
 const assert(offsetof(NpcSim, max_hit) == 12)
 const assert(offsetof(NpcSim, attackable) == 13)
+const assert(offsetof(NpcSim, atk_style) == 16)
 
 export struct SimWorld
-	tick_count:       u64
-	farm_minute:      u64
-	ge_book:          ge.GeBook
-	jad:              bosses.JadState
-	npcs:             [64]NpcSim
-	npc_freeze_until: [64]u32
-	players:          [16]PlayerSim
-	content:          *const content.ContentStore
-	ge_scratch:       ge.GeBook
-	dirty_skills:     [16]u32
-	leveled_skills:   [16]u32
-	respawned_mask:   u16
-	_sim_pad:         u16
+	tick_count:         u64
+	farm_minute:        u64
+	ge_book:            ge.GeBook
+	jad:                bosses.JadState
+	npcs:               [64]NpcSim
+	npc_freeze_until:   [64]u32
+	players:            [16]PlayerSim
+	content:            *const content.ContentStore
+	ge_scratch:         ge.GeBook
+	dirty_skills:       [16]u32
+	leveled_skills:     [16]u32
+	respawned_mask:     u16
+	enforce_runes:      u8
+	_sim_pad:           u8
+	proj_count:         u32
+	proj_events:        [32]SimProjEvent
+	dirty_combat_varps: [16]u8
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -261,6 +377,54 @@ region text
 		return 0 as *const content.ItemDef
 	end
 
+	// Appends a projectile or spotanim event into SimWorld's per-tick ring (capped at 32).
+	// src_pk / dst_pk = (kind << 8) | idx; src_xy / dst_xy = (x << 16) | y.
+	function push_proj(s: *SimWorld, proj_kind: u16, src_pk: u16, dst_pk: u16, src_xy: u32, dst_xy: u32)
+		if s == (0 as *SimWorld) or s.proj_count >= 32 then
+			return
+		end
+		local idx: u32 = s.proj_count
+		s.proj_events[idx].proj_kind = proj_kind
+		s.proj_events[idx].src_kind  = ((src_pk >> 8) & 0xFF) as u8
+		s.proj_events[idx].src_idx   = (src_pk & 0xFF) as u8
+		s.proj_events[idx].dst_kind  = ((dst_pk >> 8) & 0xFF) as u8
+		s.proj_events[idx].dst_idx   = (dst_pk & 0xFF) as u8
+		s.proj_events[idx].src_x     = ((src_xy >> 16) & 0xFFFF) as u16
+		s.proj_events[idx].src_y     = (src_xy & 0xFFFF) as u16
+		s.proj_events[idx].dst_x     = ((dst_xy >> 16) & 0xFFFF) as u16
+		s.proj_events[idx].dst_y     = (dst_xy & 0xFFFF) as u16
+		s.proj_events[idx].flags     = 0
+		s.proj_count = idx + 1
+	end
+
+	function emit_hit(sink: *HitSink, ev: *const CombatHitEvent)
+		if sink == (0 as *HitSink) or sink.buf == (0 as *CombatHitEvent) or sink.count >= sink.cap then
+			return
+		end
+		local i: u32 = sink.count
+		sink.buf[i].attacker_pid = ev.attacker_pid
+		sink.buf[i].target_kind  = ev.target_kind
+		sink.buf[i].target_idx   = ev.target_idx
+		sink.buf[i].dmg          = ev.dmg
+		sink.buf[i].target_hp    = ev.target_hp
+		sink.buf[i].hit_type     = ev.hit_type
+		sink.buf[i].flags        = ev.flags
+		sink.buf[i].hp_max       = ev.hp_max
+		sink.count = i + 1
+	end
+
+	// Enables or disables strict rune checking & consumption for spell casting.
+	export function sim_set_enforce_runes(s: *SimWorld, on: u8)
+		if s == (0 as *SimWorld) then
+			return
+		end
+		if on ~= 0 then
+			s.enforce_runes = 1
+		else
+			s.enforce_runes = 0
+		end
+	end
+
 	// Returns true if item_id stacks in inventory.
 	function item_is_stackable(cs: *const content.ContentStore, item_id: u32): bool
 		if cs ~= (0 as *const content.ContentStore) then
@@ -269,18 +433,14 @@ region text
 				return def.stackable ~= 0
 			end
 		end
+		if item_id >= 554 and item_id <= 566 then
+			return true
+		end
 		match item_id
 		when ITEM_COINS then return true
-		when 554 then return true
-		when 555 then return true
-		when 556 then return true
-		when 558 then return true
-		when 560 then return true
-		when 565 then return true
-		when 9075 then return true
-		when 882 then return true
-		when 884 then return true
-		when 892 then return true
+		when 9075 then return true // Astral rune
+		when 882, 884, 886, 888, 890, 892 then return true // Bronze..Rune arrows
+		when 9144 then return true // Runite bolts
 		else return false
 		end
 	end
@@ -328,17 +488,23 @@ region text
 		when 1153 then return EQUIP_HEAD as i32 // Iron full helm
 		when 1163 then return EQUIP_HEAD as i32 // Rune full helm
 		when 1169 then return EQUIP_HEAD as i32 // Coif
+		when 13263 then return EQUIP_HEAD as i32 // Slayer helmet
 		// Cape (1)
 		when 1007 then return EQUIP_CAPE as i32 // Red cape
 		when 1019 then return EQUIP_CAPE as i32 // Black cape
 		when 1052 then return EQUIP_CAPE as i32 // Cape of legends
+		when 10499 then return EQUIP_CAPE as i32 // Ava's accumulator
 		// Neck (2)
 		when 1704 then return EQUIP_NECK as i32 // Amulet of glory
 		when 1725 then return EQUIP_NECK as i32 // Amulet of strength
 		when 1727 then return EQUIP_NECK as i32 // Amulet of magic
 		when 1731 then return EQUIP_NECK as i32 // Amulet of power
+		when 4081 then return EQUIP_NECK as i32 // Salve amulet
+		when 10588 then return EQUIP_NECK as i32 // Salve amulet (e)
 		// Weapon (3)
 		when 1205 then return EQUIP_WEAPON as i32 // Bronze dagger
+		when 1215 then return EQUIP_WEAPON as i32 // Dragon dagger
+		when 5698 then return EQUIP_WEAPON as i32 // Dragon dagger (p++)
 		when 1277 then return EQUIP_WEAPON as i32 // Bronze sword
 		when 1321 then return EQUIP_WEAPON as i32 // Bronze scimitar
 		when 1323 then return EQUIP_WEAPON as i32 // Iron scimitar
@@ -348,8 +514,9 @@ region text
 		when 1333 then return EQUIP_WEAPON as i32 // Rune scimitar
 		when 1351 then return EQUIP_WEAPON as i32 // Bronze hatchet
 		when 1265 then return EQUIP_WEAPON as i32 // Bronze pickaxe
-		when 841  then return EQUIP_WEAPON as i32 // Shortbow (2H)
-		when 1381 then return EQUIP_WEAPON as i32 // Staff of air
+		when 841, 843, 849, 853, 857, 861 then return EQUIP_WEAPON as i32 // Shortbows (2H)
+		when 9185 then return EQUIP_WEAPON as i32 // Rune crossbow (1H)
+		when 1381, 1383, 1385, 1387, 4675 then return EQUIP_WEAPON as i32 // Elemental & Ancient staves
 		when 4151 then return EQUIP_WEAPON as i32 // Abyssal whip
 		when 14484 then return EQUIP_WEAPON as i32 // Dragon claws (2H)
 		// Body (4)
@@ -380,15 +547,17 @@ region text
 		when 2550 then return EQUIP_RING as i32 // Ring of recoil
 		when 6737 then return EQUIP_RING as i32 // Berserker ring
 		// Ammo (10)
-		when 882  then return EQUIP_AMMO as i32 // Bronze arrow
-		when 884  then return EQUIP_AMMO as i32 // Iron arrow
-		when 892  then return EQUIP_AMMO as i32 // Rune arrow
+		when 882, 884, 886, 888, 890, 892 then return EQUIP_AMMO as i32 // Bronze..Rune arrows
+		when 9144 then return EQUIP_AMMO as i32 // Runite bolts
 		else return -1
 		end
 	end
 
 	function item_is_two_handed(item_id: u32): bool
-		return item_id == 14484 or item_id == 841
+		match item_id
+		when 14484, 841, 843, 849, 853, 857, 861 then return true
+		else return false
+		end
 	end
 
 	// Checks whether `p` can accept a single (item_id, amount) credit into inv or bank, updating simulated free slot counts.
@@ -533,105 +702,272 @@ region text
 		return atk_pct, str_pct
 	end
 
-	// Per-item melee (attack, strength) bonuses across all 11 RS2 slots.
-	function item_offence_bonuses(cs: *const content.ContentStore, item_id: u32): (i32, i32)
-		if item_id == 0 then
-			return 0, 0
+	// Computes prayer Defence percentage multiplier (100 = 1.00x).
+	function prayer_def_multiplier(ps: *const prayer.PrayerState): u32
+		local mask: u32 = ps.active_mask
+		if mask == 0 then return 100 end
+		if ps.book == prayer.BOOK_STANDARD then
+			if (mask & ((1 as u32) << prayer.PRAY_PIETY)) ~= 0 then return 125
+			elseif (mask & ((1 as u32) << prayer.PRAY_CHIVALRY)) ~= 0 then return 120
+			elseif (mask & ((1 as u32) << prayer.PRAY_STEEL_SKIN)) ~= 0 then return 115
+			elseif (mask & ((1 as u32) << prayer.PRAY_ROCK_SKIN)) ~= 0 then return 110
+			elseif (mask & ((1 as u32) << prayer.PRAY_THICK_SKIN)) ~= 0 then return 105
+			end
+		elseif ps.book == prayer.BOOK_CURSES then
+			if (mask & ((1 as u32) << prayer.CURSE_TURMOIL)) ~= 0 then return 115 end
 		end
+		return 100
+	end
+
+	// Computes prayer Ranged percentage multiplier (100 = 1.00x).
+	function prayer_ranged_multiplier(ps: *const prayer.PrayerState): u32
+		if ps.book ~= prayer.BOOK_STANDARD or ps.active_mask == 0 then return 100 end
+		local mask: u32 = ps.active_mask
+		if (mask & ((1 as u32) << prayer.PRAY_EAGLE_EYE)) ~= 0 then return 115
+		elseif (mask & ((1 as u32) << prayer.PRAY_HAWK_EYE)) ~= 0 then return 110
+		elseif (mask & ((1 as u32) << prayer.PRAY_SHARP_EYE)) ~= 0 then return 105
+		end
+		return 100
+	end
+
+	// Computes prayer Magic percentage multiplier (100 = 1.00x).
+	function prayer_magic_multiplier(ps: *const prayer.PrayerState): u32
+		if ps.book ~= prayer.BOOK_STANDARD or ps.active_mask == 0 then return 100 end
+		local mask: u32 = ps.active_mask
+		if (mask & ((1 as u32) << prayer.PRAY_MYSTIC_MIGHT)) ~= 0 then return 115
+		elseif (mask & ((1 as u32) << prayer.PRAY_MYSTIC_LORE)) ~= 0 then return 110
+		elseif (mask & ((1 as u32) << prayer.PRAY_MYSTIC_WILL)) ~= 0 then return 105
+		end
+		return 100
+	end
+
+	// Weapon category classification for RS2 Dec 2009 fighting styles.
+	export function sim_weapon_category(item_id: u32): u32
+		match item_id
+		when 1321, 1323, 1325, 1329, 1331, 1333, 14484 then return combat.WCAT_SCIMITAR
+		when 1205, 1215, 5698, 1277 then return combat.WCAT_DAGGER
+		when 4151 then return combat.WCAT_WHIP
+		when 1351, 1265 then return combat.WCAT_MACE
+		when 1381, 1383, 1385, 1387, 4675 then return combat.WCAT_STAFF
+		when 841, 843, 849, 853, 857, 861 then return combat.WCAT_BOW
+		when 9185 then return combat.WCAT_CROSSBOW
+		else return combat.WCAT_UNARMED
+		end
+	end
+
+	// Canonical per-weapon base attack interval in ticks (600 ms/tick).
+	export function sim_weapon_speed(cs: *const content.ContentStore, item_id: u32): u32
+		if item_id ~= 0 and cs ~= (0 as *const content.ContentStore) then
+			local def: *const content.ItemDef = find_content_item(cs, item_id)
+			if def ~= (0 as *const content.ItemDef) and def.attack_speed > 0 then
+				return def.attack_speed as u32
+			end
+		end
+		match item_id
+		when 841, 843, 849, 853, 857, 861 then return 4
+		when 9185 then return 6
+		when 1381, 1383, 1385, 1387, 4675, 1351, 1265 then return 5
+		else return MELEE_ATTACK_SPEED as u32
+		end
+	end
+
+	// Returns player's active attack range in tiles (1=melee, 4..10=ranged/magic).
+	export function sim_player_attack_range(p: *const PlayerSim): u32
+		if p == (0 as *const PlayerSim) then return 1 end
+		if p.pending_spell ~= 0 or p.autocast_spell ~= 0 then
+			return 10
+		end
+		local wid: u32 = 0
+		if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+			wid = p.equip_slots[EQUIP_WEAPON].item_id
+		end
+		local cat: u32 = sim_weapon_category(wid)
+		local stance: u32 = combat.weapon_style_stance(cat, p.combat_style as u32)
+		if cat == combat.WCAT_BOW or cat == combat.WCAT_CROSSBOW then
+			if stance == combat.STANCE_LONGRANGE then return 9 end
+			return 7
+		elseif cat == combat.WCAT_THROWN then
+			if stance == combat.STANCE_LONGRANGE then return 6 end
+			return 4
+		end
+		return 1
+	end
+
+	// True if player `pid` can currently attack NPC `nidx` from their current tile (range + LoS).
+	export function sim_can_attack_npc(s: *const SimWorld, w: *const world.WorldState, pid: u32, nidx: u32): bool
+		if s == (0 as *const SimWorld) or w == (0 as *const world.WorldState) then return false end
+		if pid == 0 or pid >= SIM_MAX_PLAYERS or nidx >= SIM_MAX_NPCS or nidx >= world.MAX_NPCS then return false end
+		if s.players[pid].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].attackable == 0 then
+			return false
+		end
+		local r: u32 = sim_player_attack_range(&s.players[pid])
+		if r <= 1 then
+			return world.world_can_interact_npc(w, pid, nidx)
+		end
+		return world.world_can_ranged_npc(w, pid, nidx, r)
+	end
+
+	// Canonical Dec 2009 RS2 combat level (3..138, includes Summoning).
+	export function sim_player_combat_level(p: *const PlayerSim): u32
+		if p == (0 as *const PlayerSim) then return 3 end
+		local atk: u32 = p.base_lvl[SKILL_ATTACK] as u32
+		local def: u32 = p.base_lvl[SKILL_DEFENCE] as u32
+		local str: u32 = p.base_lvl[SKILL_STRENGTH] as u32
+		local hp:  u32 = p.base_lvl[SKILL_HITPOINTS] as u32
+		if hp < 10 then hp = 10 end
+		local rng: u32 = p.base_lvl[SKILL_RANGED] as u32
+		local pry: u32 = p.base_lvl[SKILL_PRAYER] as u32
+		local mag: u32 = p.base_lvl[SKILL_MAGIC] as u32
+		local sum: u32 = p.base_lvl[SKILL_SUMMONING] as u32
+		local base1000: u32 = 250 * (def + hp + (pry / 2) + (sum / 2))
+		local m1000: u32 = 325 * (atk + str)
+		local r1000: u32 = 325 * ((rng * 3) / 2)
+		local g1000: u32 = 325 * ((mag * 3) / 2)
+		local off: u32 = m1000
+		if r1000 > off then off = r1000 end
+		if g1000 > off then off = g1000 end
+		local cmb: u32 = (base1000 + off) / 1000
+		if cmb < 3 then cmb = 3 end
+		if cmb > 138 then cmb = 138 end
+		return cmb
+	end
+
+	// Accumulates full 14-stat canonical 2009 equipment bonuses for a single equipped item.
+	function accum_item_bonuses(cs: *const content.ContentStore, item_id: u32, b: *EquipBonuses)
+		if item_id == 0 then return end
 		if cs ~= (0 as *const content.ContentStore) then
 			local def: *const content.ItemDef = find_content_item(cs, item_id)
 			if def ~= (0 as *const content.ItemDef) then
-				return def.slash_atk as i32, def.melee_str as i32
+				b.stab_atk  += def.slash_atk as i32
+				b.slash_atk += def.slash_atk as i32
+				b.crush_atk += def.crush_atk as i32
+				b.melee_str += def.melee_str as i32
+				return
 			end
 		end
 		match item_id
-		when 1205  then return 4, 3
-		when 1277  then return 4, 5
-		when 1321  then return 7, 6
-		when 1323  then return 10, 9
-		when 1325  then return 15, 14
-		when 1329  then return 21, 20
-		when 1331  then return 29, 28
-		when 1333  then return 45, 44
-		when 1351  then return 4, 5
-		when 1265  then return 4, 5
-		when 1381  then return 2, 3
-		when 4151  then return 82, 82
-		when 14484 then return 57, 56
-		when 1704  then return 10, 6
-		when 1725  then return 0, 10
-		when 1731  then return 6, 6
-		when 4131  then return 0, 2
-		when 6737  then return 0, 4
-		else return 0, 0
+		// Weapons - Melee
+		when 1205  then b.stab_atk += 4; b.slash_atk += 2; b.crush_atk -= 4; b.magic_atk += 1; b.melee_str += 3
+		when 1215, 5698 then b.stab_atk += 40; b.slash_atk += 25; b.crush_atk -= 4; b.magic_atk += 1; b.melee_str += 40
+		when 1277  then b.stab_atk += 4; b.slash_atk += 3; b.crush_atk -= 2; b.melee_str += 5
+		when 1321  then b.stab_atk += 1; b.slash_atk += 7; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 6
+		when 1323  then b.stab_atk += 2; b.slash_atk += 10; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 9
+		when 1325  then b.stab_atk += 3; b.slash_atk += 15; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 14
+		when 1329  then b.stab_atk += 5; b.slash_atk += 21; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 20
+		when 1331  then b.stab_atk += 7; b.slash_atk += 29; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 28
+		when 1333  then b.stab_atk += 7; b.slash_atk += 45; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 44
+		when 1351, 1265 then b.stab_atk += 2; b.slash_atk += 4; b.crush_atk += 4; b.melee_str += 5
+		when 4151  then b.slash_atk += 82; b.melee_str += 82
+		when 14484 then b.stab_atk += 41; b.slash_atk += 57; b.crush_atk -= 4; b.stab_def += 13; b.slash_def += 26; b.crush_def += 7; b.melee_str += 56
+		// Weapons - Staves
+		when 1381, 1383, 1385, 1387 then b.crush_atk += 7; b.magic_atk += 10; b.stab_def += 2; b.slash_def += 3; b.crush_def += 1; b.magic_def += 10; b.melee_str += 3
+		when 4675  then b.stab_atk += 10; b.slash_atk -= 1; b.crush_atk += 40; b.magic_atk += 15; b.stab_def += 2; b.slash_def += 3; b.crush_def += 1; b.magic_def += 15; b.melee_str += 50; b.prayer_bonus -= 1
+		// Weapons - Bows & Crossbows
+		when 841   then b.ranged_atk += 8
+		when 843   then b.ranged_atk += 14
+		when 849   then b.ranged_atk += 20
+		when 853   then b.ranged_atk += 29
+		when 857   then b.ranged_atk += 47
+		when 861   then b.ranged_atk += 69
+		when 9185  then b.ranged_atk += 90
+		// Ammo
+		when 882   then b.ranged_str += 7
+		when 884   then b.ranged_str += 10
+		when 886   then b.ranged_str += 16
+		when 888   then b.ranged_str += 22
+		when 890   then b.ranged_str += 31
+		when 892   then b.ranged_str += 49
+		when 9144  then b.ranged_str += 115
+		// Head
+		when 1139  then b.stab_def += 4; b.slash_def += 5; b.crush_def += 3; b.ranged_def += 4; b.magic_atk -= 3; b.ranged_atk -= 1
+		when 1155  then b.stab_def += 6; b.slash_def += 7; b.crush_def += 5; b.ranged_def += 6; b.magic_atk -= 6; b.ranged_atk -= 2
+		when 1153  then b.stab_def += 9; b.slash_def += 10; b.crush_def += 8; b.ranged_def += 9; b.magic_atk -= 6; b.ranged_atk -= 2
+		when 1163  then b.stab_def += 30; b.slash_def += 32; b.crush_def += 27; b.ranged_def += 30; b.magic_atk -= 6; b.ranged_atk -= 2
+		when 1169  then b.ranged_atk += 2; b.stab_def += 4; b.slash_def += 7; b.crush_def += 6; b.magic_def += 4; b.ranged_def += 5
+		when 13263 then b.stab_def += 30; b.slash_def += 32; b.crush_def += 27; b.magic_def += 10; b.ranged_def += 30
+		// Cape
+		when 1007  then b.stab_def += 1; b.slash_def += 1; b.crush_def += 1; b.magic_def += 1; b.ranged_def += 1
+		when 1019  then b.stab_def += 2; b.slash_def += 2; b.crush_def += 2; b.magic_def += 2; b.ranged_def += 2
+		when 1052  then b.stab_def += 7; b.slash_def += 7; b.crush_def += 7; b.magic_def += 7; b.ranged_def += 7
+		when 10499 then b.ranged_atk += 4; b.stab_def += 1; b.slash_def += 2; b.crush_def += 2; b.magic_def += 4; b.ranged_def += 3
+		// Neck
+		when 1704  then b.stab_atk += 10; b.slash_atk += 10; b.crush_atk += 10; b.magic_atk += 10; b.ranged_atk += 10; b.stab_def += 3; b.slash_def += 3; b.crush_def += 3; b.magic_def += 3; b.ranged_def += 3; b.melee_str += 6; b.prayer_bonus += 3
+		when 1725  then b.melee_str += 10
+		when 1727  then b.magic_atk += 10
+		when 1731  then b.stab_atk += 6; b.slash_atk += 6; b.crush_atk += 6; b.magic_atk += 6; b.ranged_atk += 6; b.stab_def += 6; b.slash_def += 6; b.crush_def += 6; b.magic_def += 6; b.ranged_def += 6; b.melee_str += 6; b.prayer_bonus += 1
+		when 4081, 10588 then b.prayer_bonus += 3
+		// Body
+		when 1103  then b.stab_def += 7; b.slash_def += 9; b.crush_def += 11; b.ranged_def += 8; b.magic_atk -= 15
+		when 1117  then b.stab_def += 15; b.slash_def += 14; b.crush_def += 9; b.ranged_def += 14; b.magic_atk -= 30; b.ranged_atk -= 10
+		when 1115  then b.stab_def += 21; b.slash_def += 20; b.crush_def += 14; b.ranged_def += 20; b.magic_atk -= 30; b.ranged_atk -= 10
+		when 1127  then b.stab_def += 82; b.slash_def += 80; b.crush_def += 72; b.ranged_def += 80; b.magic_atk -= 30; b.ranged_atk -= 10
+		when 1129  then b.ranged_atk += 2; b.stab_def += 4; b.slash_def += 8; b.crush_def += 6; b.magic_def += 4; b.ranged_def += 8
+		// Shield
+		when 1171  then b.stab_def += 4; b.slash_def += 5; b.crush_def += 3; b.ranged_def += 4
+		when 1189  then b.stab_def += 7; b.slash_def += 8; b.crush_def += 6; b.ranged_def += 7; b.magic_atk -= 8; b.ranged_atk -= 2
+		when 1191  then b.stab_def += 10; b.slash_def += 11; b.crush_def += 9; b.ranged_def += 10; b.magic_atk -= 8; b.ranged_atk -= 2
+		when 1193  then b.stab_def += 14; b.slash_def += 15; b.crush_def += 13; b.ranged_def += 14; b.magic_atk -= 8; b.ranged_atk -= 2
+		when 1201  then b.stab_def += 44; b.slash_def += 48; b.crush_def += 46; b.ranged_def += 46; b.magic_atk -= 8; b.ranged_atk -= 2
+		// Legs
+		when 1075  then b.stab_def += 8; b.slash_def += 7; b.crush_def += 6; b.ranged_def += 7; b.magic_atk -= 21; b.ranged_atk -= 7
+		when 1067  then b.stab_def += 11; b.slash_def += 10; b.crush_def += 9; b.ranged_def += 10; b.magic_atk -= 21; b.ranged_atk -= 7
+		when 1079  then b.stab_def += 51; b.slash_def += 49; b.crush_def += 47; b.ranged_def += 49; b.magic_atk -= 21; b.ranged_atk -= 7
+		when 1095  then b.ranged_atk += 4; b.stab_def += 3; b.slash_def += 4; b.crush_def += 5; b.magic_def += 4; b.ranged_def += 5
+		// Hands & Feet & Ring
+		when 1059  then b.stab_def += 1; b.slash_def += 2; b.crush_def += 1; b.ranged_def += 2
+		when 1061  then b.stab_def += 1; b.slash_def += 1; b.crush_def += 1; b.ranged_def += 1
+		when 4121  then b.stab_def += 4; b.slash_def += 4; b.crush_def += 4; b.ranged_def += 4
+		when 4131  then b.stab_def += 11; b.slash_def += 13; b.crush_def += 12; b.ranged_def += 11; b.melee_str += 2
+		when 6737  then b.crush_def += 4; b.melee_str += 4
+		else return
 		end
 	end
 
-	// Per-item melee defence bonus across all 11 RS2 slots.
-	function item_defence_bonus(item_id: u32): i32
-		match item_id
-		when 1321, 1323, 1325, 1329, 1331, 1333 then return 1
-		when 1381  then return 2
-		when 14484 then return 26
-		when 1139  then return 4
-		when 1155  then return 6
-		when 1153  then return 9
-		when 1163  then return 32
-		when 1169  then return 7
-		when 1007  then return 1
-		when 1019  then return 2
-		when 1052  then return 7
-		when 1704  then return 3
-		when 1731  then return 6
-		when 1103  then return 9
-		when 1117  then return 15
-		when 1115  then return 21
-		when 1127  then return 82
-		when 1129  then return 8
-		when 1171  then return 4
-		when 1189  then return 7
-		when 1191  then return 10
-		when 1193  then return 14
-		when 1201  then return 48
-		when 1075  then return 8
-		when 1067  then return 11
-		when 1079  then return 51
-		when 1095  then return 4
-		when 1059  then return 2
-		when 1061  then return 1
-		when 4121  then return 4
-		when 4131  then return 13
-		else return 0
-		end
-	end
-
-	// Sums Attack and Strength bonuses across all 11 equipped slots.
-	function player_offence_bonuses(cs: *const content.ContentStore, p: *const PlayerSim): (i32, i32)
-		local tot_a: i32 = 0
-		local tot_s: i32 = 0
+	// Computes full 11-slot equipment bonuses into `out`.
+	export function sim_player_equip_bonuses(cs: *const content.ContentStore, p: *const PlayerSim, out: *EquipBonuses)
+		if out == (0 as *EquipBonuses) then return end
+		out.stab_atk      = 0
+		out.slash_atk     = 0
+		out.crush_atk     = 0
+		out.magic_atk     = 0
+		out.ranged_atk    = 0
+		out.stab_def      = 0
+		out.slash_def     = 0
+		out.crush_def     = 0
+		out.magic_def     = 0
+		out.ranged_def    = 0
+		out.melee_str     = 0
+		out.ranged_str    = 0
+		out.prayer_bonus  = 0
+		out.magic_dmg_pct = 0
+		if p == (0 as *const PlayerSim) then return end
 		local ei: u32 = 0
 		while ei < container.EQUIP_SLOTS do
 			if p.equip_slots[ei as usize].item_id ~= 0 and p.equip_slots[ei as usize].amount > 0 then
-				local a, s = item_offence_bonuses(cs, p.equip_slots[ei as usize].item_id)
-				tot_a += a
-				tot_s += s
+				accum_item_bonuses(cs, p.equip_slots[ei as usize].item_id, out)
 			end
 			ei += 1
 		end
-		return tot_a, tot_s
 	end
 
-	// Sums Defence bonus across all 11 equipped slots.
-	function player_defence_bonus(p: *const PlayerSim): i32
-		local tot_d: i32 = 0
-		local ei: u32 = 0
-		while ei < container.EQUIP_SLOTS do
-			if p.equip_slots[ei as usize].item_id ~= 0 and p.equip_slots[ei as usize].amount > 0 then
-				tot_d += item_defence_bonus(p.equip_slots[ei as usize].item_id)
+	// Recomputes equipment prayer bonus and clamps combat_style / disarms spec on weapon swap.
+	function sync_player_equip_state(s: *SimWorld, pid: u32, weapon_changed: bool)
+		local p: *PlayerSim = &s.players[pid]
+		local b: EquipBonuses
+		sim_player_equip_bonuses(s.content, p, &b)
+		p.pray.prayer_bonus = b.prayer_bonus
+		if weapon_changed then
+			p.spec_armed = 0
+			local wid: u32 = 0
+			if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+				wid = p.equip_slots[EQUIP_WEAPON].item_id
 			end
-			ei += 1
+			local max_s: u32 = combat.weapon_style_count(sim_weapon_category(wid)) - 1
+			if (p.combat_style as u32) > max_s then
+				p.combat_style = max_s as u8
+			end
+			s.dirty_combat_varps[pid] = 1
 		end
-		return tot_d
 	end
 
 	// Clears a single FarmPatch to EMPTY.
@@ -735,11 +1071,17 @@ region text
 			s.npcs[ni].attackable = 0
 			s.npcs[ni].attack_cd = 0
 			s.npcs[ni].dying_ticks = 0
+			s.npcs[ni].atk_style = 0
+			s.npcs[ni].atk_speed = 4
+			s.npcs[ni].atk_range = 1
+			s.npcs[ni].magic_def = 0
 			s.npc_freeze_until[ni] = 0
 			ni += 1
 		end
 		s.respawned_mask = 0
+		s.enforce_runes = 0
 		s._sim_pad = 0
+		s.proj_count = 0
 
 		// Slot 0: Lumbridge Goblin (attackable)
 		s.npcs[0].active = 1
@@ -751,6 +1093,10 @@ region text
 		s.npcs[0].respawn_cd = 0
 		s.npcs[0].max_hit = 1
 		s.npcs[0].attackable = 1
+		s.npcs[0].atk_style = 0
+		s.npcs[0].atk_speed = 4
+		s.npcs[0].atk_range = 1
+		s.npcs[0].magic_def = 0
 
 		// Slot 1: Lumbridge Cook (Cook's Assistant quest giver)
 		s.npcs[1].active = 1
@@ -762,6 +1108,10 @@ region text
 		s.npcs[1].respawn_cd = 0
 		s.npcs[1].max_hit = 0
 		s.npcs[1].attackable = 0
+		s.npcs[1].atk_style = 0
+		s.npcs[1].atk_speed = 4
+		s.npcs[1].atk_range = 1
+		s.npcs[1].magic_def = 0
 
 		local pi: u32 = 0
 		while pi < SIM_MAX_PLAYERS do
@@ -794,8 +1144,27 @@ region text
 			s.players[pi].combat_style = 0
 			s.players[pi].dying_ticks = 0
 			s.players[pi].auto_ret_off = 0
+			s.players[pi].spec_energy = 1000
+			s.players[pi].autocast_spell = 0
+			s.players[pi].pending_spell = 0
+			s.players[pi].spec_armed = 0
+			s.players[pi].spec_regen_cd = 0
+			s.players[pi].quick_pray_mask = (1 as u32) << prayer.PRAY_PROTECT_MELEE
+			s.players[pi].autocast_def = 0
+			s.players[pi].spellbook = skilling.SPELLBOOK_MODERN
+			s.players[pi].food_cd = 0
+			s.players[pi].potion_cd = 0
+			s.players[pi].poison_dmg = 0
+			s.players[pi].poison_cd = 0
+			s.players[pi].poison_hits = 0
+			s.players[pi].recoil_charges = combat.RECOIL_MAX_CHARGES as u8
+			s.players[pi].regen_cd = 0
+			s.players[pi].combat_timer = 0
+			s.players[pi].quick_pray_on = 0
+			s.players[pi]._ps_pad = 0
 			s.dirty_skills[pi] = 0
 			s.leveled_skills[pi] = 0
+			s.dirty_combat_varps[pi] = 0
 			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
 		end
@@ -814,6 +1183,12 @@ region text
 				s.npcs[ni].alive = 1
 				s.npcs[ni].npc_type = nt
 				s.npcs[ni].respawn_cd = 0
+				s.npcs[ni].attack_cd = 0
+				s.npcs[ni].dying_ticks = 0
+				s.npcs[ni].atk_style = 0
+				s.npcs[ni].atk_speed = 4
+				s.npcs[ni].atk_range = 1
+				s.npcs[ni].magic_def = 0
 				s.npc_freeze_until[ni] = 0
 				if nt == 100 then // Goblin lv2
 					s.npcs[ni].hp_cur = 5; s.npcs[ni].hp_max = 5; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
@@ -827,6 +1202,9 @@ region text
 					s.npcs[ni].hp_cur = 5; s.npcs[ni].hp_max = 5; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
 				elseif nt == 1 or nt == 2 or nt == 4 then // Man / Woman lv2
 					s.npcs[ni].hp_cur = 7; s.npcs[ni].hp_max = 7; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				elseif nt == 172 or nt == 174 then // Dark Wizard lv7/lv20 (Magic ranged attacker)
+					s.npcs[ni].hp_cur = 13; s.npcs[ni].hp_max = 13; s.npcs[ni].def_lvl = 5; s.npcs[ni].max_hit = 4; s.npcs[ni].attackable = 1
+					s.npcs[ni].atk_style = 2; s.npcs[ni].atk_speed = 4; s.npcs[ni].atk_range = 8; s.npcs[ni].magic_def = 10
 				else // Friendly town/castle/quest/shop/bank/tutor NPC
 					s.npcs[ni].hp_cur = 10; s.npcs[ni].hp_max = 10; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 0; s.npcs[ni].attackable = 0
 				end
@@ -929,8 +1307,28 @@ region text
 		p.combat_style = 0
 		p.dying_ticks  = 0
 		p.auto_ret_off = 0
-		s.dirty_skills[pid]   = 0
-		s.leveled_skills[pid] = 0
+		p.spec_energy = 1000
+		p.autocast_spell = 0
+		p.pending_spell = 0
+		p.spec_armed = 0
+		p.spec_regen_cd = 0
+		p.quick_pray_mask = (1 as u32) << prayer.PRAY_PROTECT_MELEE
+		p.autocast_def = 0
+		p.spellbook = skilling.SPELLBOOK_MODERN
+		p.food_cd = 0
+		p.potion_cd = 0
+		p.poison_dmg = 0
+		p.poison_cd = 0
+		p.poison_hits = 0
+		p.recoil_charges = combat.RECOIL_MAX_CHARGES as u8
+		p.regen_cd = 0
+		p.combat_timer = 0
+		p.quick_pray_on = 0
+		p._ps_pad = 0
+		s.dirty_skills[pid]       = 0
+		s.leveled_skills[pid]     = 0
+		s.dirty_combat_varps[pid] = 1
+		sync_player_equip_state(s, pid, false)
 		reset_default_appearance(&p.appearance[0])
 
 		local fi: u32 = 0
@@ -1344,6 +1742,27 @@ region text
 			reset_default_appearance(&p.appearance[0])
 		end
 
+		p.spec_energy = 1000
+		p.autocast_spell = 0
+		p.pending_spell = 0
+		p.spec_armed = 0
+		p.spec_regen_cd = 0
+		p.quick_pray_mask = (1 as u32) << prayer.PRAY_PROTECT_MELEE
+		p.autocast_def = 0
+		p.spellbook = skilling.SPELLBOOK_MODERN
+		p.food_cd = 0
+		p.potion_cd = 0
+		p.poison_dmg = 0
+		p.poison_cd = 0
+		p.poison_hits = 0
+		p.recoil_charges = combat.RECOIL_MAX_CHARGES as u8
+		p.regen_cd = 0
+		p.combat_timer = 0
+		p.quick_pray_on = 0
+		p._ps_pad = 0
+		s.dirty_combat_varps[pid] = 1
+		sync_player_equip_state(s, pid, true)
+
 		return true
 	end
 
@@ -1384,6 +1803,14 @@ region text
 		s.players[pid].pray.active_mask = 0
 		s.players[pid].veng_ready_tick = 0
 		s.players[pid].veng_armed = 0
+		s.players[pid].spec_armed = 0
+		s.players[pid].autocast_spell = 0
+		s.players[pid].pending_spell = 0
+		s.players[pid].poison_dmg = 0
+		s.players[pid].poison_cd = 0
+		s.players[pid].poison_hits = 0
+		s.players[pid].quick_pray_on = 0
+		s.dirty_combat_varps[pid] = 0
 		reset_default_appearance(&s.players[pid].appearance[0])
 	end
 
@@ -1436,13 +1863,15 @@ region text
 		end
 
 		s.players[pid].target_npc = npc_idx + 1
+		s.players[pid].pending_spell = 0
 
 		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-			if world.world_can_interact_npc(w, pid, nidx) then
+			local atk_range: u32 = sim_player_attack_range(&s.players[pid])
+			if sim_can_attack_npc(s, w, pid, nidx) then
 				w.players[pid].steps.count = 0
 				w.players[pid].steps.head  = 0
 			else
-				world.world_queue_walk_to_npc(w, pid, nidx)
+				world.world_queue_walk_to_npc_range(w, pid, nidx, atk_range)
 			end
 		end
 
@@ -1544,7 +1973,36 @@ region text
 				return false
 			end
 		end
-		return prayer.prayer_toggle(&p.pray, prayer_idx)
+		local res: bool = prayer.prayer_toggle(&p.pray, prayer_idx)
+		s.dirty_combat_varps[pid] = 1
+		if p.pray.active_mask == 0 then
+			p.quick_pray_on = 0
+		end
+		return res
+	end
+
+	// Restores player's Prayer points to base maximum (e.g. Altar recharge).
+	export function sim_recharge_prayer(s: *SimWorld, w: *world.WorldState, pid: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		local max_p: u8 = p.base_lvl[SKILL_PRAYER]
+		if max_p < 1 then max_p = 1 end
+		p.pray.max_points = max_p
+		p.pray.points = max_p
+		p.pray.drain_counter = 0
+		p.cur_lvl[SKILL_PRAYER] = max_p
+		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+			w.players[pid].pray_cur = max_p
+			w.players[pid].pray_max = max_p
+		end
+		s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_PRAYER)
+		s.dirty_combat_varps[pid] = 1
+		return true
 	end
 
 	// Atomically equips a validated equippable item from exact `inv_slot` into `equip_slot`,
@@ -1587,6 +2045,7 @@ region text
 			end
 			p.inv.revision += 1
 			p.equip.revision += 1
+			sync_player_equip_state(s, pid, false)
 			return true
 		end
 
@@ -1628,6 +2087,7 @@ region text
 			end
 			p.inv.revision += 1
 			p.equip.revision += 1
+			sync_player_equip_state(s, pid, true)
 			return true
 		end
 
@@ -1642,6 +2102,7 @@ region text
 			p.inv_slots[inv_slot].amount  = w2_amt
 			p.inv.revision += 1
 			p.equip.revision += 1
+			sync_player_equip_state(s, pid, true)
 			return true
 		end
 
@@ -1659,6 +2120,7 @@ region text
 		end
 		p.inv.revision += 1
 		p.equip.revision += 1
+		sync_player_equip_state(s, pid, equip_slot == EQUIP_WEAPON)
 		return true
 	end
 
@@ -1682,6 +2144,88 @@ region text
 			container.tx_stage_add(&tx, &p.inv, item_id, amount, item_is_stackable(s.content, item_id))
 		end
 		return container.tx_commit(&tx)
+	end
+
+	// Maps a potion item_id to (potion_kind, next_dose_item_id). Returns (0, 0) if not a potion.
+	function potion_info(item_id: u32): (u32, u32)
+		match item_id
+		// Attack potion (4..1)
+		when 2428 then return 1, 121
+		when 121  then return 1, 123
+		when 123  then return 1, 125
+		when 125  then return 1, ITEM_VIAL
+		// Strength potion (4..1)
+		when 113  then return 2, 115
+		when 115  then return 2, 117
+		when 117  then return 2, 119
+		when 119  then return 2, ITEM_VIAL
+		// Defence potion (4..1)
+		when 2432 then return 3, 133
+		when 133  then return 3, 135
+		when 135  then return 3, 137
+		when 137  then return 3, ITEM_VIAL
+		// Super attack (4..1)
+		when 2436 then return 4, 145
+		when 145  then return 4, 147
+		when 147  then return 4, 149
+		when 149  then return 4, ITEM_VIAL
+		// Super strength (4..1)
+		when 2440 then return 5, 157
+		when 157  then return 5, 159
+		when 159  then return 5, 161
+		when 161  then return 5, ITEM_VIAL
+		// Super defence (4..1)
+		when 2442 then return 6, 163
+		when 163  then return 6, 165
+		when 165  then return 6, 167
+		when 167  then return 6, ITEM_VIAL
+		// Ranging potion (4..1)
+		when 2444 then return 7, 169
+		when 169  then return 7, 171
+		when 171  then return 7, 173
+		when 173  then return 7, ITEM_VIAL
+		// Magic potion (4..1)
+		when 3040 then return 8, 3042
+		when 3042 then return 8, 3044
+		when 3044 then return 8, 3046
+		when 3046 then return 8, ITEM_VIAL
+		// Prayer potion (4..1)
+		when 2434 then return 9, 139
+		when 139  then return 9, 141
+		when 141  then return 9, 143
+		when 143  then return 9, ITEM_VIAL
+		// Super restore (4..1)
+		when 3024 then return 10, 3026
+		when 3026 then return 10, 3028
+		when 3028 then return 10, 3030
+		when 3030 then return 10, ITEM_VIAL
+		// Saradomin brew (4..1)
+		when 6685 then return 11, 6687
+		when 6687 then return 11, 6689
+		when 6689 then return 11, 6691
+		when 6691 then return 11, ITEM_VIAL
+		// Antipoison & Superantipoison (4..1)
+		when 2446 then return 12, 175
+		when 175  then return 12, 177
+		when 177  then return 12, 179
+		when 179  then return 12, ITEM_VIAL
+		when 2448 then return 12, 181
+		when 181  then return 12, 183
+		when 183  then return 12, 185
+		when 185  then return 12, ITEM_VIAL
+		else return 0, 0
+		end
+	end
+
+	// Helper: boosts a combat stat up to `target_lvl` without lowering an already-higher boost.
+	function boost_skill_to(s: *SimWorld, pid: u32, skill_id: u32, target_lvl: u32)
+		local p: *PlayerSim = &s.players[pid]
+		local clamped: u32 = target_lvl
+		if clamped > 125 then clamped = 125 end
+		if (p.cur_lvl[skill_id] as u32) < clamped then
+			p.cur_lvl[skill_id] = clamped as u8
+			s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << skill_id)
+		end
 	end
 
 	// Authoritative item action handler (C2S_ITEM_ACTION).
@@ -1719,28 +2263,51 @@ region text
 				return 0
 			end
 
+			// Food (solid foods enforce food_cd=3 & +3 attack_cd; Karambwan 3144 is combo-edible)
 			local heal: u32 = 0
-			if item_id == ITEM_LOBSTER then
-				heal = 12
-			elseif item_id == ITEM_ROCKTAIL then
-				heal = 23
-			elseif item_id == ITEM_BREAD then
-				heal = 5
-			elseif item_id == ITEM_CAKE then
-				heal = 12
+			local next_food: u32 = 0
+			local is_combo: bool = false
+			match item_id
+			when ITEM_SHRIMPS    then heal = 3
+			when ITEM_BREAD      then heal = 5
+			when ITEM_TROUT      then heal = 7
+			when ITEM_SALMON     then heal = 9
+			when ITEM_LOBSTER    then heal = 12
+			when ITEM_SWORDFISH  then heal = 14
+			when ITEM_KARAMBWAN  then heal = 18; is_combo = true
+			when ITEM_SHARK      then heal = 20
+			when ITEM_ROCKTAIL   then heal = 23
+			when ITEM_CAKE       then heal = 4; next_food = ITEM_CAKE_2_3
+			when ITEM_CAKE_2_3   then heal = 4; next_food = ITEM_CAKE_SLICE
+			when ITEM_CAKE_SLICE then heal = 4
+			else heal = 0
 			end
 			if heal > 0 then
 				if w == (0 as *world.WorldState) or w.players[pid].hp_cur == 0 then
 					return 0
 				end
-				p.inv_slots[slot].amount -= 1
-				if p.inv_slots[slot].amount == 0 then
-					p.inv_slots[slot].item_id = 0
-					if p.inv.used_slots > 0 then
-						p.inv.used_slots -= 1
+				if (not is_combo) and p.food_cd > 0 then
+					return 0
+				end
+				if next_food ~= 0 then
+					p.inv_slots[slot].item_id = next_food
+					p.inv_slots[slot].amount = 1
+				else
+					p.inv_slots[slot].amount -= 1
+					if p.inv_slots[slot].amount == 0 then
+						p.inv_slots[slot].item_id = 0
+						if p.inv.used_slots > 0 then
+							p.inv.used_slots -= 1
+						end
 					end
 				end
 				p.inv.revision += 1
+				p.food_cd = 3
+				if not is_combo then
+					local next_cd: u32 = (p.attack_cd as u32) + 3
+					if next_cd > 255 then next_cd = 255 end
+					p.attack_cd = next_cd as u8
+				end
 				local cap: u32 = p.base_lvl[SKILL_HITPOINTS] as u32
 				if (w.players[pid].hp_max as u32) > cap then
 					cap = w.players[pid].hp_max as u32
@@ -1758,7 +2325,111 @@ region text
 				end
 				w.players[pid].hp_cur = next_hp as u8
 				p.cur_lvl[SKILL_HITPOINTS] = next_hp as u8
+				s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
 				return 1 | 8 | 16 | (SKILL_HITPOINTS << 8)
+			end
+
+			// Potions (4->3->2->1->Vial 229, potion_cd=3, ZERO attack_cd penalty)
+			local pot_kind, next_dose = potion_info(item_id)
+			if pot_kind ~= 0 then
+				if p.potion_cd > 0 then
+					return 0
+				end
+				p.inv_slots[slot].item_id = next_dose
+				p.inv_slots[slot].amount = 1
+				p.inv.revision += 1
+				p.potion_cd = 3
+				local ret_skill: u32 = SKILL_HITPOINTS
+				if pot_kind == 1 then // Attack
+					local b: u32 = p.base_lvl[SKILL_ATTACK] as u32
+					boost_skill_to(s, pid, SKILL_ATTACK, b + 3 + (b * 10) / 100)
+					ret_skill = SKILL_ATTACK
+				elseif pot_kind == 2 then // Strength
+					local b: u32 = p.base_lvl[SKILL_STRENGTH] as u32
+					boost_skill_to(s, pid, SKILL_STRENGTH, b + 3 + (b * 10) / 100)
+					ret_skill = SKILL_STRENGTH
+				elseif pot_kind == 3 then // Defence
+					local b: u32 = p.base_lvl[SKILL_DEFENCE] as u32
+					boost_skill_to(s, pid, SKILL_DEFENCE, b + 3 + (b * 10) / 100)
+					ret_skill = SKILL_DEFENCE
+				elseif pot_kind == 4 then // Super Attack
+					local b: u32 = p.base_lvl[SKILL_ATTACK] as u32
+					boost_skill_to(s, pid, SKILL_ATTACK, b + 5 + (b * 15) / 100)
+					ret_skill = SKILL_ATTACK
+				elseif pot_kind == 5 then // Super Strength
+					local b: u32 = p.base_lvl[SKILL_STRENGTH] as u32
+					boost_skill_to(s, pid, SKILL_STRENGTH, b + 5 + (b * 15) / 100)
+					ret_skill = SKILL_STRENGTH
+				elseif pot_kind == 6 then // Super Defence
+					local b: u32 = p.base_lvl[SKILL_DEFENCE] as u32
+					boost_skill_to(s, pid, SKILL_DEFENCE, b + 5 + (b * 15) / 100)
+					ret_skill = SKILL_DEFENCE
+				elseif pot_kind == 7 then // Ranging
+					local b: u32 = p.base_lvl[SKILL_RANGED] as u32
+					boost_skill_to(s, pid, SKILL_RANGED, b + 4 + (b * 10) / 100)
+					ret_skill = SKILL_RANGED
+				elseif pot_kind == 8 then // Magic
+					local b: u32 = p.base_lvl[SKILL_MAGIC] as u32
+					boost_skill_to(s, pid, SKILL_MAGIC, b + 4)
+					ret_skill = SKILL_MAGIC
+				elseif pot_kind == 9 then // Prayer potion
+					local pmax: u32 = p.pray.max_points as u32
+					local add_p: u32 = 7 + (pmax * 25) / 100
+					local np: u32 = (p.pray.points as u32) + add_p
+					if np > pmax then np = pmax end
+					p.pray.points = np as u8
+					p.cur_lvl[SKILL_PRAYER] = np as u8
+					if w ~= (0 as *world.WorldState) then w.players[pid].pray_cur = np as u8 end
+					s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_PRAYER)
+					ret_skill = SKILL_PRAYER
+				elseif pot_kind == 10 then // Super restore (never lowers boosted stats!)
+					local si: u32 = 0
+					while si < types.SKILL_COUNT do
+						if si ~= SKILL_HITPOINTS and si ~= SKILL_PRAYER then
+							local base_s: u32 = p.base_lvl[si] as u32
+							local cur_s: u32  = p.cur_lvl[si] as u32
+							if cur_s < base_s then
+								local next_s: u32 = cur_s + combat.super_restore_amount(base_s)
+								if next_s > base_s then next_s = base_s end
+								p.cur_lvl[si] = next_s as u8
+								s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << si)
+							end
+						end
+						si += 1
+					end
+					local pmax: u32 = p.pray.max_points as u32
+					local np: u32 = (p.pray.points as u32) + combat.super_restore_amount(pmax)
+					if np > pmax then np = pmax end
+					p.pray.points = np as u8
+					p.cur_lvl[SKILL_PRAYER] = np as u8
+					if w ~= (0 as *world.WorldState) then w.players[pid].pray_cur = np as u8 end
+					s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_PRAYER)
+					ret_skill = SKILL_PRAYER
+				elseif pot_kind == 11 then // Saradomin brew
+					if w ~= (0 as *world.WorldState) then
+						local base_hp: u32 = p.base_lvl[SKILL_HITPOINTS] as u32
+						if (w.players[pid].hp_max as u32) > base_hp then base_hp = w.players[pid].hp_max as u32 end
+						local new_hp: u32 = era.sara_brew_heal(base_hp, w.players[pid].hp_cur as u32)
+						if new_hp > 255 then new_hp = 255 end
+						w.players[pid].hp_cur = new_hp as u8
+						p.cur_lvl[SKILL_HITPOINTS] = new_hp as u8
+						s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+					end
+					local def_boost: u32 = era.sara_brew_def_boost(p.base_lvl[SKILL_DEFENCE] as u32)
+					boost_skill_to(s, pid, SKILL_DEFENCE, def_boost)
+					p.cur_lvl[SKILL_ATTACK]   = combat.sara_brew_drain(p.cur_lvl[SKILL_ATTACK] as u32) as u8
+					p.cur_lvl[SKILL_STRENGTH] = combat.sara_brew_drain(p.cur_lvl[SKILL_STRENGTH] as u32) as u8
+					p.cur_lvl[SKILL_RANGED]   = combat.sara_brew_drain(p.cur_lvl[SKILL_RANGED] as u32) as u8
+					p.cur_lvl[SKILL_MAGIC]    = combat.sara_brew_drain(p.cur_lvl[SKILL_MAGIC] as u32) as u8
+					s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_ATTACK) | ((1 as u32) << SKILL_STRENGTH) | ((1 as u32) << SKILL_RANGED) | ((1 as u32) << SKILL_MAGIC)
+					ret_skill = SKILL_HITPOINTS
+				elseif pot_kind == 12 then // Antipoison
+					p.poison_dmg = 0
+					p.poison_cd = 0
+					p.poison_hits = 0
+					ret_skill = SKILL_HITPOINTS
+				end
+				return 1 | 8 | 16 | (ret_skill << 8)
 			end
 
 			local bone_xp: u32 = 0
@@ -1851,6 +2522,7 @@ region text
 				p.equip.used_slots -= 1
 			end
 			p.equip.revision += 1
+			sync_player_equip_state(s, pid, slot == EQUIP_WEAPON)
 			return 3
 		elseif action_kind == ITEM_ACT_DEPOSIT_1 or action_kind == ITEM_ACT_DEPOSIT_ALL then
 			if container_id ~= CONT_INV or slot >= container.INV_SLOTS then
@@ -2104,14 +2776,22 @@ region text
 
 		local p: *PlayerSim = &s.players[pid]
 		if skill_kind == SKILL_ACT_COMBAT_OPT then
-			if node_tier <= 2 then
-				p.combat_style = node_tier
+			if node_tier <= 3 then
+				local wid: u32 = 0
+				if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+					wid = p.equip_slots[EQUIP_WEAPON].item_id
+				end
+				local max_s: u32 = combat.weapon_style_count(sim_weapon_category(wid)) - 1
+				local st: u32 = node_tier as u32
+				if st > max_s then st = max_s end
+				p.combat_style = st as u8
 			end
 			if aux_flag == 0 then
 				p.auto_ret_off = 1
 			else
 				p.auto_ret_off = 0
 			end
+			s.dirty_combat_varps[pid] = 1
 			if out_skill_id ~= (0 as *u8) then
 				out_skill_id[0] = 255
 			end
@@ -2233,7 +2913,894 @@ region text
 		end
 	end
 
-	// Authoritative live 2009 spell casting handler (Wind Strike, Fire Surge, Ice Barrage, Vengeance).
+	// Heals player by `heal_amt` up to `hp_max` (preserving any existing overheal).
+	function heal_player_capped(s: *SimWorld, w: *world.WorldState, pid: u32, heal_amt: u32)
+		if heal_amt == 0 or w == (0 as *world.WorldState) or w.players[pid].active == 0 then
+			return
+		end
+		local p: *PlayerSim = &s.players[pid]
+		local cur_hp: u32 = w.players[pid].hp_cur as u32
+		if cur_hp == 0 then return end
+		local cap: u32 = w.players[pid].hp_max as u32
+		if (p.base_lvl[SKILL_HITPOINTS] as u32) > cap then
+			cap = p.base_lvl[SKILL_HITPOINTS] as u32
+		end
+		if cur_hp >= cap then
+			return
+		end
+		local next_hp: u32 = cur_hp + heal_amt
+		if next_hp > cap then next_hp = cap end
+		w.players[pid].hp_cur = next_hp as u8
+		p.cur_lvl[SKILL_HITPOINTS] = next_hp as u8
+		s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+	end
+
+	// Applies Soul Split healing (floor(dmg / 5)) when Ancient Curse Soul Split is active.
+	function apply_soul_split(s: *SimWorld, w: *world.WorldState, pid: u32, dmg: u32)
+		if dmg == 0 then return end
+		local p: *PlayerSim = &s.players[pid]
+		if p.pray.book == prayer.BOOK_CURSES and (p.pray.active_mask & ((1 as u32) << prayer.CURSE_SOUL_SPLIT)) ~= 0 then
+			local heal: u32 = prayer.soul_split_heal(dmg)
+			if heal > 0 then
+				heal_player_capped(s, w, pid, heal)
+			end
+		end
+	end
+
+	// Awards Hitpoints XP ((dmg * 4) / 3, min 1) and syncs WorldState hp_max on level-up.
+	function award_hp_xp(s: *SimWorld, w: *world.WorldState, pid: u32, dmg: u32)
+		if dmg == 0 then return end
+		local p: *PlayerSim = &s.players[pid]
+		local hp_xp: u32 = (dmg * 4) / 3
+		if hp_xp < 1 then hp_xp = 1 end
+		local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
+		local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
+		if w ~= (0 as *world.WorldState) then
+			local eff_hp_max: u8 = new_hp_lvl
+			if eff_hp_max < 10 then eff_hp_max = 10 end
+			w.players[pid].hp_max = eff_hp_max
+			if new_hp_lvl > old_hp_lvl then
+				w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+			end
+		end
+	end
+
+	// Awards Melee combat XP according to RS2 stance (Accurate/Aggressive/Defensive/Controlled) + HP XP.
+	function award_melee_xp(s: *SimWorld, w: *world.WorldState, pid: u32, stance: u32, dmg: u32)
+		if dmg == 0 then return end
+		if stance == combat.STANCE_CONTROLLED then
+			local cxp: u32 = (dmg * 4) / 3
+			if cxp < 1 then cxp = 1 end
+			sim_add_xp(s, pid, SKILL_ATTACK, cxp)
+			sim_add_xp(s, pid, SKILL_STRENGTH, cxp)
+			sim_add_xp(s, pid, SKILL_DEFENCE, cxp)
+		elseif stance == combat.STANCE_AGGRESSIVE then
+			sim_add_xp(s, pid, SKILL_STRENGTH, dmg * 4)
+		elseif stance == combat.STANCE_DEFENSIVE then
+			sim_add_xp(s, pid, SKILL_DEFENCE, dmg * 4)
+		else
+			sim_add_xp(s, pid, SKILL_ATTACK, dmg * 4)
+		end
+		award_hp_xp(s, w, pid, dmg)
+	end
+
+	// Awards Ranged combat XP (Longrange splits 2*dmg Ranged + 2*dmg Def; else 4*dmg Ranged) + HP XP.
+	function award_ranged_xp(s: *SimWorld, w: *world.WorldState, pid: u32, stance: u32, dmg: u32)
+		if dmg == 0 then return end
+		if stance == combat.STANCE_LONGRANGE then
+			sim_add_xp(s, pid, SKILL_RANGED, dmg * 2)
+			sim_add_xp(s, pid, SKILL_DEFENCE, dmg * 2)
+		else
+			sim_add_xp(s, pid, SKILL_RANGED, dmg * 4)
+		end
+		award_hp_xp(s, w, pid, dmg)
+	end
+
+	// Checks and atomically consumes runes required by `meta` if `s.enforce_runes != 0`, respecting elemental staves.
+	function check_and_consume_runes(s: *SimWorld, p: *PlayerSim, meta: *const skilling.SpellMeta): bool
+		if s.enforce_runes == 0 then
+			return true
+		end
+		local wid: u32 = 0
+		if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+			wid = p.equip_slots[EQUIP_WEAPON].item_id
+		end
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		local staged: u32 = 0
+		if meta.r0_id ~= 0 and meta.r0_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r0_id as u32) then
+			container.tx_stage_remove(&tx, &p.inv, meta.r0_id as u32, meta.r0_qty as u32)
+			staged += 1
+		end
+		if meta.r1_id ~= 0 and meta.r1_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r1_id as u32) then
+			container.tx_stage_remove(&tx, &p.inv, meta.r1_id as u32, meta.r1_qty as u32)
+			staged += 1
+		end
+		if meta.r2_id ~= 0 and meta.r2_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r2_id as u32) then
+			container.tx_stage_remove(&tx, &p.inv, meta.r2_id as u32, meta.r2_qty as u32)
+			staged += 1
+		end
+		if meta.r3_id ~= 0 and meta.r3_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r3_id as u32) then
+			container.tx_stage_remove(&tx, &p.inv, meta.r3_id as u32, meta.r3_qty as u32)
+			staged += 1
+		end
+		if staged == 0 then
+			return true
+		end
+		return container.tx_commit(&tx)
+	end
+
+	// Maps arrow/bolt item ID to projectile kind (100=bronze..105=rune, 106=bolt).
+	function ammo_proj_kind(ammo_id: u32): u16
+		match ammo_id
+		when 882  then return 100
+		when 884  then return 101
+		when 886  then return 102
+		when 888  then return 103
+		when 890  then return 104
+		when 892  then return 105
+		when 9144 then return 106
+		else return 100
+		end
+	end
+
+	// Consumes 1 arrow/bolt (or thrown weapon) with canonical 2009 Ava's Accumulator & 50% floor drop check.
+	function consume_one_ammo(s: *SimWorld, w: *world.WorldState, pid: u32, nidx: u32, eq_slot: u32)
+		local p: *PlayerSim = &s.players[pid]
+		local ammo_id: u32 = p.equip_slots[eq_slot].item_id
+		if ammo_id == 0 or p.equip_slots[eq_slot].amount == 0 then
+			return
+		end
+		local wearing_avas: bool = (p.equip_slots[EQUIP_CAPE].item_id == ITEM_AVAS_ACCUM and p.equip_slots[EQUIP_CAPE].amount > 0)
+		local body_id: u32 = p.equip_slots[EQUIP_BODY].item_id
+		local metallic: bool = (body_id == 1103 or body_id == 1117 or body_id == 1115 or body_id == 1127)
+		local r_ava: u32 = (rng_next(&p.combat_rng) % 100) as u32
+		if era.avas_saves_ammo(wearing_avas, metallic, r_ava) then
+			return
+		end
+		p.equip_slots[eq_slot].amount -= 1
+		if p.equip_slots[eq_slot].amount == 0 then
+			p.equip_slots[eq_slot].item_id = 0
+			if p.equip.used_slots > 0 then p.equip.used_slots -= 1 end
+		end
+		p.equip.revision += 1
+		if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS and (rng_next(&p.combat_rng) & 1) == 0 then
+			local xy_pl: u32 = ((w.npcs[nidx].x as u32) & 63) | (((w.npcs[nidx].y as u32) & 63) << 6) | (((w.npcs[nidx].plane as u32) & 3) << 12)
+			local _d: i32 = world.world_spawn_ground_drop(w, ammo_id, 1, xy_pl)
+		end
+	end
+
+	// Triggers Retribution (3x3) or Wrath (5x5) AoE damage on player death.
+	function trigger_death_aoe(s: *SimWorld, w: *world.WorldState, pid: u32, sink: *HitSink)
+		if w == (0 as *world.WorldState) then return end
+		local p: *PlayerSim = &s.players[pid]
+		local rad: i32 = 0
+		local max_d: u32 = 0
+		local base_p: u32 = p.base_lvl[SKILL_PRAYER] as u32
+		if p.pray.book == prayer.BOOK_STANDARD and (p.pray.active_mask & ((1 as u32) << prayer.PRAY_RETRIBUTION)) ~= 0 then
+			rad = 1
+			max_d = (base_p * 25) / 100
+		elseif p.pray.book == prayer.BOOK_CURSES and (p.pray.active_mask & ((1 as u32) << prayer.CURSE_WRATH)) ~= 0 then
+			rad = 2
+			max_d = (base_p * 30) / 100
+		else
+			return
+		end
+		if max_d == 0 then return end
+		local px: i32 = w.players[pid].x as i32
+		local py: i32 = w.players[pid].y as i32
+		local pl: u8  = w.players[pid].plane
+		local ni: u32 = 0
+		while ni < SIM_MAX_NPCS and ni < world.MAX_NPCS do
+			if s.npcs[ni].active ~= 0 and s.npcs[ni].alive ~= 0 and s.npcs[ni].dying_ticks == 0 and s.npcs[ni].hp_cur > 0 and s.npcs[ni].attackable ~= 0 and w.npcs[ni].active ~= 0 and w.npcs[ni].plane == pl then
+				local dx: i32 = (w.npcs[ni].x as i32) - px
+				if dx < 0 then dx = -dx end
+				local dy: i32 = (w.npcs[ni].y as i32) - py
+				if dy < 0 then dy = -dy end
+				if dx <= rad and dy <= rad then
+					local d: u32 = (rng_next(&p.combat_rng) % ((max_d as u64) + 1)) as u32
+					if d > (s.npcs[ni].hp_cur as u32) then d = s.npcs[ni].hp_cur as u32 end
+					s.npcs[ni].hp_cur = ((s.npcs[ni].hp_cur as u32) - d) as u16
+					local ev: CombatHitEvent
+					ev.attacker_pid = pid as u16
+					ev.target_kind  = TARGET_KIND_NPC
+					ev.target_idx   = ni as u8
+					ev.dmg          = d as u16
+					ev.target_hp    = s.npcs[ni].hp_cur
+					ev.hit_type     = combat.HIT_TYPE_RECOIL as u8
+					ev.flags        = 0
+					ev.hp_max       = s.npcs[ni].hp_max
+					emit_hit(sink, &ev)
+					if s.npcs[ni].hp_cur == 0 then
+						begin_npc_death(s, w, ni, pid)
+					end
+				end
+			end
+			ni += 1
+		end
+	end
+
+	// Arms player death animation, triggers Retribution/Wrath, and clears combat/poison/step state.
+	function kill_player(s: *SimWorld, w: *world.WorldState, pid: u32, sink: *HitSink)
+		local tp: *PlayerSim = &s.players[pid]
+		trigger_death_aoe(s, w, pid, sink)
+		tp.dying_ticks = PLAYER_DYING_TICKS
+		tp.target_npc  = 0
+		tp.pending_spell = 0
+		tp.spec_armed  = 0
+		tp.veng_armed  = 0
+		tp.poison_dmg  = 0
+		tp.poison_cd   = 0
+		tp.poison_hits = 0
+		if w ~= (0 as *world.WorldState) then
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head  = 0
+			local ki: u32 = 0
+			while ki < world.MAX_NPCS do
+				if (w.npcs[ki].target_player as u32) == pid then
+					w.npcs[ki].target_player = 0
+				end
+				ki += 1
+			end
+		end
+	end
+
+	// Executes a combat spell against NPC `nidx`: rune consumption, accuracy roll, splash/hit,
+	// freeze+immunity, Blood heal, Soul Split, 3x3 Barrage AoE (up to 8 secondary NPCs), and projectiles.
+	function execute_combat_spell(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		nidx: u32,
+		spell_id: u16,
+		sink: *HitSink
+	): bool
+		local p: *PlayerSim = &s.players[pid]
+		local meta: skilling.SpellMeta
+		if not skilling.skill_spell_meta(spell_id, &meta) or meta.category ~= skilling.SPELL_CAT_COMBAT then
+			return false
+		end
+		local now_tick: u32 = (w.tick_count & 0xFFFFFFFF) as u32
+		local cres: skilling.SpellCastResult
+		if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, s.npc_freeze_until[nidx], 0, &cres) or cres.ok == 0 then
+			return false
+		end
+		if not check_and_consume_runes(s, p, &meta) then
+			return false
+		end
+
+		p.attack_cd = MAGIC_ATTACK_SPEED
+		p.combat_timer = 17
+
+		local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (pid & 0xFF)) as u16
+		local n_pk: u16 = (((TARGET_KIND_NPC as u32) << 8) | (nidx & 0xFF)) as u16
+		local p_xy: u32 = (((w.players[pid].x as u32) & 0xFFFF) << 16) | ((w.players[pid].y as u32) & 0xFFFF)
+		local n_xy: u32 = (((w.npcs[nidx].x as u32) & 0xFFFF) << 16) | ((w.npcs[nidx].y as u32) & 0xFFFF)
+		push_proj(s, spell_id, p_pk, n_pk, p_xy, n_xy)
+
+		local bonuses: EquipBonuses
+		sim_player_equip_bonuses(s.content, p, &bonuses)
+		local pray_mag: u32 = prayer_magic_multiplier(&p.pray)
+		local atk_roll: u64 = combat.magic_attack_roll(p.cur_lvl[SKILL_MAGIC] as u32, pray_mag, bonuses.magic_atk, 0)
+		local def_roll: u64 = combat.npc_def_roll(s.npcs[nidx].def_lvl as u32, s.npcs[nidx].magic_def as i32)
+		local is_def_auto: bool = (p.autocast_spell == spell_id and p.autocast_def ~= 0)
+
+		local hit: bool = xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng) ^ ((spell_id as u64) * 0x9E3779B97F4A7C15))
+		if not hit then
+			// Splash: base Magic XP only, zero HP XP, zero freeze!
+			if cres.magic_xp > 0 then
+				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
+			end
+			local sev: CombatHitEvent
+			sev.attacker_pid = pid as u16
+			sev.target_kind  = TARGET_KIND_NPC
+			sev.target_idx   = nidx as u8
+			sev.dmg          = 0
+			sev.target_hp    = s.npcs[nidx].hp_cur
+			sev.hit_type     = combat.HIT_TYPE_SPLASH as u8
+			sev.flags        = 0
+			sev.hp_max       = s.npcs[nidx].hp_max
+			emit_hit(sink, &sev)
+			push_proj(s, 200, n_pk, n_pk, n_xy, n_xy)
+			if w.npcs[nidx].target_player == 0 then
+				w.npcs[nidx].target_player = pid as u16
+				if s.npcs[nidx].attack_cd == 0 then s.npcs[nidx].attack_cd = 2 end
+			end
+			return true
+		end
+
+		local boosted_max: u32 = combat.magic_max_hit_boosted(cres.max_hit as u32, bonuses.magic_dmg_pct)
+		local dmg: u32 = 0
+		if boosted_max > 0 then
+			dmg = (rng_next(&p.combat_rng) % ((boosted_max as u64) + 1)) as u32
+		end
+		if dmg > (s.npcs[nidx].hp_cur as u32) then
+			dmg = s.npcs[nidx].hp_cur as u32
+		end
+		s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+
+		if cres.freeze_applied ~= 0 then
+			s.npc_freeze_until[nidx] = cres.freeze_until_tick
+			w.npc_freeze_until[nidx] = w.tick_count + ((cres.freeze_until_tick - now_tick) as u64)
+			push_proj(s, 202, n_pk, n_pk, n_xy, n_xy)
+		end
+
+		local hev: CombatHitEvent
+		hev.attacker_pid = pid as u16
+		hev.target_kind  = TARGET_KIND_NPC
+		hev.target_idx   = nidx as u8
+		hev.dmg          = dmg as u16
+		hev.target_hp    = s.npcs[nidx].hp_cur
+		if dmg > 0 then
+			hev.hit_type = combat.HIT_TYPE_MAGIC as u8
+		else
+			hev.hit_type = combat.HIT_TYPE_MISS as u8
+		end
+		hev.flags  = 0
+		hev.hp_max = s.npcs[nidx].hp_max
+		emit_hit(sink, &hev)
+
+		if meta.heal_pct > 0 and dmg > 0 then
+			local bheal: u32 = (dmg * (meta.heal_pct as u32)) / 100
+			if bheal > 0 then heal_player_capped(s, w, pid, bheal) end
+		end
+		apply_soul_split(s, w, pid, dmg)
+
+		if is_def_auto then
+			local mxp: u32 = (cres.magic_xp as u32) + (dmg * 4) / 3
+			if mxp > 0 then sim_add_xp(s, pid, SKILL_MAGIC, mxp) end
+			if dmg > 0 then sim_add_xp(s, pid, SKILL_DEFENCE, dmg) end
+		else
+			local mxp: u32 = (cres.magic_xp as u32) + dmg * 2
+			if mxp > 0 then sim_add_xp(s, pid, SKILL_MAGIC, mxp) end
+		end
+		award_hp_xp(s, w, pid, dmg)
+
+		if s.npcs[nidx].hp_cur == 0 then
+			begin_npc_death(s, w, nidx, pid)
+		elseif w.npcs[nidx].target_player == 0 then
+			w.npcs[nidx].target_player = pid as u16
+			if s.npcs[nidx].attack_cd == 0 then s.npcs[nidx].attack_cd = 2 end
+		end
+
+		// 3x3 AoE for Ice Barrage & Blood Barrage (up to 8 secondary NPCs)
+		if meta.aoe_radius > 0 then
+			local cx: i32 = w.npcs[nidx].x as i32
+			local cy: i32 = w.npcs[nidx].y as i32
+			local pl: u8  = w.npcs[nidx].plane
+			local sec_cnt: u32 = 0
+			local sn: u32 = 0
+			while sn < SIM_MAX_NPCS and sn < world.MAX_NPCS and sec_cnt < 8 do
+				if sn ~= nidx and s.npcs[sn].active ~= 0 and s.npcs[sn].alive ~= 0 and s.npcs[sn].dying_ticks == 0 and s.npcs[sn].hp_cur > 0 and s.npcs[sn].attackable ~= 0 and w.npcs[sn].active ~= 0 and w.npcs[sn].plane == pl then
+					local adx: i32 = (w.npcs[sn].x as i32) - cx
+					if adx < 0 then adx = -adx end
+					local ady: i32 = (w.npcs[sn].y as i32) - cy
+					if ady < 0 then ady = -ady end
+					if adx <= (meta.aoe_radius as i32) and ady <= (meta.aoe_radius as i32) then
+						sec_cnt += 1
+						local sdef: u64 = combat.npc_def_roll(s.npcs[sn].def_lvl as u32, s.npcs[sn].magic_def as i32)
+						if xp.roll_hit_check(atk_roll, sdef, rng_next(&p.combat_rng)) then
+							local sdmg: u32 = 0
+							if boosted_max > 0 then
+								sdmg = (rng_next(&p.combat_rng) % ((boosted_max as u64) + 1)) as u32
+							end
+							if sdmg > (s.npcs[sn].hp_cur as u32) then sdmg = s.npcs[sn].hp_cur as u32 end
+							s.npcs[sn].hp_cur = ((s.npcs[sn].hp_cur as u32) - sdmg) as u16
+							local scres: skilling.SpellCastResult
+							if skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, s.npc_freeze_until[sn], 0, &scres) and scres.freeze_applied ~= 0 then
+								s.npc_freeze_until[sn] = scres.freeze_until_tick
+								w.npc_freeze_until[sn] = w.tick_count + ((scres.freeze_until_tick - now_tick) as u64)
+								local sn_pk: u16 = (((TARGET_KIND_NPC as u32) << 8) | (sn & 0xFF)) as u16
+								local sn_xy: u32 = (((w.npcs[sn].x as u32) & 0xFFFF) << 16) | ((w.npcs[sn].y as u32) & 0xFFFF)
+								push_proj(s, 202, sn_pk, sn_pk, sn_xy, sn_xy)
+							end
+							local aev: CombatHitEvent
+							aev.attacker_pid = pid as u16
+							aev.target_kind  = TARGET_KIND_NPC
+							aev.target_idx   = sn as u8
+							aev.dmg          = sdmg as u16
+							aev.target_hp    = s.npcs[sn].hp_cur
+							if sdmg > 0 then aev.hit_type = combat.HIT_TYPE_MAGIC as u8 else aev.hit_type = combat.HIT_TYPE_MISS as u8 end
+							aev.flags  = 0
+							aev.hp_max = s.npcs[sn].hp_max
+							emit_hit(sink, &aev)
+							if meta.heal_pct > 0 and sdmg > 0 then
+								local sheal: u32 = (sdmg * (meta.heal_pct as u32)) / 100
+								if sheal > 0 then heal_player_capped(s, w, pid, sheal) end
+							end
+							if sdmg > 0 then
+								sim_add_xp(s, pid, SKILL_MAGIC, sdmg * 2)
+								award_hp_xp(s, w, pid, sdmg)
+							end
+							if s.npcs[sn].hp_cur == 0 then
+								begin_npc_death(s, w, sn, pid)
+							elseif w.npcs[sn].target_player == 0 then
+								w.npcs[sn].target_player = pid as u16
+								if s.npcs[sn].attack_cd == 0 then s.npcs[sn].attack_cd = 2 end
+							end
+						end
+					end
+				end
+				sn += 1
+			end
+		end
+
+		return true
+	end
+
+	// Executes a ranged attack (Bow / Crossbow / Thrown) including Magic Shortbow 2-arrow spec.
+	function execute_ranged_attack(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		nidx: u32,
+		sink: *HitSink
+	)
+		local p: *PlayerSim = &s.players[pid]
+		local wid: u32 = p.equip_slots[EQUIP_WEAPON].item_id
+		local cat: u32 = sim_weapon_category(wid)
+		local ammo_slot: u32 = EQUIP_AMMO
+		if cat == combat.WCAT_THROWN then
+			ammo_slot = EQUIP_WEAPON
+		end
+		local ammo_id: u32 = p.equip_slots[ammo_slot].item_id
+		local ammo_amt: u32 = p.equip_slots[ammo_slot].amount
+
+		// Validate compatible ammo
+		local ammo_ok: bool = false
+		if cat == combat.WCAT_BOW then
+			ammo_ok = ammo_amt > 0 and (ammo_id == 882 or ammo_id == 884 or ammo_id == 886 or ammo_id == 888 or ammo_id == 890 or ammo_id == 892)
+		elseif cat == combat.WCAT_CROSSBOW then
+			ammo_ok = ammo_amt > 0 and ammo_id == 9144
+		elseif cat == combat.WCAT_THROWN then
+			ammo_ok = ammo_amt > 0 and ammo_id ~= 0
+		end
+		if not ammo_ok then
+			p.target_npc = 0
+			return
+		end
+
+		local stance: u32 = combat.weapon_style_stance(cat, p.combat_style as u32)
+		local spd: u32 = sim_weapon_speed(s.content, wid)
+		if stance == combat.STANCE_RAPID and spd > 1 then
+			spd -= 1
+		end
+		p.attack_cd = spd as u8
+		p.combat_timer = 17
+
+		local bonuses: EquipBonuses
+		sim_player_equip_bonuses(s.content, p, &bonuses)
+		local pray_rng: u32 = prayer_ranged_multiplier(&p.pray)
+		local stance_atk: u32 = 0
+		if stance == combat.STANCE_ACCURATE then stance_atk = 3 end
+		local atk_roll: u64 = combat.ranged_attack_roll(p.cur_lvl[SKILL_RANGED] as u32, pray_rng, stance_atk, bonuses.ranged_atk, 0)
+		local max_hit: u32  = combat.ranged_max_hit(p.cur_lvl[SKILL_RANGED] as u32, pray_rng, stance_atk, bonuses.ranged_str, 0)
+		local def_roll: u64 = combat.npc_def_roll(s.npcs[nidx].def_lvl as u32, 0)
+
+		local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (pid & 0xFF)) as u16
+		local n_pk: u16 = (((TARGET_KIND_NPC as u32) << 8) | (nidx & 0xFF)) as u16
+		local p_xy: u32 = 0
+		local n_xy: u32 = 0
+		if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
+			p_xy = (((w.players[pid].x as u32) & 0xFFFF) << 16) | ((w.players[pid].y as u32) & 0xFFFF)
+			n_xy = (((w.npcs[nidx].x as u32) & 0xFFFF) << 16) | ((w.npcs[nidx].y as u32) & 0xFFFF)
+		end
+		local pk: u16 = ammo_proj_kind(ammo_id)
+
+		// Magic Shortbow Special Attack (cost 550, 2 rapid arrows)
+		local is_msb_spec: bool = false
+		if p.spec_armed ~= 0 then
+			p.spec_armed = 0
+			s.dirty_combat_varps[pid] = 1
+			if wid == ITEM_MAGIC_SHORTBOW and p.spec_energy >= 550 and ammo_amt >= 2 then
+				p.spec_energy -= 550
+				is_msb_spec = true
+			end
+		end
+
+		local shots: u32 = 1
+		if is_msb_spec then shots = 2 end
+		local tot_dmg: u32 = 0
+		local si: u32 = 0
+		while si < shots do
+			consume_one_ammo(s, w, pid, nidx, ammo_slot)
+			push_proj(s, pk, p_pk, n_pk, p_xy, n_xy)
+			local dmg: u32 = 0
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) and max_hit > 0 then
+				dmg = (rng_next(&p.combat_rng) % ((max_hit as u64) + 1)) as u32
+			end
+			if dmg > (s.npcs[nidx].hp_cur as u32) then
+				dmg = s.npcs[nidx].hp_cur as u32
+			end
+			s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+			tot_dmg += dmg
+
+			local ev: CombatHitEvent
+			ev.attacker_pid = pid as u16
+			ev.target_kind  = TARGET_KIND_NPC
+			ev.target_idx   = nidx as u8
+			ev.dmg          = dmg as u16
+			ev.target_hp    = s.npcs[nidx].hp_cur
+			if is_msb_spec then
+				ev.hit_type = combat.HIT_TYPE_SPEC as u8
+			elseif dmg > 0 then
+				ev.hit_type = combat.HIT_TYPE_RANGED as u8
+			else
+				ev.hit_type = combat.HIT_TYPE_MISS as u8
+			end
+			ev.flags  = 0
+			ev.hp_max = s.npcs[nidx].hp_max
+			emit_hit(sink, &ev)
+			si += 1
+		end
+
+		award_ranged_xp(s, w, pid, stance, tot_dmg)
+		apply_soul_split(s, w, pid, tot_dmg)
+
+		if s.npcs[nidx].hp_cur == 0 then
+			begin_npc_death(s, w, nidx, pid)
+		elseif w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS and w.npcs[nidx].target_player == 0 then
+			w.npcs[nidx].target_player = pid as u16
+			if s.npcs[nidx].attack_cd == 0 then s.npcs[nidx].attack_cd = 2 end
+		end
+	end
+
+	// Executes a melee attack including Fighting Styles, Stab/Slash/Crush bonuses, Turmoil steal,
+	// and Special Attacks (Dragon Claws, Abyssal Whip, Dragon Dagger).
+	function execute_melee_attack(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		nidx: u32,
+		sink: *HitSink
+	)
+		local p: *PlayerSim = &s.players[pid]
+		local wid: u32 = 0
+		if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+			wid = p.equip_slots[EQUIP_WEAPON].item_id
+		end
+		local cat: u32 = sim_weapon_category(wid)
+		local stance: u32 = combat.weapon_style_stance(cat, p.combat_style as u32)
+		local atk_type: u32 = combat.weapon_style_atk_type(cat, p.combat_style as u32)
+		local sb: u32 = combat.stance_bonuses(stance)
+
+		local bonuses: EquipBonuses
+		sim_player_equip_bonuses(s.content, p, &bonuses)
+		local eq_atk: i32 = bonuses.slash_atk
+		if atk_type == combat.ATK_TYPE_STAB then
+			eq_atk = bonuses.stab_atk
+		elseif atk_type == combat.ATK_TYPE_CRUSH then
+			eq_atk = bonuses.crush_atk
+		end
+
+		local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
+		local turm_atk: u32 = 0
+		local turm_str: u32 = 0
+		if p.pray.book == prayer.BOOK_CURSES and (p.pray.active_mask & ((1 as u32) << prayer.CURSE_TURMOIL)) ~= 0 then
+			local nstat: u32 = s.npcs[nidx].def_lvl as u32
+			turm_atk = (nstat * 15) / 100
+			if turm_atk > 14 then turm_atk = 14 end
+			turm_str = (nstat * 10) / 100
+			if turm_str > 9 then turm_str = 9 end
+		end
+
+		local minp: combat.MeleeInput
+		minp.atk_lvl           = p.cur_lvl[SKILL_ATTACK] as u32
+		minp.str_lvl           = p.cur_lvl[SKILL_STRENGTH] as u32
+		minp.stance_atk        = sb & 0xFF
+		minp.stance_str        = (sb >> 8) & 0xFF
+		minp.equip_atk         = eq_atk
+		minp.equip_str         = bonuses.melee_str
+		minp.pray_atk_pct      = pray_atk
+		minp.pray_str_pct      = pray_str
+		minp.turmoil_atk_bonus = turm_atk
+		minp.turmoil_str_bonus = turm_str
+		minp.void_melee        = 0
+		if p.equip_slots[EQUIP_HEAD].item_id == ITEM_SLAYER_HELM and p.equip_slots[EQUIP_HEAD].amount > 0 then
+			minp.slayer_mask = 1
+		else
+			minp.slayer_mask = 0
+		end
+		if p.equip_slots[EQUIP_NECK].item_id == ITEM_SALVE_AMULET_E and p.equip_slots[EQUIP_NECK].amount > 0 then
+			minp.salve_tier = combat.SALVE_ENCHANTED
+		elseif p.equip_slots[EQUIP_NECK].item_id == ITEM_SALVE_AMULET and p.equip_slots[EQUIP_NECK].amount > 0 then
+			minp.salve_tier = combat.SALVE_NORMAL
+		else
+			minp.salve_tier = combat.SALVE_NONE
+		end
+		minp._pad = 0
+
+		local max_hit: u32  = combat.melee_max_hit(&minp)
+		local atk_roll: u64 = combat.melee_attack_roll(&minp)
+		local def_roll: u64 = combat.npc_def_roll(s.npcs[nidx].def_lvl as u32, 0)
+
+		p.attack_cd = sim_weapon_speed(s.content, wid) as u8
+		p.combat_timer = 17
+
+		local n_pk: u16 = (((TARGET_KIND_NPC as u32) << 8) | (nidx & 0xFF)) as u16
+		local n_xy: u32 = 0
+		if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
+			n_xy = (((w.npcs[nidx].x as u32) & 0xFFFF) << 16) | ((w.npcs[nidx].y as u32) & 0xFFFF)
+		end
+
+		local spec_kind: u32 = 0 // 0=normal, 1=claws, 2=whip, 3=dds
+		if p.spec_armed ~= 0 then
+			p.spec_armed = 0
+			s.dirty_combat_varps[pid] = 1
+			if wid == ITEM_DRAGON_CLAWS and p.spec_energy >= 500 then
+				p.spec_energy -= 500
+				spec_kind = 1
+			elseif wid == ITEM_ABYSSAL_WHIP and p.spec_energy >= 500 then
+				p.spec_energy -= 500
+				spec_kind = 2
+			elseif (wid == ITEM_DRAGON_DAGGER or wid == ITEM_DRAGON_DAGGER_P) and p.spec_energy >= 250 then
+				p.spec_energy -= 250
+				spec_kind = 3
+			end
+		end
+
+		local tot_dmg: u32 = 0
+		if spec_kind == 1 then
+			// Dragon Claws: 4 accuracy rolls + cascading 4-hit resolver
+			push_proj(s, 210, n_pk, n_pk, n_xy, n_xy)
+			local hmask: u32 = 0
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) then hmask = hmask | 1 end
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) then hmask = hmask | 2 end
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) then hmask = hmask | 4 end
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) then hmask = hmask | 8 end
+			local ch: combat.ClawHits
+			combat.dragon_claws_resolve(max_hit, hmask, (rng_next(&p.combat_rng) & 0xFFFFFFFF) as u32, &ch)
+			local splats: [4]u32
+			splats[0] = ch.h0; splats[1] = ch.h1; splats[2] = ch.h2; splats[3] = ch.h3
+			local ci: u32 = 0
+			while ci < 4 do
+				local sd: u32 = splats[ci]
+				if sd > (s.npcs[nidx].hp_cur as u32) then sd = s.npcs[nidx].hp_cur as u32 end
+				s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - sd) as u16
+				tot_dmg += sd
+				local ev: CombatHitEvent
+				ev.attacker_pid = pid as u16
+				ev.target_kind  = TARGET_KIND_NPC
+				ev.target_idx   = nidx as u8
+				ev.dmg          = sd as u16
+				ev.target_hp    = s.npcs[nidx].hp_cur
+				ev.hit_type     = combat.HIT_TYPE_SPEC as u8
+				ev.flags        = 0
+				ev.hp_max       = s.npcs[nidx].hp_max
+				emit_hit(sink, &ev)
+				ci += 1
+			end
+		elseif spec_kind == 3 then
+			// Dragon Dagger: 2 rapid hits (+15% acc, +15% max hit)
+			push_proj(s, 212, n_pk, n_pk, n_xy, n_xy)
+			local dds_acc: u64 = (atk_roll * 115) / 100
+			local dds_max: u32 = (((max_hit as u64) * 115) / 100) as u32
+			local di: u32 = 0
+			while di < 2 do
+				local dd: u32 = 0
+				if xp.roll_hit_check(dds_acc, def_roll, rng_next(&p.combat_rng)) and dds_max > 0 then
+					dd = (rng_next(&p.combat_rng) % ((dds_max as u64) + 1)) as u32
+				end
+				if dd > (s.npcs[nidx].hp_cur as u32) then dd = s.npcs[nidx].hp_cur as u32 end
+				s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dd) as u16
+				tot_dmg += dd
+				local ev: CombatHitEvent
+				ev.attacker_pid = pid as u16
+				ev.target_kind  = TARGET_KIND_NPC
+				ev.target_idx   = nidx as u8
+				ev.dmg          = dd as u16
+				ev.target_hp    = s.npcs[nidx].hp_cur
+				ev.hit_type     = combat.HIT_TYPE_SPEC as u8
+				ev.flags        = 0
+				ev.hp_max       = s.npcs[nidx].hp_max
+				emit_hit(sink, &ev)
+				di += 1
+			end
+		else
+			// Normal melee hit or Abyssal Whip special (+25% accuracy)
+			if spec_kind == 2 then
+				atk_roll = (atk_roll * 5) / 4
+				push_proj(s, 211, n_pk, n_pk, n_xy, n_xy)
+			end
+			local dmg: u32 = 0
+			if xp.roll_hit_check(atk_roll, def_roll, rng_next(&p.combat_rng)) and max_hit > 0 then
+				dmg = (rng_next(&p.combat_rng) % ((max_hit as u64) + 1)) as u32
+			end
+			if dmg > (s.npcs[nidx].hp_cur as u32) then
+				dmg = s.npcs[nidx].hp_cur as u32
+			end
+			s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+			tot_dmg = dmg
+			local ev: CombatHitEvent
+			ev.attacker_pid = pid as u16
+			ev.target_kind  = TARGET_KIND_NPC
+			ev.target_idx   = nidx as u8
+			ev.dmg          = dmg as u16
+			ev.target_hp    = s.npcs[nidx].hp_cur
+			if spec_kind == 2 then
+				ev.hit_type = combat.HIT_TYPE_SPEC as u8
+			elseif dmg > 0 then
+				ev.hit_type = combat.HIT_TYPE_NORMAL as u8
+			else
+				ev.hit_type = combat.HIT_TYPE_MISS as u8
+			end
+			ev.flags  = 0
+			ev.hp_max = s.npcs[nidx].hp_max
+			emit_hit(sink, &ev)
+		end
+
+		award_melee_xp(s, w, pid, stance, tot_dmg)
+		apply_soul_split(s, w, pid, tot_dmg)
+
+		if s.npcs[nidx].hp_cur == 0 then
+			begin_npc_death(s, w, nidx, pid)
+		elseif w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS and w.npcs[nidx].target_player == 0 then
+			w.npcs[nidx].target_player = pid as u16
+			if s.npcs[nidx].attack_cd == 0 then s.npcs[nidx].attack_cd = 2 end
+		end
+	end
+
+	// Authoritative C2S_COMBAT_CMD handler (style, auto-retaliate, spec toggle, autocast, quick prayer,
+	// prayer book, spellbook, High/Low Alchemy).
+	export function sim_handle_combat_cmd(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		cmd_kind: u8,
+		arg0: u16,
+		arg1: u16
+	): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		match cmd_kind
+		when COMBAT_CMD_STYLE then
+			local wid: u32 = 0
+			if p.equip_slots[EQUIP_WEAPON].amount > 0 then wid = p.equip_slots[EQUIP_WEAPON].item_id end
+			local max_s: u32 = combat.weapon_style_count(sim_weapon_category(wid)) - 1
+			local st: u32 = arg0 as u32
+			if st > max_s then st = max_s end
+			p.combat_style = st as u8
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_AUTO_RET then
+			if arg0 == 0 then p.auto_ret_off = 1 else p.auto_ret_off = 0 end
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_SPEC_TOGGLE then
+			if arg0 == 0 then
+				p.spec_armed = 0
+			elseif arg0 == 1 then
+				p.spec_armed = 1
+			else
+				p.spec_armed = p.spec_armed ^ 1
+			end
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_AUTOCAST then
+			if arg1 == 0 then
+				p.autocast_spell = 0
+				p.autocast_def = 0
+				s.dirty_combat_varps[pid] = 1
+				return true
+			end
+			local meta: skilling.SpellMeta
+			if not skilling.skill_spell_meta(arg1, &meta) or meta.category ~= skilling.SPELL_CAT_COMBAT then
+				return false
+			end
+			if p.cur_lvl[SKILL_MAGIC] < meta.req_lvl then
+				return false
+			end
+			p.autocast_spell = arg1
+			if arg0 ~= 0 then p.autocast_def = 1 else p.autocast_def = 0 end
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_QUICK_PRAYER then
+			if arg0 == 0 then
+				if p.quick_pray_on ~= 0 then
+					p.pray.active_mask = 0
+					p.quick_pray_on = 0
+					s.dirty_combat_varps[pid] = 1
+					return true
+				end
+				if p.pray.points == 0 then return false end
+				local cnt: u32 = prayer.STANDARD_PRAYER_COUNT
+				if p.pray.book == prayer.BOOK_CURSES then cnt = prayer.ANCIENT_CURSE_COUNT end
+				local bi: u32 = 0
+				while bi < cnt do
+					local bit: u32 = (1 as u32) << bi
+					if (p.quick_pray_mask & bit) ~= 0 and (p.pray.active_mask & bit) == 0 then
+						local _t: bool = sim_handle_toggle_prayer(s, pid, p.pray.book, bi)
+					end
+					bi += 1
+				end
+				if p.pray.active_mask ~= 0 then p.quick_pray_on = 1 end
+				s.dirty_combat_varps[pid] = 1
+				return true
+			elseif arg0 == 1 then
+				local cnt: u32 = prayer.STANDARD_PRAYER_COUNT
+				if p.pray.book == prayer.BOOK_CURSES then cnt = prayer.ANCIENT_CURSE_COUNT end
+				if (arg1 as u32) >= cnt then return false end
+				p.quick_pray_mask = p.quick_pray_mask ^ ((1 as u32) << (arg1 as u32))
+				s.dirty_combat_varps[pid] = 1
+				return true
+			end
+			return false
+		when COMBAT_CMD_PRAYER_BOOK then
+			if arg0 > 1 then return false end
+			local nb: u8 = arg0 as u8
+			p.prayer_book = nb
+			p.pray.book = nb
+			p.pray.active_mask = 0
+			p.quick_pray_on = 0
+			if nb == prayer.BOOK_CURSES then
+				p.quick_pray_mask = (1 as u32) << prayer.CURSE_DEFLECT_MELEE
+			else
+				p.quick_pray_mask = (1 as u32) << prayer.PRAY_PROTECT_MELEE
+			end
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_SPELLBOOK then
+			if arg0 > 2 then return false end
+			p.spellbook = arg0 as u8
+			p.autocast_spell = 0
+			p.autocast_def = 0
+			s.dirty_combat_varps[pid] = 1
+			return true
+		when COMBAT_CMD_HIGH_ALCH then
+			local inv_slot: u32 = arg0 as u32
+			if inv_slot >= container.INV_SLOTS then return false end
+			local iid: u32 = p.inv_slots[inv_slot].item_id
+			if iid == 0 or p.inv_slots[inv_slot].amount == 0 or iid == ITEM_COINS then
+				return false
+			end
+			local sp: u16 = arg1
+			if sp == 0 then sp = skilling.SPELL_HIGH_ALCH end
+			if sp ~= skilling.SPELL_HIGH_ALCH and sp ~= skilling.SPELL_LOW_ALCH then
+				return false
+			end
+			local meta: skilling.SpellMeta
+			if not skilling.skill_spell_meta(sp, &meta) then return false end
+			local now_tick: u32 = 0
+			if w ~= (0 as *world.WorldState) then now_tick = (w.tick_count & 0xFFFFFFFF) as u32 end
+			local cres: skilling.SpellCastResult
+			if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, sp, now_tick, 0, 0, &cres) or cres.ok == 0 then
+				return false
+			end
+			if not check_and_consume_runes(s, p, &meta) then
+				return false
+			end
+			local base_val: u32 = ge_guide_price(s.content, iid)
+			if base_val == 0 then base_val = 10 end
+			local gp: u32 = (base_val * 60) / 100
+			if sp == skilling.SPELL_LOW_ALCH then gp = (base_val * 40) / 100 end
+			if gp < 1 then gp = 1 end
+			p.inv_slots[inv_slot].amount -= 1
+			if p.inv_slots[inv_slot].amount == 0 then
+				p.inv_slots[inv_slot].item_id = 0
+				if p.inv.used_slots > 0 then p.inv.used_slots -= 1 end
+			end
+			p.inv.revision += 1
+			local _ok: bool = container.container_add(&p.inv, ITEM_COINS, gp, true)
+			if cres.magic_xp > 0 then
+				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
+			end
+			if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+				local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (pid & 0xFF)) as u16
+				local p_xy: u32 = (((w.players[pid].x as u32) & 0xFFFF) << 16) | ((w.players[pid].y as u32) & 0xFFFF)
+				push_proj(s, 206, p_pk, p_pk, p_xy, p_xy)
+			end
+			return true
+		else
+			return false
+		end
+	end
+
+	// Authoritative live 2009 spell casting handler (all 32 spells: Modern, Ancient, Lunar, Teleports).
 	export function sim_handle_cast_spell(
 		s: *SimWorld,
 		w: *world.WorldState,
@@ -2248,21 +3815,56 @@ region text
 		if pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
 		end
-		if s.players[pid].active == 0 or w.players[pid].active == 0 or w.players[pid].hp_cur == 0 then
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 or w.players[pid].active == 0 or w.players[pid].hp_cur == 0 then
 			return false
 		end
 
 		local p: *PlayerSim = &s.players[pid]
 		local now_tick: u32 = (w.tick_count & 0xFFFFFFFF) as u32
+		local meta: skilling.SpellMeta
+		if not skilling.skill_spell_meta(spell_id, &meta) then
+			return false
+		end
 		local cres: skilling.SpellCastResult
 
-		if spell_id == skilling.SPELL_VENGEANCE then
-			if p.veng_ready_tick > 0 and now_tick >= p.veng_ready_tick then
-				p.veng_armed = 0
-			end
-			if p.veng_armed ~= 0 then
+		// Teleports (Home Teleport / Lumbridge Teleport)
+		if meta.category == skilling.SPELL_CAT_TELEPORT then
+			if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, 0, 0, &cres) or cres.ok == 0 then
 				return false
 			end
+			if not check_and_consume_runes(s, p, &meta) then
+				return false
+			end
+			local rx: u16 = 32
+			local ry: u16 = 32
+			if w.grids[0].region_x == 50 and w.grids[0].region_y == 50 and w.grids[0].flags[(36 << 6) | 35] ~= 0 then
+				rx = 22
+				ry = 18
+			end
+			w.players[pid].plane       = 0
+			w.players[pid].x           = rx
+			w.players[pid].y           = ry
+			w.players[pid].prev_x      = rx
+			w.players[pid].prev_y      = ry
+			w.players[pid].move_kind   = 3
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head  = 0
+			p.target_npc = 0
+			p.pending_spell = 0
+			if cres.magic_xp > 0 then
+				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
+			end
+			local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (pid & 0xFF)) as u16
+			local p_xy: u32 = (((rx as u32) & 0xFFFF) << 16) | ((ry as u32) & 0xFFFF)
+			push_proj(s, 204, p_pk, p_pk, p_xy, p_xy)
+			if out_hit ~= (0 as *CombatHitEvent) then
+				out_hit.hit_type = 255
+			end
+			return true
+		end
+
+		// Lunar Vengeance: stays armed until triggered by dmg > 0; re-cast allowed once now_tick >= veng_ready_tick
+		if spell_id == skilling.SPELL_VENGEANCE then
 			if p.veng_ready_tick > 0 and now_tick < p.veng_ready_tick then
 				return false
 			end
@@ -2273,19 +3875,21 @@ region text
 			if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, 0, last_veng_tick, &cres) or cres.ok == 0 then
 				return false
 			end
+			if not check_and_consume_runes(s, p, &meta) then
+				return false
+			end
 			p.veng_ready_tick = cres.veng_ready_tick
 			p.veng_armed = cres.veng_armed
 			if cres.magic_xp > 0 then
 				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
 			end
+			local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (pid & 0xFF)) as u16
+			local p_xy: u32 = (((w.players[pid].x as u32) & 0xFFFF) << 16) | ((w.players[pid].y as u32) & 0xFFFF)
+			push_proj(s, 203, p_pk, p_pk, p_xy, p_xy)
 			return true
 		end
 
-		if spell_id ~= skilling.SPELL_WIND_STRIKE and spell_id ~= skilling.SPELL_FIRE_SURGE and spell_id ~= skilling.SPELL_ICE_BARRAGE then
-			return false
-		end
-
-		if p.attack_cd ~= 0 then
+		if meta.category ~= skilling.SPELL_CAT_COMBAT then
 			return false
 		end
 
@@ -2293,7 +3897,7 @@ region text
 		if nidx >= SIM_MAX_NPCS or nidx >= world.MAX_NPCS then
 			return false
 		end
-		if w.players[pid].active == 0 or s.players[pid].dying_ticks > 0 or w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
+		if w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
 			return false
 		end
 		if s.npcs[nidx].attackable == 0 then
@@ -2302,72 +3906,36 @@ region text
 		if w.players[pid].plane ~= w.npcs[nidx].plane then
 			return false
 		end
+		if p.cur_lvl[SKILL_MAGIC] < meta.req_lvl then
+			return false
+		end
+
 		local dx: i32 = (w.players[pid].x as i32) - (w.npcs[nidx].x as i32)
 		if dx < 0 then dx = -dx end
 		local dy: i32 = (w.players[pid].y as i32) - (w.npcs[nidx].y as i32)
 		if dy < 0 then dy = -dy end
-		if dx > 10 or dy > 10 then
-			return false
-		end
-		if not world.world_has_los_npc(w, pid, nidx) then
-			return false
-		end
+		local in_range: bool = (dx <= 10 and dy <= 10 and world.world_has_los_npc(w, pid, nidx))
 
-		if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, s.npc_freeze_until[nidx], 0, &cres) or cres.ok == 0 then
-			return false
-		end
-
-		p.attack_cd = MAGIC_ATTACK_SPEED
-
-		if cres.freeze_applied ~= 0 then
-			s.npc_freeze_until[nidx] = cres.freeze_until_tick
-			w.npc_freeze_until[nidx] = w.tick_count + ((cres.freeze_until_tick - now_tick) as u64)
-		end
-
-		local r_dmg: u64 = rng_next(&p.combat_rng)
-		local dmg: u32 = (r_dmg % ((cres.max_hit as u64) + 1)) as u32
-		if dmg > (s.npcs[nidx].hp_cur as u32) then
-			dmg = s.npcs[nidx].hp_cur as u32
-		end
-		s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
-
-		if out_hit ~= (0 as *CombatHitEvent) then
-			out_hit.attacker_pid = pid as u16
-			out_hit.target_kind = TARGET_KIND_NPC
-			out_hit.target_idx = nidx as u8
-			out_hit.dmg = dmg as u16
-			out_hit.target_hp = s.npcs[nidx].hp_cur
-		end
-
-		local magic_xp: u32 = (cres.magic_xp as u32) + dmg * 2
-		if magic_xp > 0 then
-			sim_add_xp(s, pid, SKILL_MAGIC, magic_xp)
-		end
-
-		if dmg > 0 then
-			local hp_xp: u32 = (dmg * 4) / 3
-			if hp_xp > 0 then
-				local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
-				local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
-				local eff_hp_max: u8 = new_hp_lvl
-				if eff_hp_max < 10 then eff_hp_max = 10 end
-				w.players[pid].hp_max = eff_hp_max
-				if new_hp_lvl > old_hp_lvl then
-					w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
-				end
+		if not in_range then
+			// Queue walk into 10-tile LoS range and fire pending_spell on arrival
+			p.target_npc = target_idx + 1
+			p.pending_spell = spell_id
+			local _q: bool = world.world_queue_walk_to_npc_range(w, pid, nidx, 10)
+			if out_hit ~= (0 as *CombatHitEvent) then
+				out_hit.hit_type = 255
 			end
+			return true
 		end
 
-		if s.npcs[nidx].hp_cur == 0 then
-			begin_npc_death(s, w, nidx, pid)
-		elseif w.npcs[nidx].target_player == 0 then
-			w.npcs[nidx].target_player = pid as u16
-			if s.npcs[nidx].attack_cd == 0 then
-				s.npcs[nidx].attack_cd = 2
-			end
+		if p.attack_cd ~= 0 then
+			return false
 		end
 
-		return true
+		local sink: HitSink
+		sink.buf = out_hit
+		sink.count = 0
+		if out_hit ~= (0 as *CombatHitEvent) then sink.cap = 1 else sink.cap = 0 end
+		return execute_combat_spell(s, w, pid, nidx, spell_id, &sink)
 	end
 
 	// Advances the authoritative gameplay simulation by 1 deterministic 600ms tick.
@@ -2379,9 +3947,14 @@ region text
 
 		s.tick_count += 1
 		s.respawned_mask = 0
-		local hits_emitted: u32 = 0
+		s.proj_count = 0
 
-		// 1. Step player dying/respawn, prayer drain, and melee combat per active player
+		local sink: HitSink
+		sink.buf   = out_hits
+		sink.count = 0
+		sink.cap   = max_hits
+
+		// 1. Step player dying/respawn, prayer drain, cooldowns, regen, poison, and combat per active player
 		local pid: u32 = 1
 		while pid < SIM_MAX_PLAYERS do
 			if s.players[pid].active ~= 0 then
@@ -2403,8 +3976,19 @@ region text
 					if p.dying_ticks == 0 then
 						p.pray.active_mask = 0
 						p.pray.points = p.pray.max_points
+						p.quick_pray_on = 0
+						p.spec_energy = 1000
+						p.spec_armed = 0
+						p.spec_regen_cd = 0
+						p.poison_dmg = 0
+						p.poison_cd = 0
+						p.poison_hits = 0
+						local rsi: u32 = 0
+						while rsi < types.SKILL_COUNT do
+							p.cur_lvl[rsi] = p.base_lvl[rsi]
+							rsi += 1
+						end
 						p.cur_lvl[SKILL_PRAYER] = p.pray.points
-						p.cur_lvl[SKILL_HITPOINTS] = p.base_lvl[SKILL_HITPOINTS]
 						if w ~= (0 as *world.WorldState) then
 							local eff_hp: u8 = p.base_lvl[SKILL_HITPOINTS]
 							if eff_hp < 10 then eff_hp = 10 end
@@ -2426,120 +4010,155 @@ region text
 							w.players[pid].prev_y    = ry
 							w.players[pid].move_kind = 3
 						end
+						s.dirty_combat_varps[pid] = 1
 						s.respawned_mask = s.respawned_mask | (((1 as u32) << pid) as u16)
 					end
 				else
 					// Prayer drain
+					local prev_pmask: u32 = p.pray.active_mask
 					prayer.prayer_tick_drain(&p.pray)
 					p.cur_lvl[SKILL_PRAYER] = p.pray.points
 					if w ~= (0 as *world.WorldState) then
 						w.players[pid].pray_cur = p.pray.points
 					end
-
-					// Attack cooldown tick
-					if p.attack_cd > 0 then
-						p.attack_cd -= 1
+					if prev_pmask ~= p.pray.active_mask then
+						if p.pray.active_mask == 0 then p.quick_pray_on = 0 end
+						s.dirty_combat_varps[pid] = 1
 					end
 
-					// Melee combat resolution (and continuous chase if target NPC wandered out of reach)
-					if p.target_npc > 0 then
+					// Cooldowns & timers
+					if p.attack_cd > 0 then p.attack_cd -= 1 end
+					if p.food_cd > 0 then p.food_cd -= 1 end
+					if p.potion_cd > 0 then p.potion_cd -= 1 end
+					if p.combat_timer > 0 then p.combat_timer -= 1 end
+
+					// Special attack energy regen (+100 every 50 ticks up to 1000)
+					if p.spec_energy < 1000 then
+						p.spec_regen_cd += 1
+						if p.spec_regen_cd >= 50 then
+							p.spec_regen_cd = 0
+							p.spec_energy += 100
+							if p.spec_energy > 1000 then p.spec_energy = 1000 end
+							s.dirty_combat_varps[pid] = 1
+						end
+					else
+						p.spec_regen_cd = 0
+					end
+
+					// HP & boosted/drained stat regeneration (100 ticks; 50 ticks with Rapid Heal / Rapid Restore)
+					p.regen_cd += 1
+					local rapid_heal: bool = (p.pray.book == prayer.BOOK_STANDARD and (p.pray.active_mask & ((1 as u32) << prayer.PRAY_RAPID_HEAL)) ~= 0)
+					local rapid_rest: bool = (p.pray.book == prayer.BOOK_STANDARD and (p.pray.active_mask & ((1 as u32) << prayer.PRAY_RAPID_RESTORE)) ~= 0)
+					if p.regen_cd == 50 or p.regen_cd >= 100 then
+						local is_full: bool = (p.regen_cd >= 100)
+						if is_full then p.regen_cd = 0 end
+						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.players[pid].hp_cur > 0 then
+							local cur_h: u32 = w.players[pid].hp_cur as u32
+							local max_h: u32 = w.players[pid].hp_max as u32
+							if cur_h < max_h and (is_full or rapid_heal) then
+								w.players[pid].hp_cur = (cur_h + 1) as u8
+								p.cur_lvl[SKILL_HITPOINTS] = (cur_h + 1) as u8
+								s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+							elseif cur_h > max_h and is_full then
+								w.players[pid].hp_cur = (cur_h - 1) as u8
+								p.cur_lvl[SKILL_HITPOINTS] = (cur_h - 1) as u8
+								s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+							end
+						end
+						local rsk: u32 = 0
+						while rsk < types.SKILL_COUNT do
+							if rsk ~= SKILL_HITPOINTS and rsk ~= SKILL_PRAYER then
+								local cl: u8 = p.cur_lvl[rsk]
+								local bl: u8 = p.base_lvl[rsk]
+								if cl > bl and is_full then
+									p.cur_lvl[rsk] = cl - 1
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << rsk)
+								elseif cl < bl and (is_full or rapid_rest) then
+									p.cur_lvl[rsk] = cl + 1
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << rsk)
+								end
+							end
+							rsk += 1
+						end
+					end
+
+					// Poison damage tick (every 30 ticks)
+					if p.poison_dmg > 0 and w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.players[pid].hp_cur > 0 then
+						p.poison_cd += 1
+						if p.poison_cd >= 30 then
+							p.poison_cd = 0
+							local cur_h: u32 = w.players[pid].hp_cur as u32
+							local pdmg: u32 = p.poison_dmg as u32
+							if pdmg > cur_h then pdmg = cur_h end
+							local new_h: u32 = cur_h - pdmg
+							w.players[pid].hp_cur = new_h as u8
+							p.cur_lvl[SKILL_HITPOINTS] = new_h as u8
+							s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+							local pev: CombatHitEvent
+							pev.attacker_pid = 0
+							pev.target_kind  = TARGET_KIND_PLAYER
+							pev.target_idx   = pid as u8
+							pev.dmg          = pdmg as u16
+							pev.target_hp    = new_h as u16
+							pev.hit_type     = combat.HIT_TYPE_POISON as u8
+							pev.flags        = 0
+							pev.hp_max       = w.players[pid].hp_max as u16
+							emit_hit(&sink, &pev)
+							p.poison_hits += 1
+							if p.poison_hits >= 5 then
+								p.poison_hits = 0
+								if p.poison_dmg > 0 then p.poison_dmg -= 1 end
+							end
+							if new_h == 0 then
+								kill_player(s, w, pid, &sink)
+							end
+						end
+					end
+
+					// Player combat resolution (Magic pending/autocast, Ranged, or Melee)
+					if p.dying_ticks == 0 and p.target_npc > 0 then
 						local nidx: u32 = (p.target_npc - 1) as u32
 						if nidx >= SIM_MAX_NPCS or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
 							p.target_npc = 0
+							p.pending_spell = 0
 						else
+							local atk_range: u32 = sim_player_attack_range(p)
 							local in_range: bool = true
 							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-								in_range = world.world_can_interact_npc(w, pid, nidx)
+								in_range = sim_can_attack_npc(s, w, pid, nidx)
 								if in_range then
 									w.players[pid].steps.count = 0
 									w.players[pid].steps.head  = 0
 								elseif w.players[pid].steps.head >= w.players[pid].steps.count then
-									if not world.world_queue_walk_to_npc(w, pid, nidx) then
+									if not world.world_queue_walk_to_npc_range(w, pid, nidx, atk_range) then
 										p.target_npc = 0
+										p.pending_spell = 0
 									end
 								end
 							end
 
 							if in_range and p.attack_cd == 0 then
-								local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
-								local eq_atk, eq_str = player_offence_bonuses(s.content, p)
-
-								local minp: combat.MeleeInput
-								minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
-								minp.str_lvl = p.cur_lvl[SKILL_STRENGTH] as u32
-								minp.stance_atk = 0
-								minp.stance_str = 0
-								if p.combat_style == 0 then
-									minp.stance_atk = 3
-								elseif p.combat_style == 1 then
-									minp.stance_str = 3
-								end
-								minp.equip_atk = eq_atk
-								minp.equip_str = eq_str
-								minp.pray_atk_pct = pray_atk
-								minp.pray_str_pct = pray_str
-								minp.turmoil_atk_bonus = 0
-								minp.turmoil_str_bonus = 0
-								minp.void_melee = 0
-								minp.slayer_mask = 0
-								minp.salve_tier = combat.SALVE_NONE
-								minp._pad = 0
-
-								local max_hit: u32 = combat.melee_max_hit(&minp)
-								local atk_roll: u64 = combat.melee_attack_roll(&minp)
-								local def_roll: u64 = ((s.npcs[nidx].def_lvl as u64) + 9) * 64
-
-								local r_acc: u64 = rng_next(&p.combat_rng)
-								local hit: bool = xp.roll_hit_check(atk_roll, def_roll, r_acc)
-								local dmg: u32 = 0
-								if hit and max_hit > 0 then
-									local r_dmg: u64 = rng_next(&p.combat_rng)
-									dmg = (r_dmg % ((max_hit as u64) + 1)) as u32
-								end
-								if dmg > (s.npcs[nidx].hp_cur as u32) then
-									dmg = s.npcs[nidx].hp_cur as u32
-								end
-
-								s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
-								p.attack_cd = MELEE_ATTACK_SPEED
-
-								if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
-									out_hits[hits_emitted].attacker_pid = pid as u16
-									out_hits[hits_emitted].target_kind = TARGET_KIND_NPC
-									out_hits[hits_emitted].target_idx = nidx as u8
-									out_hits[hits_emitted].dmg = dmg as u16
-									out_hits[hits_emitted].target_hp = s.npcs[nidx].hp_cur
-									hits_emitted += 1
-								end
-
-								if dmg > 0 then
-									local cskill: u32 = SKILL_ATTACK
-									if p.combat_style == 1 then
-										cskill = SKILL_STRENGTH
-									elseif p.combat_style == 2 then
-										cskill = SKILL_DEFENCE
-									end
-									sim_add_xp(s, pid, cskill, dmg * 4)
-									local hp_xp: u32 = (dmg * 4) / 3
-									if hp_xp < 1 then hp_xp = 1 end
-									local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
-									local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
+								if p.pending_spell ~= 0 or p.autocast_spell ~= 0 then
+									local sp: u16 = p.pending_spell
+									local was_pending: bool = (sp ~= 0)
+									if sp == 0 then sp = p.autocast_spell end
+									p.pending_spell = 0
 									if w ~= (0 as *world.WorldState) then
-										local eff_hp_max: u8 = new_hp_lvl
-										if eff_hp_max < 10 then eff_hp_max = 10 end
-										w.players[pid].hp_max = eff_hp_max
-										if new_hp_lvl > old_hp_lvl then
-											w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+										local _ok: bool = execute_combat_spell(s, w, pid, nidx, sp, &sink)
+										if not _ok then
+											p.target_npc = 0
+										elseif was_pending and p.autocast_spell == 0 then
+											p.target_npc = 0
 										end
 									end
-								end
-
-								if s.npcs[nidx].hp_cur == 0 then
-									begin_npc_death(s, w, nidx, pid)
-								elseif w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS and w.npcs[nidx].target_player == 0 then
-									w.npcs[nidx].target_player = pid as u16
-									if s.npcs[nidx].attack_cd == 0 then
-										s.npcs[nidx].attack_cd = 2
+								else
+									local wid: u32 = 0
+									if p.equip_slots[EQUIP_WEAPON].amount > 0 then wid = p.equip_slots[EQUIP_WEAPON].item_id end
+									local cat: u32 = sim_weapon_category(wid)
+									if cat == combat.WCAT_BOW or cat == combat.WCAT_CROSSBOW or cat == combat.WCAT_THROWN then
+										execute_ranged_attack(s, w, pid, nidx, &sink)
+									else
+										execute_melee_attack(s, w, pid, nidx, &sink)
 									end
 								end
 							end
@@ -2577,59 +4196,207 @@ region text
 					if s.npcs[ni].attack_cd == 0 and w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS and w.npcs[ni].active ~= 0 then
 						local tpid: u32 = w.npcs[ni].target_player as u32
 						if tpid >= 1 and tpid < SIM_MAX_PLAYERS and s.players[tpid].active ~= 0 and s.players[tpid].dying_ticks == 0 and w.players[tpid].active ~= 0 and w.players[tpid].hp_cur > 0 then
-							if world.world_can_interact_npc(w, tpid, ni) then
-								s.npcs[ni].attack_cd = MELEE_ATTACK_SPEED
+							local npc_rng: u32 = s.npcs[ni].atk_range as u32
+							local can_hit: bool = false
+							if npc_rng > 1 then
+								can_hit = world.world_can_ranged_npc(w, tpid, ni, npc_rng)
+							else
+								can_hit = world.world_can_interact_npc(w, tpid, ni)
+							end
+							if can_hit then
+								local nspd: u8 = s.npcs[ni].atk_speed
+								if nspd == 0 then nspd = MELEE_ATTACK_SPEED end
+								s.npcs[ni].attack_cd = nspd
 								local tp: *PlayerSim = &s.players[tpid]
-								local prot_melee: bool = false
-								if tp.pray.book == prayer.BOOK_STANDARD and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_PROTECT_MELEE)) ~= 0 then
-									prot_melee = true
-								elseif tp.pray.book == prayer.BOOK_CURSES and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_DEFLECT_MELEE)) ~= 0 then
-									prot_melee = true
+								local nstyle: u8 = s.npcs[ni].atk_style
+
+								// Emit projectile for ranged/magic NPCs
+								if nstyle == 1 or nstyle == 2 then
+									local n_pk: u16 = (((TARGET_KIND_NPC as u32) << 8) | (ni & 0xFF)) as u16
+									local p_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (tpid & 0xFF)) as u16
+									local n_xy: u32 = (((w.npcs[ni].x as u32) & 0xFFFF) << 16) | ((w.npcs[ni].y as u32) & 0xFFFF)
+									local p_xy: u32 = (((w.players[tpid].x as u32) & 0xFFFF) << 16) | ((w.players[tpid].y as u32) & 0xFFFF)
+									if nstyle == 2 then push_proj(s, 1, n_pk, p_pk, n_xy, p_xy)
+									else push_proj(s, 100, n_pk, p_pk, n_xy, p_xy) end
 								end
-								local ndmg: u32 = 0
-								if not prot_melee then
-									local npc_atk_roll: u64 = ((s.npcs[ni].def_lvl as u64) + 9) * 64
-									local def_stance: u64 = 0
-									if tp.combat_style == 2 then def_stance = 3 end
-									local eq_def: i32 = player_defence_bonus(tp)
-									local def_mult: i64 = 64 + (eq_def as i64)
-									if def_mult < 1 then def_mult = 1 end
-									local p_def_roll: u64 = ((tp.cur_lvl[SKILL_DEFENCE] as u64) + def_stance + 9) * (def_mult as u64)
-									local r_nacc: u64 = rng_next(&tp.combat_rng)
-									if xp.roll_hit_check(npc_atk_roll, p_def_roll, r_nacc) then
-										local r_ndmg: u64 = rng_next(&tp.combat_rng)
-										ndmg = (r_ndmg % ((s.npcs[ni].max_hit as u64) + 1)) as u32
+
+								// Check Protection & Deflect prayers for all 3 NPC attack styles
+								local prot_on: bool = false
+								local deflect_on: bool = false
+								if tp.pray.book == prayer.BOOK_STANDARD then
+									if nstyle == 0 and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_PROTECT_MELEE)) ~= 0 then prot_on = true
+									elseif nstyle == 1 and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_PROTECT_MISSILES)) ~= 0 then prot_on = true
+									elseif nstyle == 2 and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_PROTECT_MAGIC)) ~= 0 then prot_on = true
+									end
+								elseif tp.pray.book == prayer.BOOK_CURSES then
+									if nstyle == 0 and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_DEFLECT_MELEE)) ~= 0 then prot_on = true; deflect_on = true
+									elseif nstyle == 1 and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_DEFLECT_MISSILES)) ~= 0 then prot_on = true; deflect_on = true
+									elseif nstyle == 2 and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_DEFLECT_MAGIC)) ~= 0 then prot_on = true; deflect_on = true
 									end
 								end
+
+								// Compute player defence roll & pre-mitigation hit roll
+								local bonuses: EquipBonuses
+								sim_player_equip_bonuses(s.content, tp, &bonuses)
+								local npc_atk_roll: u64 = ((s.npcs[ni].def_lvl as u64) + 9) * 64
+								local p_def_roll: u64 = 0
+								if nstyle == 2 then
+									p_def_roll = combat.magic_player_def_roll(tp.cur_lvl[SKILL_MAGIC] as u32, tp.cur_lvl[SKILL_DEFENCE] as u32, bonuses.magic_def)
+								else
+									local wid: u32 = 0
+									if tp.equip_slots[EQUIP_WEAPON].amount > 0 then wid = tp.equip_slots[EQUIP_WEAPON].item_id end
+									local st: u32 = combat.weapon_style_stance(sim_weapon_category(wid), tp.combat_style as u32)
+									local sb: u32 = combat.stance_bonuses(st)
+									local def_st: u32 = (sb >> 16) & 0xFF
+									local pdef_pct: u32 = prayer_def_multiplier(&tp.pray)
+									local turm_def: u32 = 0
+									if tp.pray.book == prayer.BOOK_CURSES and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_TURMOIL)) ~= 0 then
+										turm_def = ((s.npcs[ni].def_lvl as u32) * 15) / 100
+										if turm_def > 14 then turm_def = 14 end
+									end
+									local eq_d: i32 = bonuses.slash_def
+									if nstyle == 1 then eq_d = bonuses.ranged_def end
+									p_def_roll = combat.player_def_roll(tp.cur_lvl[SKILL_DEFENCE] as u32, pdef_pct, turm_def, def_st, eq_d)
+								end
+
+								local raw_ndmg: u32 = 0
+								if xp.roll_hit_check(npc_atk_roll, p_def_roll, rng_next(&tp.combat_rng)) then
+									raw_ndmg = (rng_next(&tp.combat_rng) % ((s.npcs[ni].max_hit as u64) + 1)) as u32
+								end
+
+								local ndmg: u32 = raw_ndmg
+								if prot_on then
+									ndmg = 0
+									// Deflect curse: 60% chance to recoil 10% of pre-mitigation damage (min 1)
+									if deflect_on and raw_ndmg > 0 and (rng_next(&tp.combat_rng) % 100) < 60 then
+										local drec: u32 = raw_ndmg / 10
+										if drec < 1 then drec = 1 end
+										if drec > (s.npcs[ni].hp_cur as u32) then drec = s.npcs[ni].hp_cur as u32 end
+										s.npcs[ni].hp_cur = ((s.npcs[ni].hp_cur as u32) - drec) as u16
+										local dev: CombatHitEvent
+										dev.attacker_pid = tpid as u16
+										dev.target_kind  = TARGET_KIND_NPC
+										dev.target_idx   = ni as u8
+										dev.dmg          = drec as u16
+										dev.target_hp    = s.npcs[ni].hp_cur
+										dev.hit_type     = combat.HIT_TYPE_RECOIL as u8
+										dev.flags        = 0
+										dev.hp_max       = s.npcs[ni].hp_max
+										emit_hit(&sink, &dev)
+										if s.npcs[ni].hp_cur == 0 then
+											begin_npc_death(s, w, ni, tpid)
+										end
+									end
+								end
+
 								local cur_php: u32 = w.players[tpid].hp_cur as u32
 								if ndmg > cur_php then ndmg = cur_php end
 								local new_php: u32 = cur_php - ndmg
 								w.players[tpid].hp_cur = new_php as u8
 								tp.cur_lvl[SKILL_HITPOINTS] = new_php as u8
 
-								if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
-									out_hits[hits_emitted].attacker_pid = ni as u16
-									out_hits[hits_emitted].target_kind  = TARGET_KIND_PLAYER
-									out_hits[hits_emitted].target_idx   = tpid as u8
-									out_hits[hits_emitted].dmg          = ndmg as u16
-									out_hits[hits_emitted].target_hp    = new_php as u16
-									hits_emitted += 1
+								local nev: CombatHitEvent
+								nev.attacker_pid = ni as u16
+								nev.target_kind  = TARGET_KIND_PLAYER
+								nev.target_idx   = tpid as u8
+								nev.dmg          = ndmg as u16
+								nev.target_hp    = new_php as u16
+								if ndmg == 0 then
+									nev.hit_type = combat.HIT_TYPE_MISS as u8
+								elseif nstyle == 2 then
+									nev.hit_type = combat.HIT_TYPE_MAGIC as u8
+								elseif nstyle == 1 then
+									nev.hit_type = combat.HIT_TYPE_RANGED as u8
+								else
+									nev.hit_type = combat.HIT_TYPE_NORMAL as u8
+								end
+								nev.flags  = 0
+								nev.hp_max = w.players[tpid].hp_max as u16
+								emit_hit(&sink, &nev)
+
+								if ndmg > 0 then
+									tp.combat_timer = 17
+									// Redemption: heal 25% of base Prayer when HP drops into (0, hp_max/10]
+									if new_php > 0 and tp.pray.book == prayer.BOOK_STANDARD and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_REDEMPTION)) ~= 0 then
+										local pmax_h: u32 = w.players[tpid].hp_max as u32
+										if new_php <= (pmax_h / 10) then
+											local rheal: u32 = ((tp.base_lvl[SKILL_PRAYER] as u32) * 25) / 100
+											if rheal > 0 then heal_player_capped(s, w, tpid, rheal) end
+											tp.pray.points = 0
+											tp.pray.active_mask = 0
+											tp.quick_pray_on = 0
+											tp.cur_lvl[SKILL_PRAYER] = 0
+											w.players[tpid].pray_cur = 0
+											s.dirty_skills[tpid] = s.dirty_skills[tpid] | ((1 as u32) << SKILL_PRAYER)
+											s.dirty_combat_varps[tpid] = 1
+											local rp_pk: u16 = (((TARGET_KIND_PLAYER as u32) << 8) | (tpid & 0xFF)) as u16
+											local rp_xy: u32 = (((w.players[tpid].x as u32) & 0xFFFF) << 16) | ((w.players[tpid].y as u32) & 0xFFFF)
+											push_proj(s, 205, rp_pk, rp_pk, rp_xy, rp_xy)
+										end
+									end
+
+									// Lunar Vengeance recoil (disarms veng_armed on dmg > 0)
+									if tp.veng_armed ~= 0 and s.npcs[ni].hp_cur > 0 then
+										local vrec: u32 = era.vengeance_recoil_damage(ndmg, true)
+										tp.veng_armed = 0
+										if vrec > (s.npcs[ni].hp_cur as u32) then vrec = s.npcs[ni].hp_cur as u32 end
+										if vrec > 0 then
+											s.npcs[ni].hp_cur = ((s.npcs[ni].hp_cur as u32) - vrec) as u16
+											local vev: CombatHitEvent
+											vev.attacker_pid = tpid as u16
+											vev.target_kind  = TARGET_KIND_NPC
+											vev.target_idx   = ni as u8
+											vev.dmg          = vrec as u16
+											vev.target_hp    = s.npcs[ni].hp_cur
+											vev.hit_type     = combat.HIT_TYPE_RECOIL as u8
+											vev.flags        = 0
+											vev.hp_max       = s.npcs[ni].hp_max
+											emit_hit(&sink, &vev)
+											if s.npcs[ni].hp_cur == 0 then
+												begin_npc_death(s, w, ni, tpid)
+											end
+										end
+									end
+
+									// Ring of Recoil (item 2550; shatters on 0 charges)
+									if tp.equip_slots[EQUIP_RING].item_id == ITEM_RING_OF_RECOIL and tp.equip_slots[EQUIP_RING].amount > 0 and s.npcs[ni].hp_cur > 0 then
+										local old_ch: u32 = tp.recoil_charges as u32
+										if old_ch == 0 then old_ch = combat.RECOIL_MAX_CHARGES end
+										local rem_ch: u32 = old_ch
+										local rrec: u32 = combat.ring_of_recoil_apply(ndmg, &rem_ch)
+										if rrec >= old_ch then
+											tp.equip_slots[EQUIP_RING].item_id = 0
+											tp.equip_slots[EQUIP_RING].amount  = 0
+											if tp.equip.used_slots > 0 then tp.equip.used_slots -= 1 end
+											tp.equip.revision += 1
+											tp.recoil_charges = combat.RECOIL_MAX_CHARGES as u8
+											sync_player_equip_state(s, tpid, false)
+										else
+											tp.recoil_charges = rem_ch as u8
+										end
+										if rrec > (s.npcs[ni].hp_cur as u32) then rrec = s.npcs[ni].hp_cur as u32 end
+										if rrec > 0 then
+											s.npcs[ni].hp_cur = ((s.npcs[ni].hp_cur as u32) - rrec) as u16
+											local rev: CombatHitEvent
+											rev.attacker_pid = tpid as u16
+											rev.target_kind  = TARGET_KIND_NPC
+											rev.target_idx   = ni as u8
+											rev.dmg          = rrec as u16
+											rev.target_hp    = s.npcs[ni].hp_cur
+											rev.hit_type     = combat.HIT_TYPE_RECOIL as u8
+											rev.flags        = 0
+											rev.hp_max       = s.npcs[ni].hp_max
+											emit_hit(&sink, &rev)
+											if s.npcs[ni].hp_cur == 0 then
+												begin_npc_death(s, w, ni, tpid)
+											end
+										end
+									end
 								end
 
 								if new_php == 0 then
-									// Arm player death animation (only when NPC kill drops HP >0 -> 0)
-									tp.dying_ticks = PLAYER_DYING_TICKS
-									tp.target_npc = 0
-									w.players[tpid].steps.count = 0
-									w.players[tpid].steps.head  = 0
-									local ki: u32 = 0
-									while ki < world.MAX_NPCS do
-										if (w.npcs[ki].target_player as u32) == tpid then
-											w.npcs[ki].target_player = 0
-										end
-										ki += 1
-									end
-								elseif tp.auto_ret_off == 0 and tp.target_npc == 0 and w.players[tpid].steps.head >= w.players[tpid].steps.count then
+									kill_player(s, w, tpid, &sink)
+								elseif tp.auto_ret_off == 0 and tp.target_npc == 0 and s.npcs[ni].hp_cur > 0 and w.players[tpid].steps.head >= w.players[tpid].steps.count then
 									tp.target_npc = (ni + 1) as u16
 								end
 							end
@@ -2689,7 +4456,7 @@ region text
 			end
 		end
 
-		return hits_emitted
+		return sink.count
 	end
 
 end

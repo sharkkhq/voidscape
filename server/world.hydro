@@ -1036,6 +1036,104 @@ region text
 		return pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, &w.players[pid].steps)
 	end
 
+	// True iff player is on the same plane, not standing inside NPC footprint, within Chebyshev atk_range, and has projectile LoS.
+	export function world_can_ranged_npc(w: *const WorldState, pid: u32, nidx: u32, atk_range: u32): bool
+		if atk_range <= 1 then
+			return world_can_interact_npc(w, pid, nidx)
+		end
+		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		local px: i32 = w.players[pid].x as i32
+		local py: i32 = w.players[pid].y as i32
+		local nx0: i32 = w.npcs[nidx].x as i32
+		local ny0: i32 = w.npcs[nidx].y as i32
+		local sz: i32 = w.npcs[nidx].size as i32
+		if sz <= 0 then sz = 1 end
+		// Cannot shoot while standing under the NPC footprint
+		if px >= nx0 and px < nx0 + sz and py >= ny0 and py < ny0 + sz then
+			return false
+		end
+		local cx: i32 = px
+		if cx < nx0 then cx = nx0 elseif cx >= nx0 + sz then cx = nx0 + sz - 1 end
+		local cy: i32 = py
+		if cy < ny0 then cy = ny0 elseif cy >= ny0 + sz then cy = ny0 + sz - 1 end
+		local adx: i32 = cx - px
+		if adx < 0 then adx = -adx end
+		local ady: i32 = cy - py
+		if ady < 0 then ady = -ady end
+		local dist: i32 = adx
+		if ady > dist then dist = ady end
+		if dist > (atk_range as i32) then
+			return false
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		return col.clip_has_los(pg, px as u32, py as u32, cx as u32, cy as u32)
+	end
+
+	// Queues shortest BFS path toward NPC nidx and truncates at the first tile within atk_range + LoS.
+	export function world_queue_walk_to_npc_range(w: *WorldState, pid: u32, nidx: u32, atk_range: u32): bool
+		if atk_range <= 1 then
+			return world_queue_walk_to_npc(w, pid, nidx)
+		end
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		if world_can_ranged_npc(w, pid, nidx, atk_range) then
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head = 0
+			return true
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
+		local sz: u32 = w.npcs[nidx].size as u32
+		if sz < 1 then sz = 1 end
+		local npc_pk: u32 = ((w.npcs[nidx].x as u32) & 0xFF) | (((w.npcs[nidx].y as u32) & 0xFF) << 8) | ((sz & 0xFF) << 16)
+		if not pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, &w.players[pid].steps) then
+			return false
+		end
+		// Truncate step queue at the first tile that satisfies Chebyshev <= atk_range & projectile LoS
+		local nx0: i32 = w.npcs[nidx].x as i32
+		local ny0: i32 = w.npcs[nidx].y as i32
+		local szi: i32 = sz as i32
+		local cnt: u32 = w.players[pid].steps.count
+		local k: u32 = 0
+		while k < cnt do
+			local tx: i32 = w.players[pid].steps.xs[k] as i32
+			local ty: i32 = w.players[pid].steps.ys[k] as i32
+			if tx < nx0 or tx >= nx0 + szi or ty < ny0 or ty >= ny0 + szi then
+				local cx: i32 = tx
+				if cx < nx0 then cx = nx0 elseif cx >= nx0 + szi then cx = nx0 + szi - 1 end
+				local cy: i32 = ty
+				if cy < ny0 then cy = ny0 elseif cy >= ny0 + szi then cy = ny0 + szi - 1 end
+				local adx: i32 = cx - tx
+				if adx < 0 then adx = -adx end
+				local ady: i32 = cy - ty
+				if ady < 0 then ady = -ady end
+				local dist: i32 = adx
+				if ady > dist then dist = ady end
+				if dist <= (atk_range as i32) and col.clip_has_los(pg, tx as u32, ty as u32, cx as u32, cy as u32) then
+					w.players[pid].steps.count = k + 1
+					return true
+				end
+			end
+			k += 1
+		end
+		return true
+	end
+
 	function door_same_edge(ax: u8, ay: u8, arot: u8, bx: u8, by: u8, brot: u8): bool
 		if ax == bx and ay == by and (arot & 3) == (brot & 3) then
 			return true
