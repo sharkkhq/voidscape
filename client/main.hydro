@@ -4090,7 +4090,7 @@ region text
                     if mmb_drag then
                         local ddx: f32 = (ev.a - drag_x) as f32
                         local ddy: f32 = (ev.b - drag_y) as f32
-                        cam_mod.camera_orbit(&cam, -ddx * 0.006, ddy * 0.006)
+                        cam_mod.camera_orbit(&cam, ddx * 0.006, ddy * 0.006)
                         drag_x = ev.a
                         drag_y = ev.b
                     end
@@ -4329,7 +4329,10 @@ region text
                                 local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
                                 local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
                                 local px_per_tile: f32 = (mm_r as f32) / 16.0
-                                local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, (ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
+                                if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_chrome ~= 0 then
+                                    px_per_tile = 1.0 / 0.28
+                                end
+                                local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, -(ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
                                 if mtx < 1 then
                                     mtx = 1
                                 elseif mtx > 62 then
@@ -4582,12 +4585,12 @@ region text
                 break
             end
 
-            // Smooth arrow-key camera orbit
+            // Smooth arrow-key camera orbit (inverted horizontal convention: Left turns CCW / right-drag pulls world right)
             if key_left then
-                cam_mod.camera_orbit(&cam, -0.045, 0.0)
+                cam_mod.camera_orbit(&cam, 0.045, 0.0)
             end
             if key_right then
-                cam_mod.camera_orbit(&cam, 0.045, 0.0)
+                cam_mod.camera_orbit(&cam, -0.045, 0.0)
             end
             if key_up then
                 cam_mod.camera_orbit(&cam, 0.0, 0.03)
