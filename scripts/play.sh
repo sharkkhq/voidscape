@@ -108,8 +108,9 @@ fi
 
 # 2c. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
 if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
-	echo "[play] Converting cache into $ASSETS_RPAK..."
-	CONV_ARGS=(--cache "$CACHE_DIR" --out "$ASSETS_RPAK")
+	echo "[play] Converting 58-region F2P Build 578 world into $ASSETS_RPAK..."
+	JOBS="$(nproc 2>/dev/null || echo 4)"
+	CONV_ARGS=(--config content/pipeline.toml --preset f2p --cache "$CACHE_DIR" --out "$ASSETS_RPAK" --jobs "$JOBS")
 	if [ -n "$XTEAS_JSON" ]; then
 		CONV_ARGS+=(--xteas "$XTEAS_JSON")
 	fi

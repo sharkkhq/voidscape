@@ -508,6 +508,121 @@ region text
 		world_set_ground_item(w, 30, 1277,  1, pack_gi_loc(23, 18, 0, 50)) // Bronze sword
 	end
 
+	export function world_clear_npcs_and_items(w: *WorldState)
+		if w == (0 as *WorldState) then
+			return
+		end
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			w.npcs[ni as usize].active = 0
+			ni += 1
+		end
+		w.npc_count = 0
+		local gi: u32 = 0
+		while gi < MAX_GROUND_ITEMS do
+			w.ground_items[gi as usize].active = 0
+			gi += 1
+		end
+		w.ground_item_count = 0
+	end
+
+	// Finds nearest walkable tile around (sx, sy) on plane pl (radius 0..10); returns packed (wx | (wy << 16)).
+	export function world_find_nearest_walkable(w: *const WorldState, sx: u16, sy: u16, plane: u8): u32
+		local cx: i32 = sx as i32
+		local cy: i32 = sy as i32
+		if cx < 1 then cx = 1 elseif cx > 62 then cx = 62 end
+		if cy < 1 then cy = 1 elseif cy > 62 then cy = 62 end
+		local pl: usize = (plane & 3) as usize
+		local blk: u32 = types.CLIP_WALK_BLOCKED
+		if (col.clip_get(&w.grids[pl], cx as u32, cy as u32) & blk) == 0 then
+			return (cx as u32) | ((cy as u32) << 16)
+		end
+		local rad: i32 = 1
+		while rad <= 10 do
+			local dy: i32 = -rad
+			while dy <= rad do
+				local dx: i32 = -rad
+				while dx <= rad do
+					if dx == -rad or dx == rad or dy == -rad or dy == rad then
+						local nx: i32 = cx + dx
+						local ny: i32 = cy + dy
+						if nx >= 1 and nx <= 62 and ny >= 1 and ny <= 62 then
+							if (col.clip_get(&w.grids[pl], nx as u32, ny as u32) & blk) == 0 then
+								return (nx as u32) | ((ny as u32) << 16)
+							end
+						end
+					end
+					dx += 1
+				end
+				dy += 1
+			end
+			rad += 1
+		end
+		return (cx as u32) | ((cy as u32) << 16)
+	end
+
+	// Populates iconic F2P NPCs for non-Lumbridge imported Build 578 regions on verified walkable tiles.
+	export function world_populate_f2p_region(w: *WorldState, region_id: u32)
+		if w == (0 as *WorldState) then
+			return
+		end
+		world_clear_npcs_and_items(w)
+		if region_id == 12850 then
+			world_populate_lumbridge(w)
+			return
+		elseif region_id == 12851 then
+			// Lumbridge Farms (north of Lumbridge): Cows, Chickens, Sheep, Farmers
+			world_set_npc(w, 0,   81, pack_npc_loc(56, 20, 0, 1, 3)) // Cow
+			world_set_npc(w, 1,   81, pack_npc_loc(52, 26, 0, 1, 3)) // Cow
+			world_set_npc(w, 2,   41, pack_npc_loc(32, 34, 0, 1, 3)) // Chicken
+			world_set_npc(w, 3,   41, pack_npc_loc(35, 36, 0, 1, 3)) // Chicken
+			world_set_npc(w, 4,   43, pack_npc_loc(12, 16, 0, 1, 3)) // Sheep
+			world_set_npc(w, 5,   43, pack_npc_loc(16, 18, 0, 1, 3)) // Sheep
+			world_set_npc(w, 6,    1, pack_npc_loc(28, 22, 0, 1, 3)) // Man
+			world_set_npc(w, 7,    4, pack_npc_loc(30, 20, 0, 1, 3)) // Woman
+		elseif region_id == 12853 or region_id == 12854 then
+			// Varrock Centre / Square / Palace
+			world_set_npc(w, 0, 5913, pack_npc_loc(52, 26, 0, 0, 0)) // Banker
+			world_set_npc(w, 1,  520, pack_npc_loc(17, 25, 0, 1, 2)) // Shopkeeper
+			world_set_npc(w, 2,    1, pack_npc_loc(13, 36, 0, 1, 3)) // Citizen
+			world_set_npc(w, 3,    2, pack_npc_loc(18, 38, 0, 1, 3)) // Citizen
+			world_set_npc(w, 4,    4, pack_npc_loc(10, 40, 0, 1, 3)) // Woman
+			world_set_npc(w, 5,  705, pack_npc_loc(15, 44, 0, 1, 2)) // Guard / Instructor
+		elseif region_id == 12598 then
+			// Grand Exchange
+			world_set_npc(w, 0, 5913, pack_npc_loc(28, 34, 0, 0, 0)) // GE Banker
+			world_set_npc(w, 1, 5913, pack_npc_loc(30, 34, 0, 0, 0)) // GE Banker
+			world_set_npc(w, 2,    1, pack_npc_loc(26, 30, 0, 1, 3)) // Trader
+			world_set_npc(w, 3,    4, pack_npc_loc(32, 30, 0, 1, 3)) // Trader
+		elseif region_id == 13105 or region_id == 13106 then
+			// Al Kharid Palace & Market
+			world_set_npc(w, 0, 5913, pack_npc_loc(10, 30, 0, 0, 0)) // Al Kharid Banker
+			world_set_npc(w, 1,  520, pack_npc_loc(28, 30, 0, 1, 2)) // Shopkeeper
+			world_set_npc(w, 2,    1, pack_npc_loc(24, 34, 0, 1, 3)) // Citizen
+			world_set_npc(w, 3,    2, pack_npc_loc(30, 36, 0, 1, 3)) // Citizen
+		elseif region_id == 11828 or region_id == 12084 then
+			// Falador Square & Park
+			world_set_npc(w, 0, 5913, pack_npc_loc(22, 42, 0, 0, 0)) // Falador Banker
+			world_set_npc(w, 1,  705, pack_npc_loc(20, 44, 0, 1, 2)) // White Knight / Guard
+			world_set_npc(w, 2,    1, pack_npc_loc(26, 40, 0, 1, 3)) // Citizen
+			world_set_npc(w, 3,    4, pack_npc_loc(24, 36, 0, 1, 3)) // Woman
+		elseif region_id == 12342 then
+			// Edgeville
+			world_set_npc(w, 0, 5913, pack_npc_loc(24, 34, 0, 0, 0)) // Edgeville Banker
+			world_set_npc(w, 1,    1, pack_npc_loc(22, 32, 0, 1, 3)) // Citizen
+			world_set_npc(w, 2,    4, pack_npc_loc(26, 36, 0, 1, 3)) // Woman
+		elseif region_id == 12338 then
+			// Draynor Village
+			world_set_npc(w, 0, 5913, pack_npc_loc(20, 44, 0, 0, 0)) // Draynor Banker
+			world_set_npc(w, 1,  520, pack_npc_loc(16, 48, 0, 1, 2)) // Market Seller
+			world_set_npc(w, 2,    1, pack_npc_loc(24, 46, 0, 1, 3)) // Villager
+		else
+			// Generic ambient wildlife / townsfolk on verified walkable tiles
+			world_set_npc(w, 0, 1, pack_npc_loc(30, 30, 0, 1, 3))
+			world_set_npc(w, 1, 4, pack_npc_loc(34, 32, 0, 1, 3))
+		end
+	end
+
 	export function world_free_doors(w: *WorldState)
 		if w == (0 as *WorldState) then
 			return

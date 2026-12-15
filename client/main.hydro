@@ -3909,6 +3909,107 @@ region text
         return 0
     end
 
+    function unlock_region_music(audio_host: *audio_mod.AudioHost, rkind: u8)
+        if audio_host == (0 as *audio_mod.AudioHost) then
+            return
+        end
+        local tid: u32 = 76
+        if rkind == 1 then
+            tid = 33
+        elseif rkind == 2 then
+            tid = 5
+        elseif rkind == 3 then
+            tid = 125
+        end
+        audio_mod.audio_host_unlock_track(audio_host, tid)
+    end
+
+    function snap_region_pred_xy(nc: *const netc.NetClient, walk_pred: *wpred.WalkPredState, bfs_ptr: *pathfind.BfsScratch, out_xy: *f32)
+        if nc ~= (0 as *const netc.NetClient) and nc.local_player.active ~= 0 then
+            out_xy[0] = (nc.local_player.curr_x as f32) + 0.5
+            out_xy[1] = (nc.local_player.curr_y as f32) + 0.5
+            wpred.walk_pred_init(walk_pred, bfs_ptr)
+        end
+    end
+
+    function handle_modal_hotkey(ev_key: i32, router: *inp.InputRouter, ui_st: *uiviews.UiState, hud_state: *hud_mod.HudState, world_xy_pk: u64): i32
+        if ev_key == EVDEV_KEY_B then
+            inp.ctx_menu_clear(router)
+            inp.drag_abort(router)
+            ui_st.dialogue_step = 0
+            ui_st.cast_spell_id = 0
+            if ui_st.modal_kind == uiviews.MODAL_BANK then
+                ui_st.modal_kind = uiviews.MODAL_NONE
+            else
+                ui_st.modal_kind = uiviews.MODAL_BANK
+                if hud_state ~= (0 as *hud_mod.HudState) then hud_state.world_map.open = 0 end
+            end
+            return 1
+        elseif ev_key == EVDEV_KEY_G then
+            inp.ctx_menu_clear(router)
+            inp.drag_abort(router)
+            ui_st.dialogue_step = 0
+            ui_st.cast_spell_id = 0
+            if ui_st.modal_kind == uiviews.MODAL_GE then
+                ui_st.modal_kind = uiviews.MODAL_NONE
+            else
+                ui_st.modal_kind = uiviews.MODAL_GE
+                if hud_state ~= (0 as *hud_mod.HudState) then hud_state.world_map.open = 0 end
+            end
+            return 1
+        elseif ev_key == EVDEV_KEY_C then
+            inp.ctx_menu_clear(router)
+            inp.drag_abort(router)
+            ui_st.dialogue_step = 0
+            ui_st.use_active = 0
+            ui_st.use_slot = 255
+            ui_st.cast_spell_id = 0
+            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                ui_st.modal_kind = uiviews.MODAL_NONE
+                return 2
+            end
+            ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
+            if hud_state ~= (0 as *hud_mod.HudState) then hud_state.world_map.open = 0 end
+            return 1
+        elseif ev_key == EVDEV_KEY_M and hud_state ~= (0 as *hud_mod.HudState) then
+            if hud_state.world_map.open == 0 then
+                inp.ctx_menu_clear(router)
+                inp.drag_abort(router)
+                ui_st.modal_kind = uiviews.MODAL_NONE
+                ui_st.dialogue_step = 0
+                ui_st.cast_spell_id = 0
+                hud_state.world_map.open = 1
+                hud_state.world_map.center_x = (world_xy_pk & 0xFFFFFFFF) as i32
+                hud_state.world_map.center_y = ((world_xy_pk >> 32) & 0xFFFFFFFF) as i32
+            else
+                hud_state.world_map.open = 0
+            end
+            return 1
+        elseif (ev_key == EVDEV_KEY_EQUAL or ev_key == EVDEV_KEY_KP_PLUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+            hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
+            return 1
+        elseif (ev_key == EVDEV_KEY_MINUS or ev_key == EVDEV_KEY_KP_MINUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+            local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
+            if hud_state.world_map.zoom_q8 > 32 then nz = hud_state.world_map.zoom_q8 - 32 end
+            hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
+            return 1
+        end
+        return 0
+    end
+
+    function hotkey_region_target(ev_key: i32): u32
+        if ev_key == EVDEV_KEY_F6 then
+            return ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32)
+        elseif ev_key == EVDEV_KEY_F7 then
+            return ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32)
+        elseif ev_key == EVDEV_KEY_F8 then
+            return ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32)
+        elseif ev_key == EVDEV_KEY_F9 then
+            return ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32)
+        end
+        return 0
+    end
+
     function hotkey_switch_region(rstream: *terr_mod.RegionStreamState, chunk: *terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, vsc: *vpak_scene.VpakScene, rx_ry: u32, out_is_rs578: *u8)
         local rx: u16 = ((rx_ry >> 16) & 0xFFFF) as u16
         local ry: u16 = (rx_ry & 0xFFFF) as u16
@@ -5392,36 +5493,23 @@ region text
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
-                        local p_plane: u8 = nc.local_player.plane
-                        if p_plane >= 4 then
-                            p_plane = 3
-                        end
+                        local p_plane: u8 = nc.local_player.plane & 3
                         terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
                         chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
-                        // Snap local player & predicted walk immediately into the new region (no 60-tile camera glide)
-                        if nc.local_player.active ~= 0 then
-                            player_x = (nc.local_player.curr_x as f32) + 0.5
-                            player_z = (nc.local_player.curr_y as f32) + 0.5
-                            wpred.walk_pred_init(&walk_pred, bfs_ptr)
-                            pm.moving = 0
-                        end
+                        local snap_xy: [2]f32
+                        snap_xy[0] = player_x
+                        snap_xy[1] = player_z
+                        snap_region_pred_xy(nc as *const netc.NetClient, &walk_pred, bfs_ptr, &snap_xy[0])
+                        player_x = snap_xy[0]
+                        player_z = snap_xy[1]
+                        pm.moving = 0
                         if vfx_st ~= nil then
                             vfx.vfx_init(vfx_st)
                             vfx.vfx_set_assets(vfx_st, bank as *const assets.Rs578AssetBank)
                         end
-                        if audio_host ~= (0 as *audio_mod.AudioHost) then
-                            if rstream.region_kind == 1 then
-                                audio_mod.audio_host_unlock_track(audio_host, 33)
-                            elseif rstream.region_kind == 2 then
-                                audio_mod.audio_host_unlock_track(audio_host, 5)
-                            elseif rstream.region_kind == 3 then
-                                audio_mod.audio_host_unlock_track(audio_host, 125)
-                            else
-                                audio_mod.audio_host_unlock_track(audio_host, 76)
-                            end
-                        end
+                        unlock_region_music(audio_host, rstream.region_kind)
                     end
                 end
                 drain_net_events(nc, &net_drain)
@@ -5492,125 +5580,23 @@ region text
                     elseif pressed then
                         if ev.a == EVDEV_KEY_Q and chat_in.ctrl_down ~= 0 then
                             running = false
-                        elseif ev.a == EVDEV_KEY_F6 then
+                        elseif hotkey_region_target(ev.a) ~= 0 then
+                            local h_rx_ry: u32 = hotkey_region_target(ev.a)
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_LUMBRIDGE_X as u32) << 16) | (terr_mod.REGION_LUMBRIDGE_Y as u32), &chunk_is_rs578)
-                            last_net_rx = terr_mod.REGION_LUMBRIDGE_X
-                            last_net_ry = terr_mod.REGION_LUMBRIDGE_Y
+                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, h_rx_ry, &chunk_is_rs578)
+                            last_net_rx = ((h_rx_ry >> 16) & 0xFFFF) as u16
+                            last_net_ry = (h_rx_ry & 0xFFFF) as u16
                             if vfx_st ~= nil then
                                 vfx.vfx_init(vfx_st)
                             end
-                            if audio_host ~= (0 as *audio_mod.AudioHost) then
-                                audio_mod.audio_host_unlock_track(audio_host, 76)
-                            end
-                        elseif ev.a == EVDEV_KEY_F7 then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.modal_kind = uiviews.MODAL_NONE
-                            ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_DRAYNOR_X as u32) << 16) | (terr_mod.REGION_DRAYNOR_Y as u32), &chunk_is_rs578)
-                            last_net_rx = terr_mod.REGION_DRAYNOR_X
-                            last_net_ry = terr_mod.REGION_DRAYNOR_Y
-                            if vfx_st ~= nil then
-                                vfx.vfx_init(vfx_st)
-                            end
-                            if audio_host ~= (0 as *audio_mod.AudioHost) then
-                                audio_mod.audio_host_unlock_track(audio_host, 33)
-                            end
-                        elseif ev.a == EVDEV_KEY_F8 then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.modal_kind = uiviews.MODAL_NONE
-                            ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_AL_KHARID_X as u32) << 16) | (terr_mod.REGION_AL_KHARID_Y as u32), &chunk_is_rs578)
-                            last_net_rx = terr_mod.REGION_AL_KHARID_X
-                            last_net_ry = terr_mod.REGION_AL_KHARID_Y
-                            if vfx_st ~= nil then
-                                vfx.vfx_init(vfx_st)
-                            end
-                            if audio_host ~= (0 as *audio_mod.AudioHost) then
-                                audio_mod.audio_host_unlock_track(audio_host, 5)
-                            end
-                        elseif ev.a == EVDEV_KEY_F9 then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.modal_kind = uiviews.MODAL_NONE
-                            ui_st.dialogue_step = 0
-                            hotkey_switch_region(&rstream, chunk, bank as *const assets.Rs578AssetBank, vsc, ((terr_mod.REGION_VARROCK_X as u32) << 16) | (terr_mod.REGION_VARROCK_Y as u32), &chunk_is_rs578)
-                            last_net_rx = terr_mod.REGION_VARROCK_X
-                            last_net_ry = terr_mod.REGION_VARROCK_Y
-                            if vfx_st ~= nil then
-                                vfx.vfx_init(vfx_st)
-                            end
-                            if audio_host ~= (0 as *audio_mod.AudioHost) then
-                                audio_mod.audio_host_unlock_track(audio_host, 125)
-                            end
-                        elseif ev.a == EVDEV_KEY_B then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.dialogue_step = 0
-                            ui_st.cast_spell_id = 0
-                            if ui_st.modal_kind == uiviews.MODAL_BANK then
-                                ui_st.modal_kind = uiviews.MODAL_NONE
-                            else
-                                ui_st.modal_kind = uiviews.MODAL_BANK
-                                if hud_state ~= (0 as *hud_mod.HudState) then
-                                    hud_state.world_map.open = 0
-                                end
-                            end
-                        elseif ev.a == EVDEV_KEY_G then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.dialogue_step = 0
-                            ui_st.cast_spell_id = 0
-                            if ui_st.modal_kind == uiviews.MODAL_GE then
-                                ui_st.modal_kind = uiviews.MODAL_NONE
-                            else
-                                ui_st.modal_kind = uiviews.MODAL_GE
-                                if hud_state ~= (0 as *hud_mod.HudState) then
-                                    hud_state.world_map.open = 0
-                                end
-                            end
-                        elseif ev.a == EVDEV_KEY_C then
-                            inp.ctx_menu_clear(&router)
-                            inp.drag_abort(&router)
-                            ui_st.dialogue_step = 0
-                            ui_st.use_active = 0
-                            ui_st.use_slot = 255
-                            ui_st.cast_spell_id = 0
-                            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                            unlock_region_music(audio_host, rstream.region_kind)
+                        elseif handle_modal_hotkey(ev.a, &router, &ui_st, hud_state, ((((rstream.cur_rx as i32) * 64 + (player_x as i32)) as u32) as u64) | (((((rstream.cur_ry as i32) * 64 + (player_z as i32)) as u32) as u64) << 32)) ~= 0 then
+                            if ev.a == EVDEV_KEY_C and ui_st.modal_kind == uiviews.MODAL_NONE then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
-                                ui_st.modal_kind = uiviews.MODAL_NONE
-                            else
-                                ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
-                                if hud_state ~= (0 as *hud_mod.HudState) then
-                                    hud_state.world_map.open = 0
-                                end
                             end
-                        elseif ev.a == EVDEV_KEY_M and hud_state ~= (0 as *hud_mod.HudState) then
-                            if hud_state.world_map.open == 0 then
-                                inp.ctx_menu_clear(&router)
-                                inp.drag_abort(&router)
-                                ui_st.modal_kind = uiviews.MODAL_NONE
-                                ui_st.dialogue_step = 0
-                                ui_st.cast_spell_id = 0
-                                hud_state.world_map.open = 1
-                                hud_state.world_map.center_x = (rstream.cur_rx as i32) * 64 + (player_x as i32)
-                                hud_state.world_map.center_y = (rstream.cur_ry as i32) * 64 + (player_z as i32)
-                            else
-                                hud_state.world_map.open = 0
-                            end
-                        elseif (ev.a == EVDEV_KEY_EQUAL or ev.a == EVDEV_KEY_KP_PLUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
-                            hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
-                        elseif (ev.a == EVDEV_KEY_MINUS or ev.a == EVDEV_KEY_KP_MINUS) and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
-                            local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
-                            if hud_state.world_map.zoom_q8 > 32 then
-                                nz = hud_state.world_map.zoom_q8 - 32
-                            end
-                            hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
                         elseif ev.a == EVDEV_KEY_ESC and ui_st.cast_spell_id ~= 0 then
                             ui_st.cast_spell_id = 0
                         elseif ev.a == EVDEV_KEY_ESC and ui_st.modal_kind ~= uiviews.MODAL_NONE then

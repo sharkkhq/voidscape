@@ -1603,20 +1603,31 @@ region text
 						disconnect_internal(nc, false)
 						return -1
 					end
-					nc.region_x = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
-					nc.region_y = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
+					local new_rx: u16 = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+					local new_ry: u16 = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
+					local region_changed: bool = (nc.region_x ~= 0 or nc.region_y ~= 0) and (new_rx ~= nc.region_x or new_ry ~= nc.region_y)
+					nc.region_x = new_rx
+					nc.region_y = new_ry
 					local px: u16 = (nc.rx_pt[poff + 4] as u16) | ((nc.rx_pt[poff + 5] as u16) << 8)
 					local py: u16 = (nc.rx_pt[poff + 6] as u16) | ((nc.rx_pt[poff + 7] as u16) << 8)
 					local pl: u8  = nc.rx_pt[poff + 8]
 					nc.local_player.plane = pl
-					// Only snap coordinates if local_player has not yet been initialized (never clobber active interpolation)
-					if nc.local_player.active == 0 then
+					// Snap coordinates on initial login OR on cross-region transition (never clobber active same-region interp)
+					if nc.local_player.active == 0 or region_changed then
 						nc.local_player.active = 1
 						nc.local_player.prev_x = px
 						nc.local_player.prev_y = py
 						nc.local_player.curr_x = px
 						nc.local_player.curr_y = py
 						nc.local_player.step_tick_ns = now_ns
+					end
+					if region_changed then
+						local ci_r: usize = 0
+						while ci_r < (MAX_NET_NPCS as usize) do nc.npcs[ci_r].active = 0; ci_r += 1 end
+						ci_r = 0
+						while ci_r < (MAX_NET_GROUND_ITEMS as usize) do nc.ground_items[ci_r].active = 0; ci_r += 1 end
+						ci_r = 0
+						while ci_r < (MAX_OVERHEAD_CHATS as usize) do nc.overheads[ci_r].active = 0; ci_r += 1 end
 					end
 				elseif hdr.opcode == proto.S2C_ORBS_UPDATE then
 					if hdr.length ~= 8 then

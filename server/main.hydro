@@ -481,6 +481,25 @@ function load_region_doors_from_vpak(arc: *const vpak.VpakArchive, region_id: u3
 	return added
 end
 
+function handle_region_switch(arc: *const vpak.VpakArchive, w: *world.WorldState, r: *reactor.Reactor)
+	local new_rx: u16 = r.region_req_rx
+	local new_ry: u16 = r.region_req_ry
+	local sx: u16     = r.region_req_x
+	local sy: u16     = r.region_req_y
+	local pl: u8      = r.region_req_pl & 3
+	r.region_req_on = 0
+
+	local new_rid: u32 = ((new_rx as u32) << 8) | (new_ry as u32)
+	if not vpak.vpak_load_collision_planes(arc, new_rid, &w.grids[0]) then
+		reactor.reactor_broadcast_chat(r, "You have reached the edge of the imported world.")
+		return
+	end
+	world.world_free_doors(w)
+	local _dc: u32 = load_region_doors_from_vpak(arc, new_rid, w)
+	world.world_populate_f2p_region(w, new_rid)
+	reactor.reactor_finish_region_switch(r, new_rx, new_ry, sx, sy, pl)
+end
+
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
 function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *const u8, save_db_path: *const u8, auth_pubkey_hex: *const u8): i64
@@ -511,8 +530,10 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	local w: *world.WorldState = (mem as u64) as *world.WorldState
 	world.world_init(w)
 
+	local assets_arc: vpak.VpakArchive
+	smem.zero(&assets_arc as *u8, sizeof(vpak.VpakArchive))
+	local assets_open: bool = false
 	if assets_path ~= (0 as *const u8) then
-		local assets_arc: vpak.VpakArchive
 		if vpak.vpak_open_file(assets_path, &assets_arc) ~= 0 then
 			vm.free(mem, WORLD_ARENA_BYTES)
 			print_cstr(STDERR_FD, "[ERR] failed to open --assets archive\n")
@@ -522,8 +543,10 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		local door_cnt: u32 = 0
 		if coll_ok then
 			door_cnt = load_region_doors_from_vpak(&assets_arc, 12850, w)
+			assets_open = true
+		else
+			vpak.vpak_close(&assets_arc)
 		end
-		vpak.vpak_close(&assets_arc)
 		if not coll_ok then
 			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
@@ -736,9 +759,17 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	end
 	print_cstr(STDOUT_FD, "\n")
 
-	reactor.reactor_run_forever(r)
+	while r.stop_requested == 0 do
+		reactor.reactor_step(r, ostime.clock_monotonic_ns(), 600)
+		if assets_open and r.region_req_on ~= 0 then
+			handle_region_switch(&assets_arc, w, r)
+		end
+	end
 
 	reactor.reactor_close(r)
+	if assets_open then
+		vpak.vpak_close(&assets_arc)
+	end
 	if ps_opened then
 		persist.persist_close(&ps)
 	end
