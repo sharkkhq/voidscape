@@ -583,17 +583,110 @@ region text
 		return true
 	end
 
-	function send_combat_hit(r: *Reactor, slot_idx: u32, tkind: u8, tidx: u8, dmg: u16, thp: u16): bool
+	function skill_name_cstr(sid: u32): *const u8
+		match sid
+		when 0  then return "Attack"
+		when 1  then return "Defence"
+		when 2  then return "Strength"
+		when 3  then return "Hitpoints"
+		when 4  then return "Ranged"
+		when 5  then return "Prayer"
+		when 6  then return "Magic"
+		when 7  then return "Cooking"
+		when 8  then return "Woodcutting"
+		when 9  then return "Fletching"
+		when 10 then return "Fishing"
+		when 11 then return "Firemaking"
+		when 12 then return "Crafting"
+		when 13 then return "Smithing"
+		when 14 then return "Mining"
+		when 15 then return "Herblore"
+		when 16 then return "Agility"
+		when 17 then return "Thieving"
+		when 18 then return "Slayer"
+		when 19 then return "Farming"
+		when 20 then return "Runecrafting"
+		when 21 then return "Hunter"
+		when 22 then return "Construction"
+		when 23 then return "Summoning"
+		else return "Skill"
+		end
+	end
+
+	function flush_skill_updates(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pid: u32): bool
+		if r.sim == (0 as *gameplay.SimWorld) or pid == 0 or pid >= gameplay.SIM_MAX_PLAYERS then
+			return true
+		end
+		local dmask: u32 = r.sim.dirty_skills[pid as usize]
+		local lmask: u32 = r.sim.leveled_skills[pid as usize]
+		if dmask == 0 and lmask == 0 then
+			return true
+		end
+		r.sim.dirty_skills[pid as usize]   = 0
+		r.sim.leveled_skills[pid as usize] = 0
+		local ps: *const gameplay.PlayerSim = &r.sim.players[pid as usize]
+		local sid: u32 = 0
+		while sid < 24 do
+			local bit: u32 = (1 as u32) << sid
+			if (dmask & bit) ~= 0 then
+				if not send_skill_update(r, slot, slot_idx, sid as u8, ps.base_lvl[sid as usize], ps.xp[sid as usize]) then
+					return false
+				end
+			end
+			if (lmask & bit) ~= 0 then
+				local lmsg: [96]u8
+				local pref: *const u8 = "Congratulations, you just advanced a "
+				local pos: usize = 0
+				local pi_s: usize = 0
+				while pref[pi_s] ~= 0 and pos < 90 do
+					lmsg[pos] = pref[pi_s]; pos += 1; pi_s += 1
+				end
+				local sn: *const u8 = skill_name_cstr(sid)
+				pi_s = 0
+				while sn[pi_s] ~= 0 and pos < 90 do
+					lmsg[pos] = sn[pi_s]; pos += 1; pi_s += 1
+				end
+				local suf: *const u8 = " level!"
+				pi_s = 0
+				while suf[pi_s] ~= 0 and pos < 95 do
+					lmsg[pos] = suf[pi_s]; pos += 1; pi_s += 1
+				end
+				lmsg[pos] = 0
+				if not send_chat_msg(r, slot, slot_idx, &lmsg[0]) then
+					return false
+				end
+			end
+			sid += 1
+		end
+		return true
+	end
+
+	function send_combat_hit_ex(r: *Reactor, slot_idx: u32, hit: *const gameplay.CombatHitEvent): bool
 		local slot: *ConnSlot = &r.conns[slot_idx as usize]
 		local buf: [8]u8
-		buf[0] = tkind
-		buf[1] = tidx
-		buf[2] = (dmg & 0xFF) as u8
-		buf[3] = ((dmg >> 8) & 0xFF) as u8
-		buf[4] = (thp & 0xFF) as u8
-		buf[5] = ((thp >> 8) & 0xFF) as u8
-		buf[6] = 0
-		buf[7] = 0
+		buf[0] = hit.target_kind
+		buf[1] = hit.target_idx
+		buf[2] = (hit.dmg & 0xFF) as u8
+		buf[3] = ((hit.dmg >> 8) & 0xFF) as u8
+		buf[4] = (hit.target_hp & 0xFF) as u8
+		buf[5] = ((hit.target_hp >> 8) & 0xFF) as u8
+		local src_pk: u8 = 0
+		local hp_max: u8 = 10
+		if hit.target_kind == 1 then
+			src_pk = (hit.attacker_pid & 0x7F) as u8
+			if r.sim ~= (0 as *gameplay.SimWorld) and (hit.target_idx as u32) < gameplay.SIM_MAX_NPCS then
+				local hm: u16 = r.sim.npcs[hit.target_idx as usize].hp_max
+				if hm > 255 then hp_max = 255 elseif hm > 0 then hp_max = hm as u8 end
+			end
+		else
+			src_pk = 0x80 | ((hit.attacker_pid & 0x3F) as u8)
+			if r.world ~= (0 as *world.WorldState) and (hit.target_idx as u32) < world.MAX_PLAYERS then
+				local pm: u8 = r.world.players[hit.target_idx as usize].hp_max
+				if pm > 0 then hp_max = pm end
+			end
+		end
+		buf[6] = src_pk
+		buf[7] = hp_max
 		return send_noise_pkt(r, slot, slot_idx, proto.S2C_COMBAT_HIT, &buf[0], 8)
 	end
 
@@ -1560,13 +1653,35 @@ region text
 				end
 				if not found_loc then return 1 end
 			end
-			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_WOODCUT, 0, 0)
+			local tree_tier: u8 = 0
+			if obj_id == 1281 then
+				tree_tier = 1 // Oak (38 XP)
+			elseif obj_id == 1308 or obj_id == 5551 or obj_id == 5552 or obj_id == 5553 then
+				tree_tier = 2 // Willow (68 XP)
+			elseif obj_id == 1309 then
+				tree_tier = 3 // Yew (175 XP)
+			end
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_WOODCUT, tree_tier, 0)
 		elseif ares.effect == region_vm.REGION_EFFECT_COOK_RANGE then
 			// Authoritative Lumbridge Castle Kitchen Range proximity check when real region collision is loaded
 			if r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
 				if p.plane ~= 0 or p.x > 24 or p.y > 24 then return 1 end
 			end
-			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_COOK, 0, 0)
+			local cook_tier: u8 = 0
+			if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+				local ps_c: *const gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+				if cont.container_count(&ps_c.inv, 15270) > 0 then cook_tier = 4
+				elseif cont.container_count(&ps_c.inv, 383) > 0 then cook_tier = 3
+				elseif cont.container_count(&ps_c.inv, 377) > 0 then cook_tier = 2
+				elseif cont.container_count(&ps_c.inv, 335) > 0 then cook_tier = 1
+				end
+			end
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_COOK, cook_tier, 0)
+		elseif ares.effect == region_vm.REGION_EFFECT_SMELT_FURNACE then
+			if r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
+				if p.plane ~= 0 or abs_diff_u32(p.x as u32, 26) > 5 or abs_diff_u32(p.y as u32, 56) > 5 then return 1 end
+			end
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_SMELT_IRON, 0, 0)
 		end
 		return 1
 	end
@@ -1581,10 +1696,8 @@ region text
 			local prev_inv_rev: u32 = ps.inv.revision
 			local out_skill_id: u8 = 0
 			if gameplay.sim_handle_skill_action(r.sim, slot.pid, skill_kind, node_tier, aux_flag, &out_skill_id) then
-				if (out_skill_id as u32) < 24 then
-					if not send_skill_update(r, slot, slot_idx, out_skill_id, ps.base_lvl[out_skill_id as usize], ps.xp[out_skill_id as usize]) then
-						return -1
-					end
+				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
+					return -1
 				end
 				if ps.inv.revision ~= prev_inv_rev then
 					if not send_full_inv(r, slot, slot_idx, ps) then
@@ -1666,7 +1779,7 @@ region text
 			hit.dmg = 0
 			hit.target_hp = 0
 			if gameplay.sim_handle_cast_spell(r.sim, r.world, slot.pid, spell_id, target_idx, &hit) then
-				if not send_skill_update(r, slot, slot_idx, 6, ps.base_lvl[6], ps.xp[6]) then
+				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
 					return -1
 				end
 				if ps.inv.revision ~= prev_inv_rev then
@@ -1675,16 +1788,13 @@ region text
 					end
 				end
 				if spell_id ~= skilling.SPELL_VENGEANCE then
-					if not send_skill_update(r, slot, slot_idx, 3, ps.base_lvl[3], ps.xp[3]) then
-						return -1
-					end
 					local sync_buf: [480]u8
 					local ci: u32 = 0
 					while ci < MAX_CONNS do
 						if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
 							local cslot: *ConnSlot = &r.conns[ci as usize]
 							local send_ok: bool = true
-							if not send_combat_hit(r, ci, hit.target_kind, hit.target_idx, hit.dmg, hit.target_hp) then
+							if not send_combat_hit_ex(r, ci, &hit) then
 								send_ok = false
 							end
 							if send_ok and hit.target_hp == 0 then
@@ -1828,11 +1938,21 @@ region text
 			end
 		end
 		if (mask & 16) ~= 0 then
-			local sid: u32 = (mask >> 8) & 0xFF
-			if sid < 24 then
-				if not send_skill_update(r, slot, slot_idx, sid as u8, ps.base_lvl[sid as usize], ps.xp[sid as usize]) then
-					return -1
+			if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
+				return -1
+			end
+		end
+		if r.world ~= (0 as *world.WorldState) and r.world.ground_dirty_mask ~= 0 then
+			local dm: u64 = r.world.ground_dirty_mask
+			r.world.ground_dirty_mask = 0
+			local gbi: u32 = 0
+			while gbi < world.MAX_GROUND_ITEMS do
+				if (dm & ((1 as u64) << (gbi as u64))) ~= 0 then
+					if broadcast_ground_item(r, gbi, slot_idx) < 0 then
+						return -1
+					end
 				end
+				gbi += 1
 			end
 		end
 		return 1
@@ -2706,6 +2826,21 @@ region text
 				r.next_tick_ns = now_ns + r.tick_ns
 			end
 
+			// If any player just respawned from death, clear their bit across all viewers so GPI emits MOVE_TELE
+			local resp_mask: u16 = 0
+			if r.sim ~= (0 as *gameplay.SimWorld) then
+				resp_mask = r.sim.respawned_mask
+				if resp_mask ~= 0 then
+					local ri_m: u32 = 0
+					while ri_m < MAX_CONNS do
+						if r.conns[ri_m as usize].state == CONN_IN_WORLD then
+							r.conns[ri_m as usize].known_players = r.conns[ri_m as usize].known_players & (resp_mask ^ 0xFFFF)
+						end
+						ri_m += 1
+					end
+				end
+			end
+
 			local sync_buf: [480]u8
 			local gi_dirty: u64 = r.world.ground_dirty_mask
 			r.world.ground_dirty_mask = 0
@@ -2715,11 +2850,22 @@ region text
 					local slot: *ConnSlot = &r.conns[i as usize]
 					local ok: bool = true
 
-					local new_pmask: u16 = 0
-					local glen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pmask, &sync_buf[0], 480)
-					if glen > 0 then
-						if not send_noise_pkt(r, slot, i, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
+					local pbit_r: u16 = ((1 as u32) << (slot.pid & 15)) as u16
+					if (resp_mask & pbit_r) ~= 0 then
+						slot.pend_kind = 0
+						slot.bank_open = 0
+						if not send_chat_msg(r, slot, i, "Oh dear, you are dead!") then
 							ok = false
+						end
+					end
+
+					local new_pmask: u16 = 0
+					if ok then
+						local glen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pmask, &sync_buf[0], 480)
+						if glen > 0 then
+							if not send_noise_pkt(r, slot, i, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
+								ok = false
+							end
 						end
 					end
 
@@ -2752,23 +2898,18 @@ region text
 					if ok and hit_count > 0 then
 						local hi: u32 = 0
 						while hi < hit_count and ok do
-							// Broadcast combat hits to all in-world viewers; send skill XP updates to attacker
-							if not send_combat_hit(r, i, hits[hi as usize].target_kind, hits[hi as usize].target_idx, hits[hi as usize].dmg, hits[hi as usize].target_hp) then
+							if not send_combat_hit_ex(r, i, &hits[hi as usize]) then
 								ok = false
-							elseif (hits[hi as usize].attacker_pid as u32) == slot.pid and r.sim ~= (0 as *gameplay.SimWorld) and hits[hi as usize].dmg > 0 then
-								local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-								if not send_skill_update(r, slot, i, 0, ps.base_lvl[0], ps.xp[0]) then
-									ok = false
-								elseif not send_skill_update(r, slot, i, 3, ps.base_lvl[3], ps.xp[3]) then
-									ok = false
-								end
 							end
 							hi += 1
 						end
 					end
 
 					if ok and r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
-						if r.sim.players[slot.pid as usize].inv.revision ~= prev_inv_rev[slot.pid as usize] then
+						if not flush_skill_updates(r, slot, i, slot.pid) then
+							ok = false
+						end
+						if ok and r.sim.players[slot.pid as usize].inv.revision ~= prev_inv_rev[slot.pid as usize] then
 							if not send_full_inv(r, slot, i, &r.sim.players[slot.pid as usize]) then
 								ok = false
 							end

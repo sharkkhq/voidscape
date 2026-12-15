@@ -92,7 +92,10 @@ const EQUIP_RING: u32   = 10
 
 // ---- Combat / Respawn Constants ----
 
-const TARGET_KIND_PLAYER: u8 = 0
+export const SKILL_ACT_COMBAT_OPT: u8 = 8
+const NPC_DYING_TICKS: u8             = 3
+const PLAYER_DYING_TICKS: u8          = 3
+const TARGET_KIND_PLAYER: u8          = 0
 const TARGET_KIND_NPC: u8    = 1
 const GOBLIN_RESPAWN_TICKS: u16 = 25
 const MELEE_ATTACK_SPEED: u8    = 4
@@ -136,10 +139,12 @@ export struct PlayerSim
 	pray:         prayer.PrayerState
 	farm:            [4]farming.FarmPatch
 	varps:           varp.VarpStore
-	veng_ready_tick: u32
-	veng_armed:      u8
-	_m18_pad:        [3]u8
-	appearance:      [16]u8
+	veng_ready_tick:  u32
+	veng_armed:       u8
+	combat_style:     u8 // 0=Accurate (Attack), 1=Aggressive (Strength), 2=Defensive (Defence)
+	dying_ticks:      u8 // >0 while player death anim plays (only armed on NPC kill!)
+	auto_ret_off:     u8 // 0=Auto-Retaliate On, 1=Off
+	appearance:       [16]u8
 end
 const assert(sizeof(PlayerSim) == 9352)
 const assert(alignof(PlayerSim) == 8)
@@ -164,20 +169,21 @@ const assert(offsetof(PlayerSim, farm) == 816)
 const assert(offsetof(PlayerSim, varps) == 880)
 const assert(offsetof(PlayerSim, veng_ready_tick) == 9328)
 const assert(offsetof(PlayerSim, veng_armed) == 9332)
-const assert(offsetof(PlayerSim, _m18_pad) == 9333)
+const assert(offsetof(PlayerSim, combat_style) == 9333)
 const assert(offsetof(PlayerSim, appearance) == 9336)
 
 export struct NpcSim
-	active:     u8
-	alive:      u8
-	npc_type:   u16
-	hp_cur:     u16
-	hp_max:     u16
-	def_lvl:    u16
-	respawn_cd: u16
-	max_hit:    u8
-	attackable: u8
-	_pad:       [2]u8
+	active:      u8
+	alive:       u8
+	npc_type:    u16
+	hp_cur:      u16
+	hp_max:      u16
+	def_lvl:     u16
+	respawn_cd:  u16
+	max_hit:     u8
+	attackable:  u8
+	attack_cd:   u8
+	dying_ticks: u8
 end
 const assert(sizeof(NpcSim) == 16)
 const assert(alignof(NpcSim) == 2)
@@ -201,6 +207,10 @@ export struct SimWorld
 	players:          [16]PlayerSim
 	content:          *const content.ContentStore
 	ge_scratch:       ge.GeBook
+	dirty_skills:     [16]u32
+	leveled_skills:   [16]u32
+	respawned_mask:   u16
+	_sim_pad:         u16
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -560,11 +570,13 @@ region text
 			s.npcs[ni].respawn_cd = 0
 			s.npcs[ni].max_hit = 0
 			s.npcs[ni].attackable = 0
-			s.npcs[ni]._pad[0] = 0
-			s.npcs[ni]._pad[1] = 0
+			s.npcs[ni].attack_cd = 0
+			s.npcs[ni].dying_ticks = 0
 			s.npc_freeze_until[ni] = 0
 			ni += 1
 		end
+		s.respawned_mask = 0
+		s._sim_pad = 0
 
 		// Slot 0: Lumbridge Goblin (attackable)
 		s.npcs[0].active = 1
@@ -616,9 +628,11 @@ region text
 			varp.varp_init(&s.players[pi].varps)
 			s.players[pi].veng_ready_tick = 0
 			s.players[pi].veng_armed = 0
-			s.players[pi]._m18_pad[0] = 0
-			s.players[pi]._m18_pad[1] = 0
-			s.players[pi]._m18_pad[2] = 0
+			s.players[pi].combat_style = 0
+			s.players[pi].dying_ticks = 0
+			s.players[pi].auto_ret_off = 0
+			s.dirty_skills[pi] = 0
+			s.leveled_skills[pi] = 0
 			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
 		end
@@ -749,9 +763,11 @@ region text
 		prayer.prayer_init(&p.pray, prayer.BOOK_STANDARD, 43, 0)
 		p.veng_ready_tick = 0
 		p.veng_armed = 0
-		p._m18_pad[0] = 0
-		p._m18_pad[1] = 0
-		p._m18_pad[2] = 0
+		p.combat_style = 0
+		p.dying_ticks  = 0
+		p.auto_ret_off = 0
+		s.dirty_skills[pid]   = 0
+		s.leveled_skills[pid] = 0
 		reset_default_appearance(&p.appearance[0])
 
 		local fi: u32 = 0
@@ -1217,17 +1233,22 @@ region text
 			return 0
 		end
 		local p: *PlayerSim = &s.players[pid]
+		local old_lvl: u8 = p.base_lvl[skill_id]
 		local next_xp: u64 = (p.xp[skill_id] as u64) + (xp_gain as u64)
 		if next_xp > (xp.MAX_SKILL_XP as u64) then
 			next_xp = xp.MAX_SKILL_XP as u64
 		end
 		p.xp[skill_id] = next_xp as u32
+		if xp_gain > 0 then
+			s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << skill_id)
+		end
 		local new_lvl: u8 = xp.level_for_xp(next_xp as u32) as u8
-		if new_lvl > p.base_lvl[skill_id] then
+		if new_lvl > old_lvl then
 			p.base_lvl[skill_id] = new_lvl
 			if p.cur_lvl[skill_id] < new_lvl then
 				p.cur_lvl[skill_id] = new_lvl
 			end
+			s.leveled_skills[pid] = s.leveled_skills[pid] | ((1 as u32) << skill_id)
 		end
 		return p.base_lvl[skill_id]
 	end
@@ -1237,14 +1258,14 @@ region text
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
 		end
-		if s.players[pid].active == 0 then
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 then
 			return false
 		end
 		local nidx: u32 = npc_idx as u32
 		if nidx >= SIM_MAX_NPCS then
 			return false
 		end
-		if s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
+		if s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
 			return false
 		end
 		if s.npcs[nidx].attackable == 0 then
@@ -1254,6 +1275,12 @@ region text
 		s.players[pid].target_npc = npc_idx + 1
 
 		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
+			if w.npcs[nidx].target_player == 0 then
+				w.npcs[nidx].target_player = pid as u16
+				if s.npcs[nidx].attack_cd == 0 then
+					s.npcs[nidx].attack_cd = 2
+				end
+			end
 			if world.world_can_interact_npc(w, pid, nidx) then
 				w.players[pid].steps.count = 0
 				w.players[pid].steps.head  = 0
@@ -1528,17 +1555,33 @@ region text
 				return 1 | 8 | 16 | (SKILL_PRAYER << 8)
 			end
 
-			if item_id == ITEM_LOGS then
-				p.inv_slots[slot].amount -= 1
-				if p.inv_slots[slot].amount == 0 then
-					p.inv_slots[slot].item_id = 0
-					if p.inv.used_slots > 0 then
-						p.inv.used_slots -= 1
+			// Multi-tier Firemaking (Logs/Oak/Willow/Yew/Magic -> Ashes + authentic RS2 XP)
+			local fm_tier: u8 = 255
+			if item_id == ITEM_LOGS then fm_tier = 0
+			elseif item_id == 1521 then fm_tier = 1
+			elseif item_id == 1519 then fm_tier = 2
+			elseif item_id == 1515 then fm_tier = 3
+			elseif item_id == 1513 then fm_tier = 4
+			end
+			if fm_tier ~= 255 then
+				local fm_res: skilling.SkillActionResult
+				if skilling.skill_resolve_firemake(p.cur_lvl[SKILL_FIREMAKING] as u32, fm_tier, &fm_res) and fm_res.ok ~= 0 then
+					p.inv_slots[slot].amount -= 1
+					if p.inv_slots[slot].amount == 0 then
+						p.inv_slots[slot].item_id = 0
+						if p.inv.used_slots > 0 then
+							p.inv.used_slots -= 1
+						end
 					end
+					p.inv.revision += 1
+					sim_add_xp(s, pid, SKILL_FIREMAKING, fm_res.xp_award)
+					if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+						local xy_pl: u32 = ((w.players[pid].x as u32) & 63) | (((w.players[pid].y as u32) & 63) << 6) | (((w.players[pid].plane as u32) & 3) << 12)
+						local _d: i32 = world.world_spawn_ground_drop(w, 592, 1, xy_pl)
+					end
+					return 1 | 16 | (SKILL_FIREMAKING << 8)
 				end
-				p.inv.revision += 1
-				sim_add_xp(s, pid, SKILL_FIREMAKING, 40)
-				return 1 | 16 | (SKILL_FIREMAKING << 8)
+				return 0
 			end
 
 			return 0
@@ -1549,12 +1592,17 @@ region text
 			if p.inv_slots[slot].item_id ~= item_id or p.inv_slots[slot].amount == 0 then
 				return 0
 			end
+			local drop_amt: u32 = p.inv_slots[slot].amount
 			p.inv_slots[slot].item_id = 0
 			p.inv_slots[slot].amount = 0
 			if p.inv.used_slots > 0 then
 				p.inv.used_slots -= 1
 			end
 			p.inv.revision += 1
+			if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+				local xy_pl: u32 = ((w.players[pid].x as u32) & 63) | (((w.players[pid].y as u32) & 63) << 6) | (((w.players[pid].plane as u32) & 3) << 12)
+				local _d: i32 = world.world_spawn_ground_drop(w, item_id, drop_amt, xy_pl)
+			end
 			return 1
 		elseif action_kind == ITEM_ACT_UNEQUIP then
 			if container_id ~= CONT_EQUIP or slot >= container.EQUIP_SLOTS then
@@ -1826,6 +1874,20 @@ region text
 		end
 
 		local p: *PlayerSim = &s.players[pid]
+		if skill_kind == SKILL_ACT_COMBAT_OPT then
+			if node_tier <= 2 then
+				p.combat_style = node_tier
+			end
+			if aux_flag == 0 then
+				p.auto_ret_off = 1
+			else
+				p.auto_ret_off = 0
+			end
+			if out_skill_id ~= (0 as *u8) then
+				out_skill_id[0] = 255
+			end
+			return true
+		end
 		local rng_roll: u32 = (rng_next(&p.combat_rng) & 0xFFFFFFFF) as u32
 
 		local res: skilling.SkillActionResult
@@ -1882,32 +1944,63 @@ region text
 	end
 
 	// Rolls the 2009 weighted Goblin drop table and commits the drop to player inventory.
-	function roll_goblin_drop(s: *SimWorld, p: *PlayerSim)
-		local table: [3]drops.DropEntry
-		table[0].item_id = ITEM_BONES
-		table[0].qty_min = 1
-		table[0].qty_max = 1
-		table[0].weight = 50
+	function spawn_npc_floor_drops(s: *SimWorld, w: *world.WorldState, nidx: u32, killer_pid: u32)
+		if w == (0 as *world.WorldState) or nidx >= world.MAX_NPCS then
+			return
+		end
+		local xy_pl: u32 = ((w.npcs[nidx].x as u32) & 63) | (((w.npcs[nidx].y as u32) & 63) << 6) | (((w.npcs[nidx].plane as u32) & 3) << 12)
+		local nt: u16 = s.npcs[nidx].npc_type
+		// Always drop Bones (526) on the floor for every killed NPC
+		local _b: i32 = world.world_spawn_ground_drop(w, ITEM_BONES, 1, xy_pl)
+		local rng_p: *u64 = &s.tick_count
+		if killer_pid >= 1 and killer_pid < SIM_MAX_PLAYERS and s.players[killer_pid].active ~= 0 then
+			rng_p = &s.players[killer_pid].combat_rng
+		end
+		local r_drop: u32 = (rng_next(rng_p) & 0xFFFFFFFF) as u32
+		if nt == 41 then
+			// Chicken: Egg
+			if (r_drop % 100) < 60 then
+				local _e: i32 = world.world_spawn_ground_drop(w, 1944, 1, xy_pl)
+			end
+		elseif nt == 100 or nt == 101 then
+			// Goblin weighted loot table using real Build 578 floor item models
+			local roll: u32 = r_drop % 100
+			if roll < 40 then
+				local _c: i32 = world.world_spawn_ground_drop(w, ITEM_COINS, 5 + (r_drop % 11), xy_pl)
+			elseif roll < 60 then
+				local _m: i32 = world.world_spawn_ground_drop(w, 558, 3, xy_pl) // Mind runes
+			elseif roll < 75 then
+				local _w: i32 = world.world_spawn_ground_drop(w, 555, 4, xy_pl) // Water runes
+			elseif roll < 88 then
+				local _a: i32 = world.world_spawn_ground_drop(w, 882, 7, xy_pl) // Bronze arrows
+			elseif roll < 96 then
+				local _d: i32 = world.world_spawn_ground_drop(w, 1205, 1, xy_pl) // Bronze dagger
+			else
+				local _s: i32 = world.world_spawn_ground_drop(w, ITEM_BRONZE_SCIMITAR, 1, xy_pl)
+			end
+		elseif nt == 1 or nt == 2 or nt == 4 then
+			if (r_drop % 100) < 65 then
+				local _c: i32 = world.world_spawn_ground_drop(w, ITEM_COINS, 3 + (r_drop % 15), xy_pl)
+			end
+		end
+	end
 
-		table[1].item_id = ITEM_COINS
-		table[1].qty_min = 5
-		table[1].qty_max = 5
-		table[1].weight = 35
-
-		table[2].item_id = ITEM_BRONZE_SCIMITAR
-		table[2].qty_min = 1
-		table[2].qty_max = 1
-		table[2].weight = 15
-
-		local r_drop: u64 = rng_next(&p.combat_rng)
-		local didx: i32 = drops.drop_roll_weighted(&table[0], 3, 100, (r_drop & 0xFFFFFFFF) as u32)
-		if didx >= 0 and didx < 3 then
-			local d_item: u32 = table[didx as u32].item_id
-			local d_qty: u32 = table[didx as u32].qty_min as u32
-			local dtx: container.ContainerTx
-			container.tx_begin(&dtx)
-			container.tx_stage_add(&dtx, &p.inv, d_item, d_qty, item_is_stackable(s.content, d_item))
-			container.tx_commit(&dtx)
+	// Enters 3-tick dying state (playing Build 578 death anim before atomic despawn + floor drops).
+	function begin_npc_death(s: *SimWorld, w: *world.WorldState, nidx: u32, killer_pid: u32)
+		s.npcs[nidx].dying_ticks = NPC_DYING_TICKS
+		s.npcs[nidx].attack_cd = 0
+		s.npc_freeze_until[nidx] = 0
+		local t_pid: u32 = 1
+		while t_pid < SIM_MAX_PLAYERS do
+			if s.players[t_pid].active ~= 0 and (s.players[t_pid].target_npc as u32) == nidx + 1 then
+				s.players[t_pid].target_npc = 0
+			end
+			t_pid += 1
+		end
+		if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
+			w.npcs[nidx].target_player = 0
+			w.npcs[nidx].flags = (killer_pid & 0xF) as u16
+			w.npc_freeze_until[nidx] = w.tick_count + (NPC_DYING_TICKS as u64) + 1
 		end
 	end
 
@@ -1971,7 +2064,7 @@ region text
 		if nidx >= SIM_MAX_NPCS or nidx >= world.MAX_NPCS then
 			return false
 		end
-		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
+		if w.players[pid].active == 0 or s.players[pid].dying_ticks > 0 or w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
 			return false
 		end
 		if s.npcs[nidx].attackable == 0 then
@@ -2037,20 +2130,12 @@ region text
 		end
 
 		if s.npcs[nidx].hp_cur == 0 then
-			s.npcs[nidx].alive = 0
-			s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
-			s.npc_freeze_until[nidx] = 0
-			w.npc_freeze_until[nidx] = 0
-			local t_pid: u32 = 1
-			while t_pid < SIM_MAX_PLAYERS do
-				if s.players[t_pid].active ~= 0 and s.players[t_pid].target_npc == target_idx + 1 then
-					s.players[t_pid].target_npc = 0
-				end
-				t_pid += 1
+			begin_npc_death(s, w, nidx, pid)
+		elseif w.npcs[nidx].target_player == 0 then
+			w.npcs[nidx].target_player = pid as u16
+			if s.npcs[nidx].attack_cd == 0 then
+				s.npcs[nidx].attack_cd = 2
 			end
-			w.npcs[nidx].active = 0
-			w.npcs[nidx].target_player = 0
-			roll_goblin_drop(s, p)
 		end
 
 		return true
@@ -2064,9 +2149,10 @@ region text
 		end
 
 		s.tick_count += 1
+		s.respawned_mask = 0
 		local hits_emitted: u32 = 0
 
-		// 1. Step prayer drain and melee combat per active player
+		// 1. Step player dying/respawn, prayer drain, and melee combat per active player
 		local pid: u32 = 1
 		while pid < SIM_MAX_PLAYERS do
 			if s.players[pid].active ~= 0 then
@@ -2077,108 +2163,153 @@ region text
 					p.pvp_ep = pvp.EP_MAX_PCT as u8
 				end
 
-				// Prayer drain
-				prayer.prayer_tick_drain(&p.pray)
-				p.cur_lvl[SKILL_PRAYER] = p.pray.points
-				if w ~= (0 as *world.WorldState) then
-					w.players[pid].pray_cur = p.pray.points
-				end
-
-				// Attack cooldown tick
-				if p.attack_cd > 0 then
-					p.attack_cd -= 1
-				end
-
-				// Melee combat resolution (and continuous chase if target NPC wandered out of reach)
-				if p.target_npc > 0 then
-					local nidx: u32 = (p.target_npc - 1) as u32
-					if nidx >= SIM_MAX_NPCS or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
-						p.target_npc = 0
-					else
-						local in_range: bool = true
-						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-							in_range = world.world_can_interact_npc(w, pid, nidx)
-							if not in_range and w.players[pid].steps.head >= w.players[pid].steps.count then
-								if not world.world_queue_walk_to_npc(w, pid, nidx) then
-									p.target_npc = 0
-								end
+				// Player death animation countdown -> Lumbridge Courtyard respawn
+				if p.dying_ticks > 0 then
+					p.dying_ticks -= 1
+					p.target_npc = 0
+					if w ~= (0 as *world.WorldState) then
+						w.players[pid].steps.count = 0
+						w.players[pid].steps.head  = 0
+					end
+					if p.dying_ticks == 0 then
+						p.pray.active_mask = 0
+						p.pray.points = p.pray.max_points
+						p.cur_lvl[SKILL_PRAYER] = p.pray.points
+						p.cur_lvl[SKILL_HITPOINTS] = p.base_lvl[SKILL_HITPOINTS]
+						if w ~= (0 as *world.WorldState) then
+							local eff_hp: u8 = p.base_lvl[SKILL_HITPOINTS]
+							if eff_hp < 10 then eff_hp = 10 end
+							w.players[pid].hp_max      = eff_hp
+							w.players[pid].hp_cur      = eff_hp
+							w.players[pid].pray_cur    = p.pray.points
+							w.players[pid].pray_max    = p.pray.max_points
+							w.players[pid].run_energy  = 100
+							local rx: u16 = 32
+							local ry: u16 = 32
+							if w.grids[0].region_x == 50 and w.grids[0].region_y == 50 and w.grids[0].flags[(36 << 6) | 35] ~= 0 then
+								rx = 22
+								ry = 18
 							end
+							w.players[pid].plane     = 0
+							w.players[pid].x         = rx
+							w.players[pid].y         = ry
+							w.players[pid].prev_x    = rx
+							w.players[pid].prev_y    = ry
+							w.players[pid].move_kind = 3
 						end
+						s.respawned_mask = s.respawned_mask | (((1 as u32) << pid) as u16)
+					end
+				else
+					// Prayer drain
+					prayer.prayer_tick_drain(&p.pray)
+					p.cur_lvl[SKILL_PRAYER] = p.pray.points
+					if w ~= (0 as *world.WorldState) then
+						w.players[pid].pray_cur = p.pray.points
+					end
 
-						if in_range and p.attack_cd == 0 then
-							local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
-							local eq_atk, eq_str = weapon_bonuses(s.content, p.equip_slots[EQUIP_WEAPON].item_id)
+					// Attack cooldown tick
+					if p.attack_cd > 0 then
+						p.attack_cd -= 1
+					end
 
-							local minp: combat.MeleeInput
-							minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
-							minp.str_lvl = p.cur_lvl[SKILL_STRENGTH] as u32
-							minp.stance_atk = 3
-							minp.stance_str = 0
-							minp.equip_atk = eq_atk
-							minp.equip_str = eq_str
-							minp.pray_atk_pct = pray_atk
-							minp.pray_str_pct = pray_str
-							minp.turmoil_atk_bonus = 0
-							minp.turmoil_str_bonus = 0
-							minp.void_melee = 0
-							minp.slayer_mask = 0
-							minp.salve_tier = combat.SALVE_NONE
-							minp._pad = 0
-
-							local max_hit: u32 = combat.melee_max_hit(&minp)
-							local atk_roll: u64 = combat.melee_attack_roll(&minp)
-							local def_roll: u64 = ((s.npcs[nidx].def_lvl as u64) + 9) * 64
-
-							local r_acc: u64 = rng_next(&p.combat_rng)
-							local hit: bool = xp.roll_hit_check(atk_roll, def_roll, r_acc)
-							local dmg: u32 = 0
-							if hit and max_hit > 0 then
-								local r_dmg: u64 = rng_next(&p.combat_rng)
-								dmg = (r_dmg % ((max_hit as u64) + 1)) as u32
-							end
-							if dmg > (s.npcs[nidx].hp_cur as u32) then
-								dmg = s.npcs[nidx].hp_cur as u32
-							end
-
-							s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
-							p.attack_cd = MELEE_ATTACK_SPEED
-
-							if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
-								out_hits[hits_emitted].attacker_pid = pid as u16
-								out_hits[hits_emitted].target_kind = TARGET_KIND_NPC
-								out_hits[hits_emitted].target_idx = nidx as u8
-								out_hits[hits_emitted].dmg = dmg as u16
-								out_hits[hits_emitted].target_hp = s.npcs[nidx].hp_cur
-								hits_emitted += 1
-							end
-
-							if dmg > 0 then
-								sim_add_xp(s, pid, SKILL_ATTACK, dmg * 4)
-								local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
-								local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, dmg)
-								if w ~= (0 as *world.WorldState) then
-									local eff_hp_max: u8 = new_hp_lvl
-									if eff_hp_max < 10 then eff_hp_max = 10 end
-									w.players[pid].hp_max = eff_hp_max
-									if new_hp_lvl > old_hp_lvl then
-										w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+					// Melee combat resolution (and continuous chase if target NPC wandered out of reach)
+					if p.target_npc > 0 then
+						local nidx: u32 = (p.target_npc - 1) as u32
+						if nidx >= SIM_MAX_NPCS or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 or s.npcs[nidx].dying_ticks > 0 or s.npcs[nidx].hp_cur == 0 then
+							p.target_npc = 0
+						else
+							local in_range: bool = true
+							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
+								in_range = world.world_can_interact_npc(w, pid, nidx)
+								if not in_range and w.players[pid].steps.head >= w.players[pid].steps.count then
+									if not world.world_queue_walk_to_npc(w, pid, nidx) then
+										p.target_npc = 0
 									end
 								end
 							end
 
-							if s.npcs[nidx].hp_cur == 0 then
-								s.npcs[nidx].alive = 0
-								s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
-								s.npc_freeze_until[nidx] = 0
-								p.target_npc = 0
-								if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
-									w.npcs[nidx].active = 0
-									w.npcs[nidx].target_player = 0
-									w.npc_freeze_until[nidx] = 0
+							if in_range and p.attack_cd == 0 then
+								local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
+								local eq_atk, eq_str = weapon_bonuses(s.content, p.equip_slots[EQUIP_WEAPON].item_id)
+
+								local minp: combat.MeleeInput
+								minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
+								minp.str_lvl = p.cur_lvl[SKILL_STRENGTH] as u32
+								minp.stance_atk = 0
+								minp.stance_str = 0
+								if p.combat_style == 0 then
+									minp.stance_atk = 3
+								elseif p.combat_style == 1 then
+									minp.stance_str = 3
+								end
+								minp.equip_atk = eq_atk
+								minp.equip_str = eq_str
+								minp.pray_atk_pct = pray_atk
+								minp.pray_str_pct = pray_str
+								minp.turmoil_atk_bonus = 0
+								minp.turmoil_str_bonus = 0
+								minp.void_melee = 0
+								minp.slayer_mask = 0
+								minp.salve_tier = combat.SALVE_NONE
+								minp._pad = 0
+
+								local max_hit: u32 = combat.melee_max_hit(&minp)
+								local atk_roll: u64 = combat.melee_attack_roll(&minp)
+								local def_roll: u64 = ((s.npcs[nidx].def_lvl as u64) + 9) * 64
+
+								local r_acc: u64 = rng_next(&p.combat_rng)
+								local hit: bool = xp.roll_hit_check(atk_roll, def_roll, r_acc)
+								local dmg: u32 = 0
+								if hit and max_hit > 0 then
+									local r_dmg: u64 = rng_next(&p.combat_rng)
+									dmg = (r_dmg % ((max_hit as u64) + 1)) as u32
+								end
+								if dmg > (s.npcs[nidx].hp_cur as u32) then
+									dmg = s.npcs[nidx].hp_cur as u32
 								end
 
-								// Roll 2009 weighted Goblin drop table
-								roll_goblin_drop(s, p)
+								s.npcs[nidx].hp_cur = ((s.npcs[nidx].hp_cur as u32) - dmg) as u16
+								p.attack_cd = MELEE_ATTACK_SPEED
+
+								if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
+									out_hits[hits_emitted].attacker_pid = pid as u16
+									out_hits[hits_emitted].target_kind = TARGET_KIND_NPC
+									out_hits[hits_emitted].target_idx = nidx as u8
+									out_hits[hits_emitted].dmg = dmg as u16
+									out_hits[hits_emitted].target_hp = s.npcs[nidx].hp_cur
+									hits_emitted += 1
+								end
+
+								if dmg > 0 then
+									local cskill: u32 = SKILL_ATTACK
+									if p.combat_style == 1 then
+										cskill = SKILL_STRENGTH
+									elseif p.combat_style == 2 then
+										cskill = SKILL_DEFENCE
+									end
+									sim_add_xp(s, pid, cskill, dmg * 4)
+									local hp_xp: u32 = (dmg * 4) / 3
+									if hp_xp < 1 then hp_xp = 1 end
+									local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
+									local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
+									if w ~= (0 as *world.WorldState) then
+										local eff_hp_max: u8 = new_hp_lvl
+										if eff_hp_max < 10 then eff_hp_max = 10 end
+										w.players[pid].hp_max = eff_hp_max
+										if new_hp_lvl > old_hp_lvl then
+											w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
+										end
+									end
+								end
+
+								if s.npcs[nidx].hp_cur == 0 then
+									begin_npc_death(s, w, nidx, pid)
+								elseif w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS and w.npcs[nidx].target_player == 0 then
+									w.npcs[nidx].target_player = pid as u16
+									if s.npcs[nidx].attack_cd == 0 then
+										s.npcs[nidx].attack_cd = 2
+									end
+								end
 							end
 						end
 					end
@@ -2187,21 +2318,104 @@ region text
 			pid += 1
 		end
 
-		// 2. Step NPC respawn timers
+		// 2. Step NPC dying countdown (3-tick death anim -> despawn + floor drops), retaliation combat & respawn timers
 		local ni: u32 = 0
 		while ni < SIM_MAX_NPCS do
-			if s.npcs[ni].active ~= 0 and s.npcs[ni].alive == 0 then
-				if s.npcs[ni].respawn_cd > 0 then
-					s.npcs[ni].respawn_cd -= 1
-				end
-				if s.npcs[ni].respawn_cd == 0 then
-					s.npcs[ni].alive = 1
-					s.npcs[ni].hp_cur = s.npcs[ni].hp_max
-					s.npc_freeze_until[ni] = 0
-					if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
-						w.npcs[ni].active = 1
-						w.npcs[ni].x = w.npcs[ni].spawn_x
-						w.npcs[ni].y = w.npcs[ni].spawn_y
+			if s.npcs[ni].active ~= 0 then
+				if s.npcs[ni].alive ~= 0 and s.npcs[ni].dying_ticks > 0 then
+					s.npcs[ni].dying_ticks -= 1
+					if s.npcs[ni].dying_ticks == 0 then
+						local killer: u32 = 0
+						if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
+							killer = (w.npcs[ni].flags & 0xF) as u32
+							spawn_npc_floor_drops(s, w, ni, killer)
+							w.npcs[ni].active = 0
+							w.npcs[ni].target_player = 0
+							w.npcs[ni].flags = 0
+							w.npc_freeze_until[ni] = 0
+						end
+						s.npcs[ni].alive = 0
+						s.npcs[ni].respawn_cd = GOBLIN_RESPAWN_TICKS
+						s.npc_freeze_until[ni] = 0
+					end
+				elseif s.npcs[ni].alive ~= 0 and s.npcs[ni].max_hit > 0 then
+					if s.npcs[ni].attack_cd > 0 then
+						s.npcs[ni].attack_cd -= 1
+					end
+					if s.npcs[ni].attack_cd == 0 and w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS and w.npcs[ni].active ~= 0 then
+						local tpid: u32 = w.npcs[ni].target_player as u32
+						if tpid >= 1 and tpid < SIM_MAX_PLAYERS and s.players[tpid].active ~= 0 and s.players[tpid].dying_ticks == 0 and w.players[tpid].active ~= 0 and w.players[tpid].hp_cur > 0 then
+							if world.world_can_interact_npc(w, tpid, ni) then
+								s.npcs[ni].attack_cd = MELEE_ATTACK_SPEED
+								local tp: *PlayerSim = &s.players[tpid]
+								local prot_melee: bool = false
+								if tp.pray.book == prayer.BOOK_STANDARD and (tp.pray.active_mask & ((1 as u32) << prayer.PRAY_PROTECT_MELEE)) ~= 0 then
+									prot_melee = true
+								elseif tp.pray.book == prayer.BOOK_CURSES and (tp.pray.active_mask & ((1 as u32) << prayer.CURSE_DEFLECT_MELEE)) ~= 0 then
+									prot_melee = true
+								end
+								local ndmg: u32 = 0
+								if not prot_melee then
+									local npc_atk_roll: u64 = ((s.npcs[ni].def_lvl as u64) + 9) * 64
+									local def_stance: u64 = 0
+									if tp.combat_style == 2 then def_stance = 3 end
+									local p_def_roll: u64 = ((tp.cur_lvl[SKILL_DEFENCE] as u64) + def_stance + 9) * 64
+									local r_nacc: u64 = rng_next(&tp.combat_rng)
+									if xp.roll_hit_check(npc_atk_roll, p_def_roll, r_nacc) then
+										local r_ndmg: u64 = rng_next(&tp.combat_rng)
+										ndmg = (r_ndmg % ((s.npcs[ni].max_hit as u64) + 1)) as u32
+									end
+								end
+								local cur_php: u32 = w.players[tpid].hp_cur as u32
+								if ndmg > cur_php then ndmg = cur_php end
+								local new_php: u32 = cur_php - ndmg
+								w.players[tpid].hp_cur = new_php as u8
+								tp.cur_lvl[SKILL_HITPOINTS] = new_php as u8
+
+								if out_hits ~= (0 as *CombatHitEvent) and hits_emitted < max_hits then
+									out_hits[hits_emitted].attacker_pid = ni as u16
+									out_hits[hits_emitted].target_kind  = TARGET_KIND_PLAYER
+									out_hits[hits_emitted].target_idx   = tpid as u8
+									out_hits[hits_emitted].dmg          = ndmg as u16
+									out_hits[hits_emitted].target_hp    = new_php as u16
+									hits_emitted += 1
+								end
+
+								if new_php == 0 then
+									// Arm player death animation (only when NPC kill drops HP >0 -> 0)
+									tp.dying_ticks = PLAYER_DYING_TICKS
+									tp.target_npc = 0
+									w.players[tpid].steps.count = 0
+									w.players[tpid].steps.head  = 0
+									local ki: u32 = 0
+									while ki < world.MAX_NPCS do
+										if (w.npcs[ki].target_player as u32) == tpid then
+											w.npcs[ki].target_player = 0
+										end
+										ki += 1
+									end
+								elseif tp.auto_ret_off == 0 and tp.target_npc == 0 and w.players[tpid].steps.head >= w.players[tpid].steps.count then
+									tp.target_npc = (ni + 1) as u16
+								end
+							end
+						end
+					end
+				elseif s.npcs[ni].alive == 0 then
+					if s.npcs[ni].respawn_cd > 0 then
+						s.npcs[ni].respawn_cd -= 1
+					end
+					if s.npcs[ni].respawn_cd == 0 then
+						s.npcs[ni].alive = 1
+						s.npcs[ni].hp_cur = s.npcs[ni].hp_max
+						s.npcs[ni].attack_cd = 0
+						s.npcs[ni].dying_ticks = 0
+						s.npc_freeze_until[ni] = 0
+						if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
+							w.npcs[ni].active = 1
+							w.npcs[ni].x = w.npcs[ni].spawn_x
+							w.npcs[ni].y = w.npcs[ni].spawn_y
+							w.npcs[ni].target_player = 0
+						end
 					end
 				end
 			end

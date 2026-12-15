@@ -400,6 +400,41 @@ region text
 		return (x & 63) | ((y & 63) << 6) | ((pl & 3) << 12) | ((resp & 0xFFFF) << 16)
 	end
 
+	// Spawns a temporary dynamic floor drop (respawn_ticks=0, TTL=100 ticks / 60s) into slots [23..63].
+	// xy_pl = (x & 63) | ((y & 63) << 6) | ((plane & 3) << 12)
+	export function world_spawn_ground_drop(w: *WorldState, item_id: u32, amount: u32, xy_pl: u32): i32
+		if w == (0 as *WorldState) or item_id == 0 or amount == 0 then
+			return -1
+		end
+		local slot: u32 = 23
+		local found: i32 = -1
+		while slot < MAX_GROUND_ITEMS do
+			if w.ground_items[slot].active == 0 and w.ground_items[slot].respawn_ticks == 0 then
+				found = slot as i32
+				break
+			end
+			slot += 1
+		end
+		if found < 0 then
+			// Recycle oldest dynamic drop slot (23) if all 41 dynamic slots are full
+			found = 23
+		end
+		local idx: u32 = found as u32
+		w.ground_items[idx].active        = 1
+		w.ground_items[idx].x             = (xy_pl & 63) as u8
+		w.ground_items[idx].y             = ((xy_pl >> 6) & 63) as u8
+		w.ground_items[idx].plane         = ((xy_pl >> 12) & 3) as u8
+		w.ground_items[idx].respawn_ticks = 0
+		w.ground_items[idx].respawn_cd    = 100
+		w.ground_items[idx].item_id       = item_id
+		w.ground_items[idx].amount        = amount
+		if idx + 1 > w.ground_item_count then
+			w.ground_item_count = idx + 1
+		end
+		w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (idx as u64))
+		return found
+	end
+
 	// Populates canonical December 2009 Lumbridge (region 12850, planes 0..2) with 30 live NPCs & 23 floor items
 	// on collision-verified walkable tiles.
 	export function world_populate_lumbridge(w: *WorldState)
@@ -571,6 +606,17 @@ region text
 				w.npcs[ni].dir1 = 0
 				if ni ~= 1 and w.tick_count >= w.npc_freeze_until[ni] then
 					local tpid: u32 = w.npcs[ni].target_player as u32
+					if tpid >= 1 and tpid < MAX_PLAYERS then
+						// De-aggro leash: stop chasing if target logged out, died, changed plane, or pulled > wander_r + 12 tiles
+						local leash: i32 = (w.npcs[ni].wander_r as i32) + 12
+						local ldx: i32 = (w.npcs[ni].x as i32) - (w.npcs[ni].spawn_x as i32)
+						local ldy: i32 = (w.npcs[ni].y as i32) - (w.npcs[ni].spawn_y as i32)
+						if w.players[tpid].active == 0 or w.players[tpid].hp_cur == 0 or w.npcs[ni].plane ~= w.players[tpid].plane
+							or ldx < -leash or ldx > leash or ldy < -leash or ldy > leash then
+							w.npcs[ni].target_player = 0
+							tpid = 0
+						end
+					end
 					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
 						local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
 						local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
@@ -615,13 +661,21 @@ region text
 			ni += 1
 		end
 
-		// 1b. Tick ground item respawn timers
+		// 1b. Tick ground item respawn timers & dynamic floor drop TTL expiry
 		local gi_t: u32 = 0
 		while gi_t < w.ground_item_count and gi_t < MAX_GROUND_ITEMS do
 			if w.ground_items[gi_t].active == 0 and w.ground_items[gi_t].respawn_cd > 0 then
 				w.ground_items[gi_t].respawn_cd -= 1
 				if w.ground_items[gi_t].respawn_cd == 0 then
 					w.ground_items[gi_t].active = 1
+					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
+				end
+			elseif w.ground_items[gi_t].active ~= 0 and w.ground_items[gi_t].respawn_ticks == 0 and w.ground_items[gi_t].respawn_cd > 0 then
+				w.ground_items[gi_t].respawn_cd -= 1
+				if w.ground_items[gi_t].respawn_cd == 0 then
+					w.ground_items[gi_t].active = 0
+					w.ground_items[gi_t].item_id = 0
+					w.ground_items[gi_t].amount = 0
 					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
 				end
 			end

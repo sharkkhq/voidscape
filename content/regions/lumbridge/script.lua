@@ -14,6 +14,7 @@ local EFFECT_OPEN_BANK: EffectId = 4
 local EFFECT_MESSAGE: EffectId = 5
 local EFFECT_CHOP_TREE: EffectId = 6
 local EFFECT_COOK_RANGE: EffectId = 7
+local EFFECT_SMELT_FURNACE: EffectId = 8
 
 local function on_loc_action(obj_id: ObjId, act_slot: integer, px: integer, py: integer, plane: integer): EffectId
 	-- South Spiral Staircase (Lumbridge Castle)
@@ -78,9 +79,15 @@ local function on_loc_action(obj_id: ObjId, act_slot: integer, px: integer, py: 
 		return EFFECT_COOK_RANGE, px, py, plane, "You warm your hands by the Lumbridge Castle range."
 	end
 
-	-- Trees
-	if obj_id == 1276 or obj_id == 1281 or obj_id == 1282
-		or obj_id == 1309 or obj_id == 5552 then
+	-- Lumbridge Furnace
+	if obj_id == 45310 then
+		return EFFECT_SMELT_FURNACE, px, py, plane, "You smelt ore in the Lumbridge furnace."
+	end
+
+	-- Trees (Normal, Dead, Oak, Willow, Yew)
+	if obj_id == 1276 or obj_id == 1278 or obj_id == 1281 or obj_id == 1282
+		or obj_id == 1286 or obj_id == 1308 or obj_id == 1309 or obj_id == 1383
+		or obj_id == 5551 or obj_id == 5552 or obj_id == 5553 then
 		return EFFECT_CHOP_TREE, px, py, plane, "You swing your axe at the Lumbridge tree."
 	end
 
