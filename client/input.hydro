@@ -56,7 +56,7 @@ export const KEY_F5:  u32 = 63
 export const CTX_MENU_MAX:             u32 = 16
 export const CTX_MENU_HDR_H:           i32 = 19
 export const CTX_MENU_ROW_H:           i32 = 15
-export const CTX_MENU_MIN_W:           i32 = 128
+export const CTX_MENU_MIN_W:           i32 = 184
 export const CTX_MENU_PAD:             i32 = 4
 export const DRAG_DEFAULT_DEADZONE_PX: u32 = 4
 

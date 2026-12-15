@@ -20,6 +20,17 @@ export const C2S_GE_OFFER: u16     = 0x000C
 export const C2S_SKILL_ACTION: u16 = 0x000D
 export const C2S_CAST_SPELL: u16   = 0x000E
 export const C2S_SET_APPEARANCE: u16 = 0x000F
+export const C2S_ITEM_ACTION: u16  = 0x0010
+
+// ---- C2S_ITEM_ACTION Action Kinds ----
+
+export const ITEM_ACT_PRIMARY: u8      = 1
+export const ITEM_ACT_DROP: u8         = 2
+export const ITEM_ACT_UNEQUIP: u8      = 3
+export const ITEM_ACT_DEPOSIT_1: u8    = 4
+export const ITEM_ACT_DEPOSIT_ALL: u8  = 5
+export const ITEM_ACT_WITHDRAW_1: u8   = 6
+export const ITEM_ACT_WITHDRAW_ALL: u8 = 7
 
 // ---- Server -> Client State Opcodes (S2C_*) ----
 
@@ -282,6 +293,21 @@ const assert(alignof(PktPlayerAppearance) == 1)
 const assert(offsetof(PktPlayerAppearance, player_idx) == 0)
 const assert(offsetof(PktPlayerAppearance, _pad0) == 2)
 const assert(offsetof(PktPlayerAppearance, app) == 4)
+
+export struct PktItemAction, packed
+	container_id: u8
+	slot:         u8
+	action_kind:  u8
+	_pad:         u8
+	item_id:      u32
+end
+const assert(sizeof(PktItemAction) == 8)
+const assert(alignof(PktItemAction) == 1)
+const assert(offsetof(PktItemAction, container_id) == 0)
+const assert(offsetof(PktItemAction, slot) == 1)
+const assert(offsetof(PktItemAction, action_kind) == 2)
+const assert(offsetof(PktItemAction, _pad) == 3)
+const assert(offsetof(PktItemAction, item_id) == 4)
 
 // ---- Wire Framing & Noise AEAD Record Codec ----
 

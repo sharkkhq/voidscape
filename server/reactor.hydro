@@ -1118,6 +1118,96 @@ region text
 		return 1
 	end
 
+	function handle_item_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, packed_op: u32, iid: u32): i32
+		if r.sim == (0 as *gameplay.SimWorld) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 1
+		end
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		local prev_inv_id: [28]u32
+		local prev_inv_amt: [28]u32
+		local prev_eq_id: [11]u32
+		local prev_eq_amt: [11]u32
+		local prev_bank_id: [32]u32
+		local prev_bank_amt: [32]u32
+		local i: u32 = 0
+		while i < cont.INV_SLOTS do
+			prev_inv_id[i as usize] = ps.inv_slots[i as usize].item_id
+			prev_inv_amt[i as usize] = ps.inv_slots[i as usize].amount
+			i += 1
+		end
+		i = 0
+		while i < cont.EQUIP_SLOTS do
+			prev_eq_id[i as usize] = ps.equip_slots[i as usize].item_id
+			prev_eq_amt[i as usize] = ps.equip_slots[i as usize].amount
+			i += 1
+		end
+		i = 0
+		while i < gameplay.SIM_BANK_SLOTS do
+			prev_bank_id[i as usize] = ps.bank_slots[i as usize].item_id
+			prev_bank_amt[i as usize] = ps.bank_slots[i as usize].amount
+			i += 1
+		end
+
+		local mask: u32 = gameplay.sim_handle_item_action(r.sim, r.world, slot.pid, packed_op, iid)
+		if mask == 0 then
+			return 1
+		end
+
+		if (mask & 1) ~= 0 then
+			i = 0
+			while i < cont.INV_SLOTS do
+				local nid: u32 = ps.inv_slots[i as usize].item_id
+				local namt: u32 = ps.inv_slots[i as usize].amount
+				if nid ~= prev_inv_id[i as usize] or namt ~= prev_inv_amt[i as usize] then
+					if not send_container_slot(r, slot_idx, gameplay.CONT_INV, i as u8, nid, namt) then
+						return -1
+					end
+				end
+				i += 1
+			end
+		end
+		if (mask & 2) ~= 0 then
+			i = 0
+			while i < cont.EQUIP_SLOTS do
+				local nid: u32 = ps.equip_slots[i as usize].item_id
+				local namt: u32 = ps.equip_slots[i as usize].amount
+				if nid ~= prev_eq_id[i as usize] or namt ~= prev_eq_amt[i as usize] then
+					if not send_container_slot(r, slot_idx, gameplay.CONT_EQUIP, i as u8, nid, namt) then
+						return -1
+					end
+				end
+				i += 1
+			end
+		end
+		if (mask & 4) ~= 0 then
+			i = 0
+			while i < gameplay.SIM_BANK_SLOTS do
+				local nid: u32 = ps.bank_slots[i as usize].item_id
+				local namt: u32 = ps.bank_slots[i as usize].amount
+				if nid ~= prev_bank_id[i as usize] or namt ~= prev_bank_amt[i as usize] then
+					if not send_container_slot(r, slot_idx, gameplay.CONT_BANK, i as u8, nid, namt) then
+						return -1
+					end
+				end
+				i += 1
+			end
+		end
+		if (mask & 8) ~= 0 and r.world ~= (0 as *world.WorldState) then
+			if not send_player_orbs(r, slot, slot_idx, r.world, slot.pid) then
+				return -1
+			end
+		end
+		if (mask & 16) ~= 0 then
+			local sid: u32 = (mask >> 8) & 0xFF
+			if sid < 24 then
+				if not send_skill_update(r, slot, slot_idx, sid as u8, ps.base_lvl[sid as usize], ps.xp[sid as usize]) then
+					return -1
+				end
+			end
+		end
+		return 1
+	end
+
 	// Processes one complete buffered message/frame for slot `idx`.
 	// Returns: 1 = consumed a frame (may have more), 0 = need more bytes, -1 = disconnect.
 	function process_one_frame(r: *Reactor, idx: u32, now_ns: u64): i32
@@ -1303,6 +1393,16 @@ region text
 					return -1
 				end
 				return handle_set_appearance(r, slot, idx, &rx_pt[0], poff)
+			elseif hdr.opcode == proto.C2S_ITEM_ACTION then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 8 then
+					return -1
+				end
+				local cid: u8   = rx_pt[poff + 0]
+				local cslot: u8 = rx_pt[poff + 1]
+				local act: u8   = rx_pt[poff + 2]
+				local iid: u32  = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
+				local packed_op: u32 = (cid as u32) | ((cslot as u32) << 8) | ((act as u32) << 16)
+				return handle_item_action(r, slot, idx, packed_op, iid)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else

@@ -918,6 +918,26 @@ region text
 		return true
 	end
 
+	export function net_client_send_item_action(nc: *NetClient, container_id: u8, slot: u8, action_kind: u8, item_id: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [8]u8
+		payload[0] = container_id
+		payload[1] = slot
+		payload[2] = action_kind
+		payload[3] = 0
+		payload[4] = (item_id & 0xFF) as u8
+		payload[5] = ((item_id >> 8) & 0xFF) as u8
+		payload[6] = ((item_id >> 16) & 0xFF) as u8
+		payload[7] = ((item_id >> 24) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_ITEM_ACTION, &payload[0], 8) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
 	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
 	// Returns number of packets processed (>= 0), or -1 on disconnect / protocol error.
 	export function net_client_poll(nc: *NetClient, now_ns: u64): i32
@@ -993,7 +1013,7 @@ region text
 				nc.pray_active_mask = 0
 				smem.zero(&nc.local_appearance[0], 16)
 				nc.local_appearance[2] = 1
-				nc.appearance_dirty = 0
+				nc.appearance_dirty = 1
 				smem.zero(&nc.inv_id[0] as *u8, 28 * 4)
 				smem.zero(&nc.inv_amt[0] as *u8, 28 * 4)
 				smem.zero(&nc.equip_id[0] as *u8, 11 * 4)

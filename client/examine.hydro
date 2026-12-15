@@ -320,7 +320,7 @@ region text
 		return copy_cstr(out, out_cap, msg)
 	end
 
-	export function examine_item(item_id: u16, out: *u8, out_cap: usize): usize
+	export function examine_item(item_id: u32, out: *u8, out_cap: usize): usize
 		if out == (0 as *u8) or out_cap == 0 then
 			return 0
 		end
@@ -328,18 +328,139 @@ region text
 		match item_id
 		when 1321 then msg = "A vicious, curved bronze sword."
 		when 1333 then msg = "A vicious, curved rune sword."
+		when 4151 then msg = "A weapon from the abyss."
+		when 14484 then msg = "A set of fighting claws."
+		when 2568 then msg = "A ruby ring enchanted to aid smelting."
 		when 995 then msg = "Lovely money!"
 		when 1944 then msg = "A fresh chicken egg."
 		when 1927 then msg = "A bucket full of creamy milk."
 		when 1933 then msg = "There is flour in this pot."
+		when 379 then msg = "This looks pretty tasty."
+		when 15272 then msg = "A hefty, well-cooked rocktail."
 		when 2309 then msg = "Nice crispy bread."
+		when 1891 then msg = "A freshly baked cake."
+		when 526 then msg = "Bones are for burying!"
+		when 536 then msg = "Very large bones from a dragon."
 		when 1511 then msg = "A number of wooden logs."
 		when 438 then msg = "This tin ore needs refining."
 		when 436 then msg = "This copper ore needs refining."
-		when 1891 then msg = "A freshly baked cake."
 		else msg = "An interesting item."
 		end
 		return copy_cstr(out, out_cap, msg)
+	end
+
+	export function item_name(item_id: u32): *const u8
+		match item_id
+		when 995   then return "Coins"
+		when 1321  then return "Bronze scimitar"
+		when 1333  then return "Rune scimitar"
+		when 4151  then return "Abyssal whip"
+		when 14484 then return "Dragon claws"
+		when 2568  then return "Ring of forging"
+		when 379   then return "Lobster"
+		when 15272 then return "Rocktail"
+		when 2309  then return "Bread"
+		when 1891  then return "Cake"
+		when 526   then return "Bones"
+		when 536   then return "Dragon bones"
+		when 1511  then return "Logs"
+		when 1944  then return "Egg"
+		when 1927  then return "Bucket of milk"
+		when 1933  then return "Pot of flour"
+		when 436   then return "Copper ore"
+		when 438   then return "Tin ore"
+		when 317   then return "Raw shrimps"
+		when 315   then return "Shrimps"
+		else return "Item"
+		end
+	end
+
+	export function item_primary_verb(item_id: u32): *const u8
+		match item_id
+		when 1321  then return "Wield"
+		when 1333  then return "Wield"
+		when 4151  then return "Wield"
+		when 14484 then return "Wield"
+		when 2568  then return "Wear"
+		when 379   then return "Eat"
+		when 15272 then return "Eat"
+		when 2309  then return "Eat"
+		when 1891  then return "Eat"
+		when 526   then return "Bury"
+		when 536   then return "Bury"
+		when 1511  then return "Light"
+		else return "Use"
+		end
+	end
+
+	export function item_has_primary(item_id: u32): bool
+		match item_id
+		when 1321  then return true
+		when 1333  then return true
+		when 4151  then return true
+		when 14484 then return true
+		when 2568  then return true
+		when 379   then return true
+		when 15272 then return true
+		when 2309  then return true
+		when 1891  then return true
+		when 526   then return true
+		when 536   then return true
+		when 1511  then return true
+		else return false
+		end
+	end
+
+	export function item_action_feedback(action_kind: u8, item_id: u32, out: *u8, out_cap: usize): usize
+		if out == (0 as *u8) or out_cap == 0 then
+			return 0
+		end
+		local name: *const u8 = item_name(item_id)
+		if action_kind == 1 then
+			if item_id == 379 or item_id == 15272 or item_id == 2309 or item_id == 1891 then
+				local pos: usize = copy_cstr(out, out_cap, "You eat the ")
+				pos = append_cstr(out, out_cap, pos, name)
+				return append_cstr(out, out_cap, pos, ". It heals some health.")
+			elseif item_id == 526 or item_id == 536 then
+				return copy_cstr(out, out_cap, "You dig a hole in the ground and bury the bones.")
+			elseif item_id == 1511 then
+				return copy_cstr(out, out_cap, "You light the logs.")
+			elseif item_id == 2568 then
+				local pos: usize = copy_cstr(out, out_cap, "You wear the ")
+				pos = append_cstr(out, out_cap, pos, name)
+				return append_cstr(out, out_cap, pos, ".")
+			elseif item_id == 1321 or item_id == 1333 or item_id == 4151 or item_id == 14484 then
+				local pos: usize = copy_cstr(out, out_cap, "You wield the ")
+				pos = append_cstr(out, out_cap, pos, name)
+				return append_cstr(out, out_cap, pos, ".")
+			end
+			return copy_cstr(out, out_cap, "Nothing interesting happens.")
+		elseif action_kind == 2 then
+			local pos: usize = copy_cstr(out, out_cap, "You drop the ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		elseif action_kind == 3 then
+			local pos: usize = copy_cstr(out, out_cap, "You remove the ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		elseif action_kind == 4 then
+			local pos: usize = copy_cstr(out, out_cap, "You deposit the ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		elseif action_kind == 5 then
+			local pos: usize = copy_cstr(out, out_cap, "You deposit all of your ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		elseif action_kind == 6 then
+			local pos: usize = copy_cstr(out, out_cap, "You withdraw the ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		elseif action_kind == 7 then
+			local pos: usize = copy_cstr(out, out_cap, "You withdraw your ")
+			pos = append_cstr(out, out_cap, pos, name)
+			return append_cstr(out, out_cap, pos, ".")
+		end
+		return copy_cstr(out, out_cap, "Nothing interesting happens.")
 	end
 
 end

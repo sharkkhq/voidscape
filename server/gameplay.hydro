@@ -39,6 +39,24 @@ export const ITEM_BUCKET_OF_MILK: u32  = 1927
 export const ITEM_POT_OF_FLOUR: u32    = 1933
 export const ITEM_BONES: u32           = 526
 export const ITEM_RING_OF_FORGING: u32 = 2568
+export const ITEM_LOBSTER: u32         = 379
+export const ITEM_ROCKTAIL: u32        = 15272
+export const ITEM_BREAD: u32           = 2309
+export const ITEM_CAKE: u32            = 1891
+export const ITEM_DRAGON_BONES: u32    = 536
+export const ITEM_LOGS: u32            = 1511
+export const ITEM_ABYSSAL_WHIP: u32    = 4151
+export const ITEM_DRAGON_CLAWS: u32    = 14484
+
+// ---- Item Action Kinds (mirroring net/proto.hydro) ----
+
+const ITEM_ACT_PRIMARY: u8      = 1
+const ITEM_ACT_DROP: u8         = 2
+const ITEM_ACT_UNEQUIP: u8      = 3
+const ITEM_ACT_DEPOSIT_1: u8    = 4
+const ITEM_ACT_DEPOSIT_ALL: u8  = 5
+const ITEM_ACT_WITHDRAW_1: u8   = 6
+const ITEM_ACT_WITHDRAW_ALL: u8 = 7
 
 // ---- Container IDs ----
 
@@ -278,6 +296,8 @@ region text
 		match item_id
 		when ITEM_BRONZE_SCIMITAR then return EQUIP_WEAPON as i32
 		when ITEM_RUNE_SCIMITAR   then return EQUIP_WEAPON as i32
+		when ITEM_ABYSSAL_WHIP    then return EQUIP_WEAPON as i32
+		when ITEM_DRAGON_CLAWS    then return EQUIP_WEAPON as i32
 		when ITEM_RING_OF_FORGING then return EQUIP_RING as i32
 		else return -1
 		end
@@ -347,6 +367,8 @@ region text
 		match weapon_id
 		when ITEM_BRONZE_SCIMITAR then return 7, 6
 		when ITEM_RUNE_SCIMITAR   then return 45, 44
+		when ITEM_ABYSSAL_WHIP    then return 82, 82
+		when ITEM_DRAGON_CLAWS    then return 57, 56
 		else return 0, 0
 		end
 	end
@@ -568,6 +590,8 @@ region text
 		container.tx_stage_add(&tx, &p.inv, ITEM_EGG, 1, false)
 		container.tx_stage_add(&tx, &p.inv, ITEM_BUCKET_OF_MILK, 1, false)
 		container.tx_stage_add(&tx, &p.inv, ITEM_POT_OF_FLOUR, 1, false)
+		container.tx_stage_add(&tx, &p.inv, ITEM_LOBSTER, 1, false)
+		container.tx_stage_add(&tx, &p.inv, ITEM_BONES, 1, false)
 		container.tx_commit(&tx)
 
 		varp.varp_init(&p.varps)
@@ -1085,6 +1109,204 @@ region text
 			container.tx_stage_add(&tx, &p.inv, item_id, amount, item_is_stackable(s.content, item_id))
 		end
 		return container.tx_commit(&tx)
+	end
+
+	// Authoritative item action handler (C2S_ITEM_ACTION).
+	// packed_op = (container_id & 0xFF) | ((slot & 0xFF) << 8) | ((action_kind & 0xFF) << 16).
+	// Returns change bitmask: bit 0=inv, bit 1=equip, bit 2=bank, bit 3=orbs, bit 4=skill (bits 8..15=skill_id), 0=rejected.
+	export function sim_handle_item_action(s: *SimWorld, w: *world.WorldState, pid: u32, packed_op: u32, item_id: u32): u32
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or item_id == 0 then
+			return 0
+		end
+		if s.players[pid].active == 0 then
+			return 0
+		end
+		if w ~= (0 as *world.WorldState) and (w.players[pid].active == 0 or w.players[pid].hp_cur == 0) then
+			return 0
+		end
+
+		local container_id: u8 = (packed_op & 0xFF) as u8
+		local slot: u32        = ((packed_op >> 8) & 0xFF) as u32
+		local action_kind: u8  = ((packed_op >> 16) & 0xFF) as u8
+		local p: *PlayerSim    = &s.players[pid]
+
+		if action_kind == ITEM_ACT_PRIMARY then
+			if container_id ~= CONT_INV or slot >= container.INV_SLOTS then
+				return 0
+			end
+			if p.inv_slots[slot].item_id ~= item_id or p.inv_slots[slot].amount == 0 then
+				return 0
+			end
+
+			local eq_slot: i32 = item_equip_slot(s.content, item_id)
+			if eq_slot >= 0 then
+				if sim_handle_equip_item(s, pid, slot, eq_slot as u32) then
+					return 3
+				end
+				return 0
+			end
+
+			local heal: u32 = 0
+			if item_id == ITEM_LOBSTER then
+				heal = 12
+			elseif item_id == ITEM_ROCKTAIL then
+				heal = 23
+			elseif item_id == ITEM_BREAD then
+				heal = 5
+			elseif item_id == ITEM_CAKE then
+				heal = 12
+			end
+			if heal > 0 then
+				if w == (0 as *world.WorldState) or w.players[pid].hp_cur == 0 then
+					return 0
+				end
+				p.inv_slots[slot].amount -= 1
+				if p.inv_slots[slot].amount == 0 then
+					p.inv_slots[slot].item_id = 0
+					if p.inv.used_slots > 0 then
+						p.inv.used_slots -= 1
+					end
+				end
+				p.inv.revision += 1
+				local cap: u32 = p.base_lvl[SKILL_HITPOINTS] as u32
+				if (w.players[pid].hp_max as u32) > cap then
+					cap = w.players[pid].hp_max as u32
+				end
+				if item_id == ITEM_ROCKTAIL then
+					cap += 10
+				end
+				local cur_hp: u32 = w.players[pid].hp_cur as u32
+				if cur_hp > cap then
+					cap = cur_hp
+				end
+				local next_hp: u32 = cur_hp + heal
+				if next_hp > cap then
+					next_hp = cap
+				end
+				w.players[pid].hp_cur = next_hp as u8
+				p.cur_lvl[SKILL_HITPOINTS] = next_hp as u8
+				return 1 | 8 | 16 | (SKILL_HITPOINTS << 8)
+			end
+
+			local bone_xp: u32 = 0
+			if item_id == ITEM_BONES then
+				bone_xp = 5
+			elseif item_id == ITEM_DRAGON_BONES then
+				bone_xp = 72
+			end
+			if bone_xp > 0 then
+				p.inv_slots[slot].amount -= 1
+				if p.inv_slots[slot].amount == 0 then
+					p.inv_slots[slot].item_id = 0
+					if p.inv.used_slots > 0 then
+						p.inv.used_slots -= 1
+					end
+				end
+				p.inv.revision += 1
+				local nl: u8 = sim_add_xp(s, pid, SKILL_PRAYER, bone_xp)
+				p.pray.max_points = nl
+				if w ~= (0 as *world.WorldState) then
+					w.players[pid].pray_max = nl
+				end
+				return 1 | 8 | 16 | (SKILL_PRAYER << 8)
+			end
+
+			if item_id == ITEM_LOGS then
+				p.inv_slots[slot].amount -= 1
+				if p.inv_slots[slot].amount == 0 then
+					p.inv_slots[slot].item_id = 0
+					if p.inv.used_slots > 0 then
+						p.inv.used_slots -= 1
+					end
+				end
+				p.inv.revision += 1
+				sim_add_xp(s, pid, SKILL_FIREMAKING, 40)
+				return 1 | 16 | (SKILL_FIREMAKING << 8)
+			end
+
+			return 0
+		elseif action_kind == ITEM_ACT_DROP then
+			if container_id ~= CONT_INV or slot >= container.INV_SLOTS then
+				return 0
+			end
+			if p.inv_slots[slot].item_id ~= item_id or p.inv_slots[slot].amount == 0 then
+				return 0
+			end
+			p.inv_slots[slot].item_id = 0
+			p.inv_slots[slot].amount = 0
+			if p.inv.used_slots > 0 then
+				p.inv.used_slots -= 1
+			end
+			p.inv.revision += 1
+			return 1
+		elseif action_kind == ITEM_ACT_UNEQUIP then
+			if container_id ~= CONT_EQUIP or slot >= container.EQUIP_SLOTS then
+				return 0
+			end
+			if p.equip_slots[slot].item_id ~= item_id or p.equip_slots[slot].amount == 0 then
+				return 0
+			end
+			local eq_amt: u32 = p.equip_slots[slot].amount
+			local stackable: bool = item_is_stackable(s.content, item_id)
+			if not container.container_add(&p.inv, item_id, eq_amt, stackable) then
+				return 0
+			end
+			p.equip_slots[slot].item_id = 0
+			p.equip_slots[slot].amount = 0
+			if p.equip.used_slots > 0 then
+				p.equip.used_slots -= 1
+			end
+			p.equip.revision += 1
+			return 3
+		elseif action_kind == ITEM_ACT_DEPOSIT_1 or action_kind == ITEM_ACT_DEPOSIT_ALL then
+			if container_id ~= CONT_INV or slot >= container.INV_SLOTS then
+				return 0
+			end
+			if p.inv_slots[slot].item_id ~= item_id or p.inv_slots[slot].amount == 0 then
+				return 0
+			end
+			local amt: u32 = 1
+			if action_kind == ITEM_ACT_DEPOSIT_ALL then
+				local total: u64 = container.container_count(&p.inv, item_id)
+				if total == 0 then
+					return 0
+				end
+				if total > (container.INT32_MAX as u64) then
+					total = container.INT32_MAX as u64
+				end
+				amt = total as u32
+			end
+			if sim_handle_bank_op(s, pid, 0, item_id, amt) then
+				return 5
+			end
+			return 0
+		elseif action_kind == ITEM_ACT_WITHDRAW_1 or action_kind == ITEM_ACT_WITHDRAW_ALL then
+			if container_id ~= CONT_BANK or slot >= SIM_BANK_SLOTS then
+				return 0
+			end
+			if p.bank_slots[slot].item_id ~= item_id or p.bank_slots[slot].amount == 0 then
+				return 0
+			end
+			local amt: u32 = 1
+			if action_kind == ITEM_ACT_WITHDRAW_ALL then
+				amt = p.bank_slots[slot].amount
+				if not item_is_stackable(s.content, item_id) then
+					local free: u32 = container.container_free_slots(&p.inv)
+					if free == 0 then
+						return 0
+					end
+					if amt > free then
+						amt = free
+					end
+				end
+			end
+			if sim_handle_bank_op(s, pid, 1, item_id, amt) then
+				return 5
+			end
+			return 0
+		end
+
+		return 0
 	end
 
 	// Validates +/-5% guide band, atomically escrows coins/items via ContainerTx, places & matches on GeBook,

@@ -45,10 +45,10 @@ export const VPAK_ANIM_GOBLIN_WALK:    u32 = 14
 export const VPAK_ANIM_GOBLIN_ATK:     u32 = 15
 export const VPAK_ANIM_COUNT:          usize = 16
 
-export const VPAK_ACTOR_PLAYER: u32 = 0
-export const VPAK_ACTOR_WEAPON: u32 = 1
-export const VPAK_ACTOR_COOK:   u32 = 2
-export const VPAK_ACTOR_GOBLIN: u32 = 3
+export const VPAK_ACTOR_PLAYER:        u32 = 0
+export const VPAK_ACTOR_REMOTE_PLAYER: u32 = 1
+export const VPAK_ACTOR_COOK:          u32 = 2
+export const VPAK_ACTOR_GOBLIN:        u32 = 3
 
 const VPAK_POSE_BUF_BYTES: usize = 36864 // 3 * 3072 * 4 B (pose0, pose1, prev_pose)
 const VPAK_CSR_BYTES:      usize = 4096  // >= sizeof(SkelMeshCsr) == 3076
@@ -120,18 +120,19 @@ export struct VpakScene
 	vscratch:            *u8
 	skel_bases:          [2]skel.SkelBase
 	anims:               [16]skel.SkelAnim
-	player_merged:       *rs578.Rs578Model
-	goblin_merged:       *rs578.Rs578Model
-	anim_work:           *rs578.Rs578Model
-	skel_pose_buf:       *i32
-	csr_player:          *skel.SkelMeshCsr
-	csr_weapon:          *skel.SkelMeshCsr
-	csr_cook:            *skel.SkelMeshCsr
-	csr_goblin:          *skel.SkelMeshCsr
-	has_anims:           u8
-	_pad2:               u8
-	player_prev_vc:      u16
-	_pad3:               [4]u8
+	player_merged:        *rs578.Rs578Model
+	remote_player_merged: *rs578.Rs578Model
+	goblin_merged:        *rs578.Rs578Model
+	anim_work:            *rs578.Rs578Model
+	skel_pose_buf:        *i32
+	csr_player:           *skel.SkelMeshCsr
+	csr_remote_player:    *skel.SkelMeshCsr
+	csr_cook:             *skel.SkelMeshCsr
+	csr_goblin:           *skel.SkelMeshCsr
+	has_anims:            u8
+	_pad2:                u8
+	player_prev_vc:       u16
+	player_weapon_id:     u32
 	model_bound_r:         *u8
 	model_bound_alloc:     usize
 	model_ndotl_off:       *u32
@@ -139,7 +140,7 @@ export struct VpakScene
 	face_ndotl:            *u32
 	face_ndotl_alloc:      usize
 end
-const assert(sizeof(VpakScene) == 1480)
+const assert(sizeof(VpakScene) == 1488)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -191,21 +192,23 @@ const assert(offsetof(VpakScene, vscratch) == 776)
 const assert(offsetof(VpakScene, skel_bases) == 784)
 const assert(offsetof(VpakScene, anims) == 848)
 const assert(offsetof(VpakScene, player_merged) == 1360)
-const assert(offsetof(VpakScene, goblin_merged) == 1368)
-const assert(offsetof(VpakScene, anim_work) == 1376)
-const assert(offsetof(VpakScene, skel_pose_buf) == 1384)
-const assert(offsetof(VpakScene, csr_player) == 1392)
-const assert(offsetof(VpakScene, csr_weapon) == 1400)
-const assert(offsetof(VpakScene, csr_cook) == 1408)
-const assert(offsetof(VpakScene, csr_goblin) == 1416)
-const assert(offsetof(VpakScene, has_anims) == 1424)
-const assert(offsetof(VpakScene, player_prev_vc) == 1426)
-const assert(offsetof(VpakScene, model_bound_r) == 1432)
-const assert(offsetof(VpakScene, model_bound_alloc) == 1440)
-const assert(offsetof(VpakScene, model_ndotl_off) == 1448)
-const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1456)
-const assert(offsetof(VpakScene, face_ndotl) == 1464)
-const assert(offsetof(VpakScene, face_ndotl_alloc) == 1472)
+const assert(offsetof(VpakScene, remote_player_merged) == 1368)
+const assert(offsetof(VpakScene, goblin_merged) == 1376)
+const assert(offsetof(VpakScene, anim_work) == 1384)
+const assert(offsetof(VpakScene, skel_pose_buf) == 1392)
+const assert(offsetof(VpakScene, csr_player) == 1400)
+const assert(offsetof(VpakScene, csr_remote_player) == 1408)
+const assert(offsetof(VpakScene, csr_cook) == 1416)
+const assert(offsetof(VpakScene, csr_goblin) == 1424)
+const assert(offsetof(VpakScene, has_anims) == 1432)
+const assert(offsetof(VpakScene, player_prev_vc) == 1434)
+const assert(offsetof(VpakScene, player_weapon_id) == 1436)
+const assert(offsetof(VpakScene, model_bound_r) == 1440)
+const assert(offsetof(VpakScene, model_bound_alloc) == 1448)
+const assert(offsetof(VpakScene, model_ndotl_off) == 1456)
+const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1464)
+const assert(offsetof(VpakScene, face_ndotl) == 1472)
+const assert(offsetof(VpakScene, face_ndotl_alloc) == 1480)
 
 region text
 
@@ -728,6 +731,15 @@ region text
 					vm.free(pm_mem, VPAK_TMP_MODEL_BYTES)
 				end
 			end
+			local rpm_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
+			if rpm_mem ~= (0 as *u8) then
+				local rpm: *rs578.Rs578Model = (rpm_mem as u64) as *rs578.Rs578Model
+				if vpak_unpack_model(&sc.arc, 900001, rpm, anim_scratch, VPAK_SCRATCH_BYTES) then
+					sc.remote_player_merged = rpm
+				else
+					vm.free(rpm_mem, VPAK_TMP_MODEL_BYTES)
+				end
+			end
 			local gm_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
 			if gm_mem ~= (0 as *u8) then
 				local gm: *rs578.Rs578Model = (gm_mem as u64) as *rs578.Rs578Model
@@ -749,10 +761,11 @@ region text
 		end
 		local b0: bool = load_skel_base_chunk(&sc.arc, 0,    &sc.skel_bases[0])
 		local _b1: bool = load_skel_base_chunk(&sc.arc, 1415, &sc.skel_bases[1])
-		sc.csr_player = load_vskin_csr(&sc.arc, 900001)
-		sc.csr_weapon = load_vskin_csr(&sc.arc, 490)
-		sc.csr_cook   = load_vskin_csr(&sc.arc, 49838)
-		sc.csr_goblin = load_vskin_csr(&sc.arc, 900002)
+		sc.csr_player        = load_vskin_csr(&sc.arc, 900001)
+		sc.csr_remote_player = load_vskin_csr(&sc.arc, 900001)
+		sc.csr_cook          = load_vskin_csr(&sc.arc, 49838)
+		sc.csr_goblin        = load_vskin_csr(&sc.arc, 900002)
+		sc.player_weapon_id  = 0
 
 		local a0: bool = load_anim_chunk(&sc.arc, 808,  &sc.anims[VPAK_ANIM_PLAYER_STAND as usize])
 		local a1: bool = load_anim_chunk(&sc.arc, 819,  &sc.anims[VPAK_ANIM_PLAYER_WALK as usize])
@@ -822,8 +835,8 @@ region text
 		if sc.csr_player ~= (0 as *skel.SkelMeshCsr) then
 			vm.free(sc.csr_player as *u8, VPAK_CSR_BYTES)
 		end
-		if sc.csr_weapon ~= (0 as *skel.SkelMeshCsr) then
-			vm.free(sc.csr_weapon as *u8, VPAK_CSR_BYTES)
+		if sc.csr_remote_player ~= (0 as *skel.SkelMeshCsr) then
+			vm.free(sc.csr_remote_player as *u8, VPAK_CSR_BYTES)
 		end
 		if sc.csr_cook ~= (0 as *skel.SkelMeshCsr) then
 			vm.free(sc.csr_cook as *u8, VPAK_CSR_BYTES)
@@ -833,6 +846,9 @@ region text
 		end
 		if sc.player_merged ~= (0 as *rs578.Rs578Model) then
 			vm.free(sc.player_merged as *u8, VPAK_TMP_MODEL_BYTES)
+		end
+		if sc.remote_player_merged ~= (0 as *rs578.Rs578Model) then
+			vm.free(sc.remote_player_merged as *u8, VPAK_TMP_MODEL_BYTES)
 		end
 		if sc.goblin_merged ~= (0 as *rs578.Rs578Model) then
 			vm.free(sc.goblin_merged as *u8, VPAK_TMP_MODEL_BYTES)
@@ -1713,8 +1729,8 @@ region text
 		local csr: *const skel.SkelMeshCsr = 0 as *const skel.SkelMeshCsr
 		if actor_kind == VPAK_ACTOR_PLAYER then
 			csr = sc.csr_player as *const skel.SkelMeshCsr
-		elseif actor_kind == VPAK_ACTOR_WEAPON then
-			csr = sc.csr_weapon as *const skel.SkelMeshCsr
+		elseif actor_kind == VPAK_ACTOR_REMOTE_PLAYER then
+			csr = sc.csr_remote_player as *const skel.SkelMeshCsr
 		elseif actor_kind == VPAK_ACTOR_COOK then
 			csr = sc.csr_cook as *const skel.SkelMeshCsr
 		elseif actor_kind == VPAK_ACTOR_GOBLIN then

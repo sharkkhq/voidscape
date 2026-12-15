@@ -603,6 +603,58 @@ region text
         hud_u32(sfb, bank, tx, bg_y + 12, val, col)
     end
 
+    function draw_item_menu_label(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ent: *const inp.ContextMenuEntry, x: i32, y: i32)
+        local iid: u32 = ent.target_id
+        local verb: *const u8 = "Use"
+        local col: u32 = 0xFF60F080
+        local act: u16 = ent.action_code
+        local lid: u32 = ent.label_id
+        if act == inp.ACT_EXAMINE then
+            verb = "Examine"
+            col = 0xFF80E0FF
+        elseif act == inp.ACT_USE_WITH then
+            verb = "Use"
+            col = 0xFF60F080
+        elseif lid == 1 then
+            verb = examine_mod.item_primary_verb(iid)
+            col = 0xFF60F080
+        elseif lid == 2 then
+            verb = "Drop"
+            col = 0xFFFFB060
+        elseif lid == 3 then
+            verb = "Remove"
+            col = 0xFF60F080
+        elseif lid == 4 then
+            verb = "Deposit 1"
+            col = 0xFF60F080
+        elseif lid == 5 then
+            verb = "Deposit All"
+            col = 0xFFFFE040
+        elseif lid == 6 then
+            verb = "Withdraw 1"
+            col = 0xFF60F080
+        elseif lid == 7 then
+            verb = "Withdraw All"
+            col = 0xFFFFE040
+        end
+        local nm: *const u8 = examine_mod.item_name(iid)
+        local buf: [64]u8
+        local pos: usize = 0
+        local vi: usize = 0
+        while verb[vi] ~= 0 and pos < 30 do
+            buf[pos] = verb[vi]; pos += 1; vi += 1
+        end
+        if pos < 60 then
+            buf[pos] = 32; pos += 1
+        end
+        local ni: usize = 0
+        while nm[ni] ~= 0 and pos < 63 do
+            buf[pos] = nm[ni]; pos += 1; ni += 1
+        end
+        buf[pos] = 0
+        hud_text(sfb, bank, x, y, &buf[0] as *const u8, col)
+    end
+
     function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene)
         if rt == (0 as *rast.RenderTarget3D) or router == (0 as *const inp.InputRouter) then
             return
@@ -705,7 +757,9 @@ region text
                 fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
             end
             if mw > 64 and row_avail_h >= 11 then
-                if act == inp.ACT_ATTACK then
+                if router.menu[i].target_kind == inp.TARGET_ITEM then
+                    draw_item_menu_label(&sfb, bank, &router.menu[i], mx + 16, ry + 3)
+                elseif act == inp.ACT_ATTACK then
                     hud_text(&sfb, bank, mx + 16, ry + 3, "Attack", 0xFFFFE040)
                 elseif act == inp.ACT_INTERACT then
                     if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
@@ -2052,28 +2106,26 @@ region text
             if slot >= (vpak_scene.VPAK_ANIM_COUNT as u32) or vsc.anims[slot as usize].loaded == 0 then
                 slot = vpak_scene.VPAK_ANIM_PLAYER_STAND
             end
-            local t_ms: u32 = ws.player_anim_time_ms
-            if t_ms == 0 then
-                t_ms = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
-            end
+            local wall_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
             local is_local: bool = ad.tunic_col == PLAYER_BODY_RGBA
-            local b_q8: u32 = 0
-            local save_p: u32 = 0
             if is_local then
-                b_q8 = ws.player_anim_blend as u32
+                local t_ms: u32 = ws.player_anim_time_ms
+                if t_ms == 0 then
+                    t_ms = wall_ms
+                end
+                local b_q8: u32 = ws.player_anim_blend as u32
+                local save_p: u32 = 0
                 if b_q8 == 0 then
                     save_p = 1
                 end
+                local body_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, b_q8, save_p, t_ms)
+                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
+                return
+            elseif vsc.remote_player_merged ~= nil then
+                local r_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_REMOTE_PLAYER, 0, 0, wall_ms)
+                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.remote_player_merged, r_key, &xf)
+                return
             end
-            local body_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, b_q8, save_p, t_ms)
-            vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
-            local wep_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_WEAPON, 0, 0, t_ms)
-            if ad.weapon_id == 1321 and bank.has_bronze_scim ~= 0 then
-                vpak_scene.vpak_render_anim(rt, cam, vsc, &bank.scim_bronze, wep_key, &xf)
-            elseif ad.weapon_id == 1333 and bank.has_rune_scim ~= 0 then
-                vpak_scene.vpak_render_anim(rt, cam, vsc, &bank.scim_rune, wep_key, &xf)
-            end
-            return
         end
 
         local pi: usize = 0
@@ -3018,43 +3070,150 @@ region text
         return def.action0[0] ~= 0
     end
 
-    function pick_inventory_item_at(hud: *const fb.HudLayout, mx: i32, my: i32, hud_state: *const hud_mod.HudState, nc: *const netc.NetClient): u32
-        if hud_state == (0 as *const hud_mod.HudState) or hud_state.active_tab ~= (hud_mod.TAB_INVENTORY as u8) then
-            return 0
-        end
+    function push_item_ctx_entry(router: *inp.InputRouter, action_code: u16, prio: u16, slot: u8, item_id: u32, lid: u32)
+        local e: inp.ContextMenuEntry
+        e.action_code = action_code
+        e.priority    = prio
+        e.target_kind = inp.TARGET_ITEM
+        e.target_sub  = slot
+        e._pad        = 0
+        e.target_id   = item_id
+        e.label_id    = lid
+        inp.ctx_menu_push(router, &e)
+    end
+
+    function build_item_context_menu(router: *inp.InputRouter, hud: *const fb.HudLayout, ev_xy: u64, hud_state: *const hud_mod.HudState, ui_st: *const uiviews.UiState, nc: *const netc.NetClient): bool
         if nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
-            return 0
+            return false
         end
-        local px_i: i32 = hud.panel_x as i32
-        local py_i: i32 = hud.panel_y as i32
-        local pw_i: i32 = hud.panel_w as i32
-        local ph_i: i32 = hud.panel_h as i32
-        local th_i: i32 = ph_i / 10
-        if th_i < 14 then
-            th_i = 14
+        local slot: u8 = 0
+        local bank_open: bool = ui_st ~= (0 as *const uiviews.UiState) and ui_st.modal_kind == uiviews.MODAL_BANK
+        if bank_open then
+            local bid: u32 = uiviews.ui_bank_item_at(hud, ev_xy, nc, &slot)
+            if bid > 0 then
+                push_item_ctx_entry(router, inp.ACT_INTERACT, 10, slot, bid, 6)
+                push_item_ctx_entry(router, inp.ACT_INTERACT, 20, slot, bid, 7)
+                push_item_ctx_entry(router, inp.ACT_EXAMINE, inp.PRIO_EXAMINE, slot, bid, 0)
+                return true
+            end
+            if uiviews.ui_point_in_bank_modal(hud, ev_xy) then
+                return false
+            end
         end
-        local cx_i: i32 = px_i + 6
-        local cy_i: i32 = py_i + th_i + 6
-        local cw_i: i32 = pw_i - 12
-        local ch_i: i32 = ph_i - (th_i * 2) - 12
-        if cw_i <= 24 or ch_i <= 28 or mx < cx_i + 2 or mx >= cx_i + cw_i - 2 or my < cy_i + 2 or my >= cy_i + ch_i - 2 then
-            return 0
+        local active_tab: u8 = hud_mod.TAB_INVENTORY as u8
+        if hud_state ~= (0 as *const hud_mod.HudState) then
+            active_tab = hud_state.active_tab
         end
-        local cell_w: i32 = (cw_i - 4) / 4
-        local cell_h: i32 = (ch_i - 4) / 7
-        if cell_w < 8 or cell_h < 8 then
-            return 0
+        if active_tab == (hud_mod.TAB_INVENTORY as u8) then
+            local iid: u32 = uiviews.ui_inv_item_at(hud, ev_xy, nc, &slot)
+            if iid > 0 then
+                if bank_open then
+                    push_item_ctx_entry(router, inp.ACT_INTERACT, 10, slot, iid, 4)
+                    push_item_ctx_entry(router, inp.ACT_INTERACT, 20, slot, iid, 5)
+                    push_item_ctx_entry(router, inp.ACT_EXAMINE, inp.PRIO_EXAMINE, slot, iid, 0)
+                else
+                    if examine_mod.item_has_primary(iid) then
+                        push_item_ctx_entry(router, inp.ACT_INTERACT, 10, slot, iid, 1)
+                    end
+                    push_item_ctx_entry(router, inp.ACT_USE_WITH, 20, slot, iid, 0)
+                    push_item_ctx_entry(router, inp.ACT_TAKE, 55, slot, iid, 2)
+                    push_item_ctx_entry(router, inp.ACT_EXAMINE, inp.PRIO_EXAMINE, slot, iid, 0)
+                end
+                return true
+            end
+        elseif active_tab == (hud_mod.TAB_EQUIP as u8) then
+            local eid: u32 = uiviews.ui_equip_item_at(hud, ev_xy, nc, &slot)
+            if eid > 0 then
+                push_item_ctx_entry(router, inp.ACT_INTERACT, 10, slot, eid, 3)
+                push_item_ctx_entry(router, inp.ACT_EXAMINE, inp.PRIO_EXAMINE, slot, eid, 0)
+                return true
+            end
         end
-        local ic: i32 = (mx - (cx_i + 2)) / cell_w
-        local ir: i32 = (my - (cy_i + 2)) / cell_h
-        if ic < 0 or ic >= 4 or ir < 0 or ir >= 7 then
-            return 0
+        return false
+    end
+
+    function exec_item_menu_action(ent: *const inp.ContextMenuEntry, nc: *netc.NetClient, ui_st: *uiviews.UiState, anim_ctrl: *PlayerAnimCtrl, now_ns: u64, chat_log: *examine_mod.ChatLog)
+        local iid: u32 = ent.target_id
+        local slot: u8 = ent.target_sub
+        local act: u16 = ent.action_code
+        local lid: u32 = ent.label_id
+        if act == inp.ACT_USE_WITH then
+            if ui_st ~= (0 as *uiviews.UiState) then
+                ui_st.use_slot = slot
+                ui_st.use_active = 1
+            end
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                local fb_buf: [96]u8
+                local n: usize = examine_mod.item_action_feedback(0, iid, &fb_buf[0], 96)
+                if n > 0 then examine_mod.chat_log_push(chat_log, &fb_buf[0] as *const u8, 0xFF103070) end
+            end
+            return
         end
-        local islot: usize = (ir * 4 + ic) as usize
-        if nc.inv_amt[islot] > 0 and nc.inv_id[islot] > 0 then
-            return nc.inv_id[islot]
+        if nc == (0 as *netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return
         end
-        return 0
+        local cont_id: u8 = 0
+        if lid == 3 then
+            cont_id = 1
+        elseif lid == 6 or lid == 7 then
+            cont_id = 2
+        end
+        if lid >= 1 and lid <= 7 then
+            if lid == 3 then
+                local has_free: bool = false
+                local fi: usize = 0
+                while fi < 28 do
+                    if nc.inv_amt[fi] == 0 then
+                        has_free = true
+                        break
+                    end
+                    fi += 1
+                end
+                if not has_free then
+                    if chat_log ~= (0 as *examine_mod.ChatLog) then
+                        examine_mod.chat_log_push(chat_log, "Your inventory is too full to unequip that.", 0xFF800000)
+                    end
+                    return
+                end
+            end
+            if netc.net_client_send_item_action(nc, cont_id, slot, lid as u8, iid) then
+                if ui_st ~= (0 as *uiviews.UiState) then
+                    ui_st.use_active = 0
+                    ui_st.use_slot = 255
+                end
+                if lid == 1 then
+                    if iid == 526 or iid == 536 then
+                        trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_EMOTE_BOW, 1500, now_ns)
+                    elseif iid == 1511 then
+                        trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
+                    end
+                end
+                if chat_log ~= (0 as *examine_mod.ChatLog) then
+                    local fb_buf: [96]u8
+                    local n: usize = examine_mod.item_action_feedback(lid as u8, iid, &fb_buf[0], 96)
+                    if n > 0 then examine_mod.chat_log_push(chat_log, &fb_buf[0] as *const u8, 0xFF000000) end
+                end
+            end
+        end
+    end
+
+    function handle_item_feedback_act(ui_act: u32, anim_ctrl: *PlayerAnimCtrl, now_ns: u64, chat_log: *examine_mod.ChatLog)
+        local kind: u8 = ((ui_act >> 8) & 0xFF) as u8
+        local iid: u32 = (ui_act >> 16) & 0xFFFF
+        if kind == 1 then
+            if iid == 526 or iid == 536 then
+                trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_EMOTE_BOW, 1500, now_ns)
+            elseif iid == 1511 then
+                trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
+            end
+        end
+        if chat_log ~= (0 as *examine_mod.ChatLog) then
+            local fb_buf: [96]u8
+            local n: usize = examine_mod.item_action_feedback(kind, iid, &fb_buf[0], 96)
+            if n > 0 then
+                examine_mod.chat_log_push(chat_log, &fb_buf[0] as *const u8, 0xFF000000)
+            end
+        end
     end
 
     function handle_examine_action(ex_kind: u8, ex_id: u32, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, chat_log: *examine_mod.ChatLog)
@@ -3076,7 +3235,7 @@ region text
             end
             ex_len = examine_mod.examine_npc(ntype, &ex_buf[0], 96)
         elseif ex_kind == inp.TARGET_ITEM then
-            ex_len = examine_mod.examine_item(ex_id as u16, &ex_buf[0], 96)
+            ex_len = examine_mod.examine_item(ex_id, &ex_buf[0], 96)
         end
         if ex_len > 0 then
             if chat_log ~= (0 as *examine_mod.ChatLog) then
@@ -3273,16 +3432,39 @@ region text
         return 0
     end
 
+    function current_weapon_id(nc: *const netc.NetClient): u32
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            return nc.equip_id[3]
+        end
+        return 0
+    end
+
+    function restore_confirmed_appearance(nc: *netc.NetClient, vsc: *vpak_scene.VpakScene, app: *char_mod.CharAppearance)
+        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            mem.copy(app as *u8, &nc.local_appearance[0] as *const u8, sizeof(char_mod.CharAppearance))
+            char_mod.char_appearance_sanitize(app)
+        else
+            char_mod.char_appearance_default(app)
+        end
+        if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+            local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
+            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
+            vsc.player_weapon_id = wep_id
+        end
+    end
+
     function handle_char_create_action(act: u32, vsc: *vpak_scene.VpakScene, nc: *netc.NetClient, app: *char_mod.CharAppearance, ui_st: *uiviews.UiState, chat_log: *examine_mod.ChatLog)
+        local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
         if act == char_mod.CHAR_ACT_CHANGED then
             if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance)
+                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
             end
         elseif act == char_mod.CHAR_ACT_CONFIRM then
             if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance)
+                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
             end
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                mem.copy(&nc.local_appearance[0], app as *const u8, sizeof(char_mod.CharAppearance))
                 local _sent: bool = netc.net_client_send_appearance(nc, app as *const u8)
             end
             if chat_log ~= (0 as *examine_mod.ChatLog) then
@@ -3290,19 +3472,29 @@ region text
             end
             ui_st.modal_kind = uiviews.MODAL_NONE
         elseif act == char_mod.CHAR_ACT_CANCEL then
+            restore_confirmed_appearance(nc, vsc, app)
             ui_st.modal_kind = uiviews.MODAL_NONE
         end
     end
 
     function sync_net_appearance(nc: *netc.NetClient, vsc: *vpak_scene.VpakScene, app: *char_mod.CharAppearance)
-        if nc == (0 as *netc.NetClient) or nc.appearance_dirty == 0 then
+        if vsc == (0 as *vpak_scene.VpakScene) or vsc.loaded == 0 then
             return
         end
-        nc.appearance_dirty = 0
-        mem.copy(app as *u8, &nc.local_appearance[0] as *const u8, sizeof(char_mod.CharAppearance))
-        char_mod.char_appearance_sanitize(app)
-        if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance)
+        local need_rebuild: bool = false
+        if nc ~= (0 as *netc.NetClient) and nc.appearance_dirty ~= 0 then
+            nc.appearance_dirty = 0
+            mem.copy(app as *u8, &nc.local_appearance[0] as *const u8, sizeof(char_mod.CharAppearance))
+            char_mod.char_appearance_sanitize(app)
+            need_rebuild = true
+        end
+        local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
+        if wep_id ~= vsc.player_weapon_id then
+            need_rebuild = true
+        end
+        if need_rebuild then
+            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
+            vsc.player_weapon_id = wep_id
         end
     end
 
@@ -3593,19 +3785,20 @@ region text
             vfx.vfx_init(vfx_st)
         end
 
-        local sfx_tone: [256]i16
-        synth_sfx_tone(&sfx_tone[0], 256)
-
         local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
         local audio_host: *audio_mod.AudioHost = 0 as *audio_mod.AudioHost
+        local sfx_tone: *i16 = 0 as *i16
         if (audio_mem as u64) ~= 0 then
             audio_host = audio_mem as *audio_mod.AudioHost
+            sfx_tone = ((audio_mem as u64) + 4096) as *i16
+            synth_sfx_tone(sfx_tone, 256)
             if audio_mod.audio_host_open(audio_host, true) then
                 audio_mod.audio_host_unlock_track(audio_host, 76) // Lumbridge: Harmony
             else
                 vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
                 audio_mem = nil
                 audio_host = 0 as *audio_mod.AudioHost
+                sfx_tone = 0 as *i16
             end
         end
 
@@ -3688,7 +3881,7 @@ region text
                     end
                     if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
                         if hx >= 0.0 and hx <= 64.0 and hz >= 0.0 and hz <= 64.0 then
-                            mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, hx as i32, hz as i32)
+                            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, hx as i32, hz as i32)
                         end
                     end
                 end
@@ -3819,7 +4012,10 @@ region text
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
                             ui_st.dialogue_step = 0
+                            ui_st.use_active = 0
+                            ui_st.use_slot = 255
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                                restore_confirmed_appearance(nc, vsc, &char_app)
                                 ui_st.modal_kind = uiviews.MODAL_NONE
                             else
                                 ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
@@ -3848,12 +4044,20 @@ region text
                             end
                             hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
                         elseif ev.a == EVDEV_KEY_ESC and ui_st.modal_kind ~= uiviews.MODAL_NONE then
+                            inp.ctx_menu_clear(&router)
+                            ui_st.use_active = 0
+                            ui_st.use_slot = 255
+                            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                                restore_confirmed_appearance(nc, vsc, &char_app)
+                            end
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
                         elseif ev.a == EVDEV_KEY_ESC and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
                             hud_state.world_map.open = 0
                         elseif inp.input_handle_hotkey(&router, ev.a as u32) then
                             // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
+                            ui_st.use_active = 0
+                            ui_st.use_slot = 255
                             if hud_state ~= (0 as *hud_mod.HudState) then
                                 hud_mod.hud_set_tab(hud_state, router.active_tab as u32)
                             end
@@ -3907,19 +4111,19 @@ region text
                         end
                     elseif ev.c == wabi.BTN_RIGHT and is_press then
                         inp.ctx_menu_clear(&router)
-                        if ui_st.modal_kind ~= uiviews.MODAL_NONE or (hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0) then
-                            // Active modal / World Map intercepts right-clicks
+                        if (ui_st.modal_kind ~= uiviews.MODAL_NONE and ui_st.modal_kind ~= uiviews.MODAL_BANK) or (hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0) then
+                            // Non-bank modal / World Map intercepts right-clicks
                         elseif ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
+                            local ev_xy: u64 = fb.pack_cursor(ev.a, ev.b)
+                            local picked_item: bool = build_item_context_menu(&router, &hud, ev_xy, hud_state as *const hud_mod.HudState, &ui_st as *const uiviews.UiState, nc as *const netc.NetClient)
                             local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
                             local picked_npc: bool = false
                             local npc_id: u32 = 42
                             local picked_loc: bool = false
                             local loc_id: u32 = 0
-                            local item_id: u32 = pick_inventory_item_at(&hud, ev.a, ev.b, hud_state as *const hud_mod.HudState, nc as *const netc.NetClient)
-                            local picked_item: bool = item_id > 0
                             local have_walk: bool = false
-                            if not picked_item and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
+                            if not picked_item and ui_st.modal_kind == uiviews.MODAL_NONE and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                 local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                 local rkind: u32 = rpid >> 29
                                 local reid: u32 = (rpid >> 12) & 0x1FFFF
@@ -3987,17 +4191,6 @@ region text
                                 e_walk.label_id = 0
                                 inp.ctx_menu_push(&router, &e_walk)
                             end
-                            if picked_item then
-                                local e_exam_it: inp.ContextMenuEntry
-                                e_exam_it.action_code = inp.ACT_EXAMINE
-                                e_exam_it.priority = inp.PRIO_EXAMINE
-                                e_exam_it.target_kind = inp.TARGET_ITEM
-                                e_exam_it.target_sub = 0
-                                e_exam_it._pad = 0
-                                e_exam_it.target_id = item_id
-                                e_exam_it.label_id = 0
-                                inp.ctx_menu_push(&router, &e_exam_it)
-                            end
                             if picked_loc then
                                 local e_exam_loc: inp.ContextMenuEntry
                                 e_exam_loc.action_code = inp.ACT_EXAMINE
@@ -4034,20 +4227,14 @@ region text
                             inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
                         end
                     elseif ev.c == wabi.BTN_LEFT and is_press then
-                        if ui_st.modal_kind ~= uiviews.MODAL_NONE then
-                            fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
-                            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
-                                local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, now_ns)
-                                handle_char_create_action(cc_act, vsc, nc, &char_app, &ui_st, chat_log)
-                            else
-                                uiviews.ui_click_modal(&hud, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
-                            end
-                        elseif router.menu_open ~= 0 then
+                        if router.menu_open ~= 0 then
                             local hit_row: i32 = inp.ctx_menu_hit_row(&router, ev.a, ev.b)
                             if hit_row >= 0 then
                                 local ridx: u32 = hit_row as u32
                                 local act: u16 = router.menu[ridx].action_code
-                                if act == inp.ACT_WALK_HERE and router.menu[ridx].target_kind == inp.TARGET_TILE then
+                                if router.menu[ridx].target_kind == inp.TARGET_ITEM and act ~= inp.ACT_EXAMINE then
+                                    exec_item_menu_action(&router.menu[ridx], nc, &ui_st, &anim_ctrl, now_ns, chat_log)
+                                elseif act == inp.ACT_WALK_HERE and router.menu[ridx].target_kind == inp.TARGET_TILE then
                                     local pt: u32 = router.menu[ridx].target_id
                                     local wtx: u32 = (pt >> 6) & 63
                                     local wtz: u32 = pt & 63
@@ -4104,6 +4291,14 @@ region text
                                 end
                             end
                             inp.ctx_menu_clear(&router)
+                        elseif ui_st.modal_kind ~= uiviews.MODAL_NONE then
+                            fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
+                            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                                local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, now_ns)
+                                handle_char_create_action(cc_act, vsc, nc, &char_app, &ui_st, chat_log)
+                            else
+                                uiviews.ui_click_modal(&hud, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
+                            end
                         elseif hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
                             local mw: i32 = ((cur_w * 3) / 4) as i32
                             local mh: i32 = ((cur_h * 3) / 4) as i32
@@ -4171,12 +4366,16 @@ region text
                                     if tcol >= 0 and tcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
                                         hud_mod.hud_set_tab(hud_state, tcol as u32)
                                         router.active_tab = tcol as u8
+                                        ui_st.use_active = 0
+                                        ui_st.use_slot = 255
                                     end
                                 elseif tab_w > 4 and ev.a >= ppx + 4 and ev.b >= ppy + pph - tab_h - 4 and ev.b < ppy + pph - 4 then
                                     local bcol: i32 = (ev.a - (ppx + 4)) / tab_w
                                     if bcol >= 0 and bcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
                                         hud_mod.hud_set_tab(hud_state, (7 + bcol) as u32)
                                         router.active_tab = (7 + bcol) as u8
+                                        ui_st.use_active = 0
+                                        ui_st.use_slot = 255
                                     end
                                 else
                                     local active_tab: u32 = hud_mod.TAB_INVENTORY
@@ -4193,6 +4392,8 @@ region text
                                         end
                                     elseif ui_act == uiviews.UI_ACT_EMOTE then
                                         trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
+                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
+                                        handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
                                         trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                         local spell_id: u16 = (ui_act >> 8) as u16
@@ -4233,7 +4434,7 @@ region text
                                             end
                                             if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
                                                 if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
-                                                    mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, player_x as i32, player_z as i32)
+                                                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, player_x as i32, player_z as i32)
                                                 end
                                             end
                                         end
@@ -4262,7 +4463,7 @@ region text
                                                 vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_WOOD, &bpos, now_ns)
                                             end
                                             if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
                                             end
                                         elseif peid >= 220 and peid <= 222 then
                                             if is_online_ready then
@@ -4274,7 +4475,7 @@ region text
                                                 vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_ORE, &bpos, now_ns)
                                             end
                                             if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
                                             end
                                         elseif peid == 240 then
                                             inp.ctx_menu_clear(&router)
@@ -4294,7 +4495,7 @@ region text
                                                 vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_FIRE, &bpos, now_ns)
                                             end
                                             if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, &sfx_tone[0], 256, bpos.x as i32, bpos.z as i32)
+                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
                                             end
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
