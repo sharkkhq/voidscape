@@ -51,11 +51,65 @@ export const ITEM_ROCKTAIL: u32     = 15272
 export const ITEM_BURNT_FISH: u32   = 323
 export const ITEM_ASHES: u32        = 592
 
+// ---- Canonical 2009 Rune Item IDs ----
+export const RUNE_FIRE: u16   = 554
+export const RUNE_WATER: u16  = 555
+export const RUNE_AIR: u16    = 556
+export const RUNE_EARTH: u16  = 557
+export const RUNE_MIND: u16   = 558
+export const RUNE_BODY: u16   = 559
+export const RUNE_DEATH: u16  = 560
+export const RUNE_NATURE: u16 = 561
+export const RUNE_CHAOS: u16  = 562
+export const RUNE_LAW: u16    = 563
+export const RUNE_COSMIC: u16 = 564
+export const RUNE_BLOOD: u16  = 565
+export const RUNE_SOUL: u16   = 566
+export const RUNE_ASTRAL: u16 = 9075
+
+// ---- Spellbook & Category Constants ----
+export const SPELLBOOK_MODERN: u8  = 0
+export const SPELLBOOK_ANCIENT: u8 = 1
+export const SPELLBOOK_LUNAR: u8   = 2
+
+export const SPELL_CAT_COMBAT: u8    = 0
+export const SPELL_CAT_TELEPORT: u8  = 1
+export const SPELL_CAT_SELF_BUFF: u8 = 2
+export const SPELL_CAT_ALCH: u8      = 3
+
 // ---- Canonical 2009 Spell Constants ----
-export const SPELL_WIND_STRIKE: u16 = 1
-export const SPELL_FIRE_SURGE: u16  = 2
-export const SPELL_ICE_BARRAGE: u16 = 3
-export const SPELL_VENGEANCE: u16   = 4
+export const SPELL_WIND_STRIKE: u16    = 1
+export const SPELL_FIRE_SURGE: u16     = 2
+export const SPELL_ICE_BARRAGE: u16    = 3
+export const SPELL_VENGEANCE: u16      = 4
+export const SPELL_WATER_STRIKE: u16   = 5
+export const SPELL_EARTH_STRIKE: u16   = 6
+export const SPELL_FIRE_STRIKE: u16    = 7
+export const SPELL_WIND_BOLT: u16      = 8
+export const SPELL_WATER_BOLT: u16     = 9
+export const SPELL_EARTH_BOLT: u16     = 10
+export const SPELL_FIRE_BOLT: u16      = 11
+export const SPELL_WIND_BLAST: u16     = 12
+export const SPELL_WATER_BLAST: u16    = 13
+export const SPELL_EARTH_BLAST: u16    = 14
+export const SPELL_FIRE_BLAST: u16     = 15
+export const SPELL_WIND_WAVE: u16      = 16
+export const SPELL_WATER_WAVE: u16     = 17
+export const SPELL_EARTH_WAVE: u16     = 18
+export const SPELL_FIRE_WAVE: u16      = 19
+export const SPELL_WIND_SURGE: u16     = 20
+export const SPELL_WATER_SURGE: u16    = 21
+export const SPELL_EARTH_SURGE: u16    = 22
+export const SPELL_BIND: u16           = 23
+export const SPELL_SNARE: u16          = 24
+export const SPELL_ENTANGLE: u16       = 25
+export const SPELL_ICE_BLITZ: u16      = 26
+export const SPELL_BLOOD_BLITZ: u16    = 27
+export const SPELL_BLOOD_BARRAGE: u16  = 28
+export const SPELL_HOME_TELEPORT: u16  = 29
+export const SPELL_LUMBRIDGE_TELE: u16 = 30
+export const SPELL_HIGH_ALCH: u16      = 31
+export const SPELL_LOW_ALCH: u16       = 32
 
 const ICE_BARRAGE_IMMUNITY_TICKS: u32 = 3
 
@@ -104,6 +158,42 @@ const assert(offsetof(SpellCastResult, max_hit) == 4)
 const assert(offsetof(SpellCastResult, magic_xp) == 6)
 const assert(offsetof(SpellCastResult, freeze_until_tick) == 8)
 const assert(offsetof(SpellCastResult, veng_ready_tick) == 12)
+
+// ---- Metadata Struct: SpellMeta (20 bytes) ----
+export struct SpellMeta
+	r0_id:        u16
+	r1_id:        u16
+	r2_id:        u16
+	r3_id:        u16
+	r0_qty:       u8
+	r1_qty:       u8
+	r2_qty:       u8
+	r3_qty:       u8
+	req_lvl:      u8
+	spellbook:    u8
+	category:     u8
+	aoe_radius:   u8
+	heal_pct:     u8
+	freeze_ticks: u8
+	_pad0:        u16
+end
+const assert(sizeof(SpellMeta) == 20)
+const assert(alignof(SpellMeta) == 2)
+const assert(offsetof(SpellMeta, r0_id) == 0)
+const assert(offsetof(SpellMeta, r1_id) == 2)
+const assert(offsetof(SpellMeta, r2_id) == 4)
+const assert(offsetof(SpellMeta, r3_id) == 6)
+const assert(offsetof(SpellMeta, r0_qty) == 8)
+const assert(offsetof(SpellMeta, r1_qty) == 9)
+const assert(offsetof(SpellMeta, r2_qty) == 10)
+const assert(offsetof(SpellMeta, r3_qty) == 11)
+const assert(offsetof(SpellMeta, req_lvl) == 12)
+const assert(offsetof(SpellMeta, spellbook) == 13)
+const assert(offsetof(SpellMeta, category) == 14)
+const assert(offsetof(SpellMeta, aoe_radius) == 15)
+const assert(offsetof(SpellMeta, heal_pct) == 16)
+const assert(offsetof(SpellMeta, freeze_ticks) == 17)
+const assert(offsetof(SpellMeta, _pad0) == 18)
 
 region text
 
@@ -567,6 +657,277 @@ region text
 		return base_roll
 	end
 
+	function zero_spell_meta(out: *SpellMeta)
+		out.r0_id = 0
+		out.r1_id = 0
+		out.r2_id = 0
+		out.r3_id = 0
+		out.r0_qty = 0
+		out.r1_qty = 0
+		out.r2_qty = 0
+		out.r3_qty = 0
+		out.req_lvl = 0
+		out.spellbook = 0
+		out.category = 0
+		out.aoe_radius = 0
+		out.heal_pct = 0
+		out.freeze_ticks = 0
+		out._pad0 = 0
+	end
+
+	function apply_freeze_with_immunity(
+		now_tick: u32,
+		target_freeze_end: u32,
+		freeze_dur: u32,
+		out: *SpellCastResult
+	)
+		local immune: bool = false
+		if target_freeze_end > 0 then
+			local immune_until: u64 = (target_freeze_end as u64) + (ICE_BARRAGE_IMMUNITY_TICKS as u64)
+			if (now_tick as u64) < immune_until then
+				immune = true
+			end
+		end
+		if immune then
+			out.freeze_applied = 0
+			out.freeze_until_tick = target_freeze_end
+		else
+			out.freeze_applied = 1
+			out.freeze_until_tick = sat_add_u32(now_tick, freeze_dur)
+		end
+	end
+
+	// =========================================================================
+	// Canonical 2009 Spell Metadata & Elemental Staff Rune Rules
+	// =========================================================================
+	export function skill_spell_meta(spell_id: u16, out: *SpellMeta): bool
+		if out == (0 as *SpellMeta) then
+			return false
+		end
+		zero_spell_meta(out)
+
+		match spell_id
+		when SPELL_WIND_STRIKE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 1
+			out.r1_id = RUNE_MIND; out.r1_qty = 1
+			out.req_lvl = 1; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WATER_STRIKE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 1
+			out.r1_id = RUNE_WATER; out.r1_qty = 1
+			out.r2_id = RUNE_MIND; out.r2_qty = 1
+			out.req_lvl = 5; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_EARTH_STRIKE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 1
+			out.r1_id = RUNE_EARTH; out.r1_qty = 2
+			out.r2_id = RUNE_MIND; out.r2_qty = 1
+			out.req_lvl = 9; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_FIRE_STRIKE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 2
+			out.r1_id = RUNE_FIRE; out.r1_qty = 3
+			out.r2_id = RUNE_MIND; out.r2_qty = 1
+			out.req_lvl = 13; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WIND_BOLT then
+			out.r0_id = RUNE_AIR; out.r0_qty = 2
+			out.r1_id = RUNE_CHAOS; out.r1_qty = 1
+			out.req_lvl = 17; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WATER_BOLT then
+			out.r0_id = RUNE_AIR; out.r0_qty = 2
+			out.r1_id = RUNE_WATER; out.r1_qty = 2
+			out.r2_id = RUNE_CHAOS; out.r2_qty = 1
+			out.req_lvl = 23; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_EARTH_BOLT then
+			out.r0_id = RUNE_AIR; out.r0_qty = 2
+			out.r1_id = RUNE_EARTH; out.r1_qty = 3
+			out.r2_id = RUNE_CHAOS; out.r2_qty = 1
+			out.req_lvl = 29; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_FIRE_BOLT then
+			out.r0_id = RUNE_AIR; out.r0_qty = 3
+			out.r1_id = RUNE_FIRE; out.r1_qty = 4
+			out.r2_id = RUNE_CHAOS; out.r2_qty = 1
+			out.req_lvl = 35; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WIND_BLAST then
+			out.r0_id = RUNE_AIR; out.r0_qty = 3
+			out.r1_id = RUNE_DEATH; out.r1_qty = 1
+			out.req_lvl = 41; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WATER_BLAST then
+			out.r0_id = RUNE_AIR; out.r0_qty = 3
+			out.r1_id = RUNE_WATER; out.r1_qty = 3
+			out.r2_id = RUNE_DEATH; out.r2_qty = 1
+			out.req_lvl = 47; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_EARTH_BLAST then
+			out.r0_id = RUNE_AIR; out.r0_qty = 3
+			out.r1_id = RUNE_EARTH; out.r1_qty = 4
+			out.r2_id = RUNE_DEATH; out.r2_qty = 1
+			out.req_lvl = 53; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_FIRE_BLAST then
+			out.r0_id = RUNE_AIR; out.r0_qty = 4
+			out.r1_id = RUNE_FIRE; out.r1_qty = 5
+			out.r2_id = RUNE_DEATH; out.r2_qty = 1
+			out.req_lvl = 59; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WIND_WAVE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 5
+			out.r1_id = RUNE_BLOOD; out.r1_qty = 1
+			out.req_lvl = 62; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WATER_WAVE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 5
+			out.r1_id = RUNE_WATER; out.r1_qty = 7
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.req_lvl = 65; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_EARTH_WAVE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 5
+			out.r1_id = RUNE_EARTH; out.r1_qty = 7
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.req_lvl = 70; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_FIRE_WAVE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 5
+			out.r1_id = RUNE_FIRE; out.r1_qty = 7
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.req_lvl = 75; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WIND_SURGE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 7
+			out.r1_id = RUNE_BLOOD; out.r1_qty = 1
+			out.r2_id = RUNE_DEATH; out.r2_qty = 1
+			out.req_lvl = 81; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_WATER_SURGE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 7
+			out.r1_id = RUNE_WATER; out.r1_qty = 10
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.r3_id = RUNE_DEATH; out.r3_qty = 1
+			out.req_lvl = 85; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_EARTH_SURGE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 7
+			out.r1_id = RUNE_EARTH; out.r1_qty = 10
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.r3_id = RUNE_DEATH; out.r3_qty = 1
+			out.req_lvl = 90; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_FIRE_SURGE then
+			out.r0_id = RUNE_AIR; out.r0_qty = 7
+			out.r1_id = RUNE_FIRE; out.r1_qty = 10
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 1
+			out.r3_id = RUNE_DEATH; out.r3_qty = 1
+			out.req_lvl = 95; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			return true
+		when SPELL_BIND then
+			out.r0_id = RUNE_EARTH; out.r0_qty = 3
+			out.r1_id = RUNE_WATER; out.r1_qty = 3
+			out.r2_id = RUNE_NATURE; out.r2_qty = 2
+			out.req_lvl = 20; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			out.freeze_ticks = 8
+			return true
+		when SPELL_SNARE then
+			out.r0_id = RUNE_EARTH; out.r0_qty = 4
+			out.r1_id = RUNE_WATER; out.r1_qty = 4
+			out.r2_id = RUNE_NATURE; out.r2_qty = 3
+			out.req_lvl = 50; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			out.freeze_ticks = 16
+			return true
+		when SPELL_ENTANGLE then
+			out.r0_id = RUNE_EARTH; out.r0_qty = 5
+			out.r1_id = RUNE_WATER; out.r1_qty = 5
+			out.r2_id = RUNE_NATURE; out.r2_qty = 4
+			out.req_lvl = 79; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_COMBAT
+			out.freeze_ticks = 25
+			return true
+		when SPELL_ICE_BLITZ then
+			out.r0_id = RUNE_WATER; out.r0_qty = 3
+			out.r1_id = RUNE_DEATH; out.r1_qty = 2
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 2
+			out.req_lvl = 82; out.spellbook = SPELLBOOK_ANCIENT; out.category = SPELL_CAT_COMBAT
+			out.freeze_ticks = 25
+			return true
+		when SPELL_BLOOD_BLITZ then
+			out.r0_id = RUNE_DEATH; out.r0_qty = 2
+			out.r1_id = RUNE_BLOOD; out.r1_qty = 4
+			out.req_lvl = 80; out.spellbook = SPELLBOOK_ANCIENT; out.category = SPELL_CAT_COMBAT
+			out.heal_pct = 25
+			return true
+		when SPELL_BLOOD_BARRAGE then
+			out.r0_id = RUNE_DEATH; out.r0_qty = 4
+			out.r1_id = RUNE_BLOOD; out.r1_qty = 4
+			out.r2_id = RUNE_SOUL; out.r2_qty = 1
+			out.req_lvl = 92; out.spellbook = SPELLBOOK_ANCIENT; out.category = SPELL_CAT_COMBAT
+			out.aoe_radius = 1
+			out.heal_pct = 25
+			return true
+		when SPELL_ICE_BARRAGE then
+			out.r0_id = RUNE_WATER; out.r0_qty = 6
+			out.r1_id = RUNE_DEATH; out.r1_qty = 4
+			out.r2_id = RUNE_BLOOD; out.r2_qty = 2
+			out.req_lvl = 94; out.spellbook = SPELLBOOK_ANCIENT; out.category = SPELL_CAT_COMBAT
+			out.aoe_radius = 1
+			out.freeze_ticks = 33
+			return true
+		when SPELL_VENGEANCE then
+			out.r0_id = RUNE_ASTRAL; out.r0_qty = 4
+			out.r1_id = RUNE_DEATH; out.r1_qty = 2
+			out.r2_id = RUNE_EARTH; out.r2_qty = 10
+			out.req_lvl = 94; out.spellbook = SPELLBOOK_LUNAR; out.category = SPELL_CAT_SELF_BUFF
+			return true
+		when SPELL_HOME_TELEPORT then
+			out.req_lvl = 1; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_TELEPORT
+			return true
+		when SPELL_LUMBRIDGE_TELE then
+			out.r0_id = RUNE_LAW; out.r0_qty = 1
+			out.r1_id = RUNE_AIR; out.r1_qty = 3
+			out.r2_id = RUNE_EARTH; out.r2_qty = 1
+			out.req_lvl = 31; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_TELEPORT
+			return true
+		when SPELL_HIGH_ALCH then
+			out.r0_id = RUNE_FIRE; out.r0_qty = 5
+			out.r1_id = RUNE_NATURE; out.r1_qty = 1
+			out.req_lvl = 55; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_ALCH
+			return true
+		when SPELL_LOW_ALCH then
+			out.r0_id = RUNE_FIRE; out.r0_qty = 3
+			out.r1_id = RUNE_NATURE; out.r1_qty = 1
+			out.req_lvl = 21; out.spellbook = SPELLBOOK_MODERN; out.category = SPELL_CAT_ALCH
+			return true
+		else
+			return false
+		end
+	end
+
+	export function skill_staff_provides_rune(weapon_id: u32, rune_id: u32): bool
+		if rune_id == (RUNE_AIR as u32) then
+			return weapon_id == 1381 or weapon_id == 1397 or weapon_id == 1405
+		end
+		if rune_id == (RUNE_WATER as u32) then
+			return weapon_id == 1383 or weapon_id == 1395 or weapon_id == 1403
+				or weapon_id == 6562 or weapon_id == 6563
+				or weapon_id == 11736 or weapon_id == 11738
+		end
+		if rune_id == (RUNE_EARTH as u32) then
+			return weapon_id == 1385 or weapon_id == 1399 or weapon_id == 1407
+				or weapon_id == 6562 or weapon_id == 6563
+				or weapon_id == 3053 or weapon_id == 3054
+		end
+		if rune_id == (RUNE_FIRE as u32) then
+			return weapon_id == 1387 or weapon_id == 1393 or weapon_id == 1401
+				or weapon_id == 3053 or weapon_id == 3054
+				or weapon_id == 11736 or weapon_id == 11738
+		end
+		return false
+	end
+
 	// =========================================================================
 	// Canonical 2009 Spell Resolution (Modern, Ancient, Lunar)
 	// =========================================================================
@@ -585,20 +946,112 @@ region text
 
 		match spell_id
 		when SPELL_WIND_STRIKE then
-			if magic_lvl < 1 then
-				return false
-			end
-			out.ok = 1
-			out.max_hit = 2
-			out.magic_xp = 6
+			if magic_lvl < 1 then return false end
+			out.ok = 1; out.max_hit = 2; out.magic_xp = 6
+			return true
+		when SPELL_WATER_STRIKE then
+			if magic_lvl < 5 then return false end
+			out.ok = 1; out.max_hit = 4; out.magic_xp = 8
+			return true
+		when SPELL_EARTH_STRIKE then
+			if magic_lvl < 9 then return false end
+			out.ok = 1; out.max_hit = 6; out.magic_xp = 10
+			return true
+		when SPELL_FIRE_STRIKE then
+			if magic_lvl < 13 then return false end
+			out.ok = 1; out.max_hit = 8; out.magic_xp = 12
+			return true
+		when SPELL_WIND_BOLT then
+			if magic_lvl < 17 then return false end
+			out.ok = 1; out.max_hit = 9; out.magic_xp = 14
+			return true
+		when SPELL_WATER_BOLT then
+			if magic_lvl < 23 then return false end
+			out.ok = 1; out.max_hit = 10; out.magic_xp = 17
+			return true
+		when SPELL_EARTH_BOLT then
+			if magic_lvl < 29 then return false end
+			out.ok = 1; out.max_hit = 11; out.magic_xp = 20
+			return true
+		when SPELL_FIRE_BOLT then
+			if magic_lvl < 35 then return false end
+			out.ok = 1; out.max_hit = 12; out.magic_xp = 23
+			return true
+		when SPELL_WIND_BLAST then
+			if magic_lvl < 41 then return false end
+			out.ok = 1; out.max_hit = 13; out.magic_xp = 26
+			return true
+		when SPELL_WATER_BLAST then
+			if magic_lvl < 47 then return false end
+			out.ok = 1; out.max_hit = 14; out.magic_xp = 29
+			return true
+		when SPELL_EARTH_BLAST then
+			if magic_lvl < 53 then return false end
+			out.ok = 1; out.max_hit = 15; out.magic_xp = 32
+			return true
+		when SPELL_FIRE_BLAST then
+			if magic_lvl < 59 then return false end
+			out.ok = 1; out.max_hit = 16; out.magic_xp = 35
+			return true
+		when SPELL_WIND_WAVE then
+			if magic_lvl < 62 then return false end
+			out.ok = 1; out.max_hit = 17; out.magic_xp = 36
+			return true
+		when SPELL_WATER_WAVE then
+			if magic_lvl < 65 then return false end
+			out.ok = 1; out.max_hit = 18; out.magic_xp = 38
+			return true
+		when SPELL_EARTH_WAVE then
+			if magic_lvl < 70 then return false end
+			out.ok = 1; out.max_hit = 19; out.magic_xp = 40
+			return true
+		when SPELL_FIRE_WAVE then
+			if magic_lvl < 75 then return false end
+			out.ok = 1; out.max_hit = 20; out.magic_xp = 43
+			return true
+		when SPELL_WIND_SURGE then
+			if magic_lvl < 81 then return false end
+			out.ok = 1; out.max_hit = 22; out.magic_xp = 44
+			return true
+		when SPELL_WATER_SURGE then
+			if magic_lvl < 85 then return false end
+			out.ok = 1; out.max_hit = 24; out.magic_xp = 48
+			return true
+		when SPELL_EARTH_SURGE then
+			if magic_lvl < 90 then return false end
+			out.ok = 1; out.max_hit = 26; out.magic_xp = 55
 			return true
 		when SPELL_FIRE_SURGE then
-			if magic_lvl < 95 then
-				return false
-			end
-			out.ok = 1
-			out.max_hit = 28
-			out.magic_xp = 61
+			if magic_lvl < 95 then return false end
+			out.ok = 1; out.max_hit = 28; out.magic_xp = 61
+			return true
+		when SPELL_BIND then
+			if magic_lvl < 20 then return false end
+			out.ok = 1; out.max_hit = 0; out.magic_xp = 30
+			apply_freeze_with_immunity(now_tick, target_freeze_end, 8, out)
+			return true
+		when SPELL_SNARE then
+			if magic_lvl < 50 then return false end
+			out.ok = 1; out.max_hit = 2; out.magic_xp = 60
+			apply_freeze_with_immunity(now_tick, target_freeze_end, 16, out)
+			return true
+		when SPELL_ENTANGLE then
+			if magic_lvl < 79 then return false end
+			out.ok = 1; out.max_hit = 4; out.magic_xp = 89
+			apply_freeze_with_immunity(now_tick, target_freeze_end, 25, out)
+			return true
+		when SPELL_ICE_BLITZ then
+			if magic_lvl < 82 then return false end
+			out.ok = 1; out.max_hit = 26; out.magic_xp = 46
+			apply_freeze_with_immunity(now_tick, target_freeze_end, 25, out)
+			return true
+		when SPELL_BLOOD_BLITZ then
+			if magic_lvl < 80 then return false end
+			out.ok = 1; out.max_hit = 25; out.magic_xp = 45
+			return true
+		when SPELL_BLOOD_BARRAGE then
+			if magic_lvl < 92 then return false end
+			out.ok = 1; out.max_hit = 29; out.magic_xp = 51
 			return true
 		when SPELL_ICE_BARRAGE then
 			if magic_lvl < 94 then
@@ -641,6 +1094,22 @@ region text
 			out.max_hit = 0
 			out.magic_xp = 112
 			out.veng_ready_tick = sat_add_u32(now_tick, era.VENGEANCE_COOLDOWN_TICKS)
+			return true
+		when SPELL_HOME_TELEPORT then
+			if magic_lvl < 1 then return false end
+			out.ok = 1; out.max_hit = 0; out.magic_xp = 0
+			return true
+		when SPELL_LUMBRIDGE_TELE then
+			if magic_lvl < 31 then return false end
+			out.ok = 1; out.max_hit = 0; out.magic_xp = 41
+			return true
+		when SPELL_HIGH_ALCH then
+			if magic_lvl < 55 then return false end
+			out.ok = 1; out.max_hit = 0; out.magic_xp = 65
+			return true
+		when SPELL_LOW_ALCH then
+			if magic_lvl < 21 then return false end
+			out.ok = 1; out.max_hit = 0; out.magic_xp = 31
 			return true
 		else
 			return false

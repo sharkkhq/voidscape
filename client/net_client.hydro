@@ -15,6 +15,35 @@ export const MAX_NET_GROUND_ITEMS: u32 = 64
 export const MAX_OVERHEAD_CHATS: u32   = 8
 export const OVERHEAD_KIND_PLAYER: u8  = 1
 export const OVERHEAD_KIND_NPC: u8     = 2
+export const NET_MAX_SPLATS: usize     = 32
+export const NET_PROJ_RING_CAP: usize  = 16
+
+export struct NetHitsplat
+	target_kind: u8
+	hit_type:    u8
+	target_idx:  u16
+	dmg:         u16
+	active:      u8
+	_pad:        u8
+	until_ns:    u64
+end
+const assert(sizeof(NetHitsplat) == 16)
+const assert(alignof(NetHitsplat) == 8)
+
+export struct NetProjEvent
+	proj_kind: u16
+	src_kind:  u8
+	src_idx:   u8
+	dst_kind:  u8
+	dst_idx:   u8
+	src_x:     u16
+	src_y:     u16
+	dst_x:     u16
+	dst_y:     u16
+	flags:     u16
+end
+const assert(sizeof(NetProjEvent) == 16)
+const assert(alignof(NetProjEvent) == 2)
 
 export struct OverheadChat
 	kind:      u8
@@ -215,6 +244,22 @@ export struct NetClient
 	_ct_pad:               u16
 	local_atk_seq:         u32 // increments on every S2C_COMBAT_HIT dealt by local_pid
 	overheads:             [8]OverheadChat
+	splats:                [32]NetHitsplat
+	proj_ring:             [16]NetProjEvent
+	quick_pray_mask:       u32
+	autocast_spell:        u16
+	proj_head:             u8
+	proj_tail:             u8
+	combat_style:          u8
+	auto_retaliate:        u8
+	spec_armed:            u8
+	spec_energy:           u8
+	autocast_def:          u8
+	combat_level:          u8
+	prayer_book:           u8
+	spellbook:             u8
+	pray_mask_synced:      u8
+	_cmb_pad:              [7]u8
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -596,6 +641,21 @@ region text
 		nc._ct_pad = 0
 		nc.local_atk_seq = 0
 		smem.zero(&nc.overheads[0] as *u8, sizeof(OverheadChat) * (MAX_OVERHEAD_CHATS as usize))
+		smem.zero(&nc.splats[0] as *u8, sizeof(NetHitsplat) * NET_MAX_SPLATS)
+		smem.zero(&nc.proj_ring[0] as *u8, sizeof(NetProjEvent) * NET_PROJ_RING_CAP)
+		nc.quick_pray_mask = 0
+		nc.autocast_spell = 0
+		nc.proj_head = 0
+		nc.proj_tail = 0
+		nc.combat_style = 0
+		nc.auto_retaliate = 1
+		nc.spec_armed = 0
+		nc.spec_energy = 100
+		nc.autocast_def = 0
+		nc.combat_level = 3
+		nc.prayer_book = 0
+		nc.spellbook = 0
+		nc.pray_mask_synced = 0
 		local xdi: usize = 0
 		while xdi < 4 do
 			nc.xp_drop_skill[xdi] = 0
@@ -621,6 +681,9 @@ region text
 		end
 		smem.zero(nc as *u8, sizeof(NetClient))
 		nc.fd = -1
+		nc.auto_retaliate = 1
+		nc.spec_energy = 100
+		nc.combat_level = 3
 
 		local fd: i64 = osnet.tcp_connect(ipv4_net, port)
 		if fd < 0 then
@@ -878,6 +941,60 @@ region text
 			di += 1
 		end
 		dst.text[di] = 0
+	end
+
+	function push_hitsplat(nc: *NetClient, target_kind: u8, target_idx: u16, dmg: u16, hit_type: u8, now_ns: u64)
+		if nc == (0 as *NetClient) then
+			return
+		end
+		local slot: i32 = -1
+		local oldest: usize = 0
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local i: usize = 0
+		while i < NET_MAX_SPLATS do
+			if nc.splats[i].active == 0 or nc.splats[i].until_ns <= now_ns then
+				slot = i as i32
+				break
+			elseif nc.splats[i].until_ns < oldest_ns then
+				oldest_ns = nc.splats[i].until_ns
+				oldest = i
+			end
+			i += 1
+		end
+		if slot < 0 then
+			slot = oldest as i32
+		end
+		local dst: *NetHitsplat = &nc.splats[slot as usize]
+		dst.target_kind = target_kind
+		dst.hit_type    = hit_type
+		dst.target_idx  = target_idx
+		dst.dmg         = dmg
+		dst.active      = 1
+		dst._pad        = 0
+		dst.until_ns    = now_ns + 1_600_000_000
+	end
+
+	export function net_client_pop_proj(nc: *NetClient, out: *NetProjEvent): bool
+		if nc == (0 as *NetClient) or out == (0 as *NetProjEvent) then
+			return false
+		end
+		if nc.proj_head == nc.proj_tail then
+			return false
+		end
+		local slot: usize = (nc.proj_head & 15) as usize
+		local src: *const NetProjEvent = &nc.proj_ring[slot]
+		out.proj_kind = src.proj_kind
+		out.src_kind  = src.src_kind
+		out.src_idx   = src.src_idx
+		out.dst_kind  = src.dst_kind
+		out.dst_idx   = src.dst_idx
+		out.src_x     = src.src_x
+		out.src_y     = src.src_y
+		out.dst_x     = src.dst_x
+		out.dst_y     = src.dst_y
+		out.flags     = src.flags
+		nc.proj_head += 1
+		return true
 	end
 
 	export function net_client_send_chat(nc: *NetClient, text: *const u8): bool
@@ -1201,7 +1318,15 @@ region text
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
-		if prayer_idx >= 27 then
+		if book == 0 then
+			if prayer_idx >= 27 then
+				return false
+			end
+		elseif book == 1 then
+			if prayer_idx >= 20 then
+				return false
+			end
+		else
 			return false
 		end
 		local bit: u32 = 1 << (prayer_idx as u32)
@@ -1218,17 +1343,30 @@ region text
 			disconnect_internal(nc, false)
 			return false
 		end
-		if book ~= 0 then
-			nc.pray_active_mask = 0
-		end
 		if turning_on then
-			if prayer_idx == 17 or prayer_idx == 18 or prayer_idx == 19 then
+			if book == 0 and (prayer_idx == 17 or prayer_idx == 18 or prayer_idx == 19) then
 				local std_ovr_cmb_mask: u32 = (1 << 17) | (1 << 18) | (1 << 19)
 				nc.pray_active_mask = nc.pray_active_mask & (~std_ovr_cmb_mask)
 			end
 			nc.pray_active_mask = nc.pray_active_mask | bit
 		else
 			nc.pray_active_mask = nc.pray_active_mask & (~bit)
+		end
+		return true
+	end
+
+	export function net_client_send_combat_cmd(nc: *NetClient, cmd_kind: u8, arg0: u8, arg1: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [4]u8
+		local n: usize = proto.encode_combat_cmd(&payload[0], 4, cmd_kind, arg0, arg1)
+		if n ~= 4 then
+			return false
+		end
+		if not send_noise_pkt(nc, proto.C2S_COMBAT_CMD, &payload[0], 4) then
+			disconnect_internal(nc, false)
+			return false
 		end
 		return true
 	end
@@ -1701,6 +1839,26 @@ region text
 					nc.last_varp_val = vval
 					if vid == 29 then
 						nc.cook_stage = vval
+					elseif vid == proto.VARP_COMBAT_STYLE then
+						nc.combat_style   = (vval & 7) as u8
+						nc.auto_retaliate = ((vval >> 4) & 1) as u8
+						nc.spec_armed     = ((vval >> 5) & 1) as u8
+						nc.autocast_def   = ((vval >> 6) & 1) as u8
+					elseif vid == proto.VARP_SPEC_ENERGY then
+						nc.spec_energy = (vval & 0xFF) as u8
+					elseif vid == proto.VARP_PRAYER_MASK then
+						nc.pray_active_mask = vval
+						nc.pray_mask_synced = 1
+					elseif vid == proto.VARP_AUTOCAST_SPELL then
+						nc.autocast_spell = (vval & 0xFFFF) as u16
+					elseif vid == proto.VARP_COMBAT_LEVEL then
+						nc.combat_level = (vval & 0xFF) as u8
+					elseif vid == proto.VARP_PRAYER_BOOK then
+						nc.prayer_book = (vval & 0xFF) as u8
+					elseif vid == proto.VARP_SPELLBOOK then
+						nc.spellbook = (vval & 0xFF) as u8
+					elseif vid == proto.VARP_QUICK_PRAYER_MASK then
+						nc.quick_pray_mask = vval
 					end
 					nc.varp_count += 1
 				elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
@@ -1853,7 +2011,188 @@ region text
 							end
 						end
 					end
+					local splat_tidx: u16 = tidx as u16
+					if tkind == 0 and splat_tidx == 0 then
+						splat_tidx = nc.local_pid
+					end
+					local htype_leg: u8 = 1
+					if hit_dmg == 0 then
+						htype_leg = 0
+					end
+					push_hitsplat(nc, tkind, splat_tidx, hit_dmg, htype_leg, now_ns)
 					nc.hit_count += 1
+				elseif hdr.opcode == proto.S2C_PROJECTILE then
+					if hdr.length ~= 16 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local pp: proto.PktProjectile
+					if proto.decode_projectile(&nc.rx_pt[poff], hdr.length as usize, &pp) then
+						local cnt_p: u8 = nc.proj_tail - nc.proj_head
+						if cnt_p >= (NET_PROJ_RING_CAP as u8) then
+							nc.proj_head += 1
+						end
+						local pslot: usize = (nc.proj_tail & 15) as usize
+						nc.proj_ring[pslot].proj_kind = pp.proj_kind
+						nc.proj_ring[pslot].src_kind  = pp.src_kind
+						nc.proj_ring[pslot].src_idx   = pp.src_idx
+						nc.proj_ring[pslot].dst_kind  = pp.dst_kind
+						nc.proj_ring[pslot].dst_idx   = pp.dst_idx
+						nc.proj_ring[pslot].src_x     = pp.src_x
+						nc.proj_ring[pslot].src_y     = pp.src_y
+						nc.proj_ring[pslot].dst_x     = pp.dst_x
+						nc.proj_ring[pslot].dst_y     = pp.dst_y
+						nc.proj_ring[pslot].flags     = pp.flags
+						nc.proj_tail += 1
+					end
+				elseif hdr.opcode == proto.S2C_COMBAT_HIT_EX then
+					if hdr.length ~= 12 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local hx: proto.PktCombatHitEx
+					if proto.decode_combat_hit_ex(&nc.rx_pt[poff], hdr.length as usize, &hx) then
+						local hp_max: u16 = hx.hp_max
+						if hp_max == 0 then
+							hp_max = 10
+						end
+						nc.last_hit_dmg = hx.dmg
+						nc.last_hit_hp  = hx.target_hp
+						if hx.hit_type ~= 8 then
+							nc.hitsplat_dmg      = hx.dmg
+							nc.hitsplat_hp       = hx.target_hp
+							nc.hitsplat_npc      = (hx.target_idx & 0xFF) as u8
+							nc.hitsplat_kind     = hx.target_kind
+							nc.hitsplat_active   = 1
+							nc.hitsplat_until_ns = now_ns + 1_800_000_000
+							nc.hitsplat_x        = -1.0
+							nc.hitsplat_z        = -1.0
+							nc.hitsplat_hp_max   = hp_max
+						end
+						if hx.target_kind == 1 then
+							local found_slot: i32 = -1
+							local ni: u32 = 0
+							while ni < MAX_NET_NPCS do
+								if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].entity_id == hx.target_idx then
+									found_slot = ni as i32
+									break
+								end
+								ni += 1
+							end
+							if found_slot >= 0 then
+								local nent: *NetEntity = &nc.npcs[found_slot as usize]
+								if hx.hp_max == 0 and nent.npc_type == 100 then
+									hp_max = 5
+								end
+								if hx.hit_type ~= 8 then
+									nc.hitsplat_x      = (nent.curr_x as f32) + 0.5
+									nc.hitsplat_z      = (nent.curr_y as f32) + 0.5
+									nc.hitsplat_hp_max = hp_max
+									nent.hit_dmg       = hx.dmg
+									nent.hit_hp        = hx.target_hp
+									nent.hit_max       = hp_max
+									nent.hit_active    = 1
+									nent.hit_until_ns  = now_ns + 1_600_000_000
+								end
+								if hx.target_hp == 0 then
+									nent.anim_kind     = 2
+									nent.anim_start_ns = now_ns
+								end
+							end
+						elseif hx.target_kind == 0 then
+							if hx.hp_max == 0 and nc.hp_max > 0 then
+								hp_max = nc.hp_max as u16
+							end
+							if hx.target_idx == nc.local_pid or hx.target_idx == 0 then
+								if hx.hit_type ~= 8 then
+									nc.hitsplat_x            = (nc.local_player.curr_x as f32) + 0.5
+									nc.hitsplat_z            = (nc.local_player.curr_y as f32) + 0.5
+									nc.hitsplat_hp_max       = hp_max
+									nc.local_player.hit_dmg      = hx.dmg
+									nc.local_player.hit_hp       = hx.target_hp
+									nc.local_player.hit_max      = hp_max
+									nc.local_player.hit_active   = 1
+									nc.local_player.hit_until_ns = now_ns + 1_600_000_000
+								end
+								if hx.target_hp == 0 then
+									nc.local_player.anim_kind     = 2
+									nc.local_player.anim_start_ns = now_ns
+								end
+							else
+								if hx.hit_type ~= 8 then
+									nc.hitsplat_active = 0
+								end
+								local pi: u32 = 0
+								while pi < MAX_NET_PLAYERS do
+									if nc.remote_players[pi as usize].active ~= 0 and nc.remote_players[pi as usize].entity_id == hx.target_idx then
+										local rent: *NetEntity = &nc.remote_players[pi as usize]
+										if hx.hit_type ~= 8 then
+											rent.hit_dmg      = hx.dmg
+											rent.hit_hp       = hx.target_hp
+											rent.hit_max      = hp_max
+											rent.hit_active   = 1
+											rent.hit_until_ns = now_ns + 1_600_000_000
+										end
+										if hx.target_hp == 0 then
+											rent.anim_kind     = 2
+											rent.anim_start_ns = now_ns
+										end
+										break
+									end
+									pi += 1
+								end
+							end
+						end
+						if (hx.attacker_pk & 0x4000) == 0 then
+							local atk_id: u16 = hx.attacker_pk & 0x3FFF
+							if (hx.attacker_pk & 0x8000) == 0 then
+								if atk_id == nc.local_pid or atk_id == 0 then
+									nc.local_atk_seq += 1
+									if nc.local_player.anim_kind ~= 2 then
+										nc.local_player.anim_kind     = 1
+										nc.local_player.anim_start_ns = now_ns
+									end
+									if hx.target_kind == 1 then
+										if hx.target_hp == 0 then
+											nc.combat_target_npc = 0
+										else
+											nc.combat_target_npc = hx.target_idx + 1
+										end
+									end
+								else
+									local api: u32 = 0
+									while api < MAX_NET_PLAYERS do
+										if nc.remote_players[api as usize].active ~= 0 and nc.remote_players[api as usize].entity_id == atk_id then
+											if nc.remote_players[api as usize].anim_kind ~= 2 then
+												nc.remote_players[api as usize].anim_kind     = 1
+												nc.remote_players[api as usize].anim_start_ns = now_ns
+											end
+											break
+										end
+										api += 1
+									end
+								end
+							else
+								local ani: u32 = 0
+								while ani < MAX_NET_NPCS do
+									if nc.npcs[ani as usize].active ~= 0 and nc.npcs[ani as usize].entity_id == atk_id then
+										if nc.npcs[ani as usize].anim_kind ~= 2 then
+											nc.npcs[ani as usize].anim_kind     = 1
+											nc.npcs[ani as usize].anim_start_ns = now_ns
+										end
+										break
+									end
+									ani += 1
+								end
+							end
+						end
+						local splat_tidx_ex: u16 = hx.target_idx
+						if hx.target_kind == 0 and splat_tidx_ex == 0 then
+							splat_tidx_ex = nc.local_pid
+						end
+						push_hitsplat(nc, hx.target_kind, splat_tidx_ex, hx.dmg, hx.hit_type, now_ns)
+						nc.hit_count += 1
+					end
 				elseif hdr.opcode == proto.S2C_PLAYER_APPEARANCE then
 					if hdr.length ~= 20 then
 						disconnect_internal(nc, false)
