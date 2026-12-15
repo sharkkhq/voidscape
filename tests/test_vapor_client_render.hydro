@@ -1,0 +1,1391 @@
+// tests/test_vapor_client_render.hydro — VAPOR Deterministic Chaos Suite #3 for Voidscape
+// Wires vendor/vapor against Voidscape's client, audio, camera, rasterizer, RPAK, and RS578 modules:
+//   1. NetClient Protocol Chaos over Loopback Mock Noise_XX Server (VaporEngine + ddmin shrinker):
+//      - 1a: Duplicate S2C_LOGIN_OK wipes inv/equip/bank/pray_active_mask
+//      - 1b: Pre-login gameplay packets (S2C_SKILL_UPDATE / S2C_CONTAINER_SLOT) mutate state before login
+//      - 1c: Duplicate entity_id in single S2C_GPI_SYNC / S2C_GNI_SYNC double-steps entity position
+//      - 1d: S2C_COMBAT_HIT 8-bit entity_id aliasing (257 -> 1) & inactive despawned NPC match
+//      - 1e: Oversized valid Noise frame (ct_len = 1200 <= NOISE_MAX_FRAME_CT, > MAX_OPEN_CT = 1040) disconnects
+//      - 1f: net_client_disconnect state leak (pending_dialogue_open, pending_bank_open, chat_msg_seq, loc_change_seq)
+//   2. AudioMixer 32-voice permanent slot leak (step_q16 == 0, looping == 0)
+//   3. Camera singular projection NaN/Inf poisoning (fov_y_rad=0, near_z==far_z) & sqrt_f32(1e12) 244x error
+//   4. precompute_model_lighting unbounded face_count OOB write past RS578_MAX_FACES (2048)
+//   5. RPAK O(N^2) scaling benchmark (64, 1024, 4096, 8192) & 8193 duplicate-chunk validation cliff
+//   6. RS578 decode & RPAK worst-case lookup latency microbenchmarks
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "vapor/types.asm" as vt
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/net/sync.hydro.asm" as sync
+import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/audio/mixer.hydro.asm" as mixer
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terrain
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/client/cache_assets.hydro.asm" as assets
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+
+const DIR_N: u8 = 1
+const DIR_E: u8 = 4
+
+// Action codes carried in VaporMove.param_u32 for NetClient chaos
+const NC_ACT_NOP: u32              = 0
+const NC_ACT_LOGIN_OK: u32         = 1
+const NC_ACT_GRANT_ITEMS: u32      = 2
+const NC_ACT_SKILL_UPDATE: u32     = 3
+const NC_ACT_PONG_NOISE: u32       = 4
+const NC_ACT_VARP_NOISE: u32       = 5
+const NC_ACT_GPI_GNI_DUP_STEP: u32 = 6
+const NC_ACT_HIT_ALIAS_DEAD: u32   = 7
+const NC_ACT_OVERSIZED_FRAME: u32  = 8
+const NC_ACT_DISCONNECT_LEAK: u32  = 9
+
+// Probe modes for NetClient invariant checker
+const NC_MODE_DUP_LOGIN: u32       = 1
+const NC_MODE_PRELOGIN_MUT: u32    = 2
+const NC_MODE_DUP_ENTITY_STEP: u32 = 3
+const NC_MODE_HIT_ALIAS_DEAD: u32  = 4
+const NC_MODE_OVERSIZED_FRAME: u32 = 5
+const NC_MODE_DISCONNECT_LEAK: u32 = 6
+
+// Action codes carried in VaporMove.param_u32 for Camera chaos
+const CAM_ACT_FOV_ZERO: u32       = 1
+const CAM_ACT_NEAR_EQ_FAR: u32    = 2
+const CAM_ACT_DIST_HUGE: u32      = 3
+
+export struct VaporCbTable
+	nc_apply_move_fn:  u64
+	nc_step_fn:        u64
+	nc_check_inv_fn:   u64
+	nc_snap_hash_fn:   u64
+	nc_reset_fn:       u64
+	cam_apply_move_fn: u64
+	cam_step_fn:       u64
+	cam_check_inv_fn:  u64
+	cam_snap_hash_fn:  u64
+	cam_reset_fn:      u64
+end
+const assert(sizeof(VaporCbTable) == 80)
+
+struct MockNoiseServer
+	lfd:  i64
+	cfd:  i64
+	port: u16
+	_pad: [6]u8
+	tx:   noise.NoiseCipher
+	rx:   noise.NoiseCipher
+end
+const assert(sizeof(MockNoiseServer) == 120)
+
+struct NetClientVaporCtx
+	nc:             *netc.NetClient
+	srv:            *MockNoiseServer
+	probe_mode:     u32
+	had_items:      u32
+	gpi_double_x:   u32
+	gni_double_y:   u32
+	hit_dead_alias: u32
+	oversized_dc:   u32
+	leak_mask:      u32
+	_pad:           u32
+end
+
+struct CameraVaporCtx
+	cam:          cam_mod.OrbitCamera
+	nan_inf_cnt:  u32
+	sqrt_err_pct: u32
+	last_action:  u32
+	_pad:         u32
+end
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	// ---- Printing Helpers ----
+
+	function write_str(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	function write_u64(val: u64)
+		local buf: [24]u8
+		if val == 0 then
+			buf[0] = 48
+			osfs.write(1, &buf[0], 1)
+			return
+		end
+		local v: u64 = val
+		local i: usize = 23
+		while v > 0 do
+			local d: u8 = (v % 10) as u8
+			buf[i] = 48 + d
+			v = v / 10
+			if i == 0 then break end
+			i -= 1
+		end
+		local start: usize = i + 1
+		osfs.write(1, &buf[start], 24 - start)
+	end
+
+	function write_i64(val: i64)
+		if val < 0 then
+			local dash: u8 = 45
+			osfs.write(1, &dash, 1)
+			write_u64((-val) as u64)
+		else
+			write_u64(val as u64)
+		end
+	end
+
+	function write_hex64(val: u64)
+		local buf: [18]u8
+		buf[0] = 48
+		buf[1] = 120
+		local v: u64 = val
+		local i: usize = 0
+		while i < 16 do
+			local nib: u8 = ((v >> 60) & 0xF) as u8
+			if nib < 10 then
+				buf[2 + i] = 48 + nib
+			else
+				buf[2 + i] = 87 + nib
+			end
+			v = v << 4
+			i += 1
+		end
+		osfs.write(1, &buf[0], 18)
+	end
+
+	function f32_to_bits(v: f32): u32
+		local tmp: f32 = v
+		local bits: u32 = 0
+		smem.copy(&bits as *u8, &tmp as *const u8, 4)
+		return bits
+	end
+
+	function f32_is_nan_or_inf(v: f32): bool
+		local bits: u32 = f32_to_bits(v)
+		return ((bits >> 23) & 0xFF) == 0xFF
+	end
+
+	// ---- Loopback Mock Noise_XX Server Helpers ----
+
+	function recv_exact_blocking(fd: i64, dst: *u8, want: usize): bool
+		local got: usize = 0
+		local spins: u32 = 0
+		while got < want do
+			local n: isize = osnet.recv_some(fd, &dst[got], want - got)
+			if n > 0 then
+				got += n as usize
+				spins = 0
+			elseif n == 0 then
+				return false
+			else
+				spins += 1
+				if spins > 200000 then
+					return false
+				end
+			end
+		end
+		return true
+	end
+
+	function send_u16_prefixed(fd: i64, data: *const u8, len: usize): bool
+		local hdr: [2]u8
+		hdr[0] = (len & 0xFF) as u8
+		hdr[1] = ((len >> 8) & 0xFF) as u8
+		if osnet.send_all(fd, &hdr[0], 2) < 0 then
+			return false
+		end
+		if len > 0 then
+			if osnet.send_all(fd, data, len) < 0 then
+				return false
+			end
+		end
+		return true
+	end
+
+	function mock_server_open_listener(srv: *MockNoiseServer): bool
+		smem.zero(srv as *u8, sizeof(MockNoiseServer))
+		srv.lfd = -1
+		srv.cfd = -1
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 16)
+		if lfd < 0 then
+			return false
+		end
+		osnet.set_nonblock(lfd, 1)
+		srv.lfd = lfd
+		srv.port = osnet.local_port(lfd) as u16
+		return true
+	end
+
+	function mock_server_close_conn(srv: *MockNoiseServer)
+		if srv.cfd >= 0 then
+			osnet.close(srv.cfd as i32)
+			srv.cfd = -1
+		end
+		smem.secure_zero(&srv.tx as *u8, 48)
+		smem.secure_zero(&srv.rx as *u8, 48)
+	end
+
+	function mock_server_close_all(srv: *MockNoiseServer)
+		mock_server_close_conn(srv)
+		if srv.lfd >= 0 then
+			osnet.close(srv.lfd as i32)
+			srv.lfd = -1
+		end
+	end
+
+	// Performs a full Noise_XX handshake between NetClient and MockNoiseServer on loopback.
+	function mock_server_connect_client(srv: *MockNoiseServer, nc: *netc.NetClient, now_ns: u64): bool
+		if nc.connected ~= 0 then
+			netc.net_client_disconnect(nc)
+		end
+		mock_server_close_conn(srv)
+
+		local c_st: noise.NoiseState
+		if not netc.net_client_connect_begin(nc, &c_st, LOOPBACK_IPV4_NET, srv.port) then
+			return false
+		end
+
+		local cfd: i64 = -1
+		local tries: u32 = 0
+		while tries < 50000 do
+			cfd = osnet.tcp_accept(srv.lfd, 1)
+			if cfd >= 0 then break end
+			tries += 1
+		end
+		if cfd < 0 then
+			netc.net_client_disconnect(nc)
+			return false
+		end
+		osnet.set_sockopt(cfd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
+		osnet.set_nonblock(cfd, 1)
+		srv.cfd = cfd
+
+		local s_keys: [64]u8
+		if rng.fill_bytes(&s_keys[0], 64) ~= 0 then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		local s_st: noise.NoiseState
+		local prologue: *const u8 = "RS2009_v0578"
+		local cfg: noise.NoiseConfig
+		cfg.pattern = noise.NOISE_PAT_XX
+		cfg.is_initiator = noise.NOISE_RESPONDER
+		cfg.prologue = prologue as u64
+		cfg.prologue_len = 12
+		cfg.s_priv = (&s_keys[0] as u64)
+		cfg.s_pub = 0
+		cfg.e_priv = (&s_keys[32] as u64)
+		cfg.rs_pub = 0
+
+		local init_ok: bool = noise.init(&s_st, &cfg)
+		smem.secure_zero(&s_keys[0], 64)
+		if not init_ok then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Read Msg 1 from client
+		local len_hdr: [2]u8
+		local hs_buf: [256]u8
+		local pt_buf: [256]u8
+		if not recv_exact_blocking(cfd, &len_hdr[0], 2) then
+			mock_server_close_conn(srv)
+			return false
+		end
+		local m1_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
+		if m1_len == 0 or m1_len > 256 or not recv_exact_blocking(cfd, &hs_buf[0], m1_len) then
+			mock_server_close_conn(srv)
+			return false
+		end
+		local mp1: noise.MessageParams
+		mp1.src = (&hs_buf[0] as u64)
+		mp1.src_len = m1_len as u64
+		mp1.dst = (&pt_buf[0] as u64)
+		mp1.dst_cap = 256
+		local _, ok1 = noise.read_message(&s_st, &mp1)
+		if not ok1 then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Write Msg 2 to client
+		local mp2: noise.MessageParams
+		mp2.src = 0
+		mp2.src_len = 0
+		mp2.dst = (&hs_buf[0] as u64)
+		mp2.dst_cap = 256
+		local m2_len, ok2 = noise.write_message(&s_st, &mp2)
+		if not ok2 or not send_u16_prefixed(cfd, &hs_buf[0], m2_len) then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Client completes handshake & sends Msg 3 + C2S_LOGIN
+		if not netc.net_client_connect_finish_account(nc, &c_st, 1337, now_ns) then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Server reads Msg 3
+		if not recv_exact_blocking(cfd, &len_hdr[0], 2) then
+			mock_server_close_conn(srv)
+			return false
+		end
+		local m3_len: usize = ((len_hdr[0] as u16) | ((len_hdr[1] as u16) << 8)) as usize
+		if m3_len == 0 or m3_len > 256 or not recv_exact_blocking(cfd, &hs_buf[0], m3_len) then
+			mock_server_close_conn(srv)
+			return false
+		end
+		local mp3: noise.MessageParams
+		mp3.src = (&hs_buf[0] as u64)
+		mp3.src_len = m3_len as u64
+		mp3.dst = (&pt_buf[0] as u64)
+		mp3.dst_cap = 256
+		local _, ok3 = noise.read_message(&s_st, &mp3)
+		if not ok3 then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Split: noise.split outputs (tx, rx) oriented for the local role (responder: tx=c2, rx=c1)
+		local split_ok: bool = noise.split(&s_st, &srv.tx, &srv.rx)
+		smem.secure_zero(&s_st as *u8, 328)
+		if not split_ok then
+			mock_server_close_conn(srv)
+			return false
+		end
+
+		// Drain client's C2S_LOGIN bytes so kernel buffer stays clean
+		local drain: [128]u8
+		osnet.recv_some(cfd, &drain[0], 128)
+		return true
+	end
+
+	function mock_send_s2c(srv: *MockNoiseServer, opcode: u16, payload: *const u8, plen: usize): bool
+		if srv.cfd < 0 then return false end
+		local pt: [1024]u8
+		local ct: [1200]u8
+		local pt_len: usize = proto.frame_write(&pt[0], 1024, opcode, payload, plen)
+		if pt_len == 0 then return false end
+		local ct_len: usize = proto.noise_seal_frame(&srv.tx, &pt[0], pt_len, &ct[0], 1200)
+		if ct_len == 0 then return false end
+		return osnet.send_all(srv.cfd, &ct[0], ct_len) >= 0
+	end
+
+	// Sends a valid Noise AEAD frame with ct_len = 1200 (pt_len = 1184, tag = 16).
+	// Valid per proto.NOISE_MAX_FRAME_CT (16384), but > client's MAX_OPEN_CT (1040).
+	function mock_send_oversized_s2c(srv: *MockNoiseServer): bool
+		if srv.cfd < 0 then return false end
+		local buf: *u8 = vm.alloc_rw(4096)
+		if (buf as u64) == 0 then return false end
+		smem.zero(buf, 4096)
+		local pt: *u8 = buf
+		local ct: *u8 = ((buf as u64) + 2048) as *u8
+		// Write a valid S2C_CHAT_MSG header with payload length 1180 => pt_len = 1184 => ct_len = 1200
+		pt[0] = (1180 & 0xFF) as u8
+		pt[1] = ((1180 >> 8) & 0xFF) as u8
+		pt[2] = (proto.S2C_CHAT_MSG & 0xFF) as u8
+		pt[3] = ((proto.S2C_CHAT_MSG >> 8) & 0xFF) as u8
+		pt[4] = 10
+		local ct_len: usize = proto.noise_seal_frame(&srv.tx, pt, 1184, ct, 2048)
+		local ok: bool = false
+		if ct_len == 1202 then
+			ok = osnet.send_all(srv.cfd, ct, ct_len) >= 0
+		end
+		vm.free(buf, 4096)
+		return ok
+	end
+
+	function poll_drain(nc: *netc.NetClient, now_ns: u64): i32
+		local total: i32 = 0
+		local i: u32 = 0
+		while i < 8 do
+			if nc.connected == 0 then
+				return -1
+			end
+			local n: i32 = netc.net_client_poll(nc, now_ns)
+			if n < 0 then
+				return -1
+			end
+			total += n
+			if n == 0 and total > 0 then
+				break
+			end
+			i += 1
+		end
+		return total
+	end
+
+	// ---- VAPOR NetClient Capability Callbacks ----
+
+	export function nc_reset(eng_ptr: *u8, cap_ptr: *u8): i32
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *NetClientVaporCtx = cap.user_ctx as *NetClientVaporCtx
+		ctx.had_items = 0
+		ctx.gpi_double_x = 0
+		ctx.gni_double_y = 0
+		ctx.hit_dead_alias = 0
+		ctx.oversized_dc = 0
+		ctx.leak_mask = 0
+		if not mock_server_connect_client(ctx.srv, ctx.nc, 1_000_000_000) then
+			return -1
+		end
+		return 0
+	end
+
+	export function nc_apply_move(eng_ptr: *u8, cap_ptr: *u8, mv_ptr: *const u8): i32
+		local eng: *veng.VaporEngine = eng_ptr as *veng.VaporEngine
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local mv: *const vt.VaporMove = mv_ptr as *const vt.VaporMove
+		local ctx: *NetClientVaporCtx = cap.user_ctx as *NetClientVaporCtx
+		local nc: *netc.NetClient = ctx.nc
+		local srv: *MockNoiseServer = ctx.srv
+		local now_ns: u64 = eng.now_ns + 1_000_000_000
+		local act: u32 = mv.param_u32
+
+		if nc.connected == 0 then
+			return 0
+		end
+
+		if act == NC_ACT_LOGIN_OK then
+			local pl: [8]u8
+			pl[0] = 7; pl[1] = 0
+			pl[2] = (3222 & 0xFF) as u8; pl[3] = ((3222 >> 8) & 0xFF) as u8
+			pl[4] = (3218 & 0xFF) as u8; pl[5] = ((3218 >> 8) & 0xFF) as u8
+			pl[6] = 0; pl[7] = 0
+			mock_send_s2c(srv, proto.S2C_LOGIN_OK, &pl[0], 8)
+			poll_drain(nc, now_ns)
+		elseif act == NC_ACT_GRANT_ITEMS then
+			// Grant inventory slot 0 = 995 x 1000, equip slot 3 = 1333 x 1, bank slot 0 = 995 x 5000
+			local c0: [12]u8
+			smem.zero(&c0[0], 12)
+			c0[0] = 0; c0[1] = 0
+			c0[4] = (995 & 0xFF) as u8; c0[5] = ((995 >> 8) & 0xFF) as u8
+			c0[8] = (1000 & 0xFF) as u8; c0[9] = ((1000 >> 8) & 0xFF) as u8
+			mock_send_s2c(srv, proto.S2C_CONTAINER_SLOT, &c0[0], 12)
+
+			local c1: [12]u8
+			smem.zero(&c1[0], 12)
+			c1[0] = 1; c1[1] = 3
+			c1[4] = (1333 & 0xFF) as u8; c1[5] = ((1333 >> 8) & 0xFF) as u8
+			c1[8] = 1
+			mock_send_s2c(srv, proto.S2C_CONTAINER_SLOT, &c1[0], 12)
+
+			local c2: [12]u8
+			smem.zero(&c2[0], 12)
+			c2[0] = 2; c2[1] = 0
+			c2[4] = (995 & 0xFF) as u8; c2[5] = ((995 >> 8) & 0xFF) as u8
+			c2[8] = (5000 & 0xFF) as u8; c2[9] = ((5000 >> 8) & 0xFF) as u8
+			mock_send_s2c(srv, proto.S2C_CONTAINER_SLOT, &c2[0], 12)
+
+			nc.pray_active_mask = 0x1F
+			poll_drain(nc, now_ns)
+			if nc.logged_in ~= 0 and nc.inv_id[0] == 995 and nc.equip_id[3] == 1333 and nc.bank_id[0] == 995 then
+				ctx.had_items = 1
+			end
+		elseif act == NC_ACT_SKILL_UPDATE then
+			local sk: [8]u8
+			smem.zero(&sk[0], 8)
+			sk[0] = 0
+			sk[1] = 99
+			sk[4] = 0xFF; sk[5] = 0xE0; sk[6] = 0xC6; sk[7] = 0x00
+			mock_send_s2c(srv, proto.S2C_SKILL_UPDATE, &sk[0], 8)
+			poll_drain(nc, now_ns)
+		elseif act == NC_ACT_PONG_NOISE then
+			mock_send_s2c(srv, proto.S2C_PONG, 0 as *const u8, 0)
+			poll_drain(nc, now_ns)
+		elseif act == NC_ACT_VARP_NOISE then
+			local vp: [8]u8
+			smem.zero(&vp[0], 8)
+			vp[0] = 10; vp[4] = 1
+			mock_send_s2c(srv, proto.S2C_VARP_UPDATE, &vp[0], 8)
+			poll_drain(nc, now_ns)
+		elseif act == NC_ACT_GPI_GNI_DUP_STEP then
+			// Step 1: Spawn remote player entity_id=42 at (3222, 3218) via S2C_GPI_SYNC
+			local self_d: sync.PlayerSyncDelta
+			smem.zero(&self_d as *u8, sizeof(sync.PlayerSyncDelta))
+			self_d.player_idx = 7
+			self_d.move_kind = sync.MOVE_TELE
+			self_d.x = 3222; self_d.y = 3218
+
+			local others: [2]sync.PlayerSyncDelta
+			smem.zero(&others[0] as *u8, sizeof(sync.PlayerSyncDelta) * 2)
+			others[0].player_idx = 42
+			others[0].move_kind = sync.MOVE_TELE
+			others[0].x = 3222; others[0].y = 3218
+
+			local gpi_buf: [256]u8
+			local gpi_len: usize = sync.gpi_encode_local(&gpi_buf[0], 256, &self_d, &others[0], 1)
+			mock_send_s2c(srv, proto.S2C_GPI_SYNC, &gpi_buf[0], gpi_len)
+			poll_drain(nc, now_ns)
+
+			// Step 2: Single S2C_GPI_SYNC with DUPLICATE entity_id=42 both walking East!
+			self_d.move_kind = sync.MOVE_NONE
+			others[0].player_idx = 42
+			others[0].move_kind = sync.MOVE_WALK
+			others[0].dir1 = DIR_E
+			others[1].player_idx = 42
+			others[1].move_kind = sync.MOVE_WALK
+			others[1].dir1 = DIR_E
+			gpi_len = sync.gpi_encode_local(&gpi_buf[0], 256, &self_d, &others[0], 2)
+			mock_send_s2c(srv, proto.S2C_GPI_SYNC, &gpi_buf[0], gpi_len)
+			poll_drain(nc, now_ns + TICK_NS)
+			ctx.gpi_double_x = nc.remote_players[0].curr_x as u32
+
+			// Step 3: Same duplicate entity_id double-step in S2C_GNI_SYNC for NPC entity_id=77
+			local npcs: [2]sync.NpcSyncDelta
+			smem.zero(&npcs[0] as *u8, sizeof(sync.NpcSyncDelta) * 2)
+			npcs[0].npc_idx = 77
+			npcs[0].npc_type = 100
+			npcs[0].move_kind = sync.MOVE_TELE
+			npcs[0].x = 3220; npcs[0].y = 3220
+			local gni_buf: [256]u8
+			local gni_len: usize = sync.gni_encode_local(&gni_buf[0], 256, &npcs[0], 1)
+			mock_send_s2c(srv, proto.S2C_GNI_SYNC, &gni_buf[0], gni_len)
+			poll_drain(nc, now_ns + TICK_NS)
+
+			npcs[0].npc_idx = 77; npcs[0].npc_type = 100; npcs[0].move_kind = sync.MOVE_WALK; npcs[0].dir1 = DIR_N
+			npcs[1].npc_idx = 77; npcs[1].npc_type = 100; npcs[1].move_kind = sync.MOVE_WALK; npcs[1].dir1 = DIR_N
+			gni_len = sync.gni_encode_local(&gni_buf[0], 256, &npcs[0], 2)
+			mock_send_s2c(srv, proto.S2C_GNI_SYNC, &gni_buf[0], gni_len)
+			poll_drain(nc, now_ns + TICK_NS * 2)
+			ctx.gni_double_y = nc.npcs[0].curr_y as u32
+		elseif act == NC_ACT_HIT_ALIAS_DEAD then
+			// Spawn NPC with entity_id = 257 (257 & 0xFF == 1) at (3230, 3225)
+			local npcs: [1]sync.NpcSyncDelta
+			smem.zero(&npcs[0] as *u8, sizeof(sync.NpcSyncDelta))
+			npcs[0].npc_idx = 257
+			npcs[0].npc_type = 100
+			npcs[0].move_kind = sync.MOVE_TELE
+			npcs[0].x = 3230; npcs[0].y = 3225
+			local gni_buf: [128]u8
+			local gni_len: usize = sync.gni_encode_local(&gni_buf[0], 128, &npcs[0], 1)
+			mock_send_s2c(srv, proto.S2C_GNI_SYNC, &gni_buf[0], gni_len)
+			poll_drain(nc, now_ns)
+
+			// Despawn all NPCs (empty GNI sync => nc.npcs[0].active becomes 0, entity_id stays 257!)
+			gni_len = sync.gni_encode_local(&gni_buf[0], 128, &npcs[0], 0)
+			mock_send_s2c(srv, proto.S2C_GNI_SYNC, &gni_buf[0], gni_len)
+			poll_drain(nc, now_ns + TICK_NS)
+
+			// Send S2C_COMBAT_HIT targeting tidx = 1 (aliases entity_id 257 even though active == 0!)
+			local hit: [8]u8
+			smem.zero(&hit[0], 8)
+			hit[0] = 1 // tkind = NPC
+			hit[1] = 1 // tidx = 1 (aliases 257 & 0xFF)
+			hit[2] = 5 // dmg = 5
+			hit[4] = 5 // hp = 5
+			mock_send_s2c(srv, proto.S2C_COMBAT_HIT, &hit[0], 8)
+			poll_drain(nc, now_ns + TICK_NS * 2)
+
+			if nc.npcs[0].active == 0 and nc.npcs[0].entity_id == 257 and nc.hitsplat_x > 3229.0 and nc.hitsplat_z > 3224.0 then
+				ctx.hit_dead_alias = 1
+			end
+		elseif act == NC_ACT_OVERSIZED_FRAME then
+			mock_send_oversized_s2c(srv)
+			local rc: i32 = poll_drain(nc, now_ns)
+			if rc < 0 and nc.connected == 0 then
+				ctx.oversized_dc = 1
+			end
+		elseif act == NC_ACT_DISCONNECT_LEAK then
+			// Dirty pending_dialogue_open, pending_bank_open, chat_msg_seq, loc_change_seq
+			local q1: [4]u8
+			q1[0] = 5; q1[1] = 0; q1[2] = proto.QUEST_MSG_OPEN_DIALOGUE; q1[3] = 0
+			mock_send_s2c(srv, proto.S2C_QUEST_MSG, &q1[0], 4)
+
+			local q2: [4]u8
+			q2[0] = 6; q2[1] = 0; q2[2] = proto.QUEST_MSG_OPEN_BANK; q2[3] = 0
+			mock_send_s2c(srv, proto.S2C_QUEST_MSG, &q2[0], 4)
+
+			local ch: [8]u8
+			ch[0] = 5; ch[1] = 104; ch[2] = 101; ch[3] = 108; ch[4] = 108; ch[5] = 111
+			mock_send_s2c(srv, proto.S2C_CHAT_MSG, &ch[0], 6)
+
+			local lc: [12]u8
+			smem.zero(&lc[0], 12)
+			lc[0] = 0xD2; lc[1] = 0x04 // obj_id = 1234
+			mock_send_s2c(srv, proto.S2C_LOC_CHANGE, &lc[0], 12)
+
+			poll_drain(nc, now_ns)
+			netc.net_client_disconnect(nc)
+
+			local mask: u32 = 0
+			if nc.pending_dialogue_open ~= 0 then mask = mask | 1 end
+			if nc.pending_bank_open ~= 0 then mask = mask | 2 end
+			if nc.chat_msg_seq ~= 0 then mask = mask | 4 end
+			if nc.loc_change_seq ~= 0 then mask = mask | 8 end
+			ctx.leak_mask = mask
+		end
+
+		return 0
+	end
+
+	export function nc_step(eng_ptr: *u8, cap_ptr: *u8, now_ns: u64): i32
+		return 0
+	end
+
+	export function nc_check_inv(eng_ptr: *u8, cap_ptr: *u8): i32
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *NetClientVaporCtx = cap.user_ctx as *NetClientVaporCtx
+		local nc: *netc.NetClient = ctx.nc
+
+		if ctx.probe_mode == NC_MODE_DUP_LOGIN then
+			if ctx.had_items ~= 0 and nc.connected ~= 0 then
+				if nc.inv_id[0] == 0 and nc.equip_id[3] == 0 and nc.bank_id[0] == 0 and nc.pray_active_mask == 0 then
+					return -101
+				end
+			end
+		elseif ctx.probe_mode == NC_MODE_PRELOGIN_MUT then
+			if nc.logged_in == 0 and (nc.skill_lvl[0] == 99 or nc.inv_id[0] == 995) then
+				return -102
+			end
+		elseif ctx.probe_mode == NC_MODE_DUP_ENTITY_STEP then
+			if ctx.gpi_double_x == 3224 and ctx.gni_double_y == 3222 then
+				return -103
+			end
+		elseif ctx.probe_mode == NC_MODE_HIT_ALIAS_DEAD then
+			if ctx.hit_dead_alias ~= 0 then
+				return -104
+			end
+		elseif ctx.probe_mode == NC_MODE_OVERSIZED_FRAME then
+			if ctx.oversized_dc ~= 0 then
+				return -105
+			end
+		elseif ctx.probe_mode == NC_MODE_DISCONNECT_LEAK then
+			if ctx.leak_mask == 0xF then
+				return -106
+			end
+		end
+		return 0
+	end
+
+	export function nc_snap_hash(eng_ptr: *u8, cap_ptr: *u8): u64
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *NetClientVaporCtx = cap.user_ctx as *NetClientVaporCtx
+		local nc: *netc.NetClient = ctx.nc
+		local h: u64 = 0x5641504F524E4331
+		h = vt.hash_mix_u64(h, nc.connected as u64)
+		h = vt.hash_mix_u64(h, nc.logged_in as u64)
+		h = vt.hash_mix_u64(h, nc.inv_id[0] as u64)
+		h = vt.hash_mix_u64(h, nc.skill_lvl[0] as u64)
+		h = vt.hash_mix_u64(h, nc.pong_count as u64)
+		h = vt.hash_mix_u64(h, ctx.gpi_double_x as u64)
+		h = vt.hash_mix_u64(h, ctx.leak_mask as u64)
+		return h
+	end
+
+	// ---- VAPOR Camera Capability Callbacks ----
+
+	export function cam_reset(eng_ptr: *u8, cap_ptr: *u8): i32
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *CameraVaporCtx = cap.user_ctx as *CameraVaporCtx
+		cam_mod.camera_init(&ctx.cam, 32.0, 0.0, 32.0)
+		ctx.nan_inf_cnt = 0
+		ctx.sqrt_err_pct = 0
+		ctx.last_action = 0
+		return 0
+	end
+
+	export function cam_apply_move(eng_ptr: *u8, cap_ptr: *u8, mv_ptr: *const u8): i32
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local mv: *const vt.VaporMove = mv_ptr as *const vt.VaporMove
+		local ctx: *CameraVaporCtx = cap.user_ctx as *CameraVaporCtx
+		local act: u32 = mv.param_u32
+		ctx.last_action = act
+
+		if act == CAM_ACT_FOV_ZERO then
+			cam_mod.camera_init(&ctx.cam, 32.0, 0.0, 32.0)
+			ctx.cam.fov_y_rad = 0.0
+			cam_mod.camera_update(&ctx.cam, 640, 480)
+		elseif act == CAM_ACT_NEAR_EQ_FAR then
+			cam_mod.camera_init(&ctx.cam, 32.0, 0.0, 32.0)
+			ctx.cam.near_z = 10.0
+			ctx.cam.far_z = 10.0
+			cam_mod.camera_update(&ctx.cam, 640, 480)
+		elseif act == CAM_ACT_DIST_HUGE then
+			cam_mod.camera_init(&ctx.cam, 32.0, 0.0, 32.0)
+			ctx.cam.dist = 1000000.0
+			cam_mod.camera_update(&ctx.cam, 640, 480)
+			local s: f32 = cam_mod.sqrt_f32(1000000000000.0)
+			local diff: f32 = s - 1000000.0
+			if diff < 0.0 then diff = -diff end
+			local pct: f32 = (diff / 1000000.0) * 100.0
+			ctx.sqrt_err_pct = pct as u32
+		end
+
+		local bad: u32 = 0
+		local i: usize = 0
+		while i < 16 do
+			if f32_is_nan_or_inf(ctx.cam.view_proj[i]) then
+				bad += 1
+			end
+			i += 1
+		end
+		ctx.nan_inf_cnt = bad
+		return 0
+	end
+
+	export function cam_step(eng_ptr: *u8, cap_ptr: *u8, now_ns: u64): i32
+		return 0
+	end
+
+	export function cam_check_inv(eng_ptr: *u8, cap_ptr: *u8): i32
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *CameraVaporCtx = cap.user_ctx as *CameraVaporCtx
+		if ctx.nan_inf_cnt > 0 then
+			return -201
+		end
+		if ctx.sqrt_err_pct >= 1 then
+			return -202
+		end
+		return 0
+	end
+
+	export function cam_snap_hash(eng_ptr: *u8, cap_ptr: *u8): u64
+		local cap: *vt.VaporCapability = cap_ptr as *vt.VaporCapability
+		local ctx: *CameraVaporCtx = cap.user_ctx as *CameraVaporCtx
+		local h: u64 = 0x5641504F5243414D
+		h = vt.hash_mix_u64(h, ctx.nan_inf_cnt as u64)
+		h = vt.hash_mix_u64(h, ctx.sqrt_err_pct as u64)
+		h = vt.hash_mix_u64(h, f32_to_bits(ctx.cam.view_proj[0]) as u64)
+		return h
+	end
+
+	function make_move(mv: *vt.VaporMove, at_step: u32, act: u32)
+		vt.move_init(mv)
+		mv.kind = vt.MOVE_SMOKESCREEN
+		mv.cap_id = 1
+		mv.at_step = at_step
+		mv.param_u32 = act
+	end
+
+	// =========================================================================
+	// Suite 1: NetClient Protocol Chaos over Loopback Mock Noise_XX Server
+	// =========================================================================
+	function run_suite_1_net_client(cbs: *const VaporCbTable): u32
+		write_str("=== [1] NetClient Protocol Chaos (VAPOR + Loopback Noise_XX + ddmin) ===\n", 73)
+		local caught: u32 = 0
+
+		local nc_mem: *u8  = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local aux_mem: *u8 = vm.alloc_rw(65536)
+		if (nc_mem as u64) == 0 or (aux_mem as u64) == 0 then
+			write_str("  [ERROR] alloc failed\n", 23)
+			return 0
+		end
+		smem.zero(nc_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		smem.zero(aux_mem, 65536)
+
+		local base: u64 = aux_mem as u64
+		local srv: *MockNoiseServer       = base as *MockNoiseServer
+		local ctx: *NetClientVaporCtx     = (base + 256) as *NetClientVaporCtx
+		local eng: *veng.VaporEngine      = (base + 512) as *veng.VaporEngine
+		local caps: *vt.VaporCapability   = (base + 1024) as *vt.VaporCapability
+		local evs: *vt.VaporEvent         = (base + 2048) as *vt.VaporEvent
+		local cov: *vcov.VaporCoverage    = (base + 10240) as *vcov.VaporCoverage
+		local sbits: *u64                 = (base + 10496) as *u64
+		local tbits: *u64                 = (base + 12544) as *u64
+		local moves_in: *vt.VaporMove     = (base + 16384) as *vt.VaporMove
+		local moves_out: *vt.VaporMove    = (base + 24576) as *vt.VaporMove
+		local moves_scr: *vt.VaporMove    = (base + 32768) as *vt.VaporMove
+
+		if not mock_server_open_listener(srv) then
+			write_str("  [ERROR] mock_server_open_listener failed\n", 43)
+			vm.free(nc_mem, netc.NET_CLIENT_ALLOC_BYTES)
+			vm.free(aux_mem, 65536)
+			return 0
+		end
+
+		ctx.nc = nc_mem as *netc.NetClient
+		ctx.srv = srv
+
+		veng.engine_init(eng, caps, 4, evs, 64)
+		vcov.coverage_init(cov, sbits, 256, tbits, 256)
+		veng.engine_set_coverage(eng, cov)
+		veng.engine_set_step_dt(eng, 1_000_000)
+
+		local cap_def: vt.VaporCapability
+		smem.zero(&cap_def as *u8, sizeof(vt.VaporCapability))
+		cap_def.id = 1
+		cap_def.kind = vt.CAP_KIND_CUSTOM
+		cap_def.user_ctx = ctx as u64
+		cap_def.apply_move_fn = cbs.nc_apply_move_fn
+		cap_def.step_fn = cbs.nc_step_fn
+		cap_def.check_inv_fn = cbs.nc_check_inv_fn
+		cap_def.snap_hash_fn = cbs.nc_snap_hash_fn
+		cap_def.reset_fn = cbs.nc_reset_fn
+		veng.engine_register_cap(eng, &cap_def)
+
+		local res: vt.VaporResult
+		local plan: vscn.VaporShrinkPlan
+
+		// ---- Probe 1a: Duplicate S2C_LOGIN_OK wipes inv/equip/bank/pray_active_mask + ddmin ----
+		ctx.probe_mode = NC_MODE_DUP_LOGIN
+		local i: u32 = 0
+		while i < 12 do
+			if i == 1 then
+				make_move(&moves_in[i as usize], i, NC_ACT_LOGIN_OK)
+			elseif i == 5 then
+				make_move(&moves_in[i as usize], i, NC_ACT_GRANT_ITEMS)
+			elseif i == 10 then
+				make_move(&moves_in[i as usize], i, NC_ACT_LOGIN_OK)
+			elseif (i & 1) == 0 then
+				make_move(&moves_in[i as usize], i, NC_ACT_PONG_NOISE)
+			else
+				make_move(&moves_in[i as usize], i, NC_ACT_VARP_NOISE)
+			end
+			i += 1
+		end
+		veng.engine_run_steps(eng, 0x1A01, 14, moves_in, 12, &res)
+		if res.passed == 0 and res.fail_inv_code == -101 then
+			plan.in_moves = moves_in
+			plan.out_moves = moves_out
+			plan.scratch_moves = moves_scr
+			plan.in_count = 12
+			plan.out_count = 0
+			plan.max_iters = 64
+			local sres: vt.VaporResult
+			vscn.scenario_shrink(eng, 0x1A01, 14, &plan, &sres)
+			write_str("  [CAUGHT] Probe 1a: Duplicate S2C_LOGIN_OK wiped inv/equip/bank/pray_active_mask (inv=", 87)
+			write_i64(res.fail_inv_code as i64)
+			write_str(", ddmin: 12 -> ", 15)
+			write_u64(plan.out_count as u64)
+			write_str(" moves)\n", 8)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1a\n", 20)
+		end
+
+		// ---- Probe 1b: Pre-login gameplay packets mutate state without logged_in check + ddmin ----
+		ctx.probe_mode = NC_MODE_PRELOGIN_MUT
+		i = 0
+		while i < 10 do
+			if i == 4 then
+				make_move(&moves_in[i as usize], i, NC_ACT_SKILL_UPDATE)
+			elseif i == 7 then
+				make_move(&moves_in[i as usize], i, NC_ACT_GRANT_ITEMS)
+			else
+				make_move(&moves_in[i as usize], i, NC_ACT_PONG_NOISE)
+			end
+			i += 1
+		end
+		veng.engine_run_steps(eng, 0x1B02, 12, moves_in, 10, &res)
+		if res.passed == 0 and res.fail_inv_code == -102 then
+			plan.in_moves = moves_in
+			plan.out_moves = moves_out
+			plan.scratch_moves = moves_scr
+			plan.in_count = 10
+			plan.out_count = 0
+			plan.max_iters = 64
+			local sres: vt.VaporResult
+			vscn.scenario_shrink(eng, 0x1B02, 12, &plan, &sres)
+			write_str("  [CAUGHT] Probe 1b: Pre-login S2C_SKILL_UPDATE/CONTAINER_SLOT mutated state with logged_in=0 (inv=", 99)
+			write_i64(res.fail_inv_code as i64)
+			write_str(", ddmin: 10 -> ", 15)
+			write_u64(plan.out_count as u64)
+			write_str(" move)\n", 7)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1b\n", 20)
+		end
+
+		// ---- Probe 1c: Duplicate entity_id in single S2C_GPI_SYNC / S2C_GNI_SYNC double-steps ----
+		ctx.probe_mode = NC_MODE_DUP_ENTITY_STEP
+		make_move(&moves_in[0], 0, NC_ACT_LOGIN_OK)
+		make_move(&moves_in[1], 1, NC_ACT_GPI_GNI_DUP_STEP)
+		veng.engine_run_steps(eng, 0x1C03, 4, moves_in, 2, &res)
+		if res.passed == 0 and res.fail_inv_code == -103 then
+			write_str("  [CAUGHT] Probe 1c: Duplicate entity_id in single GPI/GNI sync double-stepped entity (GPI x: 3222->", 100)
+			write_u64(ctx.gpi_double_x as u64)
+			write_str(", GNI y: 3220->", 15)
+			write_u64(ctx.gni_double_y as u64)
+			write_str(")\n", 2)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1c\n", 20)
+		end
+
+		// ---- Probe 1d: S2C_COMBAT_HIT 8-bit entity_id aliasing & inactive NPC match ----
+		ctx.probe_mode = NC_MODE_HIT_ALIAS_DEAD
+		make_move(&moves_in[0], 0, NC_ACT_LOGIN_OK)
+		make_move(&moves_in[1], 1, NC_ACT_HIT_ALIAS_DEAD)
+		veng.engine_run_steps(eng, 0x1D04, 4, moves_in, 2, &res)
+		if res.passed == 0 and res.fail_inv_code == -104 then
+			write_str("  [CAUGHT] Probe 1d: S2C_COMBAT_HIT tidx=1 aliased entity_id=257 AND matched despawned active=0 NPC\n", 100)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1d\n", 20)
+		end
+
+		// ---- Probe 1e: Oversized valid Noise frame (ct_len=1200 > MAX_OPEN_CT=1040) disconnects ----
+		ctx.probe_mode = NC_MODE_OVERSIZED_FRAME
+		make_move(&moves_in[0], 0, NC_ACT_LOGIN_OK)
+		make_move(&moves_in[1], 1, NC_ACT_OVERSIZED_FRAME)
+		veng.engine_run_steps(eng, 0x1E05, 4, moves_in, 2, &res)
+		if res.passed == 0 and res.fail_inv_code == -105 then
+			write_str("  [CAUGHT] Probe 1e: Valid Noise frame ct_len=1200 (<=16384, >MAX_OPEN_CT=1040) disconnected client\n", 100)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1e\n", 20)
+		end
+
+		// ---- Probe 1f: net_client_disconnect state leak ----
+		ctx.probe_mode = NC_MODE_DISCONNECT_LEAK
+		make_move(&moves_in[0], 0, NC_ACT_LOGIN_OK)
+		make_move(&moves_in[1], 1, NC_ACT_DISCONNECT_LEAK)
+		veng.engine_run_steps(eng, 0x1F06, 4, moves_in, 2, &res)
+		if res.passed == 0 and res.fail_inv_code == -106 then
+			write_str("  [CAUGHT] Probe 1f: net_client_disconnect leaked dialogue/bank/chat_seq/loc_seq (mask=", 87)
+			write_hex64(ctx.leak_mask as u64)
+			write_str(")\n", 2)
+			caught += 1
+		else
+			write_str("  [MISS]   Probe 1f\n", 20)
+		end
+
+		write_str("  [VAPOR]  Coverage: unique_states=", 35)
+		write_u64(cov.unique_states)
+		write_str(" unique_transitions=", 20)
+		write_u64(cov.unique_transitions)
+		write_str(" samples=", 9)
+		write_u64(cov.total_samples)
+		write_str("\n", 1)
+
+		if ctx.nc.connected ~= 0 then
+			netc.net_client_disconnect(ctx.nc)
+		end
+		mock_server_close_all(srv)
+		vm.free(nc_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(aux_mem, 65536)
+		return caught
+	end
+
+	// =========================================================================
+	// Suite 2: AudioMixer Voice-Slot Permanent Leak (audio/mixer.hydro)
+	// =========================================================================
+	function run_suite_2_audio_mixer(): u32
+		write_str("\n=== [2] AudioMixer 32-Voice Permanent Slot Leak (audio/mixer.hydro) ===\n", 73)
+		local mem: *u8 = vm.alloc_rw(8192)
+		if (mem as u64) == 0 then
+			return 0
+		end
+		smem.zero(mem, 8192)
+		local m: *mixer.AudioMixer = mem as *mixer.AudioMixer
+		local src_pcm: *i16 = ((mem as u64) + 2048) as *i16
+		local out_pcm: *i16 = ((mem as u64) + 4096) as *i16
+
+		local i: usize = 0
+		while i < 64 do
+			src_pcm[i] = 1000
+			i += 1
+		end
+
+		mixer.mixer_init(m)
+		local played: u32 = 0
+		local v: u32 = 0
+		while v < 32 do
+			local slot: i32 = mixer.mixer_play_sfx(m, src_pcm, 64, 0, 0)
+			if slot >= 0 then
+				m.voices[slot as usize].step_q16 = 0
+				m.voices[slot as usize].looping = 0
+				played += 1
+			end
+			v += 1
+		end
+
+		local b: u32 = 0
+		while b < 100 do
+			mixer.mixer_render_stereo_i16(m, out_pcm, 64)
+			b += 1
+		end
+
+		local stuck: u32 = 0
+		v = 0
+		while v < 32 do
+			if m.voices[v as usize].active ~= 0 then
+				stuck += 1
+			end
+			v += 1
+		end
+		local slot33: i32 = mixer.mixer_play_sfx(m, src_pcm, 64, 0, 0)
+
+		vm.free(mem, 8192)
+
+		if played == 32 and stuck == 32 and slot33 == -1 then
+			write_str("  [CAUGHT] Probe 2: All 32/32 voices with step_q16=0, looping=0 stuck active after 100 blocks; voice 33 returned ", 113)
+			write_i64(slot33 as i64)
+			write_str("\n", 1)
+			return 1
+		end
+		write_str("  [MISS]   Probe 2\n", 19)
+		return 0
+	end
+
+	// =========================================================================
+	// Suite 3: Camera Singular Projection & sqrt_f32 Accuracy Chaos
+	// =========================================================================
+	function run_suite_3_camera_chaos(cbs: *const VaporCbTable): u32
+		write_str("\n=== [3] Camera Singular Projection & sqrt_f32 Accuracy (render/camera.hydro) ===\n", 82)
+		local caught: u32 = 0
+
+		local mem: *u8 = vm.alloc_rw(32768)
+		if (mem as u64) == 0 then
+			return 0
+		end
+		smem.zero(mem, 32768)
+		local base: u64 = mem as u64
+		local ctx: *CameraVaporCtx       = base as *CameraVaporCtx
+		local eng: *veng.VaporEngine     = (base + 512) as *veng.VaporEngine
+		local caps: *vt.VaporCapability  = (base + 1024) as *vt.VaporCapability
+		local evs: *vt.VaporEvent        = (base + 2048) as *vt.VaporEvent
+		local moves: *vt.VaporMove       = (base + 8192) as *vt.VaporMove
+
+		veng.engine_init(eng, caps, 4, evs, 64)
+		veng.engine_set_step_dt(eng, 1_000_000)
+
+		local cap_def: vt.VaporCapability
+		smem.zero(&cap_def as *u8, sizeof(vt.VaporCapability))
+		cap_def.id = 1
+		cap_def.kind = vt.CAP_KIND_CUSTOM
+		cap_def.user_ctx = ctx as u64
+		cap_def.apply_move_fn = cbs.cam_apply_move_fn
+		cap_def.step_fn = cbs.cam_step_fn
+		cap_def.check_inv_fn = cbs.cam_check_inv_fn
+		cap_def.snap_hash_fn = cbs.cam_snap_hash_fn
+		cap_def.reset_fn = cbs.cam_reset_fn
+		veng.engine_register_cap(eng, &cap_def)
+
+		local res: vt.VaporResult
+
+		// 3a. fov_y_rad = 0.0 -> NaN/Inf in view_proj
+		make_move(&moves[0], 0, CAM_ACT_FOV_ZERO)
+		veng.engine_run_steps(eng, 0x3A01, 2, moves, 1, &res)
+		if res.passed == 0 and res.fail_inv_code == -201 then
+			write_str("  [CAUGHT] Probe 3a: camera_update(fov_y_rad=0.0) produced ", 59)
+			write_u64(ctx.nan_inf_cnt as u64)
+			write_str("/16 NaN/Inf elements in view_proj\n", 34)
+			caught += 1
+		end
+
+		// 3b. near_z == far_z -> NaN/Inf in view_proj
+		make_move(&moves[0], 0, CAM_ACT_NEAR_EQ_FAR)
+		veng.engine_run_steps(eng, 0x3B02, 2, moves, 1, &res)
+		if res.passed == 0 and res.fail_inv_code == -201 then
+			write_str("  [CAUGHT] Probe 3b: camera_update(near_z==far_z=10.0) produced ", 64)
+			write_u64(ctx.nan_inf_cnt as u64)
+			write_str("/16 NaN/Inf elements in view_proj\n", 34)
+			caught += 1
+		end
+
+		// 3c. dist = 1e6 & sqrt_f32(1e12) accuracy
+		make_move(&moves[0], 0, CAM_ACT_DIST_HUGE)
+		veng.engine_run_steps(eng, 0x3C03, 2, moves, 1, &res)
+		local s_actual: f32 = cam_mod.sqrt_f32(1000000000000.0)
+		if res.passed == 0 and res.fail_inv_code == -202 then
+			write_str("  [CAUGHT] Probe 3c: sqrt_f32(1e12) returned ", 45)
+			write_u64(s_actual as u64)
+			write_str(" (expected 1000000, error=", 26)
+			write_u64(ctx.sqrt_err_pct as u64)
+			write_str("%, ~244x off)\n", 14)
+			caught += 1
+		end
+
+		vm.free(mem, 32768)
+		return caught
+	end
+
+	// =========================================================================
+	// Suite 4: precompute_model_lighting Unbounded face_count OOB Proof
+	// =========================================================================
+	function run_suite_4_raster3d_oob(): u32
+		write_str("\n=== [4] precompute_model_lighting Unbounded face_count OOB (render/raster3d.hydro) ===\n", 88)
+		local model_mem: *u8 = vm.alloc_rw(65536)
+		local ndotl_mem: *u8 = vm.alloc_rw(16384)
+		if (model_mem as u64) == 0 or (ndotl_mem as u64) == 0 then
+			return 0
+		end
+		smem.zero(model_mem, 65536)
+		smem.zero(ndotl_mem, 16384)
+
+		local m: *rs578.Rs578Model = model_mem as *rs578.Rs578Model
+		local out_ndotl: *u32 = ndotl_mem as *u32
+
+		m.vert_count = 3
+		m.face_count = 2056 // RS578_MAX_FACES (2048) + 8 controlled overrun into our canary buffer
+		m.vx[0] = -128; m.vy[0] = 0;    m.vz[0] = 0
+		m.vx[1] = 128;  m.vy[1] = 0;    m.vz[1] = 0
+		m.vx[2] = 0;    m.vy[2] = -256; m.vz[2] = 0
+
+		// Place 8 canary u32 values immediately past index 2048 (RS578_MAX_FACES)
+		local ci: usize = 0
+		while ci < 8 do
+			out_ndotl[2048 + ci] = 0xDEADBEEF
+			ci += 1
+		end
+
+		local br: u8 = rast.precompute_model_lighting(m, out_ndotl)
+		local _ = br
+
+		local clobbered: u32 = 0
+		ci = 0
+		while ci < 8 do
+			if out_ndotl[2048 + ci] ~= 0xDEADBEEF then
+				clobbered += 1
+			end
+			ci += 1
+		end
+
+		vm.free(model_mem, 65536)
+		vm.free(ndotl_mem, 16384)
+
+		if clobbered == 8 then
+			write_str("  [CAUGHT] Probe 4: precompute_model_lighting(face_count=2056) clobbered ", 73)
+			write_u64(clobbered as u64)
+			write_str("/8 canary u32s past RS578_MAX_FACES=2048!\n", 42)
+			return 1
+		end
+		write_str("  [MISS]   Probe 4\n", 19)
+		return 0
+	end
+
+	// =========================================================================
+	// Suite 5: RPAK O(N^2) Scaling Benchmark & 8193 Duplicate-Chunk Cliff
+	// =========================================================================
+	function build_rpak_in_mem(buf: *u8, chunk_count: u32, dup_last_to_zero: bool): usize
+		local n: u64 = chunk_count as u64
+		local toc_off: u64 = 64
+		local data_start: u64 = toc_off + n * 48
+		local total_bytes: u64 = data_start + n * 4
+		local base: u64 = buf as u64
+
+		local hdr: *rpak.RpakHeader = buf as *rpak.RpakHeader
+		hdr.magic = rpak.RPAK_MAGIC
+		hdr.version = rpak.RPAK_VERSION
+		hdr.flags = 0
+		hdr.chunk_count = chunk_count
+		hdr.toc_offset = toc_off as u32
+		hdr.total_bytes = total_bytes
+		hdr.created_tick = 1
+
+		local i: u64 = 0
+		while i < n do
+			local d_off: u64 = data_start + i * 4
+			local d_ptr: *u8 = (base + d_off) as *u8
+			d_ptr[0] = (i & 0xFF) as u8
+			d_ptr[1] = ((i >> 8) & 0xFF) as u8
+			d_ptr[2] = 0x5A
+			d_ptr[3] = 0xA5
+			local crc: u32 = crc32c.hash(d_ptr, 4)
+
+			local ent: *rpak.RpakTocEntry = (base + toc_off + i * 48) as *rpak.RpakTocEntry
+			ent.chunk_type = rpak.RPAK_TYPE_MODEL
+			ent.flags = 0
+			if dup_last_to_zero and i == n - 1 then
+				ent.chunk_id = 0
+			else
+				ent.chunk_id = i as u32
+			end
+			ent.offset = d_off
+			ent.comp_size = 4
+			ent.raw_size = 4
+			ent.crc32c = crc
+			ent._pad = 0
+			ent.name_hash = i
+			ent.reserved = 0
+			i += 1
+		end
+
+		local body_ptr: *const u8 = (base + 64) as *const u8
+		blake3.hash(body_ptr, (total_bytes - 64) as usize, &hdr.blake3_root[0], 32)
+		return total_bytes as usize
+	end
+
+	function run_suite_5_rpak_bench_and_cliff(rpak_buf: *u8): u32
+		write_str("\n=== [5] RPAK O(N^2) Scaling Benchmark & 8193 Duplicate-Chunk Cliff (common/rpak.hydro) ===\n", 92)
+		local sizes: [4]u32
+		sizes[0] = 64
+		sizes[1] = 1024
+		sizes[2] = 4096
+		sizes[3] = 8192
+
+		local s: usize = 0
+		while s < 4 do
+			local cnt: u32 = sizes[s]
+			local len: usize = build_rpak_in_mem(rpak_buf, cnt, false)
+			local t0: u64 = ostime.clock_monotonic_ns()
+			local rc: i32 = rpak.rpak_validate_archive(rpak_buf, len)
+			local t1: u64 = ostime.clock_monotonic_ns()
+			local us: u64 = (t1 - t0) / 1000
+			write_str("  [BENCH]  rpak_validate_archive(N=", 35)
+			write_u64(cnt as u64)
+			write_str("): rc=", 6)
+			write_i64(rc as i64)
+			write_str(", elapsed=", 10)
+			write_u64(us)
+			write_str(" us\n", 4)
+			s += 1
+		end
+
+		// Control: N=8192 with duplicate (type=24, id=0) at chunk 8191 MUST return -10
+		local len_8192_dup: usize = build_rpak_in_mem(rpak_buf, 8192, true)
+		local rc_8192_dup: i32 = rpak.rpak_validate_archive(rpak_buf, len_8192_dup)
+
+		// Cliff: N=8193 with duplicate (type=24, id=0) at chunk 8192 silently returns 0!
+		local len_8193_dup: usize = build_rpak_in_mem(rpak_buf, 8193, true)
+		local t0: u64 = ostime.clock_monotonic_ns()
+		local rc_8193_dup: i32 = rpak.rpak_validate_archive(rpak_buf, len_8193_dup)
+		local t1: u64 = ostime.clock_monotonic_ns()
+		local us_8193: u64 = (t1 - t0) / 1000
+
+		if rc_8192_dup == -10 and rc_8193_dup == 0 then
+			write_str("  [CAUGHT] Probe 5: Duplicate (type=24, id=0) rejected at N=8192 (rc=", 69)
+			write_i64(rc_8192_dup as i64)
+			write_str(") but SILENTLY ACCEPTED at N=8193 (rc=", 38)
+			write_i64(rc_8193_dup as i64)
+			write_str(", elapsed=", 10)
+			write_u64(us_8193)
+			write_str(" us)\n", 5)
+			return 1
+		end
+		write_str("  [MISS]   Probe 5\n", 19)
+		return 0
+	end
+
+	// =========================================================================
+	// Suite 6: RS578 Decode & RPAK Lookup Latency Microbenchmarks
+	// =========================================================================
+	function run_suite_6_rs578_and_rpak_lookup(rpak_buf: *u8)
+		write_str("\n=== [6] RS578 Decode & RPAK Lookup Latency Benchmarks ===\n", 59)
+		write_str("  [INFO]   common/rs578_cache.hydro: unpack_palette_archive is module-private (not exported); benchmarking rs578_decode_map_buf + rpak_find_chunk_by_id\n", 152)
+
+		// 6a. RPAK linear-scan worst-case lookup latency (1000x last chunk in 8192-chunk archive)
+		local len: usize = build_rpak_in_mem(rpak_buf, 8192, false)
+		local entry: rpak.RpakTocEntry
+		local hits: u32 = 0
+		local t0: u64 = ostime.clock_monotonic_ns()
+		local k: u32 = 0
+		while k < 1000 do
+			if rpak.rpak_find_chunk_by_id(rpak_buf, len, rpak.RPAK_TYPE_MODEL, 8191, &entry) == 0 then
+				hits += 1
+			end
+			k += 1
+		end
+		local t1: u64 = ostime.clock_monotonic_ns()
+		local total_us: u64 = (t1 - t0) / 1000
+		local ns_per: u64 = (t1 - t0) / 1000
+		write_str("  [BENCH]  rpak_find_chunk_by_id (1000x worst-case N=8192, hits=", 64)
+		write_u64(hits as u64)
+		write_str("): total=", 9)
+		write_u64(total_us)
+		write_str(" us (", 5)
+		write_u64(ns_per)
+		write_str(" ns/lookup)\n", 12)
+
+		// 6b. rs578_decode_map_buf latency on synthetic 64x64x4 terrain map (50 iterations)
+		local map_mem: *u8 = vm.alloc_rw(131072)
+		if (map_mem as u64) ~= 0 then
+			smem.zero(map_mem, 131072)
+			local raw_map: *u8 = map_mem
+			local chunk: *terrain.TerrainChunk = ((map_mem as u64) + 32768) as *terrain.TerrainChunk
+			// 4 planes * 64 * 64 tiles = 16384 tiles; opcode 0 = terminate tile
+			local raw_len: usize = 16384
+			local ok_cnt: u32 = 0
+			local m0: u64 = ostime.clock_monotonic_ns()
+			local iter: u32 = 0
+			while iter < 50 do
+				if rs578.rs578_decode_map_buf(raw_map, raw_len, 50, 50, chunk) == 0 then
+					ok_cnt += 1
+				end
+				iter += 1
+			end
+			local m1: u64 = ostime.clock_monotonic_ns()
+			local map_us: u64 = (m1 - m0) / 1000
+			write_str("  [BENCH]  rs578_decode_map_buf (50x 64x64x4 map, ok=", 53)
+			write_u64(ok_cnt as u64)
+			write_str("): total=", 9)
+			write_u64(map_us)
+			write_str(" us (", 5)
+			write_u64(map_us / 50)
+			write_str(" us/decode)\n", 12)
+			vm.free(map_mem, 131072)
+		end
+
+		// 6c. rs578_hsl_to_argb full 65536-entry palette sweep latency
+		local h0: u64 = ostime.clock_monotonic_ns()
+		local acc: u32 = 0
+		local hsl: u32 = 0
+		while hsl < 65536 do
+			acc = acc ^ rs578.rs578_hsl_to_argb(hsl as u16)
+			hsl += 1
+		end
+		local h1: u64 = ostime.clock_monotonic_ns()
+		local hsl_us: u64 = (h1 - h0) / 1000
+		write_str("  [BENCH]  rs578_hsl_to_argb (65536 entries, xor=", 49)
+		write_hex64(acc as u64)
+		write_str("): elapsed=", 11)
+		write_u64(hsl_us)
+		write_str(" us\n", 4)
+	end
+
+	export function run_test(cbs: *const VaporCbTable): i64
+		if _abi_fp_guard() ~= 0 then
+			return 99
+		end
+
+		write_str("=========================================================================\n", 74)
+		write_str("  VAPOR Deterministic Chaos Suite #3 - Voidscape Client & Render/Packer\n", 72)
+		write_str("=========================================================================\n", 74)
+
+		local total_caught: u32 = 0
+		total_caught += run_suite_1_net_client(cbs)
+		total_caught += run_suite_2_audio_mixer()
+		total_caught += run_suite_3_camera_chaos(cbs)
+		total_caught += run_suite_4_raster3d_oob()
+
+		local rpak_buf: *u8 = vm.alloc_rw(1048576)
+		if (rpak_buf as u64) ~= 0 then
+			smem.zero(rpak_buf, 1048576)
+			total_caught += run_suite_5_rpak_bench_and_cliff(rpak_buf)
+			run_suite_6_rs578_and_rpak_lookup(rpak_buf)
+			vm.free(rpak_buf, 1048576)
+		end
+
+		write_str("\n=========================================================================\n", 75)
+		write_str("  SUMMARY: ", 11)
+		write_u64(total_caught as u64)
+		write_str("/12 adversarial defect probes [CAUGHT] cleanly (0 crashes, 0 hangs)\n", 68)
+		write_str("=========================================================================\n", 74)
+
+		if total_caught == 12 then
+			return 0
+		end
+		return 1
+	end
+
+end
