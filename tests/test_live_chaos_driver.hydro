@@ -1,0 +1,654 @@
+// tests/test_live_chaos_driver.hydro — Live Protocol & Process Chaos Driver for voidscape-server
+// Connects over real TCP + Noise_XX to a running `voidscape-server` (or TCP fault proxy)
+// and executes targeted chaos / authority / durability / protocol probes.
+
+import "std/cli.asm" as cli
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/mem.asm" as smem
+import "std/str.asm" as sstr
+import "std/crypto/noise.asm" as noise
+import "std/crypto/random.asm" as rng
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/server/auth.hydro.asm" as auth
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const STDOUT_FD: i64 = 1
+const STDERR_FD: i64 = 2
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const ITEM_COINS: u32 = 995
+const ITEM_BRONZE_SCIMITAR: u32 = 1321
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	function print_str(fd: i64, s: *const u8, n: usize)
+		osfs.write(fd, s, n)
+	end
+
+	function print_cstr(fd: i64, s: *const u8)
+		local n: usize = sstr.len(s)
+		if n > 0 then
+			osfs.write(fd, s, n)
+		end
+	end
+
+	function print_u64(fd: i64, v: u64)
+		local buf: [32]u8
+		local n: usize = 0
+		if v == 0 then
+			buf[0] = 48
+			osfs.write(fd, &buf[0], 1)
+			return
+		end
+		local x: u64 = v
+		while x > 0 do
+			buf[n] = (48 + (x % 10)) as u8
+			x = x / 10
+			n += 1
+		end
+		local i: usize = 0
+		while i < (n / 2) do
+			local tmp: u8 = buf[i]
+			buf[i] = buf[n - 1 - i]
+			buf[n - 1 - i] = tmp
+			i += 1
+		end
+		osfs.write(fd, &buf[0], n)
+	end
+
+	function print_hex_bytes(fd: i64, src: *const u8, len: usize)
+		local hex: *const u8 = "0123456789abcdef"
+		local out: [256]u8
+		local pos: usize = 0
+		local i: usize = 0
+		while i < len and pos + 2 <= 256 do
+			local b: u8 = src[i]
+			out[pos + 0] = hex[(b >> 4) as usize]
+			out[pos + 1] = hex[(b & 0x0F) as usize]
+			pos += 2
+			i += 1
+		end
+		osfs.write(fd, &out[0], pos)
+	end
+
+	function parse_u64(s: *const u8): u64
+		if s == (0 as *const u8) then return 0 end
+		local v: u64 = 0
+		local i: usize = 0
+		while s[i] ~= 0 do
+			local c: u8 = s[i]
+			if c >= 48 and c <= 57 then
+				v = v * 10 + ((c - 48) as u64)
+			else
+				break
+			end
+			i += 1
+		end
+		return v
+	end
+
+	function str_eq(a: *const u8, b: *const u8): bool
+		if a == (0 as *const u8) or b == (0 as *const u8) then return false end
+		local i: usize = 0
+		while true do
+			if a[i] ~= b[i] then return false end
+			if a[i] == 0 then return true end
+			i += 1
+		end
+		return false
+	end
+
+	function send_u16_prefixed(fd: i64, body: *const u8, body_len: usize): bool
+		local wire: [544]u8
+		if body_len > 540 then return false end
+		wire[0] = (body_len & 0xFF) as u8
+		wire[1] = ((body_len >> 8) & 0xFF) as u8
+		if body_len > 0 then
+			smem.copy(&wire[2], body, body_len)
+		end
+		return osnet.send_all(fd, &wire[0], body_len + 2) == ((body_len + 2) as isize)
+	end
+
+	function recv_exact(fd: i64, dst: *u8, want: usize, timeout_ms: u64): bool
+		local got: usize = 0
+		local start_ns: u64 = ostime.clock_monotonic_ns()
+		local limit_ns: u64 = timeout_ms * 1000000
+		while got < want do
+			local rv: isize = osnet.recv_some(fd, &dst[got], want - got)
+			if rv > 0 then
+				got += rv as usize
+			elseif rv == 0 then
+				return false
+			else
+				if (ostime.clock_monotonic_ns() - start_ns) >= limit_ns then
+					return false
+				end
+				ostime.sleep_ns(1000000)
+			end
+		end
+		return true
+	end
+
+	function poll_wait(nc: *netc.NetClient, ms: u64)
+		local start_ns: u64 = ostime.clock_monotonic_ns()
+		local end_ns: u64 = start_ns + ms * 1000000
+		while ostime.clock_monotonic_ns() < end_ns and nc.connected ~= 0 do
+			netc.net_client_poll(nc, ostime.clock_monotonic_ns())
+			ostime.sleep_ns(2000000)
+		end
+	end
+
+	function count_item(nc: *const netc.NetClient, item_id: u32): u64
+		local tot: u64 = 0
+		local i: usize = 0
+		while i < 28 do
+			if nc.inv_id[i] == item_id then tot += nc.inv_amt[i] as u64 end
+			i += 1
+		end
+		i = 0
+		while i < 32 do
+			if nc.bank_id[i] == item_id then tot += nc.bank_amt[i] as u64 end
+			i += 1
+		end
+		return tot
+	end
+
+	// ---- Probe 1: valid-login ----
+	function probe_valid_login(port: u16, acct_id: u64): i64
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		local ok: bool = netc.net_client_connect_account(nc, LOOPBACK_IPV4_NET, port, acct_id, ostime.clock_monotonic_ns())
+		if not ok then
+			print_cstr(STDOUT_FD, "[RESULT] valid-login FAILED_CONNECT\n")
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 1
+		end
+		poll_wait(nc, 150)
+		local got_login: u8 = nc.logged_in
+		local ping_ok: bool = netc.net_client_send_ping(nc)
+		poll_wait(nc, 150)
+		local pongs: u32 = nc.pong_count
+		netc.net_client_disconnect(nc)
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+		if got_login ~= 0 and ping_ok and pongs >= 1 then
+			print_cstr(STDOUT_FD, "[RESULT] valid-login OK pongs=")
+			print_u64(STDOUT_FD, pongs as u64)
+			print_cstr(STDOUT_FD, "\n")
+			return 0
+		end
+		print_cstr(STDOUT_FD, "[RESULT] valid-login FAILED_POLL\n")
+		return 2
+	end
+
+	// ---- Probe 2: chat-disconnect (sending C2S_CHAT 0x0006 disconnects client) ----
+	function probe_chat_disconnect(port: u16): i64
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		if not netc.net_client_connect_account(nc, LOOPBACK_IPV4_NET, port, 5001, ostime.clock_monotonic_ns()) then
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 10
+		end
+		poll_wait(nc, 150)
+		if nc.logged_in == 0 then
+			netc.net_client_disconnect(nc)
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 11
+		end
+		// Craft C2S_CHAT (opcode 0x0006) encrypted over nc.tx
+		local pt: [32]u8
+		local payload: [8]u8
+		payload[0] = 4; payload[1] = 104; payload[2] = 105; payload[3] = 33; payload[4] = 0
+		local pt_len: usize = proto.frame_write(&pt[0], 32, proto.C2S_CHAT, &payload[0], 5)
+		local wire: [64]u8
+		local wlen: usize = proto.noise_seal_frame(&nc.tx, &pt[0], pt_len, &wire[0], 64)
+		if wlen == 0 or osnet.send_all(nc.fd, &wire[0], wlen) ~= (wlen as isize) then
+			netc.net_client_disconnect(nc)
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 12
+		end
+		poll_wait(nc, 250)
+		local still_conn: u8 = nc.connected
+		netc.net_client_disconnect(nc)
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+		if still_conn == 0 then
+			print_cstr(STDOUT_FD, "[CAUGHT] live_chat_disconnect: sending defined C2S_CHAT (0x0006) instantly disconnected client\n")
+			return 0
+		end
+		print_cstr(STDOUT_FD, "[HOLD] live_chat_disconnect: client stayed connected\n")
+		return 0
+	end
+
+	// ---- Probe 3: preauth-ping (Noise_XX complete, NO C2S_LOGIN, spam C2S_PING) ----
+	function probe_preauth_ping(port: u16): i64
+		local fd: i64 = osnet.tcp_connect(LOOPBACK_IPV4_NET, port)
+		if fd < 0 then return 20 end
+		osnet.set_sockopt(fd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
+		local hs: noise.NoiseState
+		local keys: [64]u8
+		if rng.fill_bytes(&keys[0], 64) ~= 0 then osnet.close(fd as i32); return 20 end
+		local prologue: *const u8 = "RS2009_v0578"
+		local cfg: noise.NoiseConfig
+		cfg.pattern = noise.NOISE_PAT_XX
+		cfg.is_initiator = noise.NOISE_INITIATOR
+		cfg.prologue = prologue as u64
+		cfg.prologue_len = 12
+		cfg.s_priv = &keys[0] as u64
+		cfg.s_pub = 0
+		cfg.e_priv = &keys[32] as u64
+		cfg.rs_pub = 0
+		if not noise.init(&hs, &cfg) then osnet.close(fd as i32); return 20 end
+
+		local m1: [64]u8
+		local mp1: noise.MessageParams
+		smem.zero(&mp1 as *u8, sizeof(noise.MessageParams))
+		mp1.dst = &m1[0] as u64
+		mp1.dst_cap = 64
+		local m1_len: usize, ok1: bool = noise.write_message(&hs, &mp1)
+		if not ok1 or not send_u16_prefixed(fd, &m1[0], m1_len) then
+			osnet.close(fd as i32); return 21
+		end
+		osnet.set_nonblock(fd, 1)
+		local lbuf: [2]u8
+		if not recv_exact(fd, &lbuf[0], 2, 2000) then osnet.close(fd as i32); return 22 end
+		local m2_len: usize = (lbuf[0] as usize) | ((lbuf[1] as usize) << 8)
+		local m2: [256]u8
+		if m2_len == 0 or m2_len > 256 or not recv_exact(fd, &m2[0], m2_len, 2000) then osnet.close(fd as i32); return 23 end
+		local pt2: [256]u8
+		local mp2: noise.MessageParams
+		smem.zero(&mp2 as *u8, sizeof(noise.MessageParams))
+		mp2.src = &m2[0] as u64
+		mp2.src_len = m2_len as u64
+		mp2.dst = &pt2[0] as u64
+		mp2.dst_cap = 256
+		local _d2: usize, ok2: bool = noise.read_message(&hs, &mp2)
+		if not ok2 then osnet.close(fd as i32); return 24 end
+		local m3: [128]u8
+		local mp3: noise.MessageParams
+		smem.zero(&mp3 as *u8, sizeof(noise.MessageParams))
+		mp3.dst = &m3[0] as u64
+		mp3.dst_cap = 128
+		local m3_len: usize, ok3: bool = noise.write_message(&hs, &mp3)
+		if not ok3 or not send_u16_prefixed(fd, &m3[0], m3_len) then osnet.close(fd as i32); return 25 end
+		local tx: noise.NoiseCipher
+		local rx: noise.NoiseCipher
+		noise.split(&hs, &tx, &rx)
+
+		// Now in CONN_AUTH_WAIT — do NOT send C2S_LOGIN! Send 8 C2S_PING frames!
+		local pongs: u64 = 0
+		local i: u32 = 0
+		while i < 8 do
+			local pt: [16]u8
+			local pt_len: usize = proto.frame_write(&pt[0], 16, proto.C2S_PING, 0 as *const u8, 0)
+			local wire: [64]u8
+			local wlen: usize = proto.noise_seal_frame(&tx, &pt[0], pt_len, &wire[0], 64)
+			if wlen == 0 or osnet.send_all(fd, &wire[0], wlen) ~= (wlen as isize) then break end
+			local rwire: [66]u8
+			if not recv_exact(fd, &rwire[0], 2, 1000) then break end
+			local ct_len: usize = (rwire[0] as usize) | ((rwire[1] as usize) << 8)
+			if ct_len == 0 or ct_len > 64 then break end
+			if not recv_exact(fd, &rwire[2], ct_len, 1000) then break end
+			local rpt: [64]u8
+			local rpt_len: isize = proto.noise_open_frame(&rx, &rwire[0], ct_len + 2, &rpt[0], 64)
+			if rpt_len >= 4 then
+				local hdr: proto.PktHeader
+				local poff: usize = 0
+				if proto.frame_read(&rpt[0], rpt_len as usize, &hdr, &poff) and hdr.opcode == proto.S2C_PONG then
+					pongs += 1
+				end
+			end
+			i += 1
+		end
+		osnet.close(fd as i32)
+		if pongs > 0 then
+			print_cstr(STDOUT_FD, "[CAUGHT] live_preauth_ping: server answered ")
+			print_u64(STDOUT_FD, pongs)
+			print_cstr(STDOUT_FD, "/8 C2S_PING frames in CONN_AUTH_WAIT without authentication\n")
+		else
+			print_cstr(STDOUT_FD, "[HOLD] live_preauth_ping: server rejected unauthenticated C2S_PING\n")
+		end
+		return 0
+	end
+
+	// ---- Probe 4: remote-bypass (C2S_SKILL_ACTION(100) teleport + C2S_BANK_OP from spawn) ----
+	function probe_remote_bypass(port: u16): i64
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		if not netc.net_client_connect_account(nc, LOOPBACK_IPV4_NET, port, 5002, ostime.clock_monotonic_ns()) then
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 30
+		end
+		poll_wait(nc, 150)
+		local start_x: u16 = nc.local_player.curr_x
+		local start_y: u16 = nc.local_player.curr_y
+		local start_p: u8  = nc.local_player.plane
+
+		// 4a: Send C2S_SKILL_ACTION(skill_kind=100, node_tier=0, aux_flag=36773) from Lumbridge spawn -> Castle staircase teleport!
+		netc.net_client_send_skill_action(nc, 100, 0, 36773)
+		poll_wait(nc, 200)
+		local after_x: u16 = nc.local_player.curr_x
+		local after_y: u16 = nc.local_player.curr_y
+		local after_p: u8  = nc.local_player.plane
+
+		// 4b: Send C2S_BANK_OP (deposit 500 coins) without ever opening a bank or standing near a bank booth!
+		local bank_before: u64 = 0
+		local bi: usize = 0
+		while bi < 32 do
+			if nc.bank_id[bi] == ITEM_COINS then bank_before += nc.bank_amt[bi] as u64 end
+			bi += 1
+		end
+		netc.net_client_send_bank_op(nc, 0, ITEM_COINS, 500)
+		poll_wait(nc, 200)
+		local bank_after: u64 = 0
+		bi = 0
+		while bi < 32 do
+			if nc.bank_id[bi] == ITEM_COINS then bank_after += nc.bank_amt[bi] as u64 end
+			bi += 1
+		end
+
+		netc.net_client_disconnect(nc)
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+
+		if after_p ~= start_p or after_x ~= start_x or after_y ~= start_y then
+			print_cstr(STDOUT_FD, "[CAUGHT] live_remote_teleport_bypass: C2S_SKILL_ACTION(100, obj=36773) teleported player from (")
+			print_u64(STDOUT_FD, start_x as u64); print_cstr(STDOUT_FD, ","); print_u64(STDOUT_FD, start_y as u64); print_cstr(STDOUT_FD, ",p"); print_u64(STDOUT_FD, start_p as u64)
+			print_cstr(STDOUT_FD, ") to (")
+			print_u64(STDOUT_FD, after_x as u64); print_cstr(STDOUT_FD, ","); print_u64(STDOUT_FD, after_y as u64); print_cstr(STDOUT_FD, ",p"); print_u64(STDOUT_FD, after_p as u64)
+			print_cstr(STDOUT_FD, ") with zero proximity check\n")
+		else
+			print_cstr(STDOUT_FD, "[HOLD] live_remote_teleport_bypass: teleport rejected\n")
+		end
+
+		if bank_after == bank_before + 500 then
+			print_cstr(STDOUT_FD, "[CAUGHT] live_remote_bank_bypass: C2S_BANK_OP deposited 500 GP remotely without bank open/proximity (bank ")
+			print_u64(STDOUT_FD, bank_before); print_cstr(STDOUT_FD, " -> "); print_u64(STDOUT_FD, bank_after); print_cstr(STDOUT_FD, ")\n")
+		else
+			print_cstr(STDOUT_FD, "[HOLD] live_remote_bank_bypass: remote bank op rejected\n")
+		end
+		return 0
+	end
+
+	// ---- Probe 5: ge-dupe-phase1 (A sells scimitar to B for 32 GP; A logs out & fsyncs; B stays online until server SIGTERM) ----
+	function probe_ge_dupe_phase1(port: u16): i64
+		local ncA: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		local ncB: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if ncA == (0 as *netc.NetClient) or ncB == (0 as *netc.NetClient) then return 99 end
+
+		// First ensure BOTH accounts have a clean initial persisted baseline on disk (1000 GP, 1 Bronze Scimitar each)
+		if not netc.net_client_connect_account(ncA, LOOPBACK_IPV4_NET, port, 7001, ostime.clock_monotonic_ns()) then return 40 end
+		poll_wait(ncA, 120)
+		netc.net_client_disconnect(ncA)
+		if not netc.net_client_connect_account(ncB, LOOPBACK_IPV4_NET, port, 7002, ostime.clock_monotonic_ns()) then return 41 end
+		poll_wait(ncB, 120)
+		netc.net_client_disconnect(ncB)
+		ostime.sleep_ns(100000000)
+
+		// Now reconnect both A and B
+		if not netc.net_client_connect_account(ncA, LOOPBACK_IPV4_NET, port, 7001, ostime.clock_monotonic_ns()) then return 42 end
+		if not netc.net_client_connect_account(ncB, LOOPBACK_IPV4_NET, port, 7002, ostime.clock_monotonic_ns()) then return 43 end
+		poll_wait(ncA, 150)
+		poll_wait(ncB, 150)
+
+		// B buys 1 Bronze Scimitar (1321) at 32 GP; A sells 1 Bronze Scimitar at 32 GP
+		// Result in memory: A has 1032 GP, 0 scimitars; B has 968 GP, 2 scimitars!
+		//Wait: we want B (who gets the scimitar) to log out and save (2 scimitars, 968 GP) while A stays connected (on disk A still has 1 scimitar, 1000 GP) -> Total after SIGTERM = 3 scimitars & 1968 GP (1 duplicated scimitar!) OR A logs out (1032 GP) & B crashes (1000 GP) -> 2032 GP (+32 GP duped!)
+		netc.net_client_send_ge_offer(ncB, 0, ITEM_BRONZE_SCIMITAR, 32, 1)
+		poll_wait(ncB, 100)
+		netc.net_client_send_ge_offer(ncA, 1, ITEM_BRONZE_SCIMITAR, 32, 1)
+		poll_wait(ncA, 150)
+		poll_wait(ncB, 150)
+
+		print_cstr(STDOUT_FD, "[GE_PRE_CRASH] A_coins="); print_u64(STDOUT_FD, count_item(ncA, ITEM_COINS))
+		print_cstr(STDOUT_FD, " A_scim="); print_u64(STDOUT_FD, count_item(ncA, ITEM_BRONZE_SCIMITAR))
+		print_cstr(STDOUT_FD, " B_coins="); print_u64(STDOUT_FD, count_item(ncB, ITEM_COINS))
+		print_cstr(STDOUT_FD, " B_scim="); print_u64(STDOUT_FD, count_item(ncB, ITEM_BRONZE_SCIMITAR))
+		print_cstr(STDOUT_FD, "\n")
+
+		// B logs out cleanly -> conn_close -> persist_save_blob(7002) commits B's 2 scimitars!
+		// A stays connected -> when caller sends SIGTERM to voidscape-server, A is NEVER saved!
+		netc.net_client_disconnect(ncB)
+		ostime.sleep_ns(100000000)
+		print_cstr(STDOUT_FD, "[PHASE1_READY]\n")
+		// Wait briefly for server SIGTERM so socket closes from server side without A sending C2S_LOGOUT
+		local wait_ns: u64 = ostime.clock_monotonic_ns() + 3000000000
+		while ostime.clock_monotonic_ns() < wait_ns and ncA.connected ~= 0 do
+			netc.net_client_poll(ncA, ostime.clock_monotonic_ns())
+			ostime.sleep_ns(20000000)
+		end
+		vm.free(ncA as *u8, sizeof(netc.NetClient))
+		vm.free(ncB as *u8, sizeof(netc.NetClient))
+		return 0
+	end
+
+	// ---- Probe 6: ge-dupe-phase2 (reconnect A & B after server restart, audit total items/GP!) ----
+	function probe_ge_dupe_phase2(port: u16): i64
+		local ncA: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		local ncB: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if ncA == (0 as *netc.NetClient) or ncB == (0 as *netc.NetClient) then return 99 end
+		if not netc.net_client_connect_account(ncA, LOOPBACK_IPV4_NET, port, 7001, ostime.clock_monotonic_ns()) then return 44 end
+		if not netc.net_client_connect_account(ncB, LOOPBACK_IPV4_NET, port, 7002, ostime.clock_monotonic_ns()) then return 45 end
+		poll_wait(ncA, 200)
+		poll_wait(ncB, 200)
+		local ac: u64 = count_item(ncA, ITEM_COINS)
+		local as_: u64 = count_item(ncA, ITEM_BRONZE_SCIMITAR)
+		local bc: u64 = count_item(ncB, ITEM_COINS)
+		local bs_: u64 = count_item(ncB, ITEM_BRONZE_SCIMITAR)
+		netc.net_client_disconnect(ncA)
+		netc.net_client_disconnect(ncB)
+		vm.free(ncA as *u8, sizeof(netc.NetClient))
+		vm.free(ncB as *u8, sizeof(netc.NetClient))
+		print_cstr(STDOUT_FD, "[GE_POST_RESTART] A_coins="); print_u64(STDOUT_FD, ac)
+		print_cstr(STDOUT_FD, " A_scim="); print_u64(STDOUT_FD, as_)
+		print_cstr(STDOUT_FD, " B_coins="); print_u64(STDOUT_FD, bc)
+		print_cstr(STDOUT_FD, " B_scim="); print_u64(STDOUT_FD, bs_)
+		print_cstr(STDOUT_FD, " TOTAL_SCIM="); print_u64(STDOUT_FD, as_ + bs_)
+		print_cstr(STDOUT_FD, "\n")
+		if (as_ + bs_) > 2 then
+			print_cstr(STDOUT_FD, "[CAUGHT] live_sigterm_ge_dupe: Bronze Scimitar duplicated across live server SIGTERM+restart (2 -> ")
+			print_u64(STDOUT_FD, as_ + bs_)
+			print_cstr(STDOUT_FD, ")\n")
+		else
+			print_cstr(STDOUT_FD, "[HOLD] live_sigterm_ge_dupe: item conservation held\n")
+		end
+		return 0
+	end
+
+	// ---- Probe 7: token-gen (emit deterministic Ed25519 pubkey + short-lived token [0..2]) ----
+	function make_test_token(pub32_out: *u8, tok88_out: *u8): bool
+		local seed32: [32]u8
+		local i: usize = 0
+		while i < 32 do
+			seed32[i] = ((i * 13 + 0x29) & 0xFF) as u8
+			i += 1
+		end
+		if not auth.auth_derive_pubkey(pub32_out, &seed32[0]) then return false end
+		local tok: auth.SessionToken
+		if not auth.auth_issue_token(&tok, 777, 0, 2, &seed32[0], pub32_out) then return false end
+		return auth.auth_token_serialize(&tok, tok88_out)
+	end
+
+	function probe_token_gen(): i64
+		local pub32: [32]u8
+		local tok88: [88]u8
+		if not make_test_token(&pub32[0], &tok88[0]) then return 50 end
+		print_cstr(STDOUT_FD, "PUBKEY=")
+		print_hex_bytes(STDOUT_FD, &pub32[0], 32)
+		print_cstr(STDOUT_FD, "\n")
+		return 0
+	end
+
+	function probe_token_login(port: u16): i64
+		local pub32: [32]u8
+		local tok88: [88]u8
+		if not make_test_token(&pub32[0], &tok88[0]) then return 51 end
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		local ok: bool = netc.net_client_connect_token(nc, LOOPBACK_IPV4_NET, port, &tok88[0], ostime.clock_monotonic_ns())
+		if not ok then
+			print_cstr(STDOUT_FD, "[TOKEN_LOGIN] REJECTED_CONNECT\n")
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 1
+		end
+		poll_wait(nc, 180)
+		local li: u8 = nc.logged_in
+		netc.net_client_disconnect(nc)
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+		if li ~= 0 then
+			print_cstr(STDOUT_FD, "[TOKEN_LOGIN] ACCEPTED\n")
+			return 0
+		end
+		print_cstr(STDOUT_FD, "[TOKEN_LOGIN] REJECTED_AUTH\n")
+		return 1
+	end
+
+	// ---- Probe 8: appearance-spam (Client A spams C2S_SET_APPEARANCE to overflow slow Client B's tx_buf) ----
+	function probe_appearance_spam(port: u16, count: u64): i64
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		if not netc.net_client_connect_account(nc, LOOPBACK_IPV4_NET, port, 8001, ostime.clock_monotonic_ns()) then
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 60
+		end
+		poll_wait(nc, 120)
+		local app: [16]u8
+		smem.zero(&app[0], 16)
+		local sent: u64 = 0
+		while sent < count and nc.connected ~= 0 do
+			app[0] = (sent & 1) as u8
+			app[1] = (sent & 7) as u8
+			if not netc.net_client_send_appearance(nc, &app[0]) then break end
+			if (sent & 15) == 0 then
+				netc.net_client_poll(nc, ostime.clock_monotonic_ns())
+			end
+			sent += 1
+		end
+		poll_wait(nc, 100)
+		netc.net_client_disconnect(nc)
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+		print_cstr(STDOUT_FD, "[SPAM_DONE] sent="); print_u64(STDOUT_FD, sent); print_cstr(STDOUT_FD, "\n")
+		return 0
+	end
+
+	// ---- Probe 9: hold-client (connect account 8002 and stay connected for N ms, report if kicked!) ----
+	function probe_hold_client(port: u16, hold_ms: u64): i64
+		local nc: *netc.NetClient = vm.alloc_rw(sizeof(netc.NetClient)) as *netc.NetClient
+		if nc == (0 as *netc.NetClient) then return 99 end
+		if not netc.net_client_connect_account(nc, LOOPBACK_IPV4_NET, port, 8002, ostime.clock_monotonic_ns()) then
+			vm.free(nc as *u8, sizeof(netc.NetClient))
+			return 61
+		end
+		poll_wait(nc, 150)
+		print_cstr(STDOUT_FD, "[VICTIM_CONNECTED]\n")
+		poll_wait(nc, hold_ms)
+		local alive: u8 = nc.connected
+		if alive ~= 0 then
+			netc.net_client_disconnect(nc)
+		end
+		vm.free(nc as *u8, sizeof(netc.NetClient))
+		if alive == 0 then
+			print_cstr(STDOUT_FD, "[VICTIM_STATUS] DISCONNECTED_BY_SERVER\n")
+			return 1
+		end
+		print_cstr(STDOUT_FD, "[VICTIM_STATUS] STAYED_ALIVE\n")
+		return 0
+	end
+
+	// ---- Probe 10: conn-close-fsync (14 accounts connect & disconnect together while observer pings) ----
+	function probe_conn_close_fsync(port: u16): i64
+		local stride: usize = sizeof(netc.NetClient)
+		local total: usize = stride * 15
+		local mem: *u8 = vm.alloc_rw(total)
+		if mem == (0 as *u8) then return 99 end
+		local i: usize = 0
+		local ok_cnt: u64 = 0
+		while i < 15 do
+			local c: *netc.NetClient = &mem[i * stride] as *netc.NetClient
+			if netc.net_client_connect_account(c, LOOPBACK_IPV4_NET, port, (9001 + i) as u64, ostime.clock_monotonic_ns()) then
+				ok_cnt += 1
+			end
+			i += 1
+		end
+		// Poll all briefly
+		i = 0
+		while i < 15 do
+			local c: *netc.NetClient = &mem[i * stride] as *netc.NetClient
+			if c.connected ~= 0 then netc.net_client_poll(c, ostime.clock_monotonic_ns()) end
+			i += 1
+		end
+		// Simultaneous logout burst for 14 clients, then measure observer (#14) ping RTT
+		local t0: u64 = ostime.clock_monotonic_ns()
+		i = 0
+		while i < 14 do
+			local c: *netc.NetClient = &mem[i * stride] as *netc.NetClient
+			if c.connected ~= 0 then netc.net_client_disconnect(c) end
+			i += 1
+		end
+		local obs: *netc.NetClient = &mem[14 * stride] as *netc.NetClient
+		local p0: u32 = obs.pong_count
+		netc.net_client_send_ping(obs)
+		local limit_ns: u64 = ostime.clock_monotonic_ns() + 5000000000
+		while obs.connected ~= 0 and obs.pong_count == p0 and ostime.clock_monotonic_ns() < limit_ns do
+			netc.net_client_poll(obs, ostime.clock_monotonic_ns())
+			ostime.sleep_ns(500000)
+		end
+		local rtt_us: u64 = (ostime.clock_monotonic_ns() - t0) / 1000
+		if obs.connected ~= 0 then netc.net_client_disconnect(obs) end
+		vm.free(mem, total)
+		print_cstr(STDOUT_FD, "[FSYNC_BURST] connected="); print_u64(STDOUT_FD, ok_cnt)
+		print_cstr(STDOUT_FD, " observer_rtt_us="); print_u64(STDOUT_FD, rtt_us)
+		print_cstr(STDOUT_FD, "\n")
+		return 0
+	end
+
+	function driver_main(argc: u64, argv: **const u8, _envp: **const u8): i64
+		local _g: i32 = _abi_fp_guard()
+		local probe: *const u8 = cli.find_flag(argc, argv, "--probe")
+		local port_s: *const u8 = cli.find_flag(argc, argv, "--port")
+		local arg_s: *const u8 = cli.find_flag(argc, argv, "--arg")
+		if probe == (0 as *const u8) then
+			print_cstr(STDERR_FD, "usage: test_live_chaos_driver --probe <name> --port <port> [--arg <n>]\n")
+			return 1
+		end
+		local port: u16 = parse_u64(port_s) as u16
+		local arg_n: u64 = parse_u64(arg_s)
+
+		if str_eq(probe, "valid-login") then
+			if arg_n == 0 then arg_n = 4001 end
+			return probe_valid_login(port, arg_n)
+		elseif str_eq(probe, "chat-disconnect") then
+			return probe_chat_disconnect(port)
+		elseif str_eq(probe, "preauth-ping") then
+			return probe_preauth_ping(port)
+		elseif str_eq(probe, "remote-bypass") then
+			return probe_remote_bypass(port)
+		elseif str_eq(probe, "ge-dupe-phase1") then
+			return probe_ge_dupe_phase1(port)
+		elseif str_eq(probe, "ge-dupe-phase2") then
+			return probe_ge_dupe_phase2(port)
+		elseif str_eq(probe, "token-gen") then
+			return probe_token_gen()
+		elseif str_eq(probe, "token-login") then
+			return probe_token_login(port)
+		elseif str_eq(probe, "appearance-spam") then
+			if arg_n == 0 then arg_n = 400 end
+			return probe_appearance_spam(port, arg_n)
+		elseif str_eq(probe, "hold-client") then
+			if arg_n == 0 then arg_n = 1500 end
+			return probe_hold_client(port, arg_n)
+		elseif str_eq(probe, "conn-close-fsync") then
+			return probe_conn_close_fsync(port)
+		end
+		print_cstr(STDERR_FD, "unknown probe\n")
+		return 2
+	end
+
+end
