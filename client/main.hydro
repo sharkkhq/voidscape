@@ -4004,6 +4004,23 @@ region text
         local move_sq: f32 = move_dx * move_dx + move_dz * move_dz
         if move_sq > 0.000001 and move_sq <= 16.0 then
             pm.target_yaw = yaw_from_delta(move_dx, move_dz)
+        elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.hitsplat_active ~= 0 and nc.hitsplat_kind == 1 and now_ns < nc.hitsplat_until_ns then
+            local tx: f32 = nc.hitsplat_x
+            local tz: f32 = nc.hitsplat_z
+            local fi: u32 = 0
+            while fi < netc.MAX_NET_NPCS do
+                if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == (nc.hitsplat_npc as u16) then
+                    tx = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_x, nc.npcs[fi as usize].curr_x, nc.npcs[fi as usize].step_tick_ns, now_ns)
+                    tz = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_y, nc.npcs[fi as usize].curr_y, nc.npcs[fi as usize].step_tick_ns, now_ns)
+                    break
+                end
+                fi += 1
+            end
+            local fdx: f32 = tx - pm.x
+            local fdz: f32 = tz - pm.z
+            if fdx * fdx + fdz * fdz > 0.0001 and fdx * fdx + fdz * fdz < 144.0 then
+                pm.target_yaw = yaw_from_delta(fdx, fdz)
+            end
         end
         pm.yaw = step_yaw_smooth(pm.yaw, pm.target_yaw, dt_s)
         update_remote_entities_motion(nc, pm as *const PlayerMotionState, now_ns, dt_s)

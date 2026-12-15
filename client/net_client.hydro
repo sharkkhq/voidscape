@@ -1604,7 +1604,7 @@ region text
 					nc.last_skill_xp = sxp
 					if sid < 24 then
 						local old_xp: u32 = nc.skill_xp[sid as usize]
-						if sxp > old_xp and nc.gpi_count > 0 then
+						if sxp > old_xp and nc.skill_count >= 24 then
 							local xslot: usize = (nc.xp_drop_head & 3) as usize
 							nc.xp_drop_skill[xslot] = sid
 							nc.xp_drop_amt[xslot] = sxp - old_xp
