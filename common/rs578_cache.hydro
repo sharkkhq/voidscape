@@ -1146,8 +1146,6 @@ region text
 		local vy_end: usize = 0
 		local vz_off: usize = 0
 		local vz_end: usize = 0
-		local new23_has_tex: bool = false
-		local f_mat_off: usize = 0
 
 		if is_new23 then
 			local ft: usize = raw_len - 23
@@ -1159,7 +1157,6 @@ region text
 			local alpha: u8 = raw[ft + 7]
 			local tskin: u8 = raw[ft + 8]
 			local tex: u8 = raw[ft + 9]
-			new23_has_tex = (tex == 1)
 			local vskin: u8 = raw[ft + 10]
 			local xlen: usize = rd_be16(raw, ft + 11) as usize
 			local ylen: usize = rd_be16(raw, ft + 13) as usize
@@ -1202,7 +1199,6 @@ region text
 			off += ilen
 			f_idx_end = off
 			if tex == 1 then
-				f_mat_off = off
 				off += fc_u * 2 + tlen
 			end
 			f_col_off = off

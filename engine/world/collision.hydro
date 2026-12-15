@@ -836,7 +836,7 @@ region text
 		if grid == (0 as *const CollisionPlane) or px >= PLANE_SIZE or py >= PLANE_SIZE or lx >= PLANE_SIZE or ly >= PLANE_SIZE then
 			return false
 		end
-		if ltype == 0 then
+		if ltype == 0 or ltype == 2 then
 			if clip_can_see_loc(grid, px, py, lx, ly) then
 				return true
 			end
@@ -844,22 +844,6 @@ region text
 			local ny: i32 = (ly as i32) + clip_wall_rot_dy(rot)
 			if nx >= 0 and nx < 64 and ny >= 0 and ny < 64 then
 				return clip_can_see_loc(grid, px, py, nx as u32, ny as u32)
-			end
-			return false
-		elseif ltype == 2 then
-			if clip_can_see_loc(grid, px, py, lx, ly) then
-				return true
-			end
-			local nx0: i32 = (lx as i32) + clip_wall_rot_dx(rot)
-			local ny0: i32 = (ly as i32) + clip_wall_rot_dy(rot)
-			if nx0 >= 0 and nx0 < 64 and ny0 >= 0 and ny0 < 64 and clip_can_see_loc(grid, px, py, nx0 as u32, ny0 as u32) then
-				return true
-			end
-			local r2: u8 = (rot + 1) & 3
-			local nx1: i32 = (lx as i32) + clip_wall_rot_dx(r2)
-			local ny1: i32 = (ly as i32) + clip_wall_rot_dy(r2)
-			if nx1 >= 0 and nx1 < 64 and ny1 >= 0 and ny1 < 64 then
-				return clip_can_see_loc(grid, px, py, nx1 as u32, ny1 as u32)
 			end
 			return false
 		elseif ltype == 1 or ltype == 3 then

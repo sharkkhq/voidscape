@@ -60,6 +60,10 @@ const assert(offsetof(NetEntity, step_tick_ns) == 16)
 
 // ---- NetClient (3784 bytes, C-aligned; caller allocates via vm.alloc_rw(8192)) ----
 
+export const NET_CLIENT_ALLOC_BYTES: usize = 8192
+export const NET_CHAT_RING_CAP: u32        = 4
+export const NET_LOC_RING_CAP: u32         = 64
+
 export struct NetClient
 	fd:               i64
 	connected:        u8
@@ -136,10 +140,11 @@ export struct NetClient
 	chat_msg_seq:          u32
 	loc_change_seq:        u32
 	chat_msg_buf:          [96]u8
-	loc_changes:           [8]proto.PktLocChange
+	chat_msgs:             [384]u8
+	loc_changes:           [64]proto.PktLocChange
 end
-const assert(sizeof(NetClient) == 3984)
-const assert(sizeof(NetClient) <= 4096)
+const assert(sizeof(NetClient) == 5040)
+const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
 const assert(offsetof(NetClient, connected) == 8)
@@ -178,7 +183,8 @@ const assert(offsetof(NetClient, pending_dialogue_open) == 3777)
 const assert(offsetof(NetClient, chat_msg_seq) == 3784)
 const assert(offsetof(NetClient, loc_change_seq) == 3788)
 const assert(offsetof(NetClient, chat_msg_buf) == 3792)
-const assert(offsetof(NetClient, loc_changes) == 3888)
+const assert(offsetof(NetClient, chat_msgs) == 3888)
+const assert(offsetof(NetClient, loc_changes) == 4272)
 
 region text
 
@@ -1376,12 +1382,16 @@ region text
 					if mlen > 95 then
 						mlen = 95
 					end
+					local cbase: usize = ((nc.chat_msg_seq & 3) as usize) * 96
 					local ci: usize = 0
 					while ci < mlen do
-						nc.chat_msg_buf[ci] = pt[poff + 1 + ci]
+						local b: u8 = pt[poff + 1 + ci]
+						nc.chat_msg_buf[ci] = b
+						nc.chat_msgs[cbase + ci] = b
 						ci += 1
 					end
 					nc.chat_msg_buf[mlen] = 0
+					nc.chat_msgs[cbase + mlen] = 0
 					nc.chat_msg_seq += 1
 				end
 			elseif hdr.opcode == proto.S2C_QUEST_MSG then
@@ -1397,7 +1407,7 @@ region text
 				end
 			elseif hdr.opcode == proto.S2C_LOC_CHANGE then
 				if hdr.length == 12 then
-					local slot_i: usize = (nc.loc_change_seq & 7) as usize
+					local slot_i: usize = (nc.loc_change_seq & 63) as usize
 					local lc: *proto.PktLocChange = &nc.loc_changes[slot_i]
 					lc.obj_id  = (pt[poff + 0] as u32) | ((pt[poff + 1] as u32) << 8) | ((pt[poff + 2] as u32) << 16) | ((pt[poff + 3] as u32) << 24)
 					lc.orig_x  = pt[poff + 4]

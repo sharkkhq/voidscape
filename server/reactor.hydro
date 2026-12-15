@@ -1018,6 +1018,11 @@ region text
 									send_ok = false
 								end
 							end
+							if send_ok and ci ~= idx and cslot.tx_len > 0 then
+								if tx_flush(r, cslot, ci) < 0 then
+									send_ok = false
+								end
+							end
 							if not send_ok then
 								if ci == idx then
 									return -1
@@ -1039,30 +1044,6 @@ region text
 			return a - b
 		end
 		return b - a
-	end
-
-	// Toggles one exact reciprocal wall edge pair (tx, ty) <-> neighbor only if player is within 2 tiles.
-	function toggle_door_edge(w: *world.WorldState, px: u32, py: u32, tx: u32, ty: u32, edge_kind: u32)
-		if tx >= 64 or ty >= 64 or abs_diff_u32(px, tx) > 2 or abs_diff_u32(py, ty) > 2 then
-			return
-		end
-		local i0: u32 = ((tx & 63) << 6) | (ty & 63)
-		if edge_kind == 0 and ty + 1 < 64 then
-			// North wall of (tx, ty) <-> South wall of (tx, ty + 1)
-			local i1: u32 = ((tx & 63) << 6) | ((ty + 1) & 63)
-			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_NORTH
-			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_SOUTH
-		elseif edge_kind == 1 and tx > 0 then
-			// West wall of (tx, ty) <-> East wall of (tx - 1, ty)
-			local i1: u32 = (((tx - 1) & 63) << 6) | (ty & 63)
-			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_WEST
-			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_EAST
-		elseif edge_kind == 2 and tx + 1 < 64 then
-			// East wall of (tx, ty) <-> West wall of (tx + 1, ty)
-			local i1: u32 = (((tx + 1) & 63) << 6) | (ty & 63)
-			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_EAST
-			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_WEST
-		end
 	end
 
 	function handle_skill_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, skill_kind: u8, node_tier: u8, aux_flag: u16): i32
@@ -1144,26 +1125,9 @@ region text
 				end
 				return 1
 			elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
-				// Toggle only verified Lumbridge plane-0 door edge pairs when player is adjacent (<= 2 tiles)
-				if p.plane == 0 then
-					local px: u32 = p.x as u32
-					local py: u32 = p.y as u32
-					if obj_id == 12348 then
-						toggle_door_edge(r.world, px, py, 7, 17, 0)
-					elseif obj_id == 12349 then
-						toggle_door_edge(r.world, px, py, 13, 21, 1)
-					elseif obj_id == 12350 then
-						toggle_door_edge(r.world, px, py, 13, 22, 1)
-					elseif obj_id == 36846 then
-						toggle_door_edge(r.world, px, py, 26, 14, 2)
-						toggle_door_edge(r.world, px, py, 26, 23, 2)
-					elseif obj_id == 37000 or obj_id == 37003 then
-						toggle_door_edge(r.world, px, py, 38, 10, 0)
-						toggle_door_edge(r.world, px, py, 38, 9, 0)
-					elseif obj_id == 45206 or obj_id == 45208 then
-						toggle_door_edge(r.world, px, py, 13, 61, 1)
-						toggle_door_edge(r.world, px, py, 13, 62, 1)
-					end
+				local didx_s: i32 = world.world_find_door_near_obj(r.world, obj_id, p.x as u32, p.y as u32, p.plane)
+				if didx_s >= 0 and world.world_can_reach_door(r.world, slot.pid, didx_s as u32) then
+					return execute_door_toggle(r, slot, slot_idx, didx_s as u32)
 				end
 				return 1
 			elseif ares.effect == region_vm.REGION_EFFECT_CHOP_TREE then
@@ -1208,8 +1172,8 @@ region text
 		local opt: u8 = ((xy_plane_opt >> 24) & 3) as u8
 		slot.pend_kind = 0
 
-		// 1. Universal dynamic door check (all 4 planes)
-		local didx: i32 = world.world_find_door_at(r.world, lx, ly, pl)
+		// 1. Universal dynamic door check (all 4 planes, exact obj_id + raw_plane)
+		local didx: i32 = world.world_find_door_at(r.world, obj_id, lx, ly, pl)
 		if didx >= 0 then
 			if world.world_can_reach_door(r.world, slot.pid, didx as u32) then
 				return execute_door_toggle(r, slot, slot_idx, didx as u32)
@@ -1226,7 +1190,18 @@ region text
 			return 1
 		end
 
-		// 2. Non-door region loc actions (stairs, bank booth, altar, range, trees, signpost)
+		// 2. Non-door region loc actions: enforce same plane + proximity (<= 3 tiles) & clear LOS
+		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+		if p.plane ~= pl then
+			if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
+				return -1
+			end
+			return 1
+		end
+		if abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
+			world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
+			return 1
+		end
 		local nt: u8 = (((opt as u32) & 3) << 6) as u8 | (((obj_id >> 16) & 0x3F) as u8)
 		local af: u16 = (obj_id & 0xFFFF) as u16
 		return handle_skill_action(r, slot, slot_idx, 100, nt, af)
@@ -1560,6 +1535,7 @@ region text
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
 				end
+				slot.pend_kind = 0
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				if r.sim ~= (0 as *gameplay.SimWorld) then
 					gameplay.sim_handle_attack_npc(r.sim, r.world, slot.pid, npc_idx)
@@ -1613,6 +1589,7 @@ region text
 				local skill_kind: u8 = rx_pt[poff + 0]
 				local node_tier: u8  = rx_pt[poff + 1]
 				local aux_flag: u16  = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
+				slot.pend_kind = 0
 				return handle_skill_action(r, slot, idx, skill_kind, node_tier, aux_flag)
 			elseif hdr.opcode == proto.C2S_CAST_SPELL then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then

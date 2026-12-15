@@ -691,11 +691,23 @@ region text
 		if w.players[pid].plane ~= w.npcs[nidx].plane then
 			return false
 		end
+		local px: u32 = w.players[pid].x as u32
+		local py: u32 = w.players[pid].y as u32
+		local nx0: u32 = w.npcs[nidx].x as u32
+		local ny0: u32 = w.npcs[nidx].y as u32
+		local sz: u32 = w.npcs[nidx].size as u32
+		if sz == 0 then sz = 1 end
+		local tx: u32 = px
+		if tx < nx0 then tx = nx0 elseif tx >= nx0 + sz then tx = nx0 + sz - 1 end
+		local ty: u32 = py
+		if ty < ny0 then ty = ny0 elseif ty >= ny0 + sz then ty = ny0 + sz - 1 end
+		if tx >= col.PLANE_SIZE then tx = col.PLANE_SIZE - 1 end
+		if ty >= col.PLANE_SIZE then ty = col.PLANE_SIZE - 1 end
 		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
-		return col.clip_has_los(pg, w.players[pid].x as u32, w.players[pid].y as u32, w.npcs[nidx].x as u32, w.npcs[nidx].y as u32)
+		return col.clip_has_los(pg, px, py, tx, ty)
 	end
 
-	// True iff player is on the same plane and cardinally adjacent (or same tile) with no wall/closed door between them.
+	// True iff player is on the same plane and cardinally adjacent (or same tile) to NPC footprint with no wall/closed door between them.
 	export function world_can_interact_npc(w: *const WorldState, pid: u32, nidx: u32): bool
 		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
 			return false
@@ -708,8 +720,14 @@ region text
 		end
 		local px: i32 = w.players[pid].x as i32
 		local py: i32 = w.players[pid].y as i32
-		local nx: i32 = w.npcs[nidx].x as i32
-		local ny: i32 = w.npcs[nidx].y as i32
+		local nx0: i32 = w.npcs[nidx].x as i32
+		local ny0: i32 = w.npcs[nidx].y as i32
+		local sz: i32 = w.npcs[nidx].size as i32
+		if sz <= 0 then sz = 1 end
+		local nx: i32 = px
+		if nx < nx0 then nx = nx0 elseif nx >= nx0 + sz then nx = nx0 + sz - 1 end
+		local ny: i32 = py
+		if ny < ny0 then ny = ny0 elseif ny >= ny0 + sz then ny = ny0 + sz - 1 end
 		local dx: i32 = nx - px
 		local dy: i32 = ny - py
 		if dx == 0 and dy == 0 then
@@ -907,17 +925,40 @@ region text
 		end
 	end
 
-	export function world_find_door_at(w: *const WorldState, x: u8, y: u8, raw_plane: u8): i32
+	export function world_find_door_at(w: *const WorldState, obj_id: u32, x: u8, y: u8, raw_plane: u8): i32
 		if w == (0 as *const WorldState) or w.doors == (0 as *DoorEntry) then
 			return -1
 		end
 		local i: u32 = 0
 		while i < w.door_count do
 			local d: *const DoorEntry = &w.doors[i as usize]
-			if d.raw_plane == raw_plane or d.plane == raw_plane then
+			if d.obj_id == obj_id and d.raw_plane == raw_plane then
 				local xyr: [3]u8
 				world_door_cur_pos(d, &xyr[0])
 				if xyr[0] == x and xyr[1] == y then
+					return i as i32
+				end
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	export function world_find_door_near_obj(w: *const WorldState, obj_id: u32, px: u32, py: u32, plane: u8): i32
+		if w == (0 as *const WorldState) or w.doors == (0 as *DoorEntry) then
+			return -1
+		end
+		local i: u32 = 0
+		while i < w.door_count do
+			local d: *const DoorEntry = &w.doors[i as usize]
+			if d.obj_id == obj_id and d.plane == plane then
+				local xyr: [3]u8
+				world_door_cur_pos(d, &xyr[0])
+				local adx: i32 = (px as i32) - (xyr[0] as i32)
+				if adx < 0 then adx = -adx end
+				local ady: i32 = (py as i32) - (xyr[1] as i32)
+				if ady < 0 then ady = -ady end
+				if adx <= 2 and ady <= 2 then
 					return i as i32
 				end
 			end
@@ -946,6 +987,9 @@ region text
 		if px == dx and py == dy then
 			return true
 		end
+		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 and (d.flags & DOOR_FLAG_HAD_ALT_WALK) ~= 0 then
+			return false
+		end
 		local nx: i32 = dx + col.clip_wall_rot_dx(xyr[2])
 		local ny: i32 = dy + col.clip_wall_rot_dy(xyr[2])
 		if px == nx and py == ny then
@@ -954,7 +998,7 @@ region text
 		return false
 	end
 
-	// Queues shortest BFS path to either side (A or B) of door_idx's current edge.
+	// Queues shortest BFS path to reachable side(s) of door_idx's current edge.
 	export function world_queue_walk_to_door(w: *WorldState, pid: u32, door_idx: u32): bool
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or door_idx >= w.door_count then
 			return false
@@ -982,6 +1026,10 @@ region text
 		cands_y[0] = xyr[1] as i32
 		cands_x[1] = cands_x[0] + col.clip_wall_rot_dx(xyr[2])
 		cands_y[1] = cands_y[0] + col.clip_wall_rot_dy(xyr[2])
+		local n_cands: usize = 2
+		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 and (d.flags & DOOR_FLAG_HAD_ALT_WALK) ~= 0 then
+			n_cands = 1
+		end
 
 		local best_q: pathfind.StepQueue
 		best_q.count = 0
@@ -990,7 +1038,7 @@ region text
 		local best_len: u32 = 0xFFFFFFFF
 
 		local ci: usize = 0
-		while ci < 2 do
+		while ci < n_cands do
 			local cx: i32 = cands_x[ci]
 			local cy: i32 = cands_y[ci]
 			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then

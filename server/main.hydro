@@ -553,6 +553,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 
 	local rmem: *u8 = vm.alloc_rw(REACTOR_ARENA_BYTES)
 	if rmem == (0 as *u8) then
+		world.world_free_doors(w)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for Reactor failed\n")
 		return 2
@@ -562,6 +563,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, port_u64 as u16, 16)
 	if lfd < 0 then
 		vm.free(rmem, REACTOR_ARENA_BYTES)
+		world.world_free_doors(w)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] tcp_listen failed\n")
 		return 3
@@ -572,6 +574,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		write_crash_report(0, 4, w.tick_count)
 		osnet.close(lfd as i32)
 		vm.free(rmem, REACTOR_ARENA_BYTES)
+		world.world_free_doors(w)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] reactor_init failed\n")
 		return 4
@@ -582,6 +585,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			reactor.reactor_close(r)
 			osnet.close(lfd as i32)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
+			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			print_cstr(STDERR_FD, "[ERR] reactor_configure_auth rejected --auth-pubkey\n")
 			return 1
@@ -596,6 +600,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		reactor.reactor_close(r)
 		osnet.close(lfd as i32)
 		vm.free(rmem, REACTOR_ARENA_BYTES)
+		world.world_free_doors(w)
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for SimWorld/QuestVm failed\n")
 		return 5
@@ -616,6 +621,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(qvm_mem, QVM_ARENA_BYTES)
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
+			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 6
 		end
@@ -637,6 +643,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(qvm_mem, QVM_ARENA_BYTES)
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
+			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 6
 		end
@@ -657,6 +664,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 				vm.free(qvm_mem, QVM_ARENA_BYTES)
 				vm.free(sim_mem, SIM_ARENA_BYTES)
 				vm.free(rmem, REACTOR_ARENA_BYTES)
+				world.world_free_doors(w)
 				vm.free(mem, WORLD_ARENA_BYTES)
 				return 7
 			end
@@ -719,6 +727,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(qvm_mem, QVM_ARENA_BYTES)
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
+			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 8
 		end

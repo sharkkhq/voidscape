@@ -154,8 +154,8 @@ region text
 		// ---- 3. Allocate WorldState, Reactor, and 2 NetClients ----
 		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8 = vm.alloc_rw(262144)
-		local c1_mem: *u8 = vm.alloc_rw(4096)
-		local c2_mem: *u8 = vm.alloc_rw(4096)
+		local c1_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local c2_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
 			return 13
 		end
@@ -302,7 +302,7 @@ region text
 		end
 
 		// ---- 7. Late-joining 3rd client must learn moved peers WITHOUT snapping c1's interpolation ----
-		local c3_mem: *u8 = vm.alloc_rw(4096)
+		local c3_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		if (c3_mem as u64) == 0 then
 			return 52
 		end
@@ -330,7 +330,7 @@ region text
 			return 56
 		end
 		netc.net_client_disconnect(c3)
-		vm.free(c3_mem, 4096)
+		vm.free(c3_mem, netc.NET_CLIENT_ALLOC_BYTES)
 
 		// ---- 8. Clean disconnect & peer eviction + NPC aggro clear + stalled handshake timeout ----
 		local stalled_fd: i64 = osnet.tcp_connect(LOOPBACK_IPV4_NET, srv_port)
@@ -363,8 +363,8 @@ region text
 		end
 		reactor.reactor_close(r)
 		osnet.close(lfd as i32)
-		vm.free(c2_mem, 4096)
-		vm.free(c1_mem, 4096)
+		vm.free(c2_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(c1_mem, netc.NET_CLIENT_ALLOC_BYTES)
 		vm.free(r_mem, 262144)
 		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 

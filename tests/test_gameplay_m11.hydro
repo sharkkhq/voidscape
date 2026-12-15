@@ -60,8 +60,8 @@ region text
 		local r_mem: *u8 = vm.alloc_rw(262144)
 		local s_mem: *u8 = vm.alloc_rw(262144)
 		local q_mem: *u8 = vm.alloc_rw(8192)
-		local c1_mem: *u8 = vm.alloc_rw(4096)
-		local c2_mem: *u8 = vm.alloc_rw(4096)
+		local c1_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local c2_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (s_mem as u64) == 0 or (q_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
 			return 1
 		end
@@ -371,8 +371,8 @@ region text
 		reactor.reactor_close(r)
 		qvm_mod.quest_vm_destroy(qvm)
 		osnet.close(lfd as i32)
-		vm.free(c2_mem, 4096)
-		vm.free(c1_mem, 4096)
+		vm.free(c2_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(c1_mem, netc.NET_CLIENT_ALLOC_BYTES)
 		vm.free(q_mem, 8192)
 		vm.free(s_mem, 262144)
 		vm.free(r_mem, 262144)

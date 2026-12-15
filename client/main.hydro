@@ -175,17 +175,17 @@ struct ClickCross
 end
 
 struct WalkPredState
-    active:      u8
-    run_mode:    u8
-    flag_active: u8
-    _pad:        u8
-    origin_x:    u16
-    origin_y:    u16
-    flag_x:      u16
-    flag_y:      u16
-    start_ns:    u64
-    bfs:         *pathfind.BfsScratch
-    steps:       pathfind.StepQueue
+    active:       u8
+    run_mode:     u8
+    flag_active:  u8
+    origin_plane: u8
+    origin_x:     u16
+    origin_y:     u16
+    flag_x:       u16
+    flag_y:       u16
+    start_ns:     u64
+    bfs:          *pathfind.BfsScratch
+    steps:        pathfind.StepQueue
 end
 
 struct WorldState
@@ -684,26 +684,30 @@ region text
             tgt_s = "Goblin"
             tcol = 0xFFFFFF00
         elseif act == inp.ACT_INTERACT then
-            if ent.target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local li_m: usize = 0xFFFFFFFF
-                local oid_m: u32 = resolve_loc_target(vsc, ent.target_id, ent.target_sub, &li_m)
-                local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_m)
-                if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
-                    local act_ptr: *const u8 = &def.action0[0] as *const u8
-                    if li_m < vsc.loc_count and vpak_scene.vpak_scene_loc_is_toggled(vsc, li_m) then
-                        if action_eq_open(act_ptr) then
-                            act_ptr = "Close"
-                        elseif action_eq_close(act_ptr) then
-                            act_ptr = "Open"
+            if ent.target_kind == inp.TARGET_LOC then
+                if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                    local li_m: usize = 0xFFFFFFFF
+                    local oid_m: u32 = resolve_loc_target(vsc, ent.target_id, ent.target_sub, &li_m)
+                    local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_m)
+                    if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                        local act_ptr: *const u8 = &def.action0[0] as *const u8
+                        if li_m < vsc.loc_count and vpak_scene.vpak_scene_loc_is_toggled(vsc, li_m) then
+                            if action_eq_open(act_ptr) then
+                                act_ptr = "Close"
+                            elseif action_eq_close(act_ptr) then
+                                act_ptr = "Open"
+                            end
                         end
-                    end
-                    if act_ptr[0] ~= 0 then
-                        verb_s = act_ptr
+                        if act_ptr[0] ~= 0 then
+                            verb_s = act_ptr
+                        else
+                            verb_s = "Use"
+                        end
+                        tgt_s = &def.name[0] as *const u8
+                        tcol = 0xFF00FFFF
                     else
                         verb_s = "Use"
                     end
-                    tgt_s = &def.name[0] as *const u8
-                    tcol = 0xFF00FFFF
                 else
                     verb_s = "Use"
                 end
@@ -725,6 +729,11 @@ region text
                     tcol = 0xFF00FFFF
                 end
             elseif ent.target_kind == inp.TARGET_NPC then
+                if ent.target_id == 1 then
+                    tgt_s = "Cook"
+                else
+                    tgt_s = "Goblin"
+                end
                 tcol = 0xFFFFFF00
             end
         else
@@ -838,7 +847,13 @@ region text
         rt.height    = TALK_HEAD_SZ
         rt.stride_px = TALK_HEAD_SZ
         rt._pad      = 0
-        rast.rt3d_clear(&rt, 0x00000000)
+        mem.zero(th.color as *u8, TALK_HEAD_PLANE_BYTES)
+        mem.zero(th.pick as *u8, TALK_HEAD_PLANE_BYTES)
+        local di: usize = 0
+        while di < TALK_HEAD_PIXELS do
+            th.depth[di] = 1.0
+            di += 1
+        end
 
         local t_ms: u32 = ((now_ns / 1_000_000) & 0xFFFFFFFF) as u32
         local t_s: f32  = ((t_ms % 6283) as f32) * 0.001
@@ -3614,15 +3629,22 @@ region text
 
         // Run identical BFS on synced client CollisionPlane for exact minimap flag & 0ms visual walk start
         local has_path: bool = false
+        local checked_coll: bool = false
         if pred.bfs ~= (0 as *pathfind.BfsScratch) and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
             local cg: *const col.CollisionPlane = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
             if cg ~= (0 as *const col.CollisionPlane) then
+                checked_coll = true
                 if pathfind.bfs_find_path(cg, pred.bfs, pathfind.pack_xy(sx, sy), pathfind.pack_xy(tx as u32, tz as u32), &pred.steps) and pred.steps.count > 0 then
                     has_path = true
                     pred.flag_x = pred.steps.xs[pred.steps.count - 1]
                     pred.flag_y = pred.steps.ys[pred.steps.count - 1]
+                else
+                    pred.flag_active = 0
                 end
             end
+        end
+        if checked_coll and not has_path then
+            return
         end
 
         // Immediately turn character toward first step (or clicked tile) on frame 0
@@ -3645,10 +3667,11 @@ region text
                 age = now_ns - nc.local_player.step_tick_ns
             end
             if (sdx == 0 and sdz == 0) or age >= 550_000_000 then
-                pred.origin_x = nc.local_player.curr_x
-                pred.origin_y = nc.local_player.curr_y
-                pred.start_ns = now_ns
-                pred.active   = 1
+                pred.origin_x     = nc.local_player.curr_x
+                pred.origin_y     = nc.local_player.curr_y
+                pred.origin_plane = nc.local_player.plane
+                pred.start_ns     = now_ns
+                pred.active       = 1
             end
         end
     end
@@ -3676,7 +3699,10 @@ region text
                 // Check if visual-only idle walk start is active (server hasn't ticked yet)
                 local used_pred: bool = false
                 if pred ~= (0 as *WalkPredState) and pred.active ~= 0 then
-                    if nc.local_player.curr_x ~= pred.origin_x or nc.local_player.curr_y ~= pred.origin_y then
+                    if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane then
+                        pred.active = 0
+                        pred.flag_active = 0
+                    elseif nc.local_player.curr_x ~= pred.origin_x or nc.local_player.curr_y ~= pred.origin_y then
                         // Server S2C_GPI_SYNC arrived! Hand off cleanly with zero backward snap
                         pred.active = 0
                     elseif now_ns >= pred.start_ns and (now_ns - pred.start_ns) < 650_000_000 and pred.steps.count > 0 then
@@ -3727,10 +3753,13 @@ region text
                     local ex: f32 = auth_x - pm.x
                     local ez: f32 = auth_z - pm.z
                     local err_sq: f32 = ex * ex + ez * ez
-                    if err_sq > 9.0 then
-                        // Teleport / spawn snap
+                    if nc.local_player.move_kind == 3 or err_sq > 9.0 then
+                        // Teleport / stair / spawn snap
                         pm.x = auth_x
                         pm.z = auth_z
+                        if pred ~= (0 as *WalkPredState) then
+                            pred.flag_active = 0
+                        end
                     elseif (sdx ~= 0 or sdz ~= 0) and step_age < 600_000_000 then
                         local vx: f32 = sdx as f32
                         local vz: f32 = sdz as f32
@@ -3988,6 +4017,148 @@ region text
         if need_rebuild then
             local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
             vsc.player_weapon_id = wep_id
+        end
+    end
+
+    struct NetEventDrain
+        router:        *inp.InputRouter
+        ui_st:         *uiviews.UiState
+        hud_state:     *hud_mod.HudState
+        vsc:           *vpak_scene.VpakScene
+        chat_log:      *examine_mod.ChatLog
+        last_chat_seq: u32
+        last_loc_seq:  u32
+    end
+
+    function drain_net_events(nc: *netc.NetClient, d: *NetEventDrain)
+        if nc == (0 as *netc.NetClient) or d == (0 as *NetEventDrain) then
+            return
+        end
+        if nc.chat_msg_seq ~= d.last_chat_seq then
+            if nc.chat_msg_seq - d.last_chat_seq > netc.NET_CHAT_RING_CAP then
+                d.last_chat_seq = nc.chat_msg_seq - netc.NET_CHAT_RING_CAP
+            end
+            while d.last_chat_seq ~= nc.chat_msg_seq do
+                local cbase: usize = ((d.last_chat_seq & 3) as usize) * 96
+                if d.chat_log ~= (0 as *examine_mod.ChatLog) and nc.chat_msgs[cbase] ~= 0 then
+                    examine_mod.chat_log_push(d.chat_log, &nc.chat_msgs[cbase] as *const u8, 0xFF000000)
+                end
+                d.last_chat_seq += 1
+            end
+        end
+        if nc.pending_dialogue_open ~= 0 then
+            nc.pending_dialogue_open = 0
+            inp.ctx_menu_clear(d.router)
+            inp.drag_abort(d.router)
+            d.ui_st.modal_kind = uiviews.MODAL_DIALOGUE
+            d.ui_st.dialogue_npc_id = nc.pending_dialogue_npc
+            d.ui_st.dialogue_step = 0
+            if d.hud_state ~= (0 as *hud_mod.HudState) then
+                d.hud_state.world_map.open = 0
+            end
+        end
+        if nc.pending_bank_open ~= 0 then
+            nc.pending_bank_open = 0
+            inp.ctx_menu_clear(d.router)
+            inp.drag_abort(d.router)
+            d.ui_st.modal_kind = uiviews.MODAL_BANK
+            d.ui_st.dialogue_step = 0
+            if d.hud_state ~= (0 as *hud_mod.HudState) then
+                d.hud_state.world_map.open = 0
+            end
+        end
+        if nc.loc_change_seq ~= d.last_loc_seq and d.vsc ~= (0 as *vpak_scene.VpakScene) and d.vsc.has_region ~= 0 then
+            if nc.loc_change_seq - d.last_loc_seq > netc.NET_LOC_RING_CAP then
+                d.last_loc_seq = nc.loc_change_seq - netc.NET_LOC_RING_CAP
+            end
+            while d.last_loc_seq ~= nc.loc_change_seq do
+                local lc: *const proto.PktLocChange = &nc.loc_changes[(d.last_loc_seq & 63) as usize]
+                local opk: u32 = (lc.orig_x as u32) | ((lc.orig_y as u32) << 8) | ((lc.plane as u32) << 16)
+                local cpk: u32 = (lc.cur_x as u32) | ((lc.cur_y as u32) << 8) | ((lc.cur_rot as u32) << 16) | ((lc.toggled as u32) << 24)
+                vpak_scene.vpak_scene_apply_door_change(d.vsc, lc.obj_id, opk, cpk)
+                d.last_loc_seq += 1
+            end
+        end
+    end
+
+    function sync_local_mesh_cache(mesh_cache: *kit_mod.PlayerMeshCache, nc: *const netc.NetClient, local_kit_key: *kit_mod.PlayerKitKey, local_kit_valid: *bool, local_mesh_slot: *u32)
+        if mesh_cache == (0 as *kit_mod.PlayerMeshCache) then
+            return
+        end
+        local cur_key: kit_mod.PlayerKitKey
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            kit_mod.kit_key_from_equip(&cur_key, &nc.equip_id[0], PLAYER_BODY_RGBA)
+        else
+            kit_mod.kit_key_from_equip(&cur_key, 0 as *const u32, PLAYER_BODY_RGBA)
+        end
+        if not local_kit_valid[0] or not kit_mod.kit_key_eq(&cur_key, local_kit_key) then
+            local new_slot: u32 = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
+            if new_slot ~= kit_mod.CACHE_INVALID then
+                if local_mesh_slot[0] ~= kit_mod.CACHE_INVALID then
+                    kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot[0])
+                end
+                local_mesh_slot[0] = new_slot
+                kit_mod.kit_key_from_equip(local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
+                local_kit_valid[0] = true
+            elseif local_mesh_slot[0] ~= kit_mod.CACHE_INVALID then
+                kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot[0])
+                local_mesh_slot[0] = kit_mod.CACHE_INVALID
+                local_kit_valid[0] = false
+                new_slot = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
+                if new_slot ~= kit_mod.CACHE_INVALID then
+                    local_mesh_slot[0] = new_slot
+                    kit_mod.kit_key_from_equip(local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
+                    local_kit_valid[0] = true
+                end
+            end
+        end
+    end
+
+    function handle_spell_vfx_cast(nc: *const netc.NetClient, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, meta_pk: u64, now_ns: u64)
+        local player_x: f32 = ((meta_pk & 0xFFFF) as u32) as f32 * 0.00390625
+        local player_z: f32 = (((meta_pk >> 16) & 0xFFFF) as u32) as f32 * 0.00390625
+        local spell_id: u16 = ((meta_pk >> 32) & 0xFFFF) as u16
+        local muted: u8     = ((meta_pk >> 48) & 0xFF) as u8
+        local req_lvl: u8 = 255
+        if spell_id == 1 then
+            req_lvl = 1
+        elseif spell_id == 2 then
+            req_lvl = 95
+        elseif spell_id == 3 or spell_id == 4 then
+            req_lvl = 94
+        end
+        local gx: f32 = 35.5
+        local gz: f32 = 30.5
+        local can_cast: bool = false
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            if nc.skill_lvl[6] >= req_lvl then
+                if spell_id == 4 then
+                    gx = player_x
+                    gz = player_z
+                    can_cast = true
+                elseif spell_id >= 1 and spell_id <= 3 then
+                    local gi: u32 = 0
+                    while gi < netc.MAX_NET_NPCS do
+                        if nc.npcs[gi as usize].active ~= 0 and nc.npcs[gi as usize].npc_type == NPC_TYPE_GOBLIN then
+                            gx = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_x, nc.npcs[gi as usize].curr_x, nc.npcs[gi as usize].step_tick_ns, now_ns)
+                            gz = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_y, nc.npcs[gi as usize].curr_y, nc.npcs[gi as usize].step_tick_ns, now_ns)
+                            can_cast = true
+                            break
+                        end
+                        gi = gi + 1
+                    end
+                end
+            end
+        end
+        if can_cast then
+            if vfx_st ~= nil then
+                vfx.vfx_spawn_spell(vfx_st, spell_id, vfx.vfx_pack_xz(player_x, player_z), vfx.vfx_pack_xz(gx, gz), now_ns)
+            end
+            if audio_host ~= (0 as *audio_mod.AudioHost) and muted == 0 then
+                if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
+                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, player_x as i32, player_z as i32)
+                end
+            end
         end
     end
 
@@ -4319,9 +4490,19 @@ region text
         local rhi_ring: *u8 = vm.alloc_rw(RHI_RING_ALLOC_BYTES)
         local last_net_rx: u16 = 0
         local last_net_ry: u16 = 0
+        if vpak_active then
+            last_net_rx = 50
+            last_net_ry = 50
+        end
         local last_ping_ns: u64 = 0
-        local last_chat_seq: u32 = 0
-        local last_loc_seq: u32 = 0
+        local net_drain: NetEventDrain
+        net_drain.router        = &router
+        net_drain.ui_st         = &ui_st
+        net_drain.hud_state     = hud_state
+        net_drain.vsc           = vsc
+        net_drain.chat_log      = chat_log
+        net_drain.last_chat_seq = 0
+        net_drain.last_loc_seq  = 0
         local click_cross: ClickCross
         click_cross.x = 0; click_cross.y = 0; click_cross.kind = 0; click_cross.start_ns = 0
         local walk_pred: WalkPredState
@@ -4343,45 +4524,6 @@ region text
                 end
                 if nc.connected ~= 0 and netc.net_client_poll(nc, now_ns) < 0 then
                     write_stderr("[WARN] disconnected from server; continuing in offline mode\n")
-                end
-                if nc.chat_msg_seq ~= last_chat_seq then
-                    last_chat_seq = nc.chat_msg_seq
-                    if chat_log ~= (0 as *examine_mod.ChatLog) and nc.chat_msg_buf[0] ~= 0 then
-                        examine_mod.chat_log_push(chat_log, &nc.chat_msg_buf[0] as *const u8, 0xFF000000)
-                    end
-                end
-                if nc.pending_dialogue_open ~= 0 then
-                    nc.pending_dialogue_open = 0
-                    inp.ctx_menu_clear(&router)
-                    inp.drag_abort(&router)
-                    ui_st.modal_kind = uiviews.MODAL_DIALOGUE
-                    ui_st.dialogue_npc_id = nc.pending_dialogue_npc
-                    ui_st.dialogue_step = 0
-                    if hud_state ~= (0 as *hud_mod.HudState) then
-                        hud_state.world_map.open = 0
-                    end
-                end
-                if nc.pending_bank_open ~= 0 then
-                    nc.pending_bank_open = 0
-                    inp.ctx_menu_clear(&router)
-                    inp.drag_abort(&router)
-                    ui_st.modal_kind = uiviews.MODAL_BANK
-                    ui_st.dialogue_step = 0
-                    if hud_state ~= (0 as *hud_mod.HudState) then
-                        hud_state.world_map.open = 0
-                    end
-                end
-                if nc.loc_change_seq ~= last_loc_seq and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 then
-                    if nc.loc_change_seq - last_loc_seq > 8 then
-                        last_loc_seq = nc.loc_change_seq - 8
-                    end
-                    while last_loc_seq ~= nc.loc_change_seq do
-                        local lc: *const proto.PktLocChange = &nc.loc_changes[(last_loc_seq & 7) as usize]
-                        local opk: u32 = (lc.orig_x as u32) | ((lc.orig_y as u32) << 8) | ((lc.plane as u32) << 16)
-                        local cpk: u32 = (lc.cur_x as u32) | ((lc.cur_y as u32) << 8) | ((lc.cur_rot as u32) << 16) | ((lc.toggled as u32) << 24)
-                        vpak_scene.vpak_scene_apply_door_change(vsc, lc.obj_id, opk, cpk)
-                        last_loc_seq += 1
-                    end
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
@@ -4410,6 +4552,7 @@ region text
                         end
                     end
                 end
+                drain_net_events(nc, &net_drain)
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
                     local hx: f32 = nc.hitsplat_x
@@ -4433,35 +4576,7 @@ region text
                 end
             end
 
-            if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
-                local cur_key: kit_mod.PlayerKitKey
-                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                    kit_mod.kit_key_from_equip(&cur_key, &nc.equip_id[0], PLAYER_BODY_RGBA)
-                else
-                    kit_mod.kit_key_from_equip(&cur_key, 0 as *const u32, PLAYER_BODY_RGBA)
-                end
-                if not local_kit_valid or not kit_mod.kit_key_eq(&cur_key, &local_kit_key) then
-                    local new_slot: u32 = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
-                    if new_slot ~= kit_mod.CACHE_INVALID then
-                        if local_mesh_slot ~= kit_mod.CACHE_INVALID then
-                            kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
-                        end
-                        local_mesh_slot = new_slot
-                        kit_mod.kit_key_from_equip(&local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
-                        local_kit_valid = true
-                    elseif local_mesh_slot ~= kit_mod.CACHE_INVALID then
-                        kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
-                        local_mesh_slot = kit_mod.CACHE_INVALID
-                        local_kit_valid = false
-                        new_slot = kit_mod.mesh_cache_acquire(mesh_cache, &cur_key)
-                        if new_slot ~= kit_mod.CACHE_INVALID then
-                            local_mesh_slot = new_slot
-                            kit_mod.kit_key_from_equip(&local_kit_key, &cur_key.equip_ids[0], cur_key.body_colors)
-                            local_kit_valid = true
-                        end
-                    end
-                end
-            end
+            sync_local_mesh_cache(mesh_cache, nc as *const netc.NetClient, &local_kit_key, &local_kit_valid, &local_mesh_slot)
 
             win.pump(&window)
 
@@ -4802,6 +4917,7 @@ region text
                                     end
                                 elseif act == inp.ACT_ATTACK then
                                     click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                    walk_pred.active = 0; walk_pred.flag_active = 0
                                     local atk_id: u32 = router.menu[ridx].target_id
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                         if nc.logged_in ~= 0 then
@@ -4813,6 +4929,7 @@ region text
                                     end
                                 elseif act == inp.ACT_INTERACT then
                                     click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                    walk_pred.active = 0; walk_pred.flag_active = 0
                                     local talk_id: u32 = router.menu[ridx].target_id
                                     local talk_sub: u8 = router.menu[ridx].target_sub
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
@@ -4974,47 +5091,10 @@ region text
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
                                         trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                         local spell_id: u16 = (ui_act >> 8) as u16
-                                        local req_lvl: u8 = 255
-                                        if spell_id == 1 then
-                                            req_lvl = 1
-                                        elseif spell_id == 2 then
-                                            req_lvl = 95
-                                        elseif spell_id == 3 or spell_id == 4 then
-                                            req_lvl = 94
-                                        end
-                                        local gx: f32 = 35.5
-                                        local gz: f32 = 30.5
-                                        local can_cast: bool = false
-                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                            if nc.skill_lvl[6] >= req_lvl then
-                                                if spell_id == 4 then
-                                                    gx = player_x
-                                                    gz = player_z
-                                                    can_cast = true
-                                                elseif spell_id >= 1 and spell_id <= 3 then
-                                                    local gi: u32 = 0
-                                                    while gi < netc.MAX_NET_NPCS do
-                                                        if nc.npcs[gi as usize].active ~= 0 and nc.npcs[gi as usize].npc_type == NPC_TYPE_GOBLIN then
-                                                            gx = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_x, nc.npcs[gi as usize].curr_x, nc.npcs[gi as usize].step_tick_ns, now_ns)
-                                                            gz = netc.net_client_interp_f32(nc.npcs[gi as usize].prev_y, nc.npcs[gi as usize].curr_y, nc.npcs[gi as usize].step_tick_ns, now_ns)
-                                                            can_cast = true
-                                                            break
-                                                        end
-                                                        gi = gi + 1
-                                                    end
-                                                end
-                                            end
-                                        end
-                                        if can_cast then
-                                            if vfx_st ~= nil then
-                                                vfx.vfx_spawn_spell(vfx_st, spell_id, vfx.vfx_pack_xz(player_x, player_z), vfx.vfx_pack_xz(gx, gz), now_ns)
-                                            end
-                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
-                                                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, player_x as i32, player_z as i32)
-                                                end
-                                            end
-                                        end
+                                        local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64
+                                        local pz_q8: u64 = (((player_z * 256.0) as u32) & 0xFFFF) as u64
+                                        local meta_pk: u64 = px_q8 | (pz_q8 << 16) | ((spell_id as u64) << 32) | ((ui_st.music_muted as u64) << 48)
+                                        handle_spell_vfx_cast(nc as *const netc.NetClient, vfx_st, audio_host, sfx_tone as *const i16, meta_pk, now_ns)
                                     end
                                 end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
@@ -5026,6 +5106,7 @@ region text
                                     local is_online_ready: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
                                     if pkind == terr_mod.PICK_LOC then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                        walk_pred.active = 0; walk_pred.flag_active = 0
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
                                             local li_l: usize = 0xFFFFFFFF
                                             local oid_l: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, peid, psub, &li_l)
@@ -5086,6 +5167,7 @@ region text
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                        walk_pred.active = 0; walk_pred.flag_active = 0
                                         local ntype: u16 = find_online_npc_type(nc, peid)
                                         if ntype == NPC_TYPE_COOK then
                                             netc.net_client_send_interact_npc(nc, peid as u16, 1)
@@ -5170,45 +5252,7 @@ region text
                 if netc.net_client_poll(nc, poll_now) < 0 then
                     write_stderr("[WARN] disconnected from server; continuing in offline mode\n")
                 else
-                    if nc.chat_msg_seq ~= last_chat_seq then
-                        last_chat_seq = nc.chat_msg_seq
-                        if chat_log ~= (0 as *examine_mod.ChatLog) and nc.chat_msg_buf[0] ~= 0 then
-                            examine_mod.chat_log_push(chat_log, &nc.chat_msg_buf[0] as *const u8, 0xFF000000)
-                        end
-                    end
-                    if nc.pending_dialogue_open ~= 0 then
-                        nc.pending_dialogue_open = 0
-                        inp.ctx_menu_clear(&router)
-                        inp.drag_abort(&router)
-                        ui_st.modal_kind = uiviews.MODAL_DIALOGUE
-                        ui_st.dialogue_npc_id = nc.pending_dialogue_npc
-                        ui_st.dialogue_step = 0
-                        if hud_state ~= (0 as *hud_mod.HudState) then
-                            hud_state.world_map.open = 0
-                        end
-                    end
-                    if nc.pending_bank_open ~= 0 then
-                        nc.pending_bank_open = 0
-                        inp.ctx_menu_clear(&router)
-                        inp.drag_abort(&router)
-                        ui_st.modal_kind = uiviews.MODAL_BANK
-                        ui_st.dialogue_step = 0
-                        if hud_state ~= (0 as *hud_mod.HudState) then
-                            hud_state.world_map.open = 0
-                        end
-                    end
-                    if nc.loc_change_seq ~= last_loc_seq and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 then
-                        if nc.loc_change_seq - last_loc_seq > 8 then
-                            last_loc_seq = nc.loc_change_seq - 8
-                        end
-                        while last_loc_seq ~= nc.loc_change_seq do
-                            local lc: *const proto.PktLocChange = &nc.loc_changes[(last_loc_seq & 7) as usize]
-                            local opk: u32 = (lc.orig_x as u32) | ((lc.orig_y as u32) << 8) | ((lc.plane as u32) << 16)
-                            local cpk: u32 = (lc.cur_x as u32) | ((lc.cur_y as u32) << 8) | ((lc.cur_rot as u32) << 16) | ((lc.toggled as u32) << 24)
-                            vpak_scene.vpak_scene_apply_door_change(vsc, lc.obj_id, opk, cpk)
-                            last_loc_seq += 1
-                        end
-                    end
+                    drain_net_events(nc, &net_drain)
                 end
             end
 
@@ -5250,7 +5294,7 @@ region text
             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
                 char_mod.char_preview_render(&char_preview, vsc as *const vpak_scene.VpakScene, now_ns)
             elseif ui_st.modal_kind == uiviews.MODAL_DIALOGUE then
-                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, false, now_ns)
+                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, now_ns)
             end
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then

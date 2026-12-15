@@ -93,7 +93,7 @@ print_u64:
 contract main
 	inputs    abi.arg0, abi.arg1, abi.arg2
 	outputs   abi.ret0
-	clobbers  abi.volatile_gp, abi.lr, flags
+	clobbers  abi.volatile, abi.lr, flags
 	stack_max 256
 	stack_net 0
 end

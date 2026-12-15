@@ -169,7 +169,7 @@ region text
 			tk += 1
 		end
 		if c1.loc_change_seq <= prev_loc_seq then return 42 end
-		local lc_open: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 7) as usize]
+		local lc_open: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 63) as usize]
 		if lc_open.toggled ~= 1 or lc_open.cur_x ~= 32 or lc_open.cur_y ~= 34 or lc_open.cur_rot ~= 0 then
 			return 43
 		end
@@ -182,12 +182,21 @@ region text
 		pump(c1, r, now_ns + 4 * TICK_NS + 12_000_000)
 		if c1.pending_dialogue_open == 0 or c1.pending_dialogue_npc ~= 1 then return 47 end
 
+		// 2c-bis. While door 0 is open against permanent West wall of (32,34), a player outside that permanent wall at (31,34) MUST NOT be able to reach/close it!
+		local saved_x: u16 = w.players[1].x
+		local saved_y: u16 = w.players[1].y
+		w.players[1].x = 31
+		w.players[1].y = 34
+		if world.world_can_reach_door(w, 1, 0) then return 55 end
+		w.players[1].x = saved_x
+		w.players[1].y = saved_y
+
 		// 2d. Close the door again via C2S_INTERACT_LOC at its current swung position (32, 34, p0)
 		prev_loc_seq = c1.loc_change_seq
 		if not netc.net_client_send_interact_loc(c1, 12348, 32, 34, 0) then return 48 end
 		pump(c1, r, now_ns + 4 * TICK_NS + 20_000_000)
 		if c1.loc_change_seq <= prev_loc_seq then return 49 end
-		local lc_close: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 7) as usize]
+		local lc_close: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 63) as usize]
 		if lc_close.toggled ~= 0 or lc_close.cur_x ~= 32 or lc_close.cur_y ~= 35 or lc_close.cur_rot ~= 3 then
 			return 50
 		end
@@ -197,6 +206,31 @@ region text
 		// ...AND the permanent stone corridor wall on West edge of (32, 34) MUST STILL BE INTACT!
 		if col.clip_edge_clear(g0, 32, 34, -1, 0) then return 53 end
 		if col.clip_has_los(g0, 32, 34, 31, 34) then return 54 end
+
+		// 2e. Late-joiner >8 toggled doors sync test: toggle 10 doors, connect c2, verify all 10 arrive without ring overflow!
+		local di_add: u32 = 0
+		while di_add < 10 do
+			local dx: u8 = (10 + di_add * 2) as u8
+			local sp: u64 = world.world_pack_door_spec(dx, 12, 0, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
+			if not world.world_add_door(w, 12350 + di_add, sp) then return 56 end
+			local d_idx: u32 = w.door_count - 1
+			if not world.world_toggle_door(w, d_idx) then return 57 end
+			di_add += 1
+		end
+		local c2_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		if (c2_mem as u64) == 0 then return 58 end
+		local c2: *netc.NetClient = (c2_mem as u64) as *netc.NetClient
+		local st2: noise.NoiseState
+		if not netc.net_client_connect_begin(c2, &st2, LOOPBACK_IPV4, port) then return 59 end
+		reactor.reactor_step(r, now_ns + 5 * TICK_NS + 1_000_000, 5)
+		if not netc.net_client_connect_finish(c2, &st2, now_ns + 5 * TICK_NS + 2_000_000) then return 68 end
+		pump(c2, r, now_ns + 5 * TICK_NS + 6_000_000)
+		if c2.logged_in == 0 or c2.loc_change_seq ~= 10 then
+			netc.net_client_disconnect(c2); vm.free(c2_mem, netc.NET_CLIENT_ALLOC_BYTES)
+			return 69
+		end
+		netc.net_client_disconnect(c2)
+		vm.free(c2_mem, netc.NET_CLIENT_ALLOC_BYTES)
 
 		netc.net_client_disconnect(c1)
 		reactor.reactor_close(r)
