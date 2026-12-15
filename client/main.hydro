@@ -2436,10 +2436,14 @@ region text
         rast.rt3d_clear(rt, SKY_RGBA)
 
         local has_assets: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0
+        local anim_ms: u32 = ws.tick * 600
+        if ws.now_ns ~= 0 then
+            anim_ms = ((ws.now_ns / 1_000_000) & 0xFFFFFFFF) as u32
+        end
 
         // 2. Render visible 64x64 region terrain tiles (real Build 578 palette ONLY when RS578 chunk loaded)
         if has_assets and ws.chunk_is_rs578 ~= 0 then
-            rast.render_terrain_visible_pal(rt, cam, chunk, &ws.assets.palette, ws.tick)
+            rast.render_terrain_visible_pal_anim(rt, cam, chunk, &ws.assets.palette, anim_ms, vpak_scene.vpak_scene_blended_underlay(ws.vsc))
         else
             rast.render_terrain_visible(rt, cam, chunk, ws.tick)
         end
@@ -2672,7 +2676,7 @@ region text
                 cz_q4 = (ws.player_z * 16.0) as u32
             end
             local center_packed: u64 = (cx_q4 as u64) | ((cz_q4 as u64) << 32)
-            vpak_scene.vpak_scene_render(ws.vsc, rt, cam, chunk, center_packed, ws.player_plane as u32)
+            vpak_scene.vpak_scene_render_anim(ws.vsc, rt, cam, chunk, center_packed, (ws.player_plane as u64) | ((anim_ms as u64) << 32))
         elseif rkind == 0 then
             // Lumbridge Castle pillars, meadow trees & mining rocks
             if has_assets and ws.assets.has_pillar ~= 0 then
@@ -3167,13 +3171,14 @@ region text
         while fi < 30 do
             cam_mod.camera_update(&cam, 1280, 720)
             ws.tick = fi + 1
+            local bench_ms: u32 = fi * 33
             local s0: u64 = ostime.clock_monotonic_ns()
             rast.rt3d_clear(&rt, SKY_RGBA)
             local s1: u64 = ostime.clock_monotonic_ns()
-            rast.render_terrain_visible_pal(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &bank.palette, ws.tick)
+            rast.render_terrain_visible_pal_anim(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &bank.palette, bench_ms, vpak_scene.vpak_scene_blended_underlay(vsc as *const vpak_scene.VpakScene))
             local s2: u64 = ostime.clock_monotonic_ns()
             local cpk: u64 = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
-            vpak_scene.vpak_scene_render(vsc as *const vpak_scene.VpakScene, &rt, &cam, chunk as *const terr_mod.TerrainChunk, cpk, 0)
+            vpak_scene.vpak_scene_render_anim(vsc as *const vpak_scene.VpakScene, &rt, &cam, chunk as *const terr_mod.TerrainChunk, cpk, (bench_ms as u64) << 32)
             local s3: u64 = ostime.clock_monotonic_ns()
             draw_live_hud_details(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, 0 as *const netc.NetClient)
             local s4: u64 = ostime.clock_monotonic_ns()

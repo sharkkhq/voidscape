@@ -23,6 +23,7 @@ const VPAK_TMP_MODEL_BYTES: usize   = 32768
 const VPAK_REGION_MAP_BYTES: usize  = 114688
 const VPAK_HEIGHTS_BYTES: usize     = 32768
 const VPAK_FLAGS_BYTES: usize       = 16384
+const VPAK_BLENDED_UNDERLAY_BYTES: usize = 16384
 const VPAK_INVALID_MODEL_IDX: u32   = 0xFFFFFFFF
 
 const assert(sizeof(rs578.Rs578Model) <= VPAK_TMP_MODEL_BYTES)
@@ -54,6 +55,18 @@ export const VPAK_ACTOR_GOBLIN:        u32 = 3
 const VPAK_POSE_BUF_BYTES: usize = 36864 // 3 * 3072 * 4 B (pose0, pose1, prev_pose)
 const VPAK_CSR_BYTES:      usize = 4096  // >= sizeof(SkelMeshCsr) == 3076
 const assert(sizeof(skel.SkelMeshCsr) <= VPAK_CSR_BYTES)
+
+struct SceneryAnimSlot
+	model_idx: u32
+	anim_id:   u16
+	base_id:   u16
+	base:      skel.SkelBase
+	anim:      skel.SkelAnim
+	csr:       skel.SkelMeshCsr
+	_pad:      [4]u8
+end
+const assert(sizeof(SceneryAnimSlot) == 3152)
+const assert(alignof(SceneryAnimSlot) == 8)
 
 export struct VpakBigSprite
 	w:           u16
@@ -148,8 +161,21 @@ export struct VpakScene
 	loc_toggled_alloc:     usize
 	has_coll:              u8
 	_pad3:                 [7]u8
+	blended_underlay:      *u32
+	loc_wy:                *f32
+	loc_wy_alloc:          usize
+	loc_aux:               *u32
+	loc_aux_alloc:         usize
+	loc_anims_raw:         *u8
+	loc_anims_alloc:       usize
+	loc_anim_count:        usize
+	scenery_anims:         *SceneryAnimSlot
+	scenery_anims_alloc:   usize
+	scenery_anim_count:    usize
+	scenery_posed:         *rs578.Rs578Model
+	scenery_posed_alloc:   usize
 end
-const assert(sizeof(VpakScene) == 1544)
+const assert(sizeof(VpakScene) == 1648)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -318,6 +344,160 @@ region text
 			end
 		end
 		return VPAK_INVALID_MODEL_IDX
+	end
+
+	function sift_down_u64(arr: *u64, start: usize, end_idx: usize)
+		local root: usize = start
+		while true do
+			local left: usize = (root << 1) + 1
+			if left >= end_idx then
+				break
+			end
+			local swap_idx: usize = root
+			if arr[swap_idx] < arr[left] then
+				swap_idx = left
+			end
+			local right: usize = left + 1
+			if right < end_idx and arr[swap_idx] < arr[right] then
+				swap_idx = right
+			end
+			if swap_idx == root then
+				break
+			end
+			local tmp: u64 = arr[root]
+			arr[root] = arr[swap_idx]
+			arr[swap_idx] = tmp
+			root = swap_idx
+		end
+	end
+
+	function sort_u64(arr: *u64, n: usize)
+		if n < 2 then
+			return
+		end
+		local start: usize = n >> 1
+		while start > 0 do
+			start -= 1
+			sift_down_u64(arr, start, n)
+		end
+		local end_idx: usize = n
+		while end_idx > 1 do
+			end_idx -= 1
+			local tmp: u64 = arr[0]
+			arr[0] = arr[end_idx]
+			arr[end_idx] = tmp
+			sift_down_u64(arr, 0, end_idx)
+		end
+	end
+
+	function find_u64_idx(arr: *const u64, n: usize, target: u64): usize
+		local lo: usize = 0
+		local hi: usize = n
+		while lo < hi do
+			local mid: usize = lo + ((hi - lo) >> 1)
+			local cur: u64 = arr[mid]
+			if cur == target then
+				return mid
+			elseif cur < target then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return n
+	end
+
+	function ascii_lower(c: u8): u8
+		if c >= 65 and c <= 90 then
+			return c + 32
+		end
+		return c
+	end
+
+	// Case-insensitive foliage keyword check with zero rodata emission.
+	// Matches: Tree, Oak, Willow, Yew, Evergreen, Bush, Wheat, Fern, Plant, Palm, Dead tree, Cactus.
+	function is_foliage_name(name: *const u8): bool
+		if name == (0 as *const u8) or name[0] == 0 then
+			return false
+		end
+		local nlen: usize = 0
+		while nlen < 32 and name[nlen] ~= 0 do
+			nlen += 1
+		end
+		local i: usize = 0
+		while i < nlen do
+			local rem: usize = nlen - i
+			local c0: u8 = ascii_lower(name[i])
+			if c0 == 116 and rem >= 4 then // "tree" (also matches "dead tree")
+				if ascii_lower(name[i + 1]) == 114 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 101 then
+					return true
+				end
+			elseif c0 == 111 and rem >= 3 then // "oak"
+				if ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 107 then
+					return true
+				end
+			elseif c0 == 119 then
+				if rem >= 6 and ascii_lower(name[i + 1]) == 105 and ascii_lower(name[i + 2]) == 108 and ascii_lower(name[i + 3]) == 108 and ascii_lower(name[i + 4]) == 111 and ascii_lower(name[i + 5]) == 119 then
+					return true // "willow"
+				end
+				if rem >= 5 and ascii_lower(name[i + 1]) == 104 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 97 and ascii_lower(name[i + 4]) == 116 then
+					return true // "wheat"
+				end
+			elseif c0 == 121 and rem >= 3 then // "yew"
+				if ascii_lower(name[i + 1]) == 101 and ascii_lower(name[i + 2]) == 119 then
+					return true
+				end
+			elseif c0 == 101 and rem >= 9 then // "evergreen"
+				if ascii_lower(name[i + 1]) == 118 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 114 and ascii_lower(name[i + 4]) == 103 and ascii_lower(name[i + 5]) == 114 and ascii_lower(name[i + 6]) == 101 and ascii_lower(name[i + 7]) == 101 and ascii_lower(name[i + 8]) == 110 then
+					return true
+				end
+			elseif c0 == 98 and rem >= 4 then // "bush"
+				if ascii_lower(name[i + 1]) == 117 and ascii_lower(name[i + 2]) == 115 and ascii_lower(name[i + 3]) == 104 then
+					return true
+				end
+			elseif c0 == 102 and rem >= 4 then // "fern"
+				if ascii_lower(name[i + 1]) == 101 and ascii_lower(name[i + 2]) == 114 and ascii_lower(name[i + 3]) == 110 then
+					return true
+				end
+			elseif c0 == 112 then
+				if rem >= 5 and ascii_lower(name[i + 1]) == 108 and ascii_lower(name[i + 2]) == 97 and ascii_lower(name[i + 3]) == 110 and ascii_lower(name[i + 4]) == 116 then
+					return true // "plant"
+				end
+				if rem >= 4 and ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 108 and ascii_lower(name[i + 3]) == 109 then
+					return true // "palm"
+				end
+			elseif c0 == 99 and rem >= 6 then // "cactus"
+				if ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 99 and ascii_lower(name[i + 3]) == 116 and ascii_lower(name[i + 4]) == 117 and ascii_lower(name[i + 5]) == 115 then
+					return true
+				end
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function find_loc_anim(sc: *const VpakScene, obj_id: u32, out_anim_id: *u16, out_base_id: *u16): bool
+		if sc == (0 as *const VpakScene) or sc.loc_anims_raw == (0 as *u8) or sc.loc_anim_count == 0 then
+			return false
+		end
+		local base: *const u8 = ptr_add_const(sc.loc_anims_raw as *const u8, 4)
+		local lo: usize = 0
+		local hi: usize = sc.loc_anim_count
+		while lo < hi do
+			local mid: usize = lo + ((hi - lo) >> 1)
+			local off: usize = mid * 8
+			local cur: u32 = rd_le32(base, off)
+			if cur == obj_id then
+				out_anim_id[0] = rd_le16(base, off + 4)
+				out_base_id[0] = rd_le16(base, off + 6)
+				return true
+			elseif cur < obj_id then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return false
 	end
 
 	function tab_icon_sprite_id(idx: u32): u32
@@ -600,10 +780,55 @@ region text
 		return (csr_mem as u64) as *skel.SkelMeshCsr
 	end
 
+	function load_vskin_csr_into(arc: *const vpak.VpakArchive, model_id: u32, out_csr: *skel.SkelMeshCsr): bool
+		smem.zero(out_csr as *u8, sizeof(skel.SkelMeshCsr))
+		local raw_len: usize = 0
+		local alloc_sz: usize = 0
+		local buf: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_VSKIN, model_id, &raw_len, &alloc_sz)
+		if buf == (0 as *u8) then
+			return false
+		end
+		local ok: bool = false
+		if raw_len >= 4 then
+			local vc: u16 = rd_le16(buf as *const u8, 0)
+			if vc > 0 and vc <= rs578.RS578_MAX_VERTS and (4 + (vc as usize)) <= raw_len then
+				skel.skel_build_csr(ptr_add_const(buf as *const u8, 4), vc, out_csr)
+				ok = true
+			end
+		end
+		if alloc_sz > 0 then
+			vm.free(buf, alloc_sz)
+		end
+		return ok
+	end
+
 	// Releases all per-region dynamically allocated buffers while keeping the archive, LocDefs, and chrome sprites open.
 	export function vpak_scene_unload_region(sc: *VpakScene)
 		if sc == (0 as *VpakScene) then
 			return
+		end
+		if sc.scenery_anims ~= (0 as *SceneryAnimSlot) then
+			local si: usize = 0
+			while si < sc.scenery_anim_count do
+				free_skel_base_chunk(&sc.scenery_anims[si].base)
+				free_anim_chunk(&sc.scenery_anims[si].anim)
+				si += 1
+			end
+			if sc.scenery_anims_alloc > 0 then
+				vm.free(sc.scenery_anims as *u8, sc.scenery_anims_alloc)
+			end
+		end
+		if sc.scenery_posed ~= (0 as *rs578.Rs578Model) and sc.scenery_posed_alloc > 0 then
+			vm.free(sc.scenery_posed as *u8, sc.scenery_posed_alloc)
+		end
+		if sc.blended_underlay ~= (0 as *u32) then
+			vm.free(sc.blended_underlay as *u8, VPAK_BLENDED_UNDERLAY_BYTES)
+		end
+		if sc.loc_wy ~= (0 as *f32) and sc.loc_wy_alloc > 0 then
+			vm.free(sc.loc_wy as *u8, sc.loc_wy_alloc)
+		end
+		if sc.loc_aux ~= (0 as *u32) and sc.loc_aux_alloc > 0 then
+			vm.free(sc.loc_aux as *u8, sc.loc_aux_alloc)
 		end
 		if sc.locs_raw ~= (0 as *u8) and sc.locs_alloc > 0 then
 			vm.free(sc.locs_raw, sc.locs_alloc)
@@ -672,6 +897,16 @@ region text
 		sc.loc_toggled = 0 as *u8
 		sc.loc_toggled_alloc = 0
 		sc.has_coll = 0
+		sc.blended_underlay = 0 as *u32
+		sc.loc_wy = 0 as *f32
+		sc.loc_wy_alloc = 0
+		sc.loc_aux = 0 as *u32
+		sc.loc_aux_alloc = 0
+		sc.scenery_anims = 0 as *SceneryAnimSlot
+		sc.scenery_anims_alloc = 0
+		sc.scenery_anim_count = 0
+		sc.scenery_posed = 0 as *rs578.Rs578Model
+		sc.scenery_posed_alloc = 0
 	end
 
 	// Opens a validated .rpak archive, extracts RPAK_TYPE_LOC_DEFS (27, id=0), and loads Build 578 UI chrome sprites.
@@ -710,6 +945,25 @@ region text
 		sc.defs = ((defs_raw as u64) + 4) as *vpak.VpakLocDef
 		sc.def_count = count
 		sc.loaded = 1
+
+		// Load optional Build 578 animated scenery table (RPAK_TYPE_LOC_ANIMS = 31, id=0)
+		local la_len: usize = 0
+		local la_alloc: usize = 0
+		local la_raw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_LOC_ANIMS, 0, &la_len, &la_alloc)
+		if la_raw ~= (0 as *u8) then
+			if la_len >= 4 then
+				local la_cnt: usize = rd_le32(la_raw as *const u8, 0) as usize
+				if la_cnt > 0 and la_cnt <= ((la_len - 4) / 8) then
+					sc.loc_anims_raw = la_raw
+					sc.loc_anims_alloc = la_alloc
+					sc.loc_anim_count = la_cnt
+				else
+					if la_alloc > 0 then vm.free(la_raw, la_alloc) end
+				end
+			else
+				if la_alloc > 0 then vm.free(la_raw, la_alloc) end
+			end
+		end
 
 		// Load Build 578 large UI chrome sprites (optional; degrades gracefully if absent)
 		local chrome_ok: bool = true
@@ -884,6 +1138,9 @@ region text
 		if sc.defs_raw ~= (0 as *u8) and sc.defs_alloc > 0 then
 			vm.free(sc.defs_raw, sc.defs_alloc)
 		end
+		if sc.loc_anims_raw ~= (0 as *u8) and sc.loc_anims_alloc > 0 then
+			vm.free(sc.loc_anims_raw, sc.loc_anims_alloc)
+		end
 		vpak.vpak_close(&sc.arc)
 		smem.zero(sc as *u8, sizeof(VpakScene))
 	end
@@ -1056,7 +1313,6 @@ region text
 		if sc == (0 as *VpakScene) or sc.loaded == 0 or chunk == (0 as *terr.TerrainChunk) then
 			return false
 		end
-		local _bank_unused: *const assets.Rs578AssetBank = bank
 		vpak_scene_unload_region(sc)
 
 		local scratch: *u8 = vm.alloc_rw(VPAK_SCRATCH_BYTES)
@@ -1117,6 +1373,58 @@ region text
 				chunk.tiles[idx].flags = p0_fl
 			end
 			idx += 1
+		end
+
+		// 1a. Precompute smooth 5x5 RS2 underlay blend table (16,384 B)
+		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.palette.loaded ~= 0 then
+			local bu_mem: *u8 = vm.alloc_rw(VPAK_BLENDED_UNDERLAY_BYTES)
+			if bu_mem ~= (0 as *u8) then
+				local bu: *u32 = (bu_mem as u64) as *u32
+				sc.blended_underlay = bu
+				local by: i32 = 0
+				while by < 64 do
+					local bx: i32 = 0
+					while bx < 64 do
+						local sr: u32 = 0
+						local sg: u32 = 0
+						local sb: u32 = 0
+						local cnt: u32 = 0
+						local dy: i32 = -2
+						while dy <= 2 do
+							local ny: i32 = by + dy
+							if ny >= 0 and ny < 64 then
+								local nrow: usize = (ny as usize) << 6
+								local dx: i32 = -2
+								while dx <= 2 do
+									local nx: i32 = bx + dx
+									if nx >= 0 and nx < 64 then
+										local ul: u8 = chunk.tiles[nrow | (nx as usize)].underlay_id
+										if ul > 0 then
+											local c: u32 = bank.palette.underlay_rgb[ul as usize]
+											if c ~= 0 then
+												sr += (c >> 16) & 0xFF
+												sg += (c >> 8) & 0xFF
+												sb += c & 0xFF
+												cnt += 1
+											end
+										end
+									end
+									dx += 1
+								end
+							end
+							dy += 1
+						end
+						local dst_i: usize = ((by as usize) << 6) | (bx as usize)
+						if cnt > 0 then
+							bu[dst_i] = 0xFF000000 | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
+						else
+							bu[dst_i] = 0
+						end
+						bx += 1
+					end
+					by += 1
+				end
+			end
 		end
 
 		// 1b. Load all 4 collision planes (RPAK_TYPE_REGION_COLL = 22) for client LOS & synced door state
@@ -1347,10 +1655,213 @@ region text
 			end
 		end
 
+		// 7. Collect unique animated scenery (model_idx, anim_id, base_id) triples & load SkelBase/SkelAnim/SkelMeshCsr
+		local anim_keys: *u64 = 0 as *u64
+		local anim_keys_alloc: usize = 0
+		local anim_valid_cnt: usize = 0
+		if sc.loc_anim_count > 0 then
+			local cand_cnt: usize = 0
+			li = 0
+			while li < count do
+				local pm: u32 = loc_idx[li]
+				if pm ~= 0xFFFFFFFF then
+					local smi: usize = (pm & 0xFFFFFF) as usize
+					if smi < unique_count and models[smi].vert_count > 0 and models[smi].vert_count <= rs578.RS578_MAX_VERTS then
+						local aid: u16 = 0
+						local bid: u16 = 0
+						if find_loc_anim(sc, sc.locs[li].obj_id, &aid, &bid) then
+							cand_cnt += 1
+						end
+					end
+				end
+				li += 1
+			end
+			if cand_cnt > 0 then
+				anim_keys_alloc = page_round_up(cand_cnt * 8)
+				if anim_keys_alloc > 0 then
+					local ak_mem: *u8 = vm.alloc_rw(anim_keys_alloc)
+					if ak_mem ~= (0 as *u8) then
+						anim_keys = (ak_mem as u64) as *u64
+						local ki: usize = 0
+						li = 0
+						while li < count do
+							local pm: u32 = loc_idx[li]
+							if pm ~= 0xFFFFFFFF then
+								local smi: usize = (pm & 0xFFFFFF) as usize
+								if smi < unique_count and models[smi].vert_count > 0 and models[smi].vert_count <= rs578.RS578_MAX_VERTS then
+									local aid: u16 = 0
+									local bid: u16 = 0
+									if find_loc_anim(sc, sc.locs[li].obj_id, &aid, &bid) then
+										anim_keys[ki] = ((smi as u64) << 32) | ((aid as u64) << 16) | (bid as u64)
+										ki += 1
+									end
+								end
+							end
+							li += 1
+						end
+						sort_u64(anim_keys, ki)
+						local uniq_anim: usize = 0
+						local ui: usize = 0
+						while ui < ki do
+							local kv: u64 = anim_keys[ui]
+							if uniq_anim == 0 or anim_keys[uniq_anim - 1] ~= kv then
+								anim_keys[uniq_anim] = kv
+								uniq_anim += 1
+							end
+							ui += 1
+						end
+						if uniq_anim > 0 then
+							local sa_alloc: usize = page_round_up(uniq_anim * sizeof(SceneryAnimSlot))
+							local sp_alloc: usize = page_round_up(uniq_anim * sizeof(rs578.Rs578Model))
+							if sa_alloc > 0 and sp_alloc > 0 then
+								local sa_mem: *u8 = vm.alloc_rw(sa_alloc)
+								local sp_mem: *u8 = vm.alloc_rw(sp_alloc)
+								if sa_mem ~= (0 as *u8) and sp_mem ~= (0 as *u8) then
+									local slots: *SceneryAnimSlot = (sa_mem as u64) as *SceneryAnimSlot
+									local posed: *rs578.Rs578Model = (sp_mem as u64) as *rs578.Rs578Model
+									sc.scenery_anims = slots
+									sc.scenery_anims_alloc = sa_alloc
+									sc.scenery_posed = posed
+									sc.scenery_posed_alloc = sp_alloc
+									ui = 0
+									while ui < uniq_anim do
+										local kv: u64 = anim_keys[ui]
+										local smi: u32 = (kv >> 32) as u32
+										local aid: u16 = ((kv >> 16) & 0xFFFF) as u16
+										local bid: u16 = (kv & 0xFFFF) as u16
+										local slot: *SceneryAnimSlot = &slots[anim_valid_cnt]
+										smem.zero(slot as *u8, sizeof(SceneryAnimSlot))
+										local ok_b: bool = load_skel_base_chunk(&sc.arc, bid as u32, &slot.base)
+										local ok_a: bool = false
+										local ok_c: bool = false
+										if ok_b then
+											ok_a = load_anim_chunk(&sc.arc, aid as u32, &slot.anim)
+										end
+										if ok_a and slot.anim.base_id == slot.base.base_id then
+											ok_c = load_vskin_csr_into(&sc.arc, model_ids[smi as usize], &slot.csr)
+										end
+										if ok_b and ok_a and ok_c then
+											slot.model_idx = smi
+											slot.anim_id = aid
+											slot.base_id = bid
+											smem.copy((&posed[anim_valid_cnt]) as *u8, (&models[smi as usize]) as *const u8, sizeof(rs578.Rs578Model))
+											anim_keys[anim_valid_cnt] = kv
+											anim_valid_cnt += 1
+										else
+											free_skel_base_chunk(&slot.base)
+											free_anim_chunk(&slot.anim)
+											smem.zero(slot as *u8, sizeof(SceneryAnimSlot))
+										end
+										ui += 1
+									end
+									sc.scenery_anim_count = anim_valid_cnt
+									if anim_valid_cnt == 0 then
+										vm.free(sa_mem, sa_alloc)
+										vm.free(sp_mem, sp_alloc)
+										sc.scenery_anims = 0 as *SceneryAnimSlot
+										sc.scenery_anims_alloc = 0
+										sc.scenery_posed = 0 as *rs578.Rs578Model
+										sc.scenery_posed_alloc = 0
+									end
+								else
+									if sa_mem ~= (0 as *u8) then vm.free(sa_mem, sa_alloc) end
+									if sp_mem ~= (0 as *u8) then vm.free(sp_mem, sp_alloc) end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		// 8. Precompute hoisted placement heights (loc_wy), Q6 ground slopes, foliage bit, & anim slot (loc_aux)
+		local wy_alloc: usize  = page_round_up(count * 4)
+		local aux_alloc: usize = page_round_up(count * 4)
+		if wy_alloc > 0 and aux_alloc > 0 then
+			local wy_mem: *u8  = vm.alloc_rw(wy_alloc)
+			local aux_mem: *u8 = vm.alloc_rw(aux_alloc)
+			if wy_mem ~= (0 as *u8) and aux_mem ~= (0 as *u8) then
+				local lwy: *f32  = (wy_mem as u64) as *f32
+				local laux: *u32 = (aux_mem as u64) as *u32
+				sc.loc_wy = lwy
+				sc.loc_wy_alloc = wy_alloc
+				sc.loc_aux = laux
+				sc.loc_aux_alloc = aux_alloc
+				local has_h: bool = sc.heights_raw ~= (0 as *i16)
+				li = 0
+				while li < count do
+					local loc: *const vpak.VpakLocPlacement = &sc.locs[li]
+					local pl: u32 = loc.plane as u32
+					local ltype: u32 = ((loc.flags >> 2) & 31) as u32
+					local pm: u32 = loc_idx[li]
+					local eff_sx: u32 = 1
+					local eff_sy: u32 = 1
+					if pm ~= 0xFFFFFFFF then
+						eff_sx = (pm >> 24) & 0xF
+						eff_sy = (pm >> 28) & 0xF
+						if eff_sx == 0 then eff_sx = 1 end
+						if eff_sy == 0 then eff_sy = 1 end
+					end
+					local sl: [2]u8
+					sl[0] = 0
+					sl[1] = 0
+					if has_h then
+						local want_slope: bool = (ltype <= 3) or (ltype == 9) or (ltype == 22)
+						local sl_ptr: *u8 = 0 as *u8
+						if want_slope then
+							sl_ptr = &sl[0]
+						end
+						local tpk: u32 = (loc.x as u32) | ((loc.y as u32) << 8) | (eff_sx << 16) | (eff_sy << 24)
+						lwy[li] = scene_plane_height_slope(sc, pl, tpk, sl_ptr)
+					else
+						local wx_f: f32 = (loc.x as f32) + (eff_sx as f32) * 0.5
+						local wz_f: f32 = (loc.y as f32) + (eff_sy as f32) * 0.5
+						lwy[li] = rast.terrain_surface_height(chunk, wx_f, wz_f) + (pl as f32) * 1.875
+					end
+					local foliage_bit: u32 = 0
+					local def: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(sc.defs as *const vpak.VpakLocDef, sc.def_count, loc.obj_id)
+					if def ~= (0 as *const vpak.VpakLocDef) and is_foliage_name(&def.name[0]) then
+						foliage_bit = 1
+					end
+					local anim_slot_p1: u32 = 0
+					if anim_valid_cnt > 0 and anim_keys ~= (0 as *u64) and pm ~= 0xFFFFFFFF then
+						local smi: usize = (pm & 0xFFFFFF) as usize
+						if smi < unique_count then
+							local aid: u16 = 0
+							local bid: u16 = 0
+							if find_loc_anim(sc, loc.obj_id, &aid, &bid) then
+								local kv: u64 = ((smi as u64) << 32) | ((aid as u64) << 16) | (bid as u64)
+								local found_i: usize = find_u64_idx(anim_keys as *const u64, anim_valid_cnt, kv)
+								if found_i < anim_valid_cnt and found_i < 4095 then
+									anim_slot_p1 = (found_i + 1) as u32
+								end
+							end
+						end
+					end
+					laux[li] = (sl[0] as u32) | ((sl[1] as u32) << 8) | (foliage_bit << 16) | ((anim_slot_p1 & 0xFFF) << 20)
+					li += 1
+				end
+			else
+				if wy_mem ~= (0 as *u8) then vm.free(wy_mem, wy_alloc) end
+				if aux_mem ~= (0 as *u8) then vm.free(aux_mem, aux_alloc) end
+			end
+		end
+
+		if anim_keys ~= (0 as *u64) and anim_keys_alloc > 0 then
+			vm.free(anim_keys as *u8, anim_keys_alloc)
+		end
+
 		sc.region_id = region_id
 		sc.has_region = 1
 		vm.free(scratch, VPAK_SCRATCH_BYTES)
 		return true
+	end
+
+	export function vpak_scene_blended_underlay(sc: *const VpakScene): *const u32
+		if sc == (0 as *const VpakScene) or sc.has_region == 0 then
+			return 0 as *const u32
+		end
+		return sc.blended_underlay as *const u32
 	end
 
 	export function vpak_scene_coll_plane(sc: *const VpakScene, plane: u8): *const col.CollisionPlane
@@ -1446,6 +1957,22 @@ region text
 					loc.y = cy
 					loc.flags = (loc.flags & 0xFC) | (cr & 3)
 					sc.loc_toggled[li] = (prev_state & 0xFE) | tog
+					if sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32) and sc.heights_raw ~= (0 as *i16) then
+						local eff_sx: u32 = 1
+						local eff_sy: u32 = 1
+						if sc.loc_model_idx ~= (0 as *u32) and sc.loc_model_idx[li] ~= 0xFFFFFFFF then
+							eff_sx = (sc.loc_model_idx[li] >> 24) & 0xF
+							eff_sy = (sc.loc_model_idx[li] >> 28) & 0xF
+							if eff_sx == 0 then eff_sx = 1 end
+							if eff_sy == 0 then eff_sy = 1 end
+						end
+						local dsl: [2]u8
+						dsl[0] = 0
+						dsl[1] = 0
+						local dtpk: u32 = (cx as u32) | ((cy as u32) << 8) | (eff_sx << 16) | (eff_sy << 24)
+						sc.loc_wy[li] = scene_plane_height_slope(sc, pl as u32, dtpk, &dsl[0])
+						sc.loc_aux[li] = (sc.loc_aux[li] & 0xFFFF0000) | (dsl[0] as u32) | ((dsl[1] as u32) << 8)
+					end
 					return true
 				end
 			end
@@ -1488,8 +2015,9 @@ region text
 		return ((h00 + h10 + h01 + h11) as f32) * 0.0009765625
 	end
 
-	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32).
-	export function vpak_scene_render(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr.TerrainChunk, center_packed: u64, active_plane: u32)
+	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32)
+	// with real Build 578 animated scenery + wind-swaying foliage at anim_ms (hi32 of plane_and_ms).
+	export function vpak_scene_render_anim(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr.TerrainChunk, center_packed: u64, plane_and_ms: u64)
 		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.has_region == 0 or sc.loc_count == 0 then
 			return
 		end
@@ -1500,9 +2028,41 @@ region text
 			return
 		end
 
+		local active_plane: u32 = (plane_and_ms & 3) as u32
+		local anim_ms: u32 = ((plane_and_ms >> 32) & 0xFFFFFFFF) as u32
+
+		// Step 1: Evaluate each unique animated scenery model ONCE per frame
+		if sc.scenery_anim_count > 0 and sc.scenery_anims ~= (0 as *SceneryAnimSlot) and sc.scenery_posed ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) then
+			local pbase: u64 = sc.skel_pose_buf as u64
+			local sctx: skel.SkelEvalCtx
+			sctx.pose0     = pbase as *i32
+			sctx.pose1     = (pbase + 12288) as *i32
+			sctx.prev_pose = 0 as *i32
+			sctx.prev_vc   = 0
+			sctx.blend_q8  = 0
+			sctx.save_prev = 0
+			sctx._pad[0]   = 0; sctx._pad[1] = 0; sctx._pad[2] = 0
+			local si: usize = 0
+			while si < sc.scenery_anim_count do
+				local slot: *const SceneryAnimSlot = &sc.scenery_anims[si]
+				local smi: usize = slot.model_idx as usize
+				if smi < sc.model_count and slot.base.loaded ~= 0 and slot.anim.loaded ~= 0 then
+					sctx.base = &slot.base
+					sctx.anim = &slot.anim
+					sctx.rest = &sc.models[smi]
+					sctx.csr  = &slot.csr
+					sctx.dst  = &sc.scenery_posed[si]
+					local _ = skel.skel_sample_pose(&sctx, anim_ms)
+				end
+				si += 1
+			end
+		end
+
 		local cx: f32 = (((center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local cz: f32 = ((((center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local has_heights: bool = sc.heights_raw ~= (0 as *i16)
+		local has_hoisted: bool = sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32)
+		local wphase: f32 = ((anim_ms % 62832) as f32) * 0.0018
 
 		local under_roof: bool = false
 		if sc.flags_raw ~= (0 as *u8) and active_plane < 4 then
@@ -1521,6 +2081,12 @@ region text
 		xf._pad[0] = 0
 		xf._pad[1] = 0
 		xf._pad[2] = 0
+
+		local wctx: rast.RsModelWindCtx
+		wctx.vscratch = sc.vscratch
+		wctx.face_ndotl = 0 as *const u32
+		wctx.wind_packed = 0
+		wctx._pad = 0
 
 		local i: usize = 0
 		local n: usize = sc.loc_count
@@ -1549,24 +2115,32 @@ region text
 						local wz: f32 = (loc.y as f32) + (eff_sy as f32) * 0.5
 						local dx: f32 = wx - cx
 						local dz: f32 = wz - cz
-						local max_dist_sq: f32 = 1024.0
+						local max_dist_sq: f32 = 3136.0
 						if pl == 0 and ltype == 22 then
-							max_dist_sq = 400.0
+							max_dist_sq = 1296.0
 						end
 						if dx * dx + dz * dz <= max_dist_sq then
 							xf.wx = wx
-							xf._pad[0] = 0
-							xf._pad[1] = 0
-							if has_heights then
-								local want_slope: bool = (ltype <= 3) or (ltype == 9) or (ltype == 22)
-								local sl_ptr: *u8 = 0 as *u8
-								if want_slope then
-									sl_ptr = &xf._pad[0]
-								end
-								local tpk: u32 = (loc.x as u32) | ((loc.y as u32) << 8) | (eff_sx << 16) | (eff_sy << 24)
-								xf.wy = scene_plane_height_slope(sc, pl, tpk, sl_ptr)
+							local aux: u32 = 0
+							if has_hoisted then
+								xf.wy = sc.loc_wy[i]
+								aux = sc.loc_aux[i]
+								xf._pad[0] = (aux & 0xFF) as u8
+								xf._pad[1] = ((aux >> 8) & 0xFF) as u8
 							else
-								xf.wy = rast.terrain_surface_height(chunk, wx, wz) + (pl as f32) * 1.875
+								xf._pad[0] = 0
+								xf._pad[1] = 0
+								if has_heights then
+									local want_slope: bool = (ltype <= 3) or (ltype == 9) or (ltype == 22)
+									local sl_ptr: *u8 = 0 as *u8
+									if want_slope then
+										sl_ptr = &xf._pad[0]
+									end
+									local tpk: u32 = (loc.x as u32) | ((loc.y as u32) << 8) | (eff_sx << 16) | (eff_sy << 24)
+									xf.wy = scene_plane_height_slope(sc, pl, tpk, sl_ptr)
+								else
+									xf.wy = rast.terrain_surface_height(chunk, wx, wz) + (pl as f32) * 1.875
+								end
 							end
 							xf.wz = wz
 							local yaw: f32 = (rot as f32) * 1.57079632
@@ -1589,18 +2163,36 @@ region text
 							else
 								xf.pick_id = rast.pick_pack(terr.PICK_LOC, loc.obj_id, 0)
 							end
-							local fn_ptr: *const u32 = 0 as *const u32
-							if ltype ~= 11 and sc.face_ndotl ~= (0 as *u32) and sc.model_ndotl_off ~= (0 as *u32) then
-								local foff: u64 = sc.model_ndotl_off[mi] as u64
-								fn_ptr = ((sc.face_ndotl as u64) + foff * 4) as *const u32
+							local anim_slot: usize = ((aux >> 20) & 0xFFF) as usize
+							if anim_slot > 0 and (anim_slot - 1) < sc.scenery_anim_count and sc.scenery_posed ~= (0 as *rs578.Rs578Model) then
+								rast.render_rs578_model_fast(rt, cam, &sc.scenery_posed[anim_slot - 1], &xf, sc.vscratch, 0 as *const u32)
+							else
+								local fn_ptr: *const u32 = 0 as *const u32
+								if ltype ~= 11 and sc.face_ndotl ~= (0 as *u32) and sc.model_ndotl_off ~= (0 as *u32) then
+									local foff: u64 = sc.model_ndotl_off[mi] as u64
+									fn_ptr = ((sc.face_ndotl as u64) + foff * 4) as *const u32
+								end
+								if ((aux >> 16) & 1) ~= 0 then
+									local wx_i: i32 = (cam_mod.sin_f32(wphase + wx * 0.37 + wz * 0.53) * 14.0) as i32
+									local wz_i: i32 = (cam_mod.cos_f32(wphase * 0.8 + wx * 0.51 - wz * 0.33) * 10.0) as i32
+									wctx.face_ndotl = fn_ptr
+									wctx.wind_packed = ((wx_i & 0xFF) as u32) | (((wz_i & 0xFF) as u32) << 8)
+									rast.render_rs578_model_wind(rt, cam, &sc.models[mi], &xf, &wctx)
+								else
+									rast.render_rs578_model_fast(rt, cam, &sc.models[mi], &xf, sc.vscratch, fn_ptr)
+								end
 							end
-							rast.render_rs578_model_fast(rt, cam, &sc.models[mi], &xf, sc.vscratch, fn_ptr)
 						end
 					end
 				end
 			end
 			i += 1
 		end
+	end
+
+	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32).
+	export function vpak_scene_render(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr.TerrainChunk, center_packed: u64, active_plane: u32)
+		vpak_scene_render_anim(sc, rt, cam, chunk, center_packed, (active_plane & 3) as u64)
 	end
 
 	// Convenience wrapper for right-click context menus to look up a LocDef by obj_id.
