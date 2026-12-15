@@ -190,6 +190,7 @@ NPC_ANIM_PROFILES: Dict[int, Tuple[int, int, int, int]] = {
     705:  (9868, 9869,  422, 7185),  # Melee instructor (Harlan)
     741:  (9870, 9869,  422, 7185),  # Duke Horacio
     2238: (4857, 4858,  422, 7185),  # Donie
+    2244: (12295, 12294, 12295, 12295), # Lumbridge Sage (BASType 1627, AnimBase 2616)
     4707: (9119, 9676,  422, 7185),  # Magic instructor (Mikasi)
     4906: (9870, 9869,  422, 7185),  # Wilfred
     5913: ( 808,  819,  422, 7185),  # Banker
@@ -266,7 +267,7 @@ IDENTIKIT_MERGED_MODELS: Dict[int, Tuple[int, ...]] = {
 }
 
 # Build 578 AnimBase IDs to pack into RPAK_TYPE_ANIM_BASE (29)
-ANIM_BASE_IDS = (0, 1152, 1247, 1255, 1338, 1415)
+ANIM_BASE_IDS = (0, 1152, 1247, 1255, 1338, 1415, 2616)
 
 # Build 578 skeletal sequences: (seq_id, expected_base_id, label)
 BUILD578_ANIM_SPECS: Tuple[Tuple[int, int, str], ...] = (
@@ -294,6 +295,8 @@ BUILD578_ANIM_SPECS: Tuple[Tuple[int, int, str], ...] = (
     (9676,  0, "mikasi_walk"),
     (12290, 0, "bob_stand"),
     (12291, 0, "bob_walk"),
+    (12295, 2616, "sage_stand"),
+    (12294, 2616, "sage_walk"),
     # Goblin (base_id = 1415)
     (6181, 1415, "goblin_stand"),
     (6180, 1415, "goblin_walk"),
@@ -1870,6 +1873,10 @@ def decode_model_parts(
                 if cur_hsl == src_h:
                     cur_hsl = dst_h
                     argb = rs578_hsl_to_argb(dst_h)
+        if argb != 0 and has_alpha:
+            fa_raw = raw[f_alpha_off + fi]
+            if 0 < fa_raw < 255:
+                argb = ((255 - fa_raw) << 24) | (argb & 0x00FFFFFF)
         face_argb[fi] = argb
 
     return vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups

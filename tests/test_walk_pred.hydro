@@ -573,6 +573,38 @@ region text
 		t += 10_000_000; pump_once(c, r, t)
 		if c.equip_id[4] ~= 0 then return 135 end
 
+		// =====================================================================
+		// GATE 11: Public Chat & NPC Overhead Yellow Text (C2S_CHAT + Talk-to NPC)
+		// =====================================================================
+		if not netc.net_client_send_chat(c, "Hello Lumbridge!") then return 136 end
+		t += 10_000_000; pump_once(c, r, t)
+		local saw_p_ov: bool = false
+		local ovi: usize = 0
+		while ovi < (netc.MAX_OVERHEAD_CHATS as usize) do
+			if c.overheads[ovi].active ~= 0 and c.overheads[ovi].kind == netc.OVERHEAD_KIND_PLAYER and c.overheads[ovi].entity_id == c.local_pid and c.overheads[ovi].text[0] == 72 then
+				saw_p_ov = true
+				break
+			end
+			ovi += 1
+		end
+		if not saw_p_ov then return 137 end
+
+		// Spawn Hans (type 0) adjacent to player at (33, 32) and talk to him -> MUST emit NPC overhead yellow text!
+		w.npcs[2].active = 1; w.npcs[2].x = 33; w.npcs[2].y = 32; w.npcs[2].plane = 0; w.npcs[2].npc_type = 0; w.npcs[2].size = 1
+		if not netc.net_client_send_interact_npc(c, 2, 0) then return 138 end
+		t += 10_000_000; pump_once(c, r, t)
+		local saw_n_ov: bool = false
+		ovi = 0
+		while ovi < (netc.MAX_OVERHEAD_CHATS as usize) do
+			if c.overheads[ovi].active ~= 0 and c.overheads[ovi].kind == netc.OVERHEAD_KIND_NPC and c.overheads[ovi].entity_id == 2 and c.overheads[ovi].text[0] == 72 then
+				// "Hans: Hello!..." stripped to "Hello!..." for overhead bubble!
+				saw_n_ov = true
+				break
+			end
+			ovi += 1
+		end
+		if not saw_n_ov then return 139 end
+
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)
 		world.world_free_doors(w)
@@ -583,7 +615,7 @@ region text
 		vm.free(smem_p, SIM_ALLOC_BYTES)
 		vm.free(wmem, world.WORLD_ALLOC_BYTES)
 
-		write_msg("[PASS] test_walk_pred (10 gates: 0ms run/odd-step, 20+300-click LWW+254w, door slam, stance XP, NPC retal/death/drops, player respawn, 11-slot equip+2H+ammo)\n")
+		write_msg("[PASS] test_walk_pred (11 gates: 0ms run/odd-step, 20+300-click LWW+254w, door slam, stance XP, NPC retal/death/drops, player respawn, 11-slot equip+2H+ammo, overhead chat)\n")
 		return 0
 	end
 

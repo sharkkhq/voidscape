@@ -898,11 +898,11 @@ region text
 		return accepted_mask
 	end
 
-	function send_chat_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, text: *const u8): bool
+	function send_chat_msg_overhead(r: *Reactor, slot: *ConnSlot, slot_idx: u32, text: *const u8, spk_kind: u8, spk_idx: u8): bool
 		if text == (0 as *const u8) then
 			return true
 		end
-		local buf: [97]u8
+		local buf: [99]u8
 		local len: usize = 0
 		while len < 95 and text[len] ~= 0 do
 			buf[1 + len] = text[len]
@@ -912,7 +912,16 @@ region text
 			return true
 		end
 		buf[0] = len as u8
+		if spk_kind ~= 0 then
+			buf[1 + len]     = spk_kind
+			buf[1 + len + 1] = spk_idx
+			return send_noise_pkt(r, slot, slot_idx, proto.S2C_CHAT_MSG, &buf[0], 1 + len + 2)
+		end
 		return send_noise_pkt(r, slot, slot_idx, proto.S2C_CHAT_MSG, &buf[0], 1 + len)
+	end
+
+	function send_chat_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, text: *const u8): bool
+		return send_chat_msg_overhead(r, slot, slot_idx, text, 0, 0)
 	end
 
 	function send_quest_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, kind: u8): bool
@@ -1188,7 +1197,7 @@ region text
 			return 1
 		end
 		if ntype == 43 then
-			if not send_chat_msg(r, slot, slot_idx, "Baa! The sheep happily grazes in the Lumbridge pen.") then
+			if not send_chat_msg_overhead(r, slot, slot_idx, "Sheep: Baa!", 2, npc_idx as u8) then
 				return -1
 			end
 			return 1
@@ -1259,7 +1268,7 @@ region text
 				local pos_pk: u64 = region_vm.region_pack_pos(3200 + (p_t.x as u32), 3200 + (p_t.y as u32), p_t.plane as u32)
 				local nres: region_vm.RegionActionResult
 				if region_vm.region_vm_on_npc_talk(r.rvm, ntype as u32, pos_pk, &nres) and nres.msg[0] ~= 0 then
-					if not send_chat_msg(r, slot, slot_idx, &nres.msg[0]) then return -1 end
+					if not send_chat_msg_overhead(r, slot, slot_idx, &nres.msg[0], 2, npc_idx as u8) then return -1 end
 					said = true
 				end
 			end
@@ -1288,7 +1297,7 @@ region text
 				elseif ntype == 1 or ntype == 2 or ntype == 4 then
 					line = "Citizen: Good day to you, traveller!"
 				end
-				if not send_chat_msg(r, slot, slot_idx, line) then return -1 end
+				if not send_chat_msg_overhead(r, slot, slot_idx, line, 2, npc_idx as u8) then return -1 end
 			end
 		end
 		return 1
@@ -2095,11 +2104,11 @@ region text
 					if r.conns[peer_i as usize].state == CONN_IN_WORLD and r.conns[peer_i as usize].pid ~= 0 then
 						local pslot: *ConnSlot = &r.conns[peer_i as usize]
 						if peer_i == idx then
-							if not send_chat_msg(r, pslot, peer_i, &cbuf[0]) then
+							if not send_chat_msg_overhead(r, pslot, peer_i, &cbuf[0], 1, slot.pid as u8) then
 								return -1
 							end
 						elseif (pslot.tx_len as usize) < 4096 then
-							local _ = send_chat_msg(r, pslot, peer_i, &cbuf[0])
+							local _ = send_chat_msg_overhead(r, pslot, peer_i, &cbuf[0], 1, slot.pid as u8)
 						end
 					end
 					peer_i += 1

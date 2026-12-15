@@ -305,7 +305,92 @@ region text
 		return v >= -1.0e15 and 1.0e15 >= v
 	end
 
+	function raster_screen_tri_blend(rt: *RenderTarget3D, s9: *const f32, final_col: u32, two_sided: u8)
+		local alpha: u32 = final_col >> 24
+		if alpha == 0 then
+			return
+		end
+		local sx0: f32 = s9[0]; local sy0: f32 = s9[1]; local sz0: f32 = s9[2]
+		local sx1: f32 = s9[3]; local sy1: f32 = s9[4]; local sz1: f32 = s9[5]
+		local sx2: f32 = s9[6]; local sy2: f32 = s9[7]; local sz2: f32 = s9[8]
+		local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
+		if area > 0.0001 then
+			if two_sided == 0 then return end
+			local tx: f32 = sx1; sx1 = sx2; sx2 = tx
+			local ty: f32 = sy1; sy1 = sy2; sy2 = ty
+			local tz: f32 = sz1; sz1 = sz2; sz2 = tz
+			area = -area
+		end
+		local neg_area: f32 = -area
+		if not (neg_area >= 0.0001 and 1.0e15 >= neg_area) then
+			return
+		end
+		local wf: f32 = rt.width as f32
+		local hf: f32 = rt.height as f32
+		local bmin_x: f32 = sx0; if sx1 < bmin_x then bmin_x = sx1 end; if sx2 < bmin_x then bmin_x = sx2 end
+		local bmax_x: f32 = sx0; if sx1 > bmax_x then bmax_x = sx1 end; if sx2 > bmax_x then bmax_x = sx2 end
+		local bmin_y: f32 = sy0; if sy1 < bmin_y then bmin_y = sy1 end; if sy2 < bmin_y then bmin_y = sy2 end
+		local bmax_y: f32 = sy0; if sy1 > bmax_y then bmax_y = sy1 end; if sy2 > bmax_y then bmax_y = sy2 end
+		if bmax_x < 0.0 or bmin_x >= wf or bmax_y < 0.0 or bmin_y >= hf then
+			return
+		end
+		if bmin_x < 0.0 then bmin_x = 0.0 end; if bmin_y < 0.0 then bmin_y = 0.0 end
+		if bmax_x > wf then bmax_x = wf end;   if bmax_y > hf then bmax_y = hf end
+		local ix0: i32 = bmin_x as i32; local iy0: i32 = bmin_y as i32
+		local ix1: i32 = (bmax_x as i32) + 1; local iy1: i32 = (bmax_y as i32) + 1
+		if ix0 < 0 then ix0 = 0 end; if iy0 < 0 then iy0 = 0 end
+		if ix1 > (rt.width as i32) then ix1 = rt.width as i32 end
+		if iy1 > (rt.height as i32) then iy1 = rt.height as i32 end
+		if ix0 >= ix1 or iy0 >= iy1 then return end
+
+		local inv_area: f32 = 1.0 / area
+		local dw0_dx: f32 = sy1 - sy2; local dw0_dy: f32 = sx2 - sx1
+		local dw1_dx: f32 = sy2 - sy0; local dw1_dy: f32 = sx0 - sx2
+		local dw2_dx: f32 = sy0 - sy1; local dw2_dy: f32 = sx1 - sx0
+		local st_x: f32 = (ix0 as f32) + 0.5
+		local st_y: f32 = (iy0 as f32) + 0.5
+		local w0_r: f32 = dw0_dy * (st_y - sy1) + dw0_dx * (st_x - sx1)
+		local w1_r: f32 = dw1_dy * (st_y - sy2) + dw1_dx * (st_x - sx2)
+		local w2_r: f32 = dw2_dy * (st_y - sy0) + dw2_dx * (st_x - sx0)
+		local sr: u32 = ((final_col >> 16) & 0xFF) * alpha
+		local sg: u32 = ((final_col >> 8) & 0xFF) * alpha
+		local sb: u32 = (final_col & 0xFF) * alpha
+		local inv_a: u32 = 255 - alpha
+		local stride: usize = rt.stride_px as usize
+		local py: i32 = iy0
+		while py < iy1 do
+			local w0: f32 = w0_r; local w1: f32 = w1_r; local w2: f32 = w2_r
+			local row: usize = (py as usize) * stride
+			local px: i32 = ix0
+			while px < ix1 do
+				if 0.0 >= w0 and 0.0 >= w1 and 0.0 >= w2 then
+					local zf: f32 = (w0 * sz0 + w1 * sz1 + w2 * sz2) * inv_area
+					local idx: usize = row + (px as usize)
+					if zf >= 0.0 and zf < rt.depth[idx] then
+						local bg: u32 = rt.color[idx]
+						local r: u32 = (sr + ((bg >> 16) & 0xFF) * inv_a) >> 8
+						local g: u32 = (sg + ((bg >> 8) & 0xFF) * inv_a) >> 8
+						local b: u32 = (sb + (bg & 0xFF) * inv_a) >> 8
+						rt.color[idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+					end
+				end
+				w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx
+				px += 1
+			end
+			w0_r += dw0_dy; w1_r += dw1_dy; w2_r += dw2_dy
+			py += 1
+		end
+	end
+
 	function raster_screen_tri_ex(rt: *RenderTarget3D, s9: *const f32, final_col: u32, pick_id: u32, two_sided: u8)
+		local alpha: u32 = final_col >> 24
+		if alpha == 0 then
+			return
+		end
+		if alpha < 255 then
+			raster_screen_tri_blend(rt, s9, final_col, two_sided)
+			return
+		end
 		local targs: TriFastArgs
 		targs.rt        = rt
 		targs.s9        = s9
@@ -516,6 +601,19 @@ region text
 		local h10: f32 = terr_mod.terrain_height_at(chunk, tx + 1, tz)
 		local h01: f32 = terr_mod.terrain_height_at(chunk, tx, tz + 1)
 		local h11: f32 = terr_mod.terrain_height_at(chunk, tx + 1, tz + 1)
+
+		// On arched RS2 bridge tiles (TILE_FLAG_BRIDGE), never interpolate down into adjacent river water corners!
+		if (chunk.tiles[((tz as usize) << 6) | (tx as usize)].flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+			if (chunk.tiles[((tz as usize) << 6) | ((tx + 1) as usize)].flags & terr_mod.TILE_FLAG_BRIDGE) == 0 and h10 < h00 - 0.5 then
+				h10 = h00
+			end
+			if (chunk.tiles[(((tz + 1) as usize) << 6) | (tx as usize)].flags & terr_mod.TILE_FLAG_BRIDGE) == 0 and h01 < h00 - 0.5 then
+				h01 = h00
+			end
+			if (chunk.tiles[(((tz + 1) as usize) << 6) | ((tx + 1) as usize)].flags & terr_mod.TILE_FLAG_BRIDGE) == 0 and h11 < h00 - 0.5 then
+				h11 = h00
+			end
+		end
 
 		if u + v <= 1.0 then
 			return h00 + u * (h10 - h00) + v * (h01 - h00)
@@ -801,13 +899,13 @@ region text
 
 	function is_tile_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tx: u32, tz: u32): bool
 		local idx: usize = ((tz as usize) << 6) | (tx as usize)
-		local flags: u8 = chunk.tiles[idx].flags
-		if (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
-			return false
-		end
 		local ov: u8 = chunk.tiles[idx].overlay_id
 		if ov == 112 then
 			return true
+		end
+		local flags: u8 = chunk.tiles[idx].flags
+		if (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+			return false
 		end
 		// Note: in RS2 Build 578 maps, flags bit 0 is CLIP_GROUND (unwalkable cliffs/hills), NOT water!
 		// Detect water strictly by overlay ID 112 or blue-dominant palette color on low/flat water surfaces.
@@ -898,17 +996,19 @@ region text
 	function apply_water_fx(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32, base_col: u32, wave_phase: f32): u32
 		local fx: f32 = utx as f32
 		local fz: f32 = utz as f32
+		// Enrich muted Build 578 untextured water overlay (0x60769A) into authentic rich RS2 river blue-teal
+		local col_in: u32 = lerp_rgba(base_col, 0xFF2872A8, 120)
 		// Integer harmonics (1x, 2x) over exact 2*pi period -> seamless C-infinity looping (zero wrap snap)
 		local s1: f32 = cam_mod.sin_f32(wave_phase + fx * 0.72 + fz * 0.58)
 		local s2: f32 = cam_mod.cos_f32(wave_phase * 2.0 - fx * 0.48 + fz * 0.88)
 		local wave_v: f32 = 0.6 * s1 + 0.4 * s2
 		local glint: f32 = 0.0
-		if wave_v > 0.65 then
-			glint = (wave_v - 0.65) * 48.0
+		if wave_v > 0.60 then
+			glint = (wave_v - 0.60) * 56.0
 		end
-		local wr: i32 = (((base_col >> 16) & 0xFF) as i32) + ((wave_v * 6.0 + glint * 0.9) as i32)
-		local wg: i32 = (((base_col >> 8) & 0xFF) as i32) + ((wave_v * 11.0 + glint * 1.1) as i32)
-		local wb: i32 = ((base_col & 0xFF) as i32) + ((wave_v * 14.0 + glint * 1.2) as i32)
+		local wr: i32 = (((col_in >> 16) & 0xFF) as i32) + ((wave_v * 6.0 + glint * 0.9) as i32)
+		local wg: i32 = (((col_in >> 8) & 0xFF) as i32) + ((wave_v * 12.0 + glint * 1.1) as i32)
+		local wb: i32 = ((col_in & 0xFF) as i32) + ((wave_v * 16.0 + glint * 1.2) as i32)
 		if wr < 0 then wr = 0 elseif wr > 255 then wr = 255 end
 		if wg < 0 then wg = 0 elseif wg > 255 then wg = 255 end
 		if wb < 0 then wb = 0 elseif wb > 255 then wb = 255 end
@@ -1534,6 +1634,7 @@ region text
 		end
 		local light_q8: u32 = ((0.42 + 0.58 * ndotl) * 256.0) as u32
 		local col: u32 = model.face_rgb[fi as usize]
+		local orig_a: u32 = col & 0xFF000000
 		local tint_rgb: u32 = xf.tint_rgb
 		if (tint_rgb & 0x00FFFFFF) ~= 0 then
 			col = apply_tint_rgba(col, tint_rgb)
@@ -1542,7 +1643,7 @@ region text
 		if fog_q8 > 0 then
 			col = lerp_rgba(col, FOG_HORIZON_RGBA, fog_q8)
 		end
-		return col
+		return orig_a | (col & 0x00FFFFFF)
 	end
 
 	// Exact Cauchy-Schwarz L2 clip-space bounding-sphere frustum test (zero false edge culls at any FOV/aspect).
@@ -2106,7 +2207,18 @@ region text
 			return
 		end
 
-		if use_pre_light then
+		local has_translucent: bool = false
+		local ti_a: u32 = 0
+		while ti_a < fc do
+			local fa_b: u32 = model.face_rgb[ti_a as usize] >> 24
+			if fa_b > 0 and fa_b < 255 then
+				has_translucent = true
+				break
+			end
+			ti_a += 1
+		end
+
+		if use_pre_light and not has_translucent then
 			local mfa: ModelFacesArgs
 			mfa.rt         = rt
 			mfa.csx        = csx
@@ -2188,60 +2300,78 @@ region text
 		targs.two_sided = two_sided as u32
 		targs._pad      = 0
 
-		local fi: u32 = 0
-		while fi < fc do
-			local base_col: u32 = model.face_rgb[fi as usize]
-			if (base_col >> 24) ~= 0 then
-				local ia: u32 = model.fa[fi as usize] as u32
-				local ib: u32 = model.fb[fi as usize] as u32
-				local ic: u32 = model.fc[fi as usize] as u32
-				if ia < vc and ib < vc and ic < vc then
-					local ca: u8 = ccode[ia as usize]
-					local cc: u8 = ccode[ic as usize]
-					local cb: u8 = ccode[ib as usize]
-					if (ca & cc & cb) == 0 then
-						if ((ca | cc | cb) & 16) == 0 then
-							// Winding (A, C, B) to compensate for RS2 -vy reflection
-							s9[0] = csx[ia as usize]; s9[1] = csy[ia as usize]; s9[2] = csz[ia as usize]
-							s9[3] = csx[ic as usize]; s9[4] = csy[ic as usize]; s9[5] = csz[ic as usize]
-							s9[6] = csx[ib as usize]; s9[7] = csy[ib as usize]; s9[8] = csz[ib as usize]
-							targs.final_col = model_face_color(model, fi, &lsun[0], xf, fog_q8)
-							rfast.raster_tri_fast(&targs as *const u8)
-						else
-							// Near-plane straddling triangle: clip in homogeneous space using mvp
-							local vax: f32 = model.vx[ia as usize] as f32
-							local vay: f32 = model.vy[ia as usize] as f32
-							local vaz: f32 = model.vz[ia as usize] as f32
-							in_c[0] = mvp[0] * vax + mvp[4] * vay + mvp[8] * vaz + mvp[12]
-							in_c[1] = mvp[1] * vax + mvp[5] * vay + mvp[9] * vaz + mvp[13]
-							in_c[2] = mvp[2] * vax + mvp[6] * vay + mvp[10] * vaz + mvp[14]
-							in_c[3] = mvp[3] * vax + mvp[7] * vay + mvp[11] * vaz + mvp[15]
+		local pass_max: u32 = 1
+		if has_translucent then pass_max = 2 end
+		local pass_i: u32 = 0
+		while pass_i < pass_max do
+			local fi: u32 = 0
+			while fi < fc do
+				local base_col: u32 = model.face_rgb[fi as usize]
+				local fa_a: u32 = base_col >> 24
+				local want_face: bool = false
+				if pass_i == 0 then
+					want_face = fa_a == 255
+				else
+					want_face = fa_a > 0 and fa_a < 255
+				end
+				if want_face then
+					local ia: u32 = model.fa[fi as usize] as u32
+					local ib: u32 = model.fb[fi as usize] as u32
+					local ic: u32 = model.fc[fi as usize] as u32
+					if ia < vc and ib < vc and ic < vc then
+						local ca: u8 = ccode[ia as usize]
+						local cc: u8 = ccode[ic as usize]
+						local cb: u8 = ccode[ib as usize]
+						if (ca & cc & cb) == 0 then
+							if ((ca | cc | cb) & 16) == 0 then
+								// Winding (A, C, B) to compensate for RS2 -vy reflection
+								s9[0] = csx[ia as usize]; s9[1] = csy[ia as usize]; s9[2] = csz[ia as usize]
+								s9[3] = csx[ic as usize]; s9[4] = csy[ic as usize]; s9[5] = csz[ic as usize]
+								s9[6] = csx[ib as usize]; s9[7] = csy[ib as usize]; s9[8] = csz[ib as usize]
+								local fcol: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
+								if pass_i == 0 then
+									targs.final_col = fcol
+									rfast.raster_tri_fast(&targs as *const u8)
+								else
+									raster_screen_tri_blend(rt, &s9[0], fcol, two_sided)
+								end
+							else
+								// Near-plane straddling triangle: clip in homogeneous space using mvp
+								local vax: f32 = model.vx[ia as usize] as f32
+								local vay: f32 = model.vy[ia as usize] as f32
+								local vaz: f32 = model.vz[ia as usize] as f32
+								in_c[0] = mvp[0] * vax + mvp[4] * vay + mvp[8] * vaz + mvp[12]
+								in_c[1] = mvp[1] * vax + mvp[5] * vay + mvp[9] * vaz + mvp[13]
+								in_c[2] = mvp[2] * vax + mvp[6] * vay + mvp[10] * vaz + mvp[14]
+								in_c[3] = mvp[3] * vax + mvp[7] * vay + mvp[11] * vaz + mvp[15]
 
-							local vcx: f32 = model.vx[ic as usize] as f32
-							local vcy: f32 = model.vy[ic as usize] as f32
-							local vcz: f32 = model.vz[ic as usize] as f32
-							in_c[4] = mvp[0] * vcx + mvp[4] * vcy + mvp[8] * vcz + mvp[12]
-							in_c[5] = mvp[1] * vcx + mvp[5] * vcy + mvp[9] * vcz + mvp[13]
-							in_c[6] = mvp[2] * vcx + mvp[6] * vcy + mvp[10] * vcz + mvp[14]
-							in_c[7] = mvp[3] * vcx + mvp[7] * vcy + mvp[11] * vcz + mvp[15]
+								local vcx: f32 = model.vx[ic as usize] as f32
+								local vcy: f32 = model.vy[ic as usize] as f32
+								local vcz: f32 = model.vz[ic as usize] as f32
+								in_c[4] = mvp[0] * vcx + mvp[4] * vcy + mvp[8] * vcz + mvp[12]
+								in_c[5] = mvp[1] * vcx + mvp[5] * vcy + mvp[9] * vcz + mvp[13]
+								in_c[6] = mvp[2] * vcx + mvp[6] * vcy + mvp[10] * vcz + mvp[14]
+								in_c[7] = mvp[3] * vcx + mvp[7] * vcy + mvp[11] * vcz + mvp[15]
 
-							local vbx: f32 = model.vx[ib as usize] as f32
-							local vby: f32 = model.vy[ib as usize] as f32
-							local vbz: f32 = model.vz[ib as usize] as f32
-							in_c[8] = mvp[0] * vbx + mvp[4] * vby + mvp[8] * vbz + mvp[12]
-							in_c[9] = mvp[1] * vbx + mvp[5] * vby + mvp[9] * vbz + mvp[13]
-							in_c[10] = mvp[2] * vbx + mvp[6] * vby + mvp[10] * vbz + mvp[14]
-							in_c[11] = mvp[3] * vbx + mvp[7] * vby + mvp[11] * vbz + mvp[15]
+								local vbx: f32 = model.vx[ib as usize] as f32
+								local vby: f32 = model.vy[ib as usize] as f32
+								local vbz: f32 = model.vz[ib as usize] as f32
+								in_c[8] = mvp[0] * vbx + mvp[4] * vby + mvp[8] * vbz + mvp[12]
+								in_c[9] = mvp[1] * vbx + mvp[5] * vby + mvp[9] * vbz + mvp[13]
+								in_c[10] = mvp[2] * vbx + mvp[6] * vby + mvp[10] * vbz + mvp[14]
+								in_c[11] = mvp[3] * vbx + mvp[7] * vby + mvp[11] * vbz + mvp[15]
 
-							if clip_finite(in_c[0]) and clip_finite(in_c[1]) and clip_finite(in_c[2]) and clip_finite(in_c[3]) and clip_finite(in_c[4]) and clip_finite(in_c[5]) and clip_finite(in_c[6]) and clip_finite(in_c[7]) and clip_finite(in_c[8]) and clip_finite(in_c[9]) and clip_finite(in_c[10]) and clip_finite(in_c[11]) then
-								local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
-								clip_raster_homog_tri(rt, &in_c[0], final_col, pick_id, two_sided)
+								if clip_finite(in_c[0]) and clip_finite(in_c[1]) and clip_finite(in_c[2]) and clip_finite(in_c[3]) and clip_finite(in_c[4]) and clip_finite(in_c[5]) and clip_finite(in_c[6]) and clip_finite(in_c[7]) and clip_finite(in_c[8]) and clip_finite(in_c[9]) and clip_finite(in_c[10]) and clip_finite(in_c[11]) then
+									local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
+									clip_raster_homog_tri(rt, &in_c[0], final_col, pick_id, two_sided)
+								end
 							end
 						end
 					end
 				end
+				fi += 1
 			end
-			fi += 1
+			pass_i += 1
 		end
 	end
 

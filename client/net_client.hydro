@@ -12,6 +12,20 @@ import "build/gen/net/sync.hydro.asm" as sync
 export const MAX_NET_PLAYERS: u32      = 16
 export const MAX_NET_NPCS: u32         = 64
 export const MAX_NET_GROUND_ITEMS: u32 = 64
+export const MAX_OVERHEAD_CHATS: u32   = 8
+export const OVERHEAD_KIND_PLAYER: u8  = 1
+export const OVERHEAD_KIND_NPC: u8     = 2
+
+export struct OverheadChat
+	kind:      u8
+	active:    u8
+	entity_id: u16
+	_pad:      u32
+	until_ns:  u64
+	text:      [96]u8
+end
+const assert(sizeof(OverheadChat) == 112)
+const assert(alignof(OverheadChat) == 8)
 export const TICK_NS: u64              = 600_000_000
 export const NOISE_PROLOGUE_LEN: usize = 12
 
@@ -200,6 +214,7 @@ export struct NetClient
 	combat_target_npc:     u16 // 1-based NPC entity_id + 1 (0 = not attacking)
 	_ct_pad:               u16
 	local_atk_seq:         u32 // increments on every S2C_COMBAT_HIT dealt by local_pid
+	overheads:             [8]OverheadChat
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -580,6 +595,7 @@ region text
 		nc.combat_target_npc = 0
 		nc._ct_pad = 0
 		nc.local_atk_seq = 0
+		smem.zero(&nc.overheads[0] as *u8, sizeof(OverheadChat) * (MAX_OVERHEAD_CHATS as usize))
 		local xdi: usize = 0
 		while xdi < 4 do
 			nc.xp_drop_skill[xdi] = 0
@@ -810,6 +826,84 @@ region text
 	// splits transport ciphers, sets socket non-blocking, and sends guest C2S_LOGIN.
 	export function net_client_connect(nc: *NetClient, ipv4_net: u32, port: u16, now_ns: u64): bool
 		return net_client_connect_account(nc, ipv4_net, port, 0, now_ns)
+	end
+
+	export function net_client_push_overhead(nc: *NetClient, kind: u8, entity_id: u16, text: *const u8, now_ns: u64)
+		if nc == (0 as *NetClient) or text == (0 as *const u8) or kind == 0 then
+			return
+		end
+		// Strip leading "Name: " prefix for NPC overhead bubbles so only the spoken line floats above their head
+		local start: usize = 0
+		if kind == OVERHEAD_KIND_NPC then
+			local ci: usize = 0
+			while ci < 28 and text[ci] ~= 0 do
+				if text[ci] == 58 and text[ci + 1] == 32 then // ": "
+					start = ci + 2
+					break
+				end
+				ci += 1
+			end
+		end
+		if text[start] == 0 then
+			return
+		end
+		local slot: i32 = -1
+		local oldest: usize = 0
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local i: usize = 0
+		while i < (MAX_OVERHEAD_CHATS as usize) do
+			if nc.overheads[i].active ~= 0 and nc.overheads[i].kind == kind and nc.overheads[i].entity_id == entity_id then
+				slot = i as i32
+				break
+			end
+			if nc.overheads[i].active == 0 or nc.overheads[i].until_ns <= now_ns then
+				if slot < 0 then slot = i as i32 end
+			elseif nc.overheads[i].until_ns < oldest_ns then
+				oldest_ns = nc.overheads[i].until_ns
+				oldest = i
+			end
+			i += 1
+		end
+		if slot < 0 then
+			slot = oldest as i32
+		end
+		local dst: *OverheadChat = &nc.overheads[slot as usize]
+		dst.kind      = kind
+		dst.active    = 1
+		dst.entity_id = entity_id
+		dst.until_ns  = now_ns + 3_500_000_000
+		local di: usize = 0
+		while di < 95 and text[start + di] ~= 0 do
+			dst.text[di] = text[start + di]
+			di += 1
+		end
+		dst.text[di] = 0
+	end
+
+	export function net_client_send_chat(nc: *NetClient, text: *const u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 or text == (0 as *const u8) then
+			return false
+		end
+		local payload: [96]u8
+		local len: usize = 0
+		while len < 80 and text[len] ~= 0 do
+			local ch: u8 = text[len]
+			if ch >= 32 and ch <= 126 then
+				payload[1 + len] = ch
+				len += 1
+			else
+				break
+			end
+		end
+		if len == 0 then
+			return false
+		end
+		payload[0] = len as u8
+		if not send_noise_pkt(nc, proto.C2S_CHAT, &payload[0], 1 + len) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
 	end
 
 	export function net_client_send_ping(nc: *NetClient): bool
@@ -1794,6 +1888,13 @@ region text
 						nc.chat_msg_buf[mlen] = 0
 						nc.chat_msgs[cbase + mlen] = 0
 						nc.chat_msg_seq += 1
+						if (hdr.length as usize) >= 1 + mlen + 2 then
+							local spk_kind: u8 = nc.rx_pt[poff + 1 + mlen]
+							local spk_idx: u8  = nc.rx_pt[poff + 1 + mlen + 1]
+							if spk_kind == OVERHEAD_KIND_PLAYER or spk_kind == OVERHEAD_KIND_NPC then
+								net_client_push_overhead(nc, spk_kind, spk_idx as u16, &nc.chat_msg_buf[0], now_ns)
+							end
+						end
 					end
 				elseif hdr.opcode == proto.S2C_QUEST_MSG then
 					if hdr.length == 4 then
