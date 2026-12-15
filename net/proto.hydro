@@ -121,9 +121,14 @@ export struct PktOrbsUpdate, packed
 	pray_max:   u8
 	run_energy: u8
 	summ_cur:   u8
-	flags:      u8
-	_pad:       u8
+	flags:      u8 // bit 0 = ORB_FLAG_RUN, bit 1 = ORB_FLAG_HAS_STEPS
+	_pad:       u8 // ack_walk_seq (echo of latest applied movement/interact seq)
 end
+export const ORB_FLAG_RUN: u8       = 1
+export const ORB_FLAG_HAS_STEPS: u8 = 2
+export const RUN_OVERRIDE_NONE: u8  = 0
+export const RUN_OVERRIDE_WALK: u8  = 2
+export const RUN_OVERRIDE_RUN: u8   = 3
 const assert(sizeof(PktOrbsUpdate) == 8)
 const assert(alignof(PktOrbsUpdate) == 1)
 const assert(offsetof(PktOrbsUpdate, hp_cur) == 0)

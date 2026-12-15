@@ -749,17 +749,6 @@ region text
 		return col.clip_has_los(pg, px as u32, py as u32, nx as u32, ny as u32)
 	end
 
-	function copy_step_queue(dst: *pathfind.StepQueue, src: *const pathfind.StepQueue)
-		dst.count = src.count
-		dst.head  = src.head
-		local i: u32 = 0
-		while i < src.count and i < pathfind.STEP_QUEUE_CAP do
-			dst.xs[i] = src.xs[i]
-			dst.ys[i] = src.ys[i]
-			i += 1
-		end
-	end
-
 	// Queues shortest BFS path to any unobstructed cardinal neighbor of NPC nidx; returns false if unreachable.
 	export function world_queue_walk_to_npc(w: *WorldState, pid: u32, nidx: u32): bool
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
@@ -778,65 +767,10 @@ region text
 		end
 		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
 		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
-		local nx: i32 = w.npcs[nidx].x as i32
-		local ny: i32 = w.npcs[nidx].y as i32
-		local sz: i32 = w.npcs[nidx].size as i32
+		local sz: u32 = w.npcs[nidx].size as u32
 		if sz < 1 then sz = 1 end
-
-		local best_q: pathfind.StepQueue
-		best_q.count = 0
-		best_q.head = 0
-		local found: bool = false
-		local best_len: u32 = 0xFFFFFFFF
-
-		// Probe all 4 perimeter sides of the sz x sz NPC footprint (never stepping inside footprint).
-		local side: i32 = 0
-		while side < 4 do
-			local k: i32 = 0
-			while k < sz do
-				local cx: i32 = 0
-				local cy: i32 = 0
-				local tx: i32 = 0
-				local ty: i32 = 0
-				if side == 0 then
-					// South perimeter
-					cx = nx + k; cy = ny - 1; tx = nx + k; ty = ny
-				elseif side == 1 then
-					// East perimeter
-					cx = nx + sz; cy = ny + k; tx = nx + sz - 1; ty = ny + k
-				elseif side == 2 then
-					// North perimeter
-					cx = nx + k; cy = ny + sz; tx = nx + k; ty = ny + sz - 1
-				else
-					// West perimeter
-					cx = nx - 1; cy = ny + k; tx = nx; ty = ny + k
-				end
-				if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 and tx >= 0 and tx < 64 and ty >= 0 and ty < 64 then
-					if col.clip_edge_clear(pg, cx as u32, cy as u32, tx - cx, ty - cy) and col.clip_has_los(pg, cx as u32, cy as u32, tx as u32, ty as u32) then
-						local tmp_q: pathfind.StepQueue
-						local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
-						if pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &tmp_q) then
-							if tmp_q.count > 0 then
-								local last_x: u16 = tmp_q.xs[tmp_q.count - 1]
-								local last_y: u16 = tmp_q.ys[tmp_q.count - 1]
-								if (last_x as i32) == cx and (last_y as i32) == cy and tmp_q.count < best_len then
-									best_len = tmp_q.count
-									copy_step_queue(&best_q, &tmp_q)
-									found = true
-								end
-							end
-						end
-					end
-				end
-				k += 1
-			end
-			side += 1
-		end
-		if not found then
-			return false
-		end
-		copy_step_queue(&w.players[pid].steps, &best_q)
-		return true
+		local npc_pk: u32 = ((w.npcs[nidx].x as u32) & 0xFF) | (((w.npcs[nidx].y as u32) & 0xFF) << 8) | ((sz & 0xFF) << 16)
+		return pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, &w.players[pid].steps)
 	end
 
 	function door_same_edge(ax: u8, ay: u8, arot: u8, bx: u8, by: u8, brot: u8): bool
@@ -1069,50 +1003,12 @@ region text
 		world_door_cur_pos(d, &xyr[0])
 		local pg: *const col.CollisionPlane = world_grid(w, d.plane)
 		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
-
-		local cands_x: [2]i32
-		local cands_y: [2]i32
-		cands_x[0] = xyr[0] as i32
-		cands_y[0] = xyr[1] as i32
-		cands_x[1] = cands_x[0] + col.clip_wall_rot_dx(xyr[2])
-		cands_y[1] = cands_y[0] + col.clip_wall_rot_dy(xyr[2])
-		local n_cands: usize = 2
+		local n_cands: u32 = 2
 		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 and (d.flags & DOOR_FLAG_HAD_ALT_WALK) ~= 0 then
 			n_cands = 1
 		end
-
-		local best_q: pathfind.StepQueue
-		best_q.count = 0
-		best_q.head = 0
-		local found: bool = false
-		local best_len: u32 = 0xFFFFFFFF
-
-		local ci: usize = 0
-		while ci < n_cands do
-			local cx: i32 = cands_x[ci]
-			local cy: i32 = cands_y[ci]
-			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
-				local tmp_q: pathfind.StepQueue
-				local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
-				if pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &tmp_q) then
-					if tmp_q.count > 0 then
-						local lx: u16 = tmp_q.xs[tmp_q.count - 1]
-						local ly: u16 = tmp_q.ys[tmp_q.count - 1]
-						if (lx as i32) == cx and (ly as i32) == cy and tmp_q.count < best_len then
-							best_len = tmp_q.count
-							copy_step_queue(&best_q, &tmp_q)
-							found = true
-						end
-					end
-				end
-			end
-			ci += 1
-		end
-		if not found then
-			return false
-		end
-		copy_step_queue(&w.players[pid].steps, &best_q)
-		return true
+		local door_pk: u32 = (xyr[0] as u32) | ((xyr[1] as u32) << 8) | (((xyr[2] as u32) & 3) << 16) | (n_cands << 18)
+		return pathfind.bfs_find_path_to_door_edge(pg, &w.bfs, src_xy, door_pk, &w.players[pid].steps)
 	end
 
 	// Toggles door_idx's collision edge (preserving permanent static walls and any other active overlapping doors).

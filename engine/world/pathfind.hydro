@@ -384,4 +384,138 @@ region text
 		return false
 	end
 
+	function copy_steps(dst: *StepQueue, src: *const StepQueue)
+		dst.count = src.count
+		dst.head  = src.head
+		local i: u32 = 0
+		while i < src.count and i < STEP_QUEUE_CAP do
+			dst.xs[i] = src.xs[i]
+			dst.ys[i] = src.ys[i]
+			i += 1
+		end
+	end
+
+	// Shortest BFS path to any reachable cardinal perimeter tile adjacent to an sz x sz NPC footprint
+	// with clear edge & LOS into the footprint. Shared between server and client for exact 0ms prediction.
+	// npc_xysize = (nx & 0xFF) | ((ny & 0xFF) << 8) | ((sz & 0xFF) << 16).
+	export function bfs_find_path_to_npc_perimeter(grid: *const col.CollisionPlane, scratch: *BfsScratch, src_xy: u32, npc_xysize: u32, out_steps: *StepQueue): bool
+		if grid == (0 as *const col.CollisionPlane) or scratch == (0 as *BfsScratch) or out_steps == (0 as *StepQueue) then
+			return false
+		end
+		out_steps.count = 0
+		out_steps.head = 0
+		local nx: i32 = (npc_xysize & 0xFF) as i32
+		local ny: i32 = ((npc_xysize >> 8) & 0xFF) as i32
+		local sz: i32 = ((npc_xysize >> 16) & 0xFF) as i32
+		if sz < 1 then sz = 1 end
+		if sz > 8 then sz = 8 end
+
+		local best_q: StepQueue
+		best_q.count = 0
+		best_q.head = 0
+		local found: bool = false
+		local best_len: u32 = 0xFFFFFFFF
+
+		local side: i32 = 0
+		while side < 4 do
+			local k: i32 = 0
+			while k < sz do
+				local cx: i32 = 0
+				local cy: i32 = 0
+				local tx: i32 = 0
+				local ty: i32 = 0
+				if side == 0 then
+					cx = nx + k; cy = ny - 1; tx = nx + k; ty = ny
+				elseif side == 1 then
+					cx = nx + sz; cy = ny + k; tx = nx + sz - 1; ty = ny + k
+				elseif side == 2 then
+					cx = nx + k; cy = ny + sz; tx = nx + k; ty = ny + sz - 1
+				else
+					cx = nx - 1; cy = ny + k; tx = nx; ty = ny + k
+				end
+				if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 and tx >= 0 and tx < 64 and ty >= 0 and ty < 64 then
+					if col.clip_edge_clear(grid, cx as u32, cy as u32, tx - cx, ty - cy) and col.clip_has_los(grid, cx as u32, cy as u32, tx as u32, ty as u32) then
+						local tmp_q: StepQueue
+						local dst_xy: u32 = pack_xy(cx as u32, cy as u32)
+						if bfs_find_path(grid, scratch, src_xy, dst_xy, &tmp_q) then
+							if tmp_q.count > 0 then
+								local last_x: u16 = tmp_q.xs[tmp_q.count - 1]
+								local last_y: u16 = tmp_q.ys[tmp_q.count - 1]
+								if (last_x as i32) == cx and (last_y as i32) == cy and tmp_q.count < best_len then
+									best_len = tmp_q.count
+									copy_steps(&best_q, &tmp_q)
+									found = true
+								end
+							end
+						end
+					end
+				end
+				k += 1
+			end
+			side += 1
+		end
+		if not found then
+			return false
+		end
+		copy_steps(out_steps, &best_q)
+		return true
+	end
+
+	// Shortest BFS path to reachable side(s) of a wall/door edge.
+	// door_xyrot_ncands = (dx & 0xFF) | ((dy & 0xFF) << 8) | ((rot & 3) << 16) | ((n_cands & 3) << 18).
+	export function bfs_find_path_to_door_edge(grid: *const col.CollisionPlane, scratch: *BfsScratch, src_xy: u32, door_xyrot_ncands: u32, out_steps: *StepQueue): bool
+		if grid == (0 as *const col.CollisionPlane) or scratch == (0 as *BfsScratch) or out_steps == (0 as *StepQueue) then
+			return false
+		end
+		out_steps.count = 0
+		out_steps.head = 0
+		local dx: i32 = (door_xyrot_ncands & 0xFF) as i32
+		local dy: i32 = ((door_xyrot_ncands >> 8) & 0xFF) as i32
+		local rot: u8 = ((door_xyrot_ncands >> 16) & 3) as u8
+		local n_cands: usize = ((door_xyrot_ncands >> 18) & 3) as usize
+		if n_cands == 0 or n_cands > 2 then
+			n_cands = 2
+		end
+
+		local cands_x: [2]i32
+		local cands_y: [2]i32
+		cands_x[0] = dx
+		cands_y[0] = dy
+		cands_x[1] = dx + col.clip_wall_rot_dx(rot)
+		cands_y[1] = dy + col.clip_wall_rot_dy(rot)
+
+		local best_q: StepQueue
+		best_q.count = 0
+		best_q.head = 0
+		local found: bool = false
+		local best_len: u32 = 0xFFFFFFFF
+
+		local ci: usize = 0
+		while ci < n_cands do
+			local cx: i32 = cands_x[ci]
+			local cy: i32 = cands_y[ci]
+			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
+				local tmp_q: StepQueue
+				local dst_xy: u32 = pack_xy(cx as u32, cy as u32)
+				if bfs_find_path(grid, scratch, src_xy, dst_xy, &tmp_q) then
+					if tmp_q.count > 0 then
+						local lx: u16 = tmp_q.xs[tmp_q.count - 1]
+						local ly: u16 = tmp_q.ys[tmp_q.count - 1]
+						if (lx as i32) == cx and (ly as i32) == cy and tmp_q.count < best_len then
+							best_len = tmp_q.count
+							copy_steps(&best_q, &tmp_q)
+							found = true
+						end
+					end
+				end
+			end
+			ci += 1
+		end
+		if not found then
+			return false
+		end
+		copy_steps(out_steps, &best_q)
+		return true
+	end
+
 end
