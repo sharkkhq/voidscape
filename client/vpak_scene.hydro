@@ -186,8 +186,17 @@ export struct VpakScene
 	item_def_count:        usize
 	item_models:           *rs578.Rs578Model
 	item_models_alloc:     usize
+	npc_csrs:              *skel.SkelMeshCsr
+	npc_csrs_alloc:        usize
+	npc_bases:             *skel.SkelBase
+	npc_bases_alloc:       usize
+	npc_base_count:        usize
+	npc_anims:             *skel.SkelAnim
+	npc_anims_alloc:       usize
+	npc_anim_count:        usize
+	player_death_anim:     skel.SkelAnim
 end
-const assert(sizeof(VpakScene) == 1744)
+const assert(sizeof(VpakScene) == 1840)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -1144,6 +1153,7 @@ region text
 		_a = load_anim_chunk(&sc.arc, 6181, &sc.anims[VPAK_ANIM_GOBLIN_STAND as usize])
 		_a = load_anim_chunk(&sc.arc, 6180, &sc.anims[VPAK_ANIM_GOBLIN_WALK as usize])
 		_a = load_anim_chunk(&sc.arc, 6184, &sc.anims[VPAK_ANIM_GOBLIN_ATK as usize])
+		_a = load_anim_chunk(&sc.arc, 7185, &sc.player_death_anim)
 		if b0 and a0 and a1 and sc.player_merged ~= (0 as *rs578.Rs578Model) and sc.anim_work ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) and sc.csr_player ~= (0 as *skel.SkelMeshCsr) then
 			sc.has_anims = 1
 		end
@@ -1188,6 +1198,30 @@ region text
 		while ai < VPAK_ANIM_COUNT do
 			free_anim_chunk(&sc.anims[ai])
 			ai += 1
+		end
+		free_anim_chunk(&sc.player_death_anim)
+		if sc.npc_anims ~= (0 as *skel.SkelAnim) then
+			local nai: usize = 0
+			while nai < sc.npc_anim_count do
+				free_anim_chunk(&sc.npc_anims[nai])
+				nai += 1
+			end
+			if sc.npc_anims_alloc > 0 then
+				vm.free(sc.npc_anims as *u8, sc.npc_anims_alloc)
+			end
+		end
+		if sc.npc_bases ~= (0 as *skel.SkelBase) then
+			local nbi: usize = 0
+			while nbi < sc.npc_base_count do
+				free_skel_base_chunk(&sc.npc_bases[nbi])
+				nbi += 1
+			end
+			if sc.npc_bases_alloc > 0 then
+				vm.free(sc.npc_bases as *u8, sc.npc_bases_alloc)
+			end
+		end
+		if sc.npc_csrs ~= (0 as *skel.SkelMeshCsr) and sc.npc_csrs_alloc > 0 then
+			vm.free(sc.npc_csrs as *u8, sc.npc_csrs_alloc)
 		end
 		free_skel_base_chunk(&sc.skel_bases[0])
 		free_skel_base_chunk(&sc.skel_bases[1])
@@ -2143,7 +2177,8 @@ region text
 			sctx.prev_vc   = 0
 			sctx.blend_q8  = 0
 			sctx.save_prev = 0
-			sctx._pad[0]   = 0; sctx._pad[1] = 0; sctx._pad[2] = 0
+			sctx.clamp_end = 0
+			sctx._pad[0]   = 0; sctx._pad[1] = 0
 			local si: usize = 0
 			while si < sc.scenery_anim_count do
 				local slot: *const SceneryAnimSlot = &sc.scenery_anims[si]
@@ -2329,6 +2364,121 @@ region text
 							local _ok: bool = vpak_unpack_model(&sc.arc, mid, &sc.npc_models[ni], scratch, VPAK_SCRATCH_BYTES)
 						end
 						ni += 1
+					end
+				end
+
+				// 1b. Load per-NPC VSKIN CSR tables
+				local ncsr_alloc: usize = page_round_up(ncnt * sizeof(skel.SkelMeshCsr))
+				local ncsr_mem: *u8 = vm.alloc_rw(ncsr_alloc)
+				if ncsr_mem ~= (0 as *u8) then
+					smem.zero(ncsr_mem, ncsr_alloc)
+					sc.npc_csrs = (ncsr_mem as u64) as *skel.SkelMeshCsr
+					sc.npc_csrs_alloc = ncsr_alloc
+					local ci: usize = 0
+					while ci < ncnt do
+						local mid: u32 = sc.npc_defs[ci].model_id
+						if mid > 0 then
+							local _cok: bool = load_vskin_csr_into(&sc.arc, mid, &sc.npc_csrs[ci])
+						end
+						ci += 1
+					end
+				end
+
+				// 1c. Collect & load unique non-zero NPC skeletal animations
+				local ids_tmp: *u32 = (scratch as u64) as *u32
+				local max_ids: usize = VPAK_SCRATCH_BYTES / 4
+				local aid_cnt: usize = 0
+				local di: usize = 0
+				while di < ncnt do
+					local ap: u32 = sc.npc_defs[di].anim_pack
+					local ac: u32 = sc.npc_defs[di].anim_combat
+					local a0: u32 = ap & 0xFFFF
+					local a1: u32 = (ap >> 16) & 0xFFFF
+					local a2: u32 = ac & 0xFFFF
+					local a3: u32 = (ac >> 16) & 0xFFFF
+					if a0 ~= 0 and aid_cnt < max_ids then ids_tmp[aid_cnt] = a0; aid_cnt += 1 end
+					if a1 ~= 0 and aid_cnt < max_ids then ids_tmp[aid_cnt] = a1; aid_cnt += 1 end
+					if a2 ~= 0 and aid_cnt < max_ids then ids_tmp[aid_cnt] = a2; aid_cnt += 1 end
+					if a3 ~= 0 and aid_cnt < max_ids then ids_tmp[aid_cnt] = a3; aid_cnt += 1 end
+					di += 1
+				end
+				if aid_cnt > 0 then
+					sort_u32(ids_tmp, aid_cnt)
+					local uniq_a: usize = 0
+					local ui: usize = 0
+					while ui < aid_cnt do
+						local v: u32 = ids_tmp[ui]
+						if uniq_a == 0 or ids_tmp[uniq_a - 1] ~= v then
+							ids_tmp[uniq_a] = v
+							uniq_a += 1
+						end
+						ui += 1
+					end
+					local na_alloc: usize = page_round_up(uniq_a * sizeof(skel.SkelAnim))
+					local na_mem: *u8 = vm.alloc_rw(na_alloc)
+					if na_mem ~= (0 as *u8) then
+						smem.zero(na_mem, na_alloc)
+						local nanims: *skel.SkelAnim = (na_mem as u64) as *skel.SkelAnim
+						local loaded_a: usize = 0
+						ui = 0
+						while ui < uniq_a do
+							if load_anim_chunk(&sc.arc, ids_tmp[ui], &nanims[loaded_a]) then
+								loaded_a += 1
+							end
+							ui += 1
+						end
+						if loaded_a > 0 then
+							sc.npc_anims = nanims
+							sc.npc_anims_alloc = na_alloc
+							sc.npc_anim_count = loaded_a
+						else
+							vm.free(na_mem, na_alloc)
+						end
+					end
+				end
+
+				// 1d. Collect & load unique SkelBase chunks referenced by loaded NPC anims (including base_id == 0)
+				if sc.npc_anim_count > 0 then
+					local bid_cnt: usize = 0
+					local ai: usize = 0
+					while ai < sc.npc_anim_count and bid_cnt < max_ids do
+						ids_tmp[bid_cnt] = sc.npc_anims[ai].base_id as u32
+						bid_cnt += 1
+						ai += 1
+					end
+					if bid_cnt > 0 then
+						sort_u32(ids_tmp, bid_cnt)
+						local uniq_b: usize = 0
+						local ui: usize = 0
+						while ui < bid_cnt do
+							local v: u32 = ids_tmp[ui]
+							if uniq_b == 0 or ids_tmp[uniq_b - 1] ~= v then
+								ids_tmp[uniq_b] = v
+								uniq_b += 1
+							end
+							ui += 1
+						end
+						local nb_alloc: usize = page_round_up(uniq_b * sizeof(skel.SkelBase))
+						local nb_mem: *u8 = vm.alloc_rw(nb_alloc)
+						if nb_mem ~= (0 as *u8) then
+							smem.zero(nb_mem, nb_alloc)
+							local nbases: *skel.SkelBase = (nb_mem as u64) as *skel.SkelBase
+							local loaded_b: usize = 0
+							ui = 0
+							while ui < uniq_b do
+								if load_skel_base_chunk(&sc.arc, ids_tmp[ui], &nbases[loaded_b]) then
+									loaded_b += 1
+								end
+								ui += 1
+							end
+							if loaded_b > 0 then
+								sc.npc_bases = nbases
+								sc.npc_bases_alloc = nb_alloc
+								sc.npc_base_count = loaded_b
+							else
+								vm.free(nb_mem, nb_alloc)
+							end
+						end
 					end
 				end
 			else
@@ -2742,7 +2892,8 @@ region text
 		ctx.prev_vc   = 0
 		ctx.blend_q8  = 0
 		ctx.save_prev = 0
-		ctx._pad[0]   = 0; ctx._pad[1] = 0; ctx._pad[2] = 0
+		ctx.clamp_end = 0
+		ctx._pad[0]   = 0; ctx._pad[1] = 0
 		if actor_kind == VPAK_ACTOR_PLAYER then
 			ctx.prev_pose = (pbase + 24576) as *i32
 			ctx.prev_vc   = sc.player_prev_vc
@@ -2764,6 +2915,132 @@ region text
 		else
 			rast.render_rs578_model(rt, cam, sc.anim_work, xf)
 		end
+	end
+
+	// Renders any catalog NPC with skeletal stand/walk/attack/death animation (clamped for attack & death).
+	// mode_and_ms: bits 32..33 = mode (0=stand, 1=walk, 2=attack, 3=death), bits 0..31 = time_ms.
+	export function vpak_render_npc(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, sc: *const VpakScene, npc_type: u16, mode_and_ms: u64, xf: *const rast.RsModelXform)
+		if rt == (0 as *rast.RenderTarget3D) or cam == (0 as *const cam_mod.OrbitCamera) or sc == (0 as *const VpakScene) or sc.loaded == 0 or xf == (0 as *const rast.RsModelXform) then
+			return
+		end
+		if sc.npc_defs == (0 as *vpak.VpakNpcDef) or sc.npc_models == (0 as *rs578.Rs578Model) then
+			return
+		end
+		local def: *const vpak.VpakNpcDef = vpak.vpak_find_npc_def(sc.npc_defs as *const vpak.VpakNpcDef, sc.npc_def_count, npc_type)
+		if def == (0 as *const vpak.VpakNpcDef) then
+			return
+		end
+		local idx: usize = (((def as u64) - (sc.npc_defs as u64)) / 64) as usize
+		if idx >= sc.npc_def_count or sc.npc_models[idx].vert_count == 0 then
+			return
+		end
+		local base_m: *const rs578.Rs578Model = &sc.npc_models[idx] as *const rs578.Rs578Model
+
+		local mode: u32 = ((mode_and_ms >> 32) & 3) as u32
+		local time_ms: u32 = (mode_and_ms & 0xFFFFFFFF) as u32
+		local stand_id: u16 = (def.anim_pack & 0xFFFF) as u16
+		local anim_id: u16 = stand_id
+		if mode == 1 then
+			anim_id = ((def.anim_pack >> 16) & 0xFFFF) as u16
+		elseif mode == 2 then
+			anim_id = (def.anim_combat & 0xFFFF) as u16
+		elseif mode == 3 then
+			anim_id = ((def.anim_combat >> 16) & 0xFFFF) as u16
+		end
+		if anim_id == 0 then
+			anim_id = stand_id
+		end
+
+		if anim_id ~= 0 and sc.npc_csrs ~= (0 as *skel.SkelMeshCsr) and sc.npc_csrs[idx].vert_count > 0 and sc.npc_anims ~= (0 as *skel.SkelAnim) and sc.npc_bases ~= (0 as *skel.SkelBase) and sc.anim_work ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) then
+			local an: *const skel.SkelAnim = 0 as *const skel.SkelAnim
+			local ai: usize = 0
+			while ai < sc.npc_anim_count do
+				if sc.npc_anims[ai].loaded ~= 0 and sc.npc_anims[ai].anim_id == anim_id then
+					an = &sc.npc_anims[ai] as *const skel.SkelAnim
+					break
+				end
+				ai += 1
+			end
+			if an ~= (0 as *const skel.SkelAnim) then
+				local sbase: *const skel.SkelBase = 0 as *const skel.SkelBase
+				local bi: usize = 0
+				while bi < sc.npc_base_count do
+					if sc.npc_bases[bi].loaded ~= 0 and sc.npc_bases[bi].base_id == an.base_id then
+						sbase = &sc.npc_bases[bi] as *const skel.SkelBase
+						break
+					end
+					bi += 1
+				end
+				if sbase ~= (0 as *const skel.SkelBase) then
+					local pbase: u64 = sc.skel_pose_buf as u64
+					local ectx: skel.SkelEvalCtx
+					ectx.base      = sbase
+					ectx.anim      = an
+					ectx.rest      = base_m
+					ectx.csr       = &sc.npc_csrs[idx] as *const skel.SkelMeshCsr
+					ectx.pose0     = pbase as *i32
+					ectx.pose1     = (pbase + 12288) as *i32
+					ectx.prev_pose = 0 as *i32
+					ectx.dst       = sc.anim_work
+					ectx.prev_vc   = 0
+					ectx.blend_q8  = 0
+					ectx.save_prev = 0
+					ectx.clamp_end = 0
+					if mode >= 2 then
+						ectx.clamp_end = 1
+					end
+					ectx._pad[0]   = 0
+					ectx._pad[1]   = 0
+					if skel.skel_sample_pose(&ectx, time_ms) then
+						if sc.vscratch ~= (0 as *u8) and (sc.anim_work.vert_count as usize) <= 1024 then
+							rast.render_rs578_model_fast(rt, cam, sc.anim_work, xf, sc.vscratch, 0 as *const u32)
+						else
+							rast.render_rs578_model(rt, cam, sc.anim_work, xf)
+						end
+						return
+					end
+				end
+			end
+		end
+
+		rast.render_rs578_model(rt, cam, base_m, xf)
+	end
+
+	// Renders local player death animation (seq 7185) clamped on its final frame.
+	export function vpak_render_player_death(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, sc: *const VpakScene, time_ms: u32, xf: *const rast.RsModelXform)
+		if rt == (0 as *rast.RenderTarget3D) or cam == (0 as *const cam_mod.OrbitCamera) or sc == (0 as *const VpakScene) or sc.loaded == 0 or xf == (0 as *const rast.RsModelXform) then
+			return
+		end
+		if sc.player_merged == (0 as *rs578.Rs578Model) then
+			return
+		end
+		if sc.player_death_anim.loaded ~= 0 and sc.skel_bases[0].loaded ~= 0 and sc.csr_player ~= (0 as *skel.SkelMeshCsr) and sc.anim_work ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) then
+			local pbase: u64 = sc.skel_pose_buf as u64
+			local ectx: skel.SkelEvalCtx
+			ectx.base      = &sc.skel_bases[0] as *const skel.SkelBase
+			ectx.anim      = &sc.player_death_anim as *const skel.SkelAnim
+			ectx.rest      = sc.player_merged as *const rs578.Rs578Model
+			ectx.csr       = sc.csr_player as *const skel.SkelMeshCsr
+			ectx.pose0     = pbase as *i32
+			ectx.pose1     = (pbase + 12288) as *i32
+			ectx.prev_pose = 0 as *i32
+			ectx.dst       = sc.anim_work
+			ectx.prev_vc   = 0
+			ectx.blend_q8  = 0
+			ectx.save_prev = 0
+			ectx.clamp_end = 1
+			ectx._pad[0]   = 0
+			ectx._pad[1]   = 0
+			if skel.skel_sample_pose(&ectx, time_ms) then
+				if sc.vscratch ~= (0 as *u8) and (sc.anim_work.vert_count as usize) <= 1024 then
+					rast.render_rs578_model_fast(rt, cam, sc.anim_work, xf, sc.vscratch, 0 as *const u32)
+				else
+					rast.render_rs578_model(rt, cam, sc.anim_work, xf)
+				end
+				return
+			end
+		end
+		rast.render_rs578_model(rt, cam, sc.player_merged, xf)
 	end
 
 end

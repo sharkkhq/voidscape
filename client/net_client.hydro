@@ -30,27 +30,36 @@ const DIR_SW: u8 = 5
 const DIR_S: u8  = 6
 const DIR_SE: u8 = 7
 
-// ---- NetEntity (24 bytes, C-aligned) ----
+// ---- NetEntity (56 bytes, C-aligned) ----
 
 export struct NetEntity
-	active:       u8
-	plane:        u8
-	move_kind:    u8
-	_pad:         u8
-	entity_id:    u16
-	npc_type:     u16
-	prev_x:       u16
-	prev_y:       u16
-	curr_x:       u16
-	curr_y:       u16
-	step_tick_ns: u64
+	active:        u8
+	plane:         u8
+	move_kind:     u8
+	anim_kind:     u8
+	entity_id:     u16
+	npc_type:      u16
+	prev_x:        u16
+	prev_y:        u16
+	curr_x:        u16
+	curr_y:        u16
+	step_tick_ns:  u64
+	yaw:           f32
+	target_yaw:    f32
+	anim_start_ns: u64
+	hit_dmg:       u16
+	hit_hp:        u16
+	hit_max:       u16
+	hit_active:    u8
+	_hpad:         u8
+	hit_until_ns:  u64
 end
-const assert(sizeof(NetEntity) == 24)
+const assert(sizeof(NetEntity) == 56)
 const assert(alignof(NetEntity) == 8)
 const assert(offsetof(NetEntity, active) == 0)
 const assert(offsetof(NetEntity, plane) == 1)
 const assert(offsetof(NetEntity, move_kind) == 2)
-const assert(offsetof(NetEntity, _pad) == 3)
+const assert(offsetof(NetEntity, anim_kind) == 3)
 const assert(offsetof(NetEntity, entity_id) == 4)
 const assert(offsetof(NetEntity, npc_type) == 6)
 const assert(offsetof(NetEntity, prev_x) == 8)
@@ -58,6 +67,14 @@ const assert(offsetof(NetEntity, prev_y) == 10)
 const assert(offsetof(NetEntity, curr_x) == 12)
 const assert(offsetof(NetEntity, curr_y) == 14)
 const assert(offsetof(NetEntity, step_tick_ns) == 16)
+const assert(offsetof(NetEntity, yaw) == 24)
+const assert(offsetof(NetEntity, target_yaw) == 28)
+const assert(offsetof(NetEntity, anim_start_ns) == 32)
+const assert(offsetof(NetEntity, hit_dmg) == 40)
+const assert(offsetof(NetEntity, hit_hp) == 42)
+const assert(offsetof(NetEntity, hit_max) == 44)
+const assert(offsetof(NetEntity, hit_active) == 46)
+const assert(offsetof(NetEntity, hit_until_ns) == 48)
 
 // ---- NetClient (37808 bytes, C-aligned; caller allocates via vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)) ----
 
@@ -175,6 +192,10 @@ export struct NetClient
 	pend_tx_id:            u32
 	_seq_pad:              u32
 	ground_items:          [64]NetGroundItem
+	xp_drop_skill:         u8
+	_xpad0:                [3]u8
+	xp_drop_amt:           u32
+	xp_drop_start_ns:      u64
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -194,8 +215,8 @@ const assert(offsetof(NetClient, tx) == 48)
 const assert(offsetof(NetClient, rx) == 96)
 const assert(offsetof(NetClient, rx_buf) == 144)
 const assert(offsetof(NetClient, local_player) == 18576)
-const assert(offsetof(NetClient, remote_players) == 18600)
-const assert(offsetof(NetClient, npcs) == 18984)
+const assert(offsetof(NetClient, remote_players) == 18632)
+const assert(offsetof(NetClient, npcs) == 19528)
 
 region text
 
@@ -551,6 +572,9 @@ region text
 		smem.zero(&nc.chat_msgs[0], 384)
 		smem.zero(&nc.loc_changes[0] as *u8, sizeof(proto.PktLocChange) * (NET_LOC_RING_CAP as usize))
 		smem.zero(&nc.rx_pt[0], proto.NOISE_MAX_FRAME_CT)
+		nc.xp_drop_skill = 0
+		nc.xp_drop_amt = 0
+		nc.xp_drop_start_ns = 0
 	end
 
 	// Disconnects from server, sends C2S_LOGOUT best-effort, scrubs Noise ciphers, and closes socket.
@@ -1411,6 +1435,12 @@ region text
 									nc.remote_players[fi as usize].prev_y = od.y
 									nc.remote_players[fi as usize].curr_x = od.x
 									nc.remote_players[fi as usize].curr_y = od.y
+									nc.remote_players[fi as usize].yaw = 0.0
+									nc.remote_players[fi as usize].target_yaw = 0.0
+									nc.remote_players[fi as usize].anim_kind = 0
+									nc.remote_players[fi as usize].anim_start_ns = 0
+									nc.remote_players[fi as usize].hit_active = 0
+									nc.remote_players[fi as usize].hit_until_ns = 0
 									break
 								end
 								fi += 1
@@ -1475,6 +1505,12 @@ region text
 									nc.npcs[fi as usize].prev_y = nd.y
 									nc.npcs[fi as usize].curr_x = nd.x
 									nc.npcs[fi as usize].curr_y = nd.y
+									nc.npcs[fi as usize].yaw = 0.0
+									nc.npcs[fi as usize].target_yaw = 0.0
+									nc.npcs[fi as usize].anim_kind = 0
+									nc.npcs[fi as usize].anim_start_ns = 0
+									nc.npcs[fi as usize].hit_active = 0
+									nc.npcs[fi as usize].hit_until_ns = 0
 									break
 								end
 								fi += 1
@@ -1545,6 +1581,12 @@ region text
 					nc.last_skill_lvl = slvl
 					nc.last_skill_xp = sxp
 					if sid < 24 then
+						local old_xp: u32 = nc.skill_xp[sid as usize]
+						if sxp > old_xp and nc.gpi_count > 0 then
+							nc.xp_drop_skill = sid
+							nc.xp_drop_amt = sxp - old_xp
+							nc.xp_drop_start_ns = now_ns
+						end
 						nc.skill_lvl[sid as usize] = slvl
 						nc.skill_xp[sid as usize] = sxp
 					end
@@ -1582,6 +1624,12 @@ region text
 					local tidx: u8 = nc.rx_pt[poff + 1]
 					local hit_dmg: u16 = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
 					local hit_hp: u16 = (nc.rx_pt[poff + 4] as u16) | ((nc.rx_pt[poff + 5] as u16) << 8)
+					local src_pk: u8 = nc.rx_pt[poff + 6]
+					local hp_max_b: u8 = nc.rx_pt[poff + 7]
+					local hp_max: u16 = hp_max_b as u16
+					if hp_max == 0 then
+						hp_max = 10
+					end
 					nc.last_hit_dmg = hit_dmg
 					nc.last_hit_hp = hit_hp
 					nc.hitsplat_dmg = hit_dmg
@@ -1592,7 +1640,7 @@ region text
 					nc.hitsplat_until_ns = now_ns + 1_800_000_000
 					nc.hitsplat_x = -1.0
 					nc.hitsplat_z = -1.0
-					nc.hitsplat_hp_max = 10
+					nc.hitsplat_hp_max = hp_max
 					if tkind == 1 then
 						local found_slot: i32 = -1
 						local ni: u32 = 0
@@ -1604,21 +1652,54 @@ region text
 							ni += 1
 						end
 						if found_slot >= 0 then
-							nc.hitsplat_x = (nc.npcs[found_slot as usize].curr_x as f32) + 0.5
-							nc.hitsplat_z = (nc.npcs[found_slot as usize].curr_y as f32) + 0.5
-							if nc.npcs[found_slot as usize].npc_type == 100 then
-								nc.hitsplat_hp_max = 5
-							else
-								nc.hitsplat_hp_max = 10
+							local nent: *NetEntity = &nc.npcs[found_slot as usize]
+							nc.hitsplat_x = (nent.curr_x as f32) + 0.5
+							nc.hitsplat_z = (nent.curr_y as f32) + 0.5
+							if hp_max_b == 0 and nent.npc_type == 100 then
+								hp_max = 5
+							end
+							nc.hitsplat_hp_max = hp_max
+							nent.hit_dmg = hit_dmg
+							nent.hit_hp = hit_hp
+							nent.hit_max = hp_max
+							nent.hit_active = 1
+							nent.hit_until_ns = now_ns + 1_600_000_000
+							if hit_hp == 0 then
+								nent.anim_kind = 2
+								nent.anim_start_ns = now_ns
 							end
 						end
 					elseif tkind == 0 then
 						nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
 						nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
-						if nc.hp_max > 0 then
-							nc.hitsplat_hp_max = nc.hp_max as u16
-						else
-							nc.hitsplat_hp_max = 10
+						if hp_max_b == 0 and nc.hp_max > 0 then
+							hp_max = nc.hp_max as u16
+						end
+						nc.hitsplat_hp_max = hp_max
+						if tidx == (nc.local_pid as u8) or tidx == 0 then
+							nc.local_player.hit_dmg = hit_dmg
+							nc.local_player.hit_hp = hit_hp
+							nc.local_player.hit_max = hp_max
+							nc.local_player.hit_active = 1
+							nc.local_player.hit_until_ns = now_ns + 1_600_000_000
+							if hit_hp == 0 then
+								nc.local_player.anim_kind = 2
+								nc.local_player.anim_start_ns = now_ns
+							end
+						end
+						if (src_pk & 0x80) ~= 0 then
+							local atk_id: u16 = (src_pk & 0x3F) as u16
+							local ai: u32 = 0
+							while ai < MAX_NET_NPCS do
+								if nc.npcs[ai as usize].active ~= 0 and nc.npcs[ai as usize].entity_id == atk_id then
+									if nc.npcs[ai as usize].anim_kind ~= 2 then
+										nc.npcs[ai as usize].anim_kind = 1
+										nc.npcs[ai as usize].anim_start_ns = now_ns
+									end
+									break
+								end
+								ai += 1
+							end
 						end
 					end
 					nc.hit_count += 1

@@ -1482,7 +1482,29 @@ region text
                         local ph_xp: i32 = vsc.sp_xp_pill.h as i32
                         if pw_xp < 32 then pw_xp = 52 end
                         if ph_xp < 14 then ph_xp = 20 end
-                        assets.assets_draw_text_centered(&sfb, hud_font_p12(bank), assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), "XP", 0xFFFFE8A0)
+                        local fp_xp: *const rs578.Rs578Font = hud_font_p12(bank)
+                        if online_ready then
+                            local total_xp: u32 = 0
+                            local xsi: usize = 0
+                            while xsi < 24 do
+                                total_xp = total_xp + nc.skill_xp[xsi]
+                                xsi = xsi + 1
+                            end
+                            assets.assets_draw_u32_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), total_xp, 0xFFFFE8A0)
+                            if nc.xp_drop_amt > 0 and nc.xp_drop_skill < 24 and ws.now_ns >= nc.xp_drop_start_ns and ws.now_ns < nc.xp_drop_start_ns + 1_800_000_000 then
+                                local el_ms: i32 = ((ws.now_ns - nc.xp_drop_start_ns) / 1_000_000) as i32
+                                local drop_y: i32 = xpy + ph_xp + 28 - ((el_ms * 24) / 1800)
+                                local sk_idx: usize = nc.xp_drop_skill as usize
+                                if has_hud_sprites and bank.sp_skill_icons[sk_idx].loaded ~= 0 then
+                                    assets.assets_blit_sprite_centered(&sfb, xpx + 10, drop_y + 8, &bank.sp_skill_icons[sk_idx])
+                                end
+                                local plus_w: i32 = assets.assets_measure_text(fp_xp, "+")
+                                assets.assets_draw_text(&sfb, fp_xp, xpx + 22, drop_y + 2, "+", 0xFFFFFFFF)
+                                assets.assets_draw_u32(&sfb, fp_xp, xpx + 22 + plus_w, drop_y + 2, nc.xp_drop_amt, 0xFFFFFFFF)
+                            end
+                        else
+                            assets.assets_draw_text_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), "XP", 0xFFFFE8A0)
+                        end
                     end
                 end
             elseif has_hud_sprites then
@@ -1644,8 +1666,85 @@ region text
         end
     end
 
+    function draw_entity_hitsplat(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, ent: *const netc.NetEntity)
+        local nx: f32 = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, ws.now_ns)
+        local nz: f32 = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, ws.now_ns)
+        if nx < 0.0 or nz < 0.0 then
+            return
+        end
+        local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
+        local ndc: [4]f32
+        if not cam_mod.camera_project(cam, nx, nh + 1.55, nz, &ndc[0]) then
+            return
+        end
+        if ndc[0] < -1.0 or ndc[0] > 1.0 or ndc[1] < -1.0 or ndc[1] > 1.0 then
+            return
+        end
+        local sx_u: u32, sy_u: u32 = cam_mod.camera_ndc_to_px(&ndc[0], rt.width, rt.height)
+        local sx: i32 = sx_u as i32
+        local sy: i32 = sy_u as i32
+
+        local sfb: fb.SwFb
+        rt_to_swfb(rt, &sfb)
+
+        local bar_w: i32 = 32
+        local bar_x: i32 = sx - (bar_w / 2)
+        local bar_y: i32 = sy - 18
+        fb.draw_rect_filled(&sfb, bar_x, bar_y, bar_w, 5, 0xFFC82020)
+        local hp_max: i32 = ent.hit_max as i32
+        if hp_max < 1 then
+            hp_max = 10
+        end
+        local hp_fill: i32 = ((ent.hit_hp as i32) * bar_w) / hp_max
+        if hp_fill > bar_w then
+            hp_fill = bar_w
+        elseif hp_fill < 0 then
+            hp_fill = 0
+        end
+        if hp_fill > 0 then
+            fb.draw_rect_filled(&sfb, bar_x, bar_y, hp_fill, 5, 0xFF28C838)
+        end
+        fb.draw_rect_outline(&sfb, bar_x - 1, bar_y - 1, bar_w + 2, 7, 0xFF101010)
+
+        local has_sprites: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0 and ws.assets.has_hud_sprites ~= 0
+        local dmg_val: u32 = ent.hit_dmg as u32
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(ws.assets)
+        if has_sprites then
+            if ent.hit_dmg > 0 then
+                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_red)
+            else
+                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_blue)
+            end
+            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg_val, 0xFFFFFFFF)
+        else
+            local splat_col: u32 = 0xFF2060C8
+            if ent.hit_dmg > 0 then
+                splat_col = 0xFFC82020
+            end
+            fb.draw_rect_filled(&sfb, sx - 12, sy - 9, 24, 18, splat_col)
+            fb.draw_rect_outline(&sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg_val, 0xFFFFFFFF)
+        end
+    end
+
     function draw_hitsplat_overlay(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
         if nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return
+        end
+        local drew_any: bool = false
+        local ni: u32 = 0
+        while ni < netc.MAX_NET_NPCS do
+            if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].hit_active ~= 0 and ws.now_ns < nc.npcs[ni as usize].hit_until_ns then
+                draw_entity_hitsplat(rt, cam, chunk, ws, &nc.npcs[ni as usize])
+                drew_any = true
+            end
+            ni = ni + 1
+        end
+        if nc.local_player.active ~= 0 and nc.local_player.hit_active ~= 0 and ws.now_ns < nc.local_player.hit_until_ns then
+            draw_entity_hitsplat(rt, cam, chunk, ws, &nc.local_player)
+            drew_any = true
+        end
+        if drew_any then
             return
         end
         if nc.hitsplat_active == 0 or ws.now_ns >= nc.hitsplat_until_ns then
@@ -1654,7 +1753,7 @@ region text
         local nx: f32 = nc.hitsplat_x
         local nz: f32 = nc.hitsplat_z
         if nc.hitsplat_kind == 1 then
-            local ni: u32 = 0
+            ni = 0
             while ni < netc.MAX_NET_NPCS do
                 if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == nc.hitsplat_npc then
                     nx = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
@@ -2508,7 +2607,25 @@ region text
             ad.tunic_col = PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
             ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
             rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
-            if has_assets and ws.assets.has_player ~= 0 then
+            if online_ready and nc.local_player.anim_kind == 2 and ws.now_ns < nc.local_player.anim_start_ns + 2_000_000_000 and ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.loaded ~= 0 then
+                local d_ms: u32 = 0
+                if ws.now_ns > nc.local_player.anim_start_ns then
+                    d_ms = (((ws.now_ns - nc.local_player.anim_start_ns) / 1_000_000) & 0xFFFFFFFF) as u32
+                end
+                local dxf: rast.RsModelXform
+                dxf.wx        = ws.player_x
+                dxf.wy        = hp
+                dxf.wz        = ws.player_z
+                dxf.yaw_rad   = ws.player_yaw + 3.14159265
+                dxf.scale     = 1.0
+                dxf.pick_id   = player_pid
+                dxf.tint_rgb  = 0
+                dxf.two_sided = 1
+                dxf._pad[0]   = 0
+                dxf._pad[1]   = 0
+                dxf._pad[2]   = 0
+                vpak_scene.vpak_render_player_death(rt, cam, ws.vsc, d_ms, &dxf)
+            elseif has_assets and ws.assets.has_player ~= 0 then
                 local p_slot_anim: u32 = ws.player_anim_slot as u32
                 if p_attacking then
                     p_slot_anim = vpak_scene.VPAK_ANIM_PLAYER_SLASH
@@ -2560,13 +2677,8 @@ region text
                     local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
                     local rh: f32 = rast.terrain_surface_height(chunk, rx, rz)
                     local rpid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, nc.remote_players[ri as usize].entity_id as u32, 0)
-                    local r_moving: bool = nc.remote_players[ri as usize].prev_x ~= nc.remote_players[ri as usize].curr_x or nc.remote_players[ri as usize].prev_y ~= nc.remote_players[ri as usize].curr_y
-                    local ryaw: f32 = 0.0
-                    if r_moving then
-                        local rdx: f32 = (nc.remote_players[ri as usize].curr_x as i32 - nc.remote_players[ri as usize].prev_x as i32) as f32
-                        local rdz: f32 = (nc.remote_players[ri as usize].curr_y as i32 - nc.remote_players[ri as usize].prev_y as i32) as f32
-                        ryaw = yaw_from_delta(rdx, rdz)
-                    end
+                    local r_moving: bool = (nc.remote_players[ri as usize].prev_x ~= nc.remote_players[ri as usize].curr_x or nc.remote_players[ri as usize].prev_y ~= nc.remote_players[ri as usize].curr_y) and ws.now_ns < nc.remote_players[ri as usize].step_tick_ns + 700_000_000
+                    local ryaw: f32 = nc.remote_players[ri as usize].yaw
                     ad.wx = rx; ad.wy = rh; ad.wz = rz; ad.yaw_rad = ryaw
                     ad.tunic_col = REMOTE_PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                     ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
@@ -2592,86 +2704,85 @@ region text
                     local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
                     local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
                     local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
-                    local n_moving: bool = nc.npcs[ni as usize].prev_x ~= nc.npcs[ni as usize].curr_x or nc.npcs[ni as usize].prev_y ~= nc.npcs[ni as usize].curr_y
-                    local nyaw: f32 = 0.0
-                    if n_moving then
-                        local ndx: f32 = (nc.npcs[ni as usize].curr_x as i32 - nc.npcs[ni as usize].prev_x as i32) as f32
-                        local ndz: f32 = (nc.npcs[ni as usize].curr_y as i32 - nc.npcs[ni as usize].prev_y as i32) as f32
-                        nyaw = yaw_from_delta(ndx, ndz)
+                    local ntype: u16 = nc.npcs[ni as usize].npc_type
+                    local n_moving: bool = (nc.npcs[ni as usize].prev_x ~= nc.npcs[ni as usize].curr_x or nc.npcs[ni as usize].prev_y ~= nc.npcs[ni as usize].curr_y) and ws.now_ns < nc.npcs[ni as usize].step_tick_ns + 700_000_000
+                    local nyaw: f32 = nc.npcs[ni as usize].yaw
+                    local nmode: u64 = 0
+                    if nc.npcs[ni as usize].anim_kind == 2 then
+                        nmode = 3
+                    elseif nc.npcs[ni as usize].anim_kind == 1 then
+                        nmode = 2
+                    elseif n_moving then
+                        nmode = 1
                     end
-
-                    if nc.npcs[ni as usize].npc_type == NPC_TYPE_COOK then
-                        ad.wx = nx; ad.wy = nh; ad.wz = nz; ad.yaw_rad = nyaw
-                        ad.tunic_col = COOK_BODY_RGBA; ad.pants_col = COOK_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
-                        ad.weapon_id = 0; ad.is_cook = 1; ad.is_goblin = 0; ad.pick_id = npid
-                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 280, 2)
-                        if has_assets and ws.assets.has_cook ~= 0 then
-                            local cxf: rast.RsModelXform
-                            cxf.wx        = nx
-                            cxf.wy        = nh
-                            cxf.wz        = nz
-                            cxf.yaw_rad   = nyaw + 3.14159265
-                            cxf.scale     = 1.0
-                            cxf.pick_id   = npid
-                            cxf.tint_rgb  = 0
-                            cxf.two_sided = 1
-                            cxf._pad[0]   = 0
-                            cxf._pad[1]   = 0
-                            cxf._pad[2]   = 0
-                            if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.anims[vpak_scene.VPAK_ANIM_COOK_STAND as usize].loaded ~= 0 then
-                                local c_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
-                                local c_key: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_COOK_STAND, vpak_scene.VPAK_ACTOR_COOK, 0, 0, c_ms)
-                                vpak_scene.vpak_render_anim(rt, cam, ws.vsc, &ws.assets.cook_model, c_key, &cxf)
-                            else
-                                rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
-                            end
-                        else
-                            compute_actor_pose(&pose, 0, n_moving, false, ws.now_ns)
-                            draw_skeletal_actor(rt, cam, &pose, &ad)
+                    local n_anim_ms: u32 = 0
+                    if nmode >= 2 then
+                        if ws.now_ns > nc.npcs[ni as usize].anim_start_ns then
+                            n_anim_ms = (((ws.now_ns - nc.npcs[ni as usize].anim_start_ns) / 1_000_000) & 0xFFFFFFFF) as u32
                         end
                     else
-                        ad.wx = nx; ad.wy = nh; ad.wz = nz; ad.yaw_rad = nyaw
+                        n_anim_ms = (((ws.now_ns / 1_000_000) + ((ni as u64) * 173)) & 0xFFFFFFFF) as u32
+                    end
+
+                    ad.wx = nx; ad.wy = nh; ad.wz = nz; ad.yaw_rad = nyaw
+                    ad.weapon_id = 0; ad.pick_id = npid
+                    if ntype == NPC_TYPE_COOK then
+                        ad.tunic_col = COOK_BODY_RGBA; ad.pants_col = COOK_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
+                        ad.is_cook = 1; ad.is_goblin = 0
+                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 280, 2)
+                    else
                         ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
-                        ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = npid
+                        ad.is_cook = 0; ad.is_goblin = 1
                         rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 220, 2)
-                        if has_assets and ws.assets.has_goblin ~= 0 and nc.npcs[ni as usize].npc_type == NPC_TYPE_GOBLIN then
-                            local gxf: rast.RsModelXform
-                            gxf.wx        = nx
-                            gxf.wy        = nh
-                            gxf.wz        = nz
-                            gxf.yaw_rad   = nyaw + 3.14159265
-                            gxf.scale     = 1.0
-                            gxf.pick_id   = npid
-                            gxf.tint_rgb  = 0
-                            gxf.two_sided = 1
-                            gxf._pad[0]   = 0
-                            gxf._pad[1]   = 0
-                            gxf._pad[2]   = 0
-                            draw_rs578_goblin(rt, cam, ws, &gxf, n_moving)
-                        else
-                            local nm_m: *const rs578.Rs578Model = 0 as *const rs578.Rs578Model
-                            if ws.vsc ~= (0 as *const vpak_scene.VpakScene) then
-                                nm_m = vpak_scene.vpak_scene_npc_model(ws.vsc, nc.npcs[ni as usize].npc_type)
-                            end
-                            if nm_m ~= (0 as *const rs578.Rs578Model) then
-                                local nxf: rast.RsModelXform
-                                nxf.wx        = nx
-                                nxf.wy        = nh
-                                nxf.wz        = nz
-                                nxf.yaw_rad   = nyaw + 3.14159265
-                                nxf.scale     = 1.0
-                                nxf.pick_id   = npid
-                                nxf.tint_rgb  = 0
-                                nxf.two_sided = 1
-                                nxf._pad[0]   = 0
-                                nxf._pad[1]   = 0
-                                nxf._pad[2]   = 0
-                                rast.render_rs578_model(rt, cam, nm_m, &nxf)
-                            else
-                                compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
-                                draw_skeletal_actor(rt, cam, &pose, &ad)
-                            end
-                        end
+                    end
+
+                    if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.loaded ~= 0 and vpak_scene.vpak_scene_npc_model(ws.vsc, ntype) ~= (0 as *const rs578.Rs578Model) then
+                        local nxf: rast.RsModelXform
+                        nxf.wx        = nx
+                        nxf.wy        = nh
+                        nxf.wz        = nz
+                        nxf.yaw_rad   = nyaw + 3.14159265
+                        nxf.scale     = 1.0
+                        nxf.pick_id   = npid
+                        nxf.tint_rgb  = 0
+                        nxf.two_sided = 1
+                        nxf._pad[0]   = 0
+                        nxf._pad[1]   = 0
+                        nxf._pad[2]   = 0
+                        vpak_scene.vpak_render_npc(rt, cam, ws.vsc, ntype, (nmode << 32) | (n_anim_ms as u64), &nxf)
+                    elseif ntype == NPC_TYPE_COOK and has_assets and ws.assets.has_cook ~= 0 then
+                        local cxf: rast.RsModelXform
+                        cxf.wx        = nx
+                        cxf.wy        = nh
+                        cxf.wz        = nz
+                        cxf.yaw_rad   = nyaw + 3.14159265
+                        cxf.scale     = 1.0
+                        cxf.pick_id   = npid
+                        cxf.tint_rgb  = 0
+                        cxf.two_sided = 1
+                        cxf._pad[0]   = 0
+                        cxf._pad[1]   = 0
+                        cxf._pad[2]   = 0
+                        rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
+                    elseif ntype == NPC_TYPE_GOBLIN and has_assets and ws.assets.has_goblin ~= 0 then
+                        local gxf: rast.RsModelXform
+                        gxf.wx        = nx
+                        gxf.wy        = nh
+                        gxf.wz        = nz
+                        gxf.yaw_rad   = nyaw + 3.14159265
+                        gxf.scale     = 1.0
+                        gxf.pick_id   = npid
+                        gxf.tint_rgb  = 0
+                        gxf.two_sided = 1
+                        gxf._pad[0]   = 0
+                        gxf._pad[1]   = 0
+                        gxf._pad[2]   = 0
+                        draw_rs578_goblin(rt, cam, ws, &gxf, n_moving)
+                    else
+                        local g_flag: u32 = 1
+                        if ntype == NPC_TYPE_COOK then g_flag = 0 end
+                        compute_actor_pose(&pose, g_flag, n_moving, false, ws.now_ns)
+                        draw_skeletal_actor(rt, cam, &pose, &ad)
                     end
                 end
                 ni = ni + 1
@@ -3829,12 +3940,12 @@ region text
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (loc_p.x as f32) + 0.5, (loc_p.y as f32) + 0.5)
     end
 
-    function update_player_motion(pm: *PlayerMotionState, nc: *const netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, now_ns: u64, dt_s: f32)
+    function update_player_motion(pm: *PlayerMotionState, nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, now_ns: u64, dt_s: f32)
         local prev_px: f32 = pm.x
         local prev_pz: f32 = pm.z
         pm.moving = 0
         pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_STAND as u8
-        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 then
+        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
             if nc.local_player.active ~= 0 then
                 local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
                 if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
@@ -3846,7 +3957,7 @@ region text
                 mout.move_state = wpred.MOVE_STATE_STAND
                 mout.moving = 0
                 mout._pad = 0
-                wpred.walk_pred_step(pred, nc, cg, now_ns, dt_s, &mout)
+                wpred.walk_pred_step(pred, nc as *const netc.NetClient, cg, now_ns, dt_s, &mout)
                 pm.x = mout.x
                 pm.z = mout.z
                 pm.moving = mout.moving as u32
@@ -3888,6 +3999,54 @@ region text
             pm.target_yaw = yaw_from_delta(move_dx, move_dz)
         end
         pm.yaw = step_yaw_smooth(pm.yaw, pm.target_yaw, dt_s)
+        update_remote_entities_motion(nc, pm as *const PlayerMotionState, now_ns, dt_s)
+    end
+
+    function update_remote_entities_motion(nc: *netc.NetClient, pm: *const PlayerMotionState, now_ns: u64, dt_s: f32)
+        if nc == (0 as *netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return
+        end
+        local ni: u32 = 0
+        while ni < netc.MAX_NET_NPCS do
+            local ent: *netc.NetEntity = &nc.npcs[ni as usize]
+            if ent.active ~= 0 then
+                if ent.curr_x ~= ent.prev_x or ent.curr_y ~= ent.prev_y then
+                    local dx: f32 = ((ent.curr_x as i32) - (ent.prev_x as i32)) as f32
+                    local dz: f32 = ((ent.curr_y as i32) - (ent.prev_y as i32)) as f32
+                    ent.target_yaw = yaw_from_delta(dx, dz)
+                end
+                if ent.anim_kind == 1 and now_ns > ent.anim_start_ns + 900_000_000 then
+                    ent.anim_kind = 0
+                end
+                if ent.anim_kind == 1 and pm ~= (0 as *const PlayerMotionState) then
+                    local nx: f32 = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, now_ns)
+                    local nz: f32 = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, now_ns)
+                    local adx: f32 = pm.x - nx
+                    local adz: f32 = pm.z - nz
+                    if adx * adx + adz * adz > 0.0001 then
+                        ent.target_yaw = yaw_from_delta(adx, adz)
+                    end
+                end
+                ent.yaw = step_yaw_smooth(ent.yaw, ent.target_yaw, dt_s)
+            end
+            ni = ni + 1
+        end
+        local ri: u32 = 0
+        while ri < netc.MAX_NET_PLAYERS do
+            local ent: *netc.NetEntity = &nc.remote_players[ri as usize]
+            if ent.active ~= 0 then
+                if ent.curr_x ~= ent.prev_x or ent.curr_y ~= ent.prev_y then
+                    local dx: f32 = ((ent.curr_x as i32) - (ent.prev_x as i32)) as f32
+                    local dz: f32 = ((ent.curr_y as i32) - (ent.prev_y as i32)) as f32
+                    ent.target_yaw = yaw_from_delta(dx, dz)
+                end
+                if ent.anim_kind == 1 and now_ns > ent.anim_start_ns + 900_000_000 then
+                    ent.anim_kind = 0
+                end
+                ent.yaw = step_yaw_smooth(ent.yaw, ent.target_yaw, dt_s)
+            end
+            ri = ri + 1
+        end
     end
 
     struct PlayerAnimCtrl
@@ -5374,7 +5533,7 @@ region text
             prev_frame_ns = now_ns
             pm.x = player_x; pm.z = player_z; pm.yaw = player_yaw; pm.target_yaw = player_target_yaw
             pm.tx = target_x; pm.tz = target_z; pm.moving = 0; pm.anim_slot = 0
-            update_player_motion(&pm, nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, &walk_pred, now_ns, dt_s)
+            update_player_motion(&pm, nc, vsc as *const vpak_scene.VpakScene, &walk_pred, now_ns, dt_s)
             player_x = pm.x; player_z = pm.z; player_yaw = pm.yaw; player_target_yaw = pm.target_yaw
             local player_moving: u32 = pm.moving
             local player_anim_slot: u8 = pm.anim_slot

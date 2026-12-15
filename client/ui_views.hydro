@@ -927,18 +927,26 @@ region text
 			local by0: i32 = r.y + 30
 			local bh: i32 = clamp_i32((r.h - 46) / 4, 16, 28)
 			local bw: i32 = r.w - 8
+			local changed: bool = false
 			if pt_in_rect(mx, my, r.x + 4, by0, bw, bh) then
 				ui.combat_style = 0
+				changed = true
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4), bw, bh) then
 				ui.combat_style = 1
+				changed = true
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4) * 2, bw, bh) then
 				ui.combat_style = 2
+				changed = true
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4) * 3, bw, bh) then
 				if ui.auto_retaliate ~= 0 then
 					ui.auto_retaliate = 0
 				else
 					ui.auto_retaliate = 1
 				end
+				changed = true
+			end
+			if changed and is_online(nc) then
+				netc.net_client_send_skill_action(nc, 8, ui.combat_style, ui.auto_retaliate as u16)
 			end
 			return UI_ACT_NONE
 		when 3 then
