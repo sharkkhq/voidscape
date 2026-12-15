@@ -783,6 +783,13 @@ region text
 		else
 			s = (s + 1) as u8
 		end
+		if s == nc.ack_walk_seq then
+			if s == 255 then
+				s = 1
+			else
+				s = (s + 1) as u8
+			end
+		end
 		nc.next_walk_seq = s
 		nc.last_walk_seq = s
 		return s

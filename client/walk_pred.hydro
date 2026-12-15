@@ -1,0 +1,741 @@
+// client/walk_pred.hydro — Non-Blocking Input-Sequenced Client Walk Prediction & C0 Error Spring
+// Pure motion/reconciliation module (zero GUI/render dependencies) for direct unit + VAPOR chaos testing.
+// Guarantees:
+//   - 0ms visual start on tile, minimap, door, NPC, combat, and loc clicks
+//   - C0 visual continuity (zero backward snaps) via damped error spring (err_x, err_z)
+//   - Exact sequence-ack lifecycle (nc.ack_walk_seq + ORB_FLAG_HAS_STEPS): stale ticks never kill new walks
+//   - Exact RS2 pair-step run speed (odd final step walks in 600ms, even pairs run in 600ms)
+//   - Per-step live door collision check against synced CollisionPlane (no clipping through slammed doors)
+//   - Zero 620ms arrival moonwalk (animation gated on actual remaining visual distance)
+
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/client/net_client.hydro.asm" as netc
+
+export const MOVE_STATE_STAND: u8 = 0
+export const MOVE_STATE_WALK: u8  = 1
+export const MOVE_STATE_RUN: u8   = 2
+
+const ACK_TIMEOUT_NS: u64 = 2_500_000_000
+
+export struct WalkPredState
+	active:       u8
+	run_mode:     u8
+	flag_active:  u8
+	origin_plane: u8
+	seq:          u8
+	seq_acked:    u8
+	sim_energy:   u8
+	is_interact:  u8
+	origin_x:     u16
+	origin_y:     u16
+	flag_x:       u16
+	flag_y:       u16
+	dest_x:       u16
+	dest_y:       u16
+	sim_x:        f32
+	sim_z:        f32
+	err_x:        f32
+	err_z:        f32
+	cur_step_f:   f32
+	start_ns:     u64
+	last_gpi:     u32
+	_pad0:        u32
+	bfs:          *pathfind.BfsScratch
+	steps:        pathfind.StepQueue
+end
+
+export struct MotionStepOut
+	x:          f32
+	z:          f32
+	move_state: u8
+	moving:     u8
+	_pad:       u16
+end
+
+region text
+
+	export function walk_pred_init(pred: *WalkPredState, bfs: *pathfind.BfsScratch)
+		if pred == (0 as *WalkPredState) then
+			return
+		end
+		pred.active       = 0
+		pred.run_mode     = 1
+		pred.flag_active  = 0
+		pred.origin_plane = 0
+		pred.seq          = 0
+		pred.seq_acked    = 0
+		pred.sim_energy   = 100
+		pred.is_interact  = 0
+		pred.origin_x     = 0
+		pred.origin_y     = 0
+		pred.flag_x       = 0
+		pred.flag_y       = 0
+		pred.dest_x       = 0
+		pred.dest_y       = 0
+		pred.sim_x        = 0.0
+		pred.sim_z        = 0.0
+		pred.err_x        = 0.0
+		pred.err_z        = 0.0
+		pred.cur_step_f   = 0.0
+		pred.start_ns     = 0
+		pred.last_gpi     = 0
+		pred._pad0        = 0
+		pred.bfs          = bfs
+		pred.steps.count  = 0
+		pred.steps.head   = 0
+	end
+
+	export function walk_pred_reset(pred: *WalkPredState)
+		if pred == (0 as *WalkPredState) then
+			return
+		end
+		local saved_bfs: *pathfind.BfsScratch = pred.bfs
+		local saved_rm: u8 = pred.run_mode
+		walk_pred_init(pred, saved_bfs)
+		pred.run_mode = saved_rm
+	end
+
+	function step_point_x(pred: *const WalkPredState, idx: u32): f32
+		if idx == 0 then
+			return (pred.origin_x as f32) + 0.5
+		end
+		local si: u32 = idx - 1
+		if si >= pred.steps.count then
+			si = pred.steps.count - 1
+		end
+		return (pred.steps.xs[si] as f32) + 0.5
+	end
+
+	function step_point_z(pred: *const WalkPredState, idx: u32): f32
+		if idx == 0 then
+			return (pred.origin_y as f32) + 0.5
+		end
+		local si: u32 = idx - 1
+		if si >= pred.steps.count then
+			si = pred.steps.count - 1
+		end
+		return (pred.steps.ys[si] as f32) + 0.5
+	end
+
+	function eval_path_pos(pred: *const WalkPredState, step_f: f32, out_x: *f32, out_z: *f32)
+		if pred.steps.count == 0 then
+			out_x[0] = (pred.origin_x as f32) + 0.5
+			out_z[0] = (pred.origin_y as f32) + 0.5
+			return
+		end
+		local total_f: f32 = pred.steps.count as f32
+		if step_f <= 0.0 then
+			out_x[0] = (pred.origin_x as f32) + 0.5
+			out_z[0] = (pred.origin_y as f32) + 0.5
+			return
+		end
+		if step_f >= total_f then
+			local last_i: u32 = pred.steps.count - 1
+			out_x[0] = (pred.steps.xs[last_i] as f32) + 0.5
+			out_z[0] = (pred.steps.ys[last_i] as f32) + 0.5
+			return
+		end
+		local seg: u32 = step_f as u32
+		if seg >= pred.steps.count then
+			seg = pred.steps.count - 1
+		end
+		local lt: f32 = step_f - (seg as f32)
+		if lt < 0.0 then lt = 0.0 elseif lt > 1.0 then lt = 1.0 end
+		local x0: f32 = step_point_x(pred, seg)
+		local z0: f32 = step_point_z(pred, seg)
+		local x1: f32 = (pred.steps.xs[seg] as f32) + 0.5
+		local z1: f32 = (pred.steps.ys[seg] as f32) + 0.5
+		out_x[0] = x0 + (x1 - x0) * lt
+		out_z[0] = z0 + (z1 - z0) * lt
+	end
+
+	// Projects current visual (pm_x, pm_z) onto the first few segments of pred.steps so mid-walk
+	// re-clicks in the same direction preserve forward momentum with err ~ 0, while turns absorb
+	// any residual delta into the C0 error spring (zero backward snap).
+	function attach_visual_c0(pred: *WalkPredState, pm_x: f32, pm_z: f32)
+		local best_step_f: f32 = 0.0
+		local best_px: f32 = (pred.origin_x as f32) + 0.5
+		local best_pz: f32 = (pred.origin_y as f32) + 0.5
+		local d0x: f32 = pm_x - best_px
+		local d0z: f32 = pm_z - best_pz
+		local best_d2: f32 = d0x * d0x + d0z * d0z
+
+		local max_seg: u32 = pred.steps.count
+		if max_seg > 4 then
+			max_seg = 4
+		end
+		local seg: u32 = 0
+		while seg < max_seg do
+			local x0: f32 = step_point_x(pred, seg)
+			local z0: f32 = step_point_z(pred, seg)
+			local x1: f32 = (pred.steps.xs[seg] as f32) + 0.5
+			local z1: f32 = (pred.steps.ys[seg] as f32) + 0.5
+			local vx: f32 = x1 - x0
+			local vz: f32 = z1 - z0
+			local vlen2: f32 = vx * vx + vz * vz
+			if vlen2 > 0.0001 then
+				local t: f32 = ((pm_x - x0) * vx + (pm_z - z0) * vz) / vlen2
+				if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+				local px: f32 = x0 + vx * t
+				local pz: f32 = z0 + vz * t
+				local ex: f32 = pm_x - px
+				local ez: f32 = pm_z - pz
+				local d2: f32 = ex * ex + ez * ez
+				if d2 < best_d2 then
+					best_d2 = d2
+					best_px = px
+					best_pz = pz
+					best_step_f = (seg as f32) + t
+				end
+			end
+			seg += 1
+		end
+
+		if best_d2 <= 2.25 then
+			pred.cur_step_f = best_step_f
+			pred.sim_x = best_px
+			pred.sim_z = best_pz
+		else
+			pred.cur_step_f = 0.0
+			pred.sim_x = (pred.origin_x as f32) + 0.5
+			pred.sim_z = (pred.origin_y as f32) + 0.5
+		end
+
+		local nx_e: f32 = pm_x - pred.sim_x
+		local nz_e: f32 = pm_z - pred.sim_z
+		local e2: f32 = nx_e * nx_e + nz_e * nz_e
+		if e2 <= 100.0 then
+			pred.err_x = nx_e
+			pred.err_z = nz_e
+		else
+			pred.err_x = 0.0
+			pred.err_z = 0.0
+		end
+	end
+
+	// Activates a freshly computed pred.steps route with C0 spring attachment & exact wire sequence tracking.
+	// meta_pk = (run_mode & 1) | ((is_interact & 1) << 1) | ((seq & 0xFF) << 8)
+	function commit_predicted_path(pred: *WalkPredState, nc: *const netc.NetClient, pm_x: f32, pm_z: f32, meta_pk: u32, now_ns: u64)
+		local rm: u8 = (meta_pk & 1) as u8
+		local is_int: u8 = ((meta_pk >> 1) & 1) as u8
+		local seq: u8 = ((meta_pk >> 8) & 0xFF) as u8
+		pred.run_mode     = rm
+		pred.is_interact  = is_int
+		pred.seq          = seq
+		pred.seq_acked    = 0
+		pred.sim_energy   = nc.run_energy
+		pred.origin_x     = nc.local_player.curr_x
+		pred.origin_y     = nc.local_player.curr_y
+		pred.origin_plane = nc.local_player.plane
+		pred.start_ns     = now_ns
+		pred.last_gpi     = nc.gpi_count
+		if pred.steps.count > 0 then
+			local last_i: u32 = pred.steps.count - 1
+			pred.dest_x = pred.steps.xs[last_i]
+			pred.dest_y = pred.steps.ys[last_i]
+			pred.flag_x = pred.dest_x
+			pred.flag_y = pred.dest_y
+			pred.flag_active = 1
+			pred.active = 1
+			attach_visual_c0(pred, pm_x, pm_z)
+		else
+			pred.active = 0
+		end
+	end
+
+	// Smoothly exits prediction into authoritative mode while capturing any delta into (err_x, err_z).
+	function handoff_to_auth_c0(pred: *WalkPredState, pm_x: f32, pm_z: f32, auth_x: f32, auth_z: f32)
+		pred.active = 0
+		pred.sim_x = auth_x
+		pred.sim_z = auth_z
+		local dx: f32 = pm_x - auth_x
+		local dz: f32 = pm_z - auth_z
+		if dx * dx + dz * dz <= 100.0 then
+			pred.err_x = dx
+			pred.err_z = dz
+		else
+			pred.err_x = 0.0
+			pred.err_z = 0.0
+		end
+	end
+
+	// Non-blocking tile/minimap walk start (called immediately after net_client_send_walk).
+	// dst_pk = (tx & 63) | ((ty & 63) << 8) | ((run_mode & 1) << 16) | ((seq & 0xFF) << 24)
+	export function walk_pred_begin_tile(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, dst_pk: u32): bool
+		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
+			return false
+		end
+		local tx: u16 = (dst_pk & 63) as u16
+		local ty: u16 = ((dst_pk >> 8) & 63) as u16
+		local rm: u8  = ((dst_pk >> 16) & 1) as u8
+		local seq: u8 = ((dst_pk >> 24) & 0xFF) as u8
+
+		pred.run_mode = rm
+		pred.flag_x = tx
+		pred.flag_y = ty
+		pred.flag_active = 1
+
+		local sx: u32 = (nc.local_player.curr_x as u32) & 63
+		local sy: u32 = (nc.local_player.curr_y as u32) & 63
+		if sx == (tx as u32) and sy == (ty as u32) then
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+			return false
+		end
+		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+			return false
+		end
+
+		local src_xy: u32 = pathfind.pack_xy(sx, sy)
+		local dst_xy: u32 = pathfind.pack_xy(tx as u32, ty as u32)
+		if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy, &pred.steps) and pred.steps.count > 0 then
+			local meta_pk: u32 = (rm as u32) | ((seq as u32) << 8)
+			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			return true
+		end
+		handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+		return false
+	end
+
+	// Sets exact monotonic start_ns for timeout tracking after walk_pred_begin_*.
+	export function walk_pred_set_start_ns(pred: *WalkPredState, now_ns: u64)
+		if pred ~= (0 as *WalkPredState) then
+			pred.start_ns = now_ns
+		end
+	end
+
+	// Non-blocking NPC talk/attack approach prediction using shared perimeter BFS.
+	// npc_pk = (nx & 63) | ((ny & 63) << 8) | ((size & 15) << 16) | ((run_mode & 1) << 20) | ((seq & 0xFF) << 24)
+	export function walk_pred_begin_npc(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, npc_pk: u32): bool
+		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
+			return false
+		end
+		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
+			return false
+		end
+		local nx: u32 = npc_pk & 63
+		local ny: u32 = (npc_pk >> 8) & 63
+		local sz: u32 = (npc_pk >> 16) & 15
+		if sz < 1 then sz = 1 end
+		local rm: u8  = ((npc_pk >> 20) & 1) as u8
+		local seq: u8 = ((npc_pk >> 24) & 0xFF) as u8
+
+		local sx: u32 = (nc.local_player.curr_x as u32) & 63
+		local sy: u32 = (nc.local_player.curr_y as u32) & 63
+		// Already cardinally adjacent to NPC footprint with clear edge & LOS? No walk needed.
+		local ix: i32 = sx as i32
+		local iy: i32 = sy as i32
+		local inx: i32 = nx as i32
+		local iny: i32 = ny as i32
+		local isz: i32 = sz as i32
+		local cx: i32 = ix
+		if cx < inx then cx = inx elseif cx > inx + isz - 1 then cx = inx + isz - 1 end
+		local cy: i32 = iy
+		if cy < iny then cy = iny elseif cy > iny + isz - 1 then cy = iny + isz - 1 end
+		local mdx: i32 = cx - ix
+		local mdy: i32 = cy - iy
+		local amx: i32 = mdx; if amx < 0 then amx = -amx end
+		local amy: i32 = mdy; if amy < 0 then amy = -amy end
+		if amx + amy == 1 and col.clip_edge_clear(cg, sx, sy, mdx, mdy) and col.clip_has_los(cg, sx, sy, cx as u32, cy as u32) then
+			// Preserve visual continuity when already in range (no backward snap!)
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+			return false
+		end
+
+		local src_xy: u32 = pathfind.pack_xy(sx, sy)
+		local perim_pk: u32 = (nx & 0xFF) | ((ny & 0xFF) << 8) | ((sz & 0xFF) << 16)
+		if pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, perim_pk, &pred.steps) and pred.steps.count > 0 then
+			local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
+			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			return true
+		end
+		return false
+	end
+
+	// Non-blocking door/loc approach prediction using shared door-edge BFS or tile BFS.
+	// loc_pk = (lx & 63) | ((ly & 63) << 8) | ((rot & 3) << 16) | ((is_door & 1) << 18) | ((n_cands & 3) << 19) | ((run_mode & 1) << 21) | ((seq & 0xFF) << 24)
+	export function walk_pred_begin_loc(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, loc_pk: u32): bool
+		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
+			return false
+		end
+		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
+			return false
+		end
+		local lx: u32      = loc_pk & 63
+		local ly: u32      = (loc_pk >> 8) & 63
+		local rot: u32     = (loc_pk >> 16) & 3
+		local is_door: u32 = (loc_pk >> 18) & 1
+		local n_cands: u32 = (loc_pk >> 19) & 3
+		if n_cands == 0 then n_cands = 2 end
+		local rm: u8       = ((loc_pk >> 21) & 1) as u8
+		local seq: u8      = ((loc_pk >> 24) & 0xFF) as u8
+
+		local sx: u32 = (nc.local_player.curr_x as u32) & 63
+		local sy: u32 = (nc.local_player.curr_y as u32) & 63
+		local src_xy: u32 = pathfind.pack_xy(sx, sy)
+
+		if is_door ~= 0 then
+			// Already standing on either side of door edge? No walk needed.
+			local ax: i32 = (lx as i32) + col.clip_wall_rot_dx(rot as u8)
+			local ay: i32 = (ly as i32) + col.clip_wall_rot_dy(rot as u8)
+			if (sx == lx and sy == ly) or (n_cands >= 2 and (sx as i32) == ax and (sy as i32) == ay) then
+				pred.flag_active = 0
+				handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+				return false
+			end
+			local door_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (rot << 16) | (n_cands << 18)
+			if pathfind.bfs_find_path_to_door_edge(cg, pred.bfs, src_xy, door_pk, &pred.steps) and pred.steps.count > 0 then
+				local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
+				commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+				return true
+			end
+			return false
+		end
+
+		// Non-door loc: server executes immediately when Chebyshev distance <= 3; walks when > 3.
+		local dx_a: i32 = (sx as i32) - (lx as i32)
+		if dx_a < 0 then dx_a = -dx_a end
+		local dy_a: i32 = (sy as i32) - (ly as i32)
+		if dy_a < 0 then dy_a = -dy_a end
+		if dx_a <= 3 and dy_a <= 3 then
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+			return false
+		end
+		local dst_xy: u32 = pathfind.pack_xy(lx, ly)
+		if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy, &pred.steps) and pred.steps.count > 0 then
+			local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
+			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			return true
+		end
+		return false
+	end
+
+	// Finds authoritative tile (cx, cy) along [origin, steps[0..count-1]].
+	// Returns 0 for origin, (k+1) for steps[k], or -1 if not on predicted path.
+	function find_tile_on_path(pred: *const WalkPredState, cx: u16, cy: u16): i32
+		if cx == pred.origin_x and cy == pred.origin_y then
+			return 0
+		end
+		local i: u32 = 0
+		while i < pred.steps.count do
+			if pred.steps.xs[i] == cx and pred.steps.ys[i] == cy then
+				return (i + 1) as i32
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	function check_step_blocked_truncate(pred: *WalkPredState, cg: *const col.CollisionPlane, seg: u32): bool
+		if cg == (0 as *const col.CollisionPlane) or seg >= pred.steps.count then
+			return false
+		end
+		local from_x: u32 = (pred.origin_x as u32) & 63
+		local from_y: u32 = (pred.origin_y as u32) & 63
+		if seg > 0 then
+			from_x = (pred.steps.xs[seg - 1] as u32) & 63
+			from_y = (pred.steps.ys[seg - 1] as u32) & 63
+		end
+		local to_x: u32 = (pred.steps.xs[seg] as u32) & 63
+		local to_y: u32 = (pred.steps.ys[seg] as u32) & 63
+		local sdx_c: i32 = (to_x as i32) - (from_x as i32)
+		local sdy_c: i32 = (to_y as i32) - (from_y as i32)
+		if not col.clip_can_step(cg, from_x, from_y, sdx_c, sdy_c) then
+			pred.steps.count = seg
+			pred.cur_step_f = seg as f32
+			pred.dest_x = from_x as u16
+			pred.dest_y = from_y as u16
+			pred.flag_x = pred.dest_x
+			pred.flag_y = pred.dest_y
+			return true
+		end
+		return false
+	end
+
+	// Advances online local-player motion by dt_s with non-blocking prediction, sequence-ack
+	// reconciliation, live door collision check, and C0 error spring damping.
+	// Expects out.x / out.z to hold the player's current rendered position on entry.
+	export function walk_pred_step(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, now_ns: u64, dt_s: f32, out: *MotionStepOut)
+		if out == (0 as *MotionStepOut) then
+			return
+		end
+		local prev_pm_x: f32 = out.x
+		local prev_pm_z: f32 = out.z
+		out.moving = 0
+		out.move_state = MOVE_STATE_STAND
+
+		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.local_player.active == 0 then
+			return
+		end
+
+		local step_dt: f32 = dt_s
+		if step_dt < 0.0 then step_dt = 0.0 elseif step_dt > 0.1 then step_dt = 0.1 end
+
+		// Decay C0 error spring every frame (zeroed immediately on teleport)
+		if nc.local_player.move_kind == 3 then
+			pred.err_x = 0.0
+			pred.err_z = 0.0
+		else
+			local decay: f32 = 1.0 / (1.0 + step_dt * 14.0)
+			pred.err_x = pred.err_x * decay
+			pred.err_z = pred.err_z * decay
+			if pred.err_x * pred.err_x + pred.err_z * pred.err_z < 0.0001 then
+				pred.err_x = 0.0
+				pred.err_z = 0.0
+			end
+		end
+
+		// Clear minimap flag once authoritative position reaches destination and visual is essentially there
+		if pred.flag_active ~= 0 then
+			if nc.local_player.curr_x == pred.flag_x and nc.local_player.curr_y == pred.flag_y then
+				local fx: f32 = (pred.flag_x as f32) + 0.5
+				local fz: f32 = (pred.flag_y as f32) + 0.5
+				local fdx: f32 = fx - prev_pm_x
+				local fdz: f32 = fz - prev_pm_z
+				if fdx * fdx + fdz * fdz < 0.09 then
+					pred.flag_active = 0
+				end
+			end
+		end
+
+		local gpi_changed: bool = nc.gpi_count ~= pred.last_gpi
+		if gpi_changed then
+			pred.last_gpi = nc.gpi_count
+			pred.sim_energy = nc.run_energy
+		end
+
+		local auth_x: f32 = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
+		local auth_z: f32 = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
+
+		local used_pred: bool = false
+		if pred.active ~= 0 then
+			// Hard abort on teleport, plane change, or empty path
+			if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane or pred.steps.count == 0 then
+				pred.active = 0
+				pred.flag_active = 0
+				pred.err_x = 0.0
+				pred.err_z = 0.0
+			else
+				// Sequence-ack state machine: ignore pre-click ticks until server acks pred.seq!
+				if pred.seq == 0 or nc.ack_walk_seq == pred.seq then
+					pred.seq_acked = 1
+				end
+
+				local elapsed_ns: u64 = 0
+				if now_ns >= pred.start_ns then
+					elapsed_ns = now_ns - pred.start_ns
+				end
+
+				local pace_mul: f32 = 1.0
+				local abort_to_auth: bool = false
+
+				if pred.seq_acked == 0 then
+					if elapsed_ns > ACK_TIMEOUT_NS then
+						abort_to_auth = true
+					end
+				elseif gpi_changed then
+					local has_steps: bool = (nc.orbs_flags & proto.ORB_FLAG_HAS_STEPS) ~= 0
+					local on_idx: i32 = find_tile_on_path(pred, nc.local_player.curr_x, nc.local_player.curr_y)
+					if not has_steps then
+						// Server finished, arrived early at interact range, or was blocked/stunned
+						if on_idx > 0 then
+							local srv_done_steps: u32 = on_idx as u32
+							if (pred.cur_step_f as u32) < srv_done_steps then
+								// Truncate remaining steps to server's exact stopping tile so avatar finishes smoothly!
+								if srv_done_steps < pred.steps.count then
+									pred.steps.count = srv_done_steps
+									pred.dest_x = nc.local_player.curr_x
+									pred.dest_y = nc.local_player.curr_y
+									pred.flag_x = pred.dest_x
+									pred.flag_y = pred.dest_y
+								end
+							else
+								// Visual already at or past server stop tile -> C0 spring handoff
+								abort_to_auth = true
+							end
+						else
+							abort_to_auth = true
+						end
+					else
+						// Server still walking: reconcile if diverged, otherwise gently phase-lock
+						if on_idx < 0 then
+							if cg ~= (0 as *const col.CollisionPlane) and pred.bfs ~= (0 as *pathfind.BfsScratch) then
+								local rsrc: u32 = pathfind.pack_xy((nc.local_player.curr_x as u32) & 63, (nc.local_player.curr_y as u32) & 63)
+								local rdst: u32 = pathfind.pack_xy((pred.dest_x as u32) & 63, (pred.dest_y as u32) & 63)
+								if pathfind.bfs_find_path(cg, pred.bfs, rsrc, rdst, &pred.steps) and pred.steps.count > 0 then
+									pred.origin_x = nc.local_player.curr_x
+									pred.origin_y = nc.local_player.curr_y
+									attach_visual_c0(pred, prev_pm_x, prev_pm_z)
+								else
+									abort_to_auth = true
+								end
+							else
+								abort_to_auth = true
+							end
+						end
+					end
+				end
+
+				// Continuous gentle phase-lock against server's confirmed step index once acked
+				if not abort_to_auth and pred.seq_acked ~= 0 then
+					local on_idx_now: i32 = find_tile_on_path(pred, nc.local_player.curr_x, nc.local_player.curr_y)
+					if on_idx_now >= 0 then
+						local lead: f32 = pred.cur_step_f - (on_idx_now as f32)
+						if lead > 2.2 then
+							pace_mul = 0.85
+						elseif lead > 1.3 then
+							pace_mul = 0.93
+						elseif lead < -1.0 then
+							pace_mul = 1.15
+						elseif lead < -0.2 then
+							pace_mul = 1.07
+						end
+					end
+				end
+
+				if abort_to_auth then
+					handoff_to_auth_c0(pred, prev_pm_x, prev_pm_z, auth_x, auth_z)
+				else
+					// Live door collision guard: never clip through a newly closed door on pred.steps[seg]!
+					local cur_seg: u32 = pred.cur_step_f as u32
+					local _blk0: bool = check_step_blocked_truncate(pred, cg, cur_seg)
+
+					if pred.steps.count == 0 then
+						pred.sim_x = (pred.origin_x as f32) + 0.5
+						pred.sim_z = (pred.origin_y as f32) + 0.5
+						out.x = pred.sim_x + pred.err_x
+						out.z = pred.sim_z + pred.err_z
+						if pred.seq_acked ~= 0 and (nc.orbs_flags & proto.ORB_FLAG_HAS_STEPS) == 0 then
+							handoff_to_auth_c0(pred, out.x, out.z, auth_x, auth_z)
+						end
+						used_pred = true
+					else
+						// Exact RS2 pair-step run speed: even pairs (0,1), (2,3)... run at 3.333 tps;
+						// only an unpaired final odd step (even seg == count - 1) walks at 1.667 tps!
+						local seg_now: u32 = pred.cur_step_f as u32
+						if seg_now >= pred.steps.count then
+							seg_now = pred.steps.count - 1
+						end
+						local is_odd_final: bool = ((seg_now & 1) == 0) and ((seg_now + 1) >= pred.steps.count)
+						local is_running: bool = (pred.run_mode ~= 0) and (pred.sim_energy > 0) and (not is_odd_final)
+						local speed_tps: f32 = 1.6666667 // 1 tile / 600ms
+						if is_running then
+							speed_tps = 3.3333333        // 2 tiles / 600ms
+						end
+						speed_tps = speed_tps * pace_mul
+
+						pred.cur_step_f = pred.cur_step_f + step_dt * speed_tps
+						local next_seg: u32 = pred.cur_step_f as u32
+						if next_seg > cur_seg and next_seg < pred.steps.count then
+							local _blk1: bool = check_step_blocked_truncate(pred, cg, next_seg)
+						end
+						local total_f: f32 = pred.steps.count as f32
+						if pred.cur_step_f >= total_f then
+							pred.cur_step_f = total_f
+							local last_i: u32 = pred.steps.count - 1
+							pred.sim_x = (pred.steps.xs[last_i] as f32) + 0.5
+							pred.sim_z = (pred.steps.ys[last_i] as f32) + 0.5
+							out.x = pred.sim_x + pred.err_x
+							out.z = pred.sim_z + pred.err_z
+							// Arrived cleanly: release prediction once server confirms arrival (or has no steps left)
+							if pred.seq_acked ~= 0 and ((nc.local_player.curr_x == pred.steps.xs[last_i] and nc.local_player.curr_y == pred.steps.ys[last_i]) or (nc.orbs_flags & proto.ORB_FLAG_HAS_STEPS) == 0) then
+								handoff_to_auth_c0(pred, out.x, out.z, auth_x, auth_z)
+								pred.flag_active = 0
+							end
+							used_pred = true
+						else
+							eval_path_pos(pred, pred.cur_step_f, &pred.sim_x, &pred.sim_z)
+							out.x = pred.sim_x + pred.err_x
+							out.z = pred.sim_z + pred.err_z
+							out.moving = 1
+							if is_running then
+								out.move_state = MOVE_STATE_RUN
+							else
+								out.move_state = MOVE_STATE_WALK
+							end
+							used_pred = true
+						end
+					end
+				end
+			end
+		end
+
+		if not used_pred then
+			local sdx: i32 = (nc.local_player.curr_x as i32) - (nc.local_player.prev_x as i32)
+			local sdz: i32 = (nc.local_player.curr_y as i32) - (nc.local_player.prev_y as i32)
+			local step_age: u64 = 0
+			if now_ns >= nc.local_player.step_tick_ns then
+				step_age = now_ns - nc.local_player.step_tick_ns
+			end
+
+			if nc.local_player.move_kind == 3 then
+				pred.sim_x = auth_x
+				pred.sim_z = auth_z
+				pred.err_x = 0.0
+				pred.err_z = 0.0
+				pred.flag_active = 0
+			else
+				// Monotonic forward-only advance on active server step, strictly C0 via spring
+				local ex: f32 = auth_x - prev_pm_x
+				local ez: f32 = auth_z - prev_pm_z
+				local err_sq: f32 = ex * ex + ez * ez
+				if err_sq > 100.0 then
+					pred.sim_x = auth_x
+					pred.sim_z = auth_z
+					pred.err_x = 0.0
+					pred.err_z = 0.0
+				elseif (sdx ~= 0 or sdz ~= 0) and step_age < 600_000_000 then
+					local vx: f32 = sdx as f32
+					local vz: f32 = sdz as f32
+					local vlen2: f32 = vx * vx + vz * vz
+					local px0: f32 = (nc.local_player.prev_x as f32) + 0.5
+					local pz0: f32 = (nc.local_player.prev_y as f32) + 0.5
+					local proj: f32 = ((prev_pm_x - px0) * vx + (prev_pm_z - pz0) * vz) / vlen2
+					local t_auth: f32 = (step_age as f32) / 600000000.0
+					if proj > t_auth and proj <= 1.05 then
+						local goal_x: f32 = (nc.local_player.curr_x as f32) + 0.5
+						local goal_z: f32 = (nc.local_player.curr_y as f32) + 0.5
+						local alpha: f32 = step_dt * 12.0
+						if alpha > 0.5 then alpha = 0.5 end
+						pred.sim_x = prev_pm_x + (goal_x - prev_pm_x) * alpha
+						pred.sim_z = prev_pm_z + (goal_z - prev_pm_z) * alpha
+						pred.err_x = 0.0
+						pred.err_z = 0.0
+					else
+						pred.sim_x = auth_x
+						pred.sim_z = auth_z
+					end
+				else
+					pred.sim_x = auth_x
+					pred.sim_z = auth_z
+				end
+			end
+
+			out.x = pred.sim_x + pred.err_x
+			out.z = pred.sim_z + pred.err_z
+
+			// Gate walk/run animation on actual remaining visual distance to goal (eliminates 620ms moonwalk!)
+			local gx: f32 = (nc.local_player.curr_x as f32) + 0.5
+			local gz: f32 = (nc.local_player.curr_y as f32) + 0.5
+			local rem_x: f32 = gx - out.x
+			local rem_z: f32 = gz - out.z
+			local rem_sq: f32 = rem_x * rem_x + rem_z * rem_z
+			if (sdx ~= 0 or sdz ~= 0) and step_age < 620_000_000 and rem_sq > 0.0025 then
+				out.moving = 1
+				local adx: i32 = sdx; if adx < 0 then adx = -adx end
+				local adz: i32 = sdz; if adz < 0 then adz = -adz end
+				if adx >= 2 or adz >= 2 or (adx + adz) >= 2 then
+					out.move_state = MOVE_STATE_RUN
+				else
+					out.move_state = MOVE_STATE_WALK
+				end
+			end
+		end
+	end
+
+end

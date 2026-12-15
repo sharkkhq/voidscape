@@ -55,6 +55,7 @@ import "build/gen/client/vfx.hydro.asm" as vfx
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/client/walk_pred.hydro.asm" as wpred
 import "build/gen/client/main.hydro.asm" as cmain
 
 if_abi darwin
@@ -118,6 +119,7 @@ _client_entry:
 	emit proto.text
 	emit sync.text
 	emit netc.text
+	emit wpred.text
 	emit netc.rodata
 	emit cmain.text
 	emit cmain.rodata
@@ -241,6 +243,7 @@ _start:
 	emit proto.text
 	emit sync.text
 	emit netc.text
+	emit wpred.text
 	emit netc.rodata
 	emit cmain.text
 	emit cmain.rodata
@@ -341,6 +344,7 @@ _start:
 	emit proto.text
 	emit sync.text
 	emit netc.text
+	emit wpred.text
 	emit cmain.text
 	emit win.text
 	emit wcsd.text

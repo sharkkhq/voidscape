@@ -30,6 +30,7 @@ import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/client/walk_pred.hydro.asm" as wpred
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
@@ -172,23 +173,6 @@ struct ClickCross
     kind:     u8
     _pad:     [7]u8
     start_ns: u64
-end
-
-struct WalkPredState
-    active:           u8
-    run_mode:         u8
-    flag_active:      u8
-    origin_plane:     u8
-    origin_x:         u16
-    origin_y:         u16
-    flag_x:           u16
-    flag_y:           u16
-    server_seen_move: u8
-    _wpad:            [3]u8
-    cur_step_f:       f32
-    start_ns:         u64
-    bfs:              *pathfind.BfsScratch
-    steps:            pathfind.StepQueue
 end
 
 struct WorldState
@@ -3613,224 +3597,121 @@ region text
         anim_slot:  u8
     end
 
-    function begin_online_walk(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *WalkPredState, pm_target_yaw: *f32, dest_xy_run: u32, now_ns: u64)
-        local tx: u16 = (dest_xy_run & 63) as u16
-        local tz: u16 = ((dest_xy_run >> 8) & 63) as u16
-        local rm: u8  = ((dest_xy_run >> 16) & 1) as u8
-        netc.net_client_send_walk(nc, tx, tz, rm)
-
-        pred.flag_active = 1
-        pred.flag_x = tx
-        pred.flag_y = tz
-        pred.run_mode = rm
-        pred.active = 0
-
-        if nc.local_player.active == 0 then
-            return
+    function run_mode_to_override(rm: u8): u8
+        if rm ~= 0 then
+            return proto.RUN_OVERRIDE_RUN
         end
-        local sx: u32 = (nc.local_player.curr_x as u32) & 63
-        local sy: u32 = (nc.local_player.curr_y as u32) & 63
-        if sx == (tx as u32) and sy == (tz as u32) then
-            pred.flag_active = 0
-            return
-        end
+        return proto.RUN_OVERRIDE_WALK
+    end
 
-        // Run identical BFS on synced client CollisionPlane for exact minimap flag & 0ms visual walk start
-        local has_path: bool = false
-        local checked_coll: bool = false
-        if pred.bfs ~= (0 as *pathfind.BfsScratch) and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
-            local cg: *const col.CollisionPlane = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
-            if cg ~= (0 as *const col.CollisionPlane) then
-                checked_coll = true
-                if pathfind.bfs_find_path(cg, pred.bfs, pathfind.pack_xy(sx, sy), pathfind.pack_xy(tx as u32, tz as u32), &pred.steps) and pred.steps.count > 0 then
-                    has_path = true
-                    pred.flag_x = pred.steps.xs[pred.steps.count - 1]
-                    pred.flag_y = pred.steps.ys[pred.steps.count - 1]
-                else
-                    pred.flag_active = 0
-                end
-            end
-        end
-        if checked_coll and not has_path then
-            return
-        end
-
-        // Immediately turn character toward first step (or clicked tile) on frame 0
-        local fdx: f32 = ((tx as i32) - (sx as i32)) as f32
-        local fdz: f32 = ((tz as i32) - (sy as i32)) as f32
-        if has_path then
-            fdx = ((pred.steps.xs[0] as i32) - (sx as i32)) as f32
-            fdz = ((pred.steps.ys[0] as i32) - (sy as i32)) as f32
+    function turn_toward_pred(pred: *const wpred.WalkPredState, pm: *PlayerMotionState, fallback_x: f32, fallback_z: f32)
+        local fdx: f32 = fallback_x - pm.x
+        local fdz: f32 = fallback_z - pm.z
+        if pred ~= (0 as *const wpred.WalkPredState) and pred.active ~= 0 and pred.steps.count > 0 then
+            fdx = ((pred.steps.xs[0] as f32) + 0.5) - ((pred.origin_x as f32) + 0.5)
+            fdz = ((pred.steps.ys[0] as f32) + 0.5) - ((pred.origin_y as f32) + 0.5)
         end
         if fdx * fdx + fdz * fdz > 0.0001 then
-            pm_target_yaw[0] = yaw_from_delta(fdx, fdz)
-        end
-
-        // Continuous visual path prediction along synced BFS steps (zero 600ms pause between tick #1 and tick #2!)
-        if has_path then
-            pred.origin_x         = nc.local_player.curr_x
-            pred.origin_y         = nc.local_player.curr_y
-            pred.origin_plane     = nc.local_player.plane
-            pred.start_ns         = now_ns
-            pred.cur_step_f       = 0.0
-            pred.server_seen_move = 0
-            pred.active           = 1
+            pm.target_yaw = yaw_from_delta(fdx, fdz)
         end
     end
 
-    function update_player_motion(pm: *PlayerMotionState, nc: *const netc.NetClient, pred: *WalkPredState, now_ns: u64, dt_s: f32)
+    function begin_online_walk(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, dest_xy_run: u32, now_ns: u64)
+        local tx: u16 = (dest_xy_run & 63) as u16
+        local tz: u16 = ((dest_xy_run >> 8) & 63) as u16
+        local rm: u8  = ((dest_xy_run >> 16) & 1) as u8
+        local _sent: bool = netc.net_client_send_walk(nc, tx, tz, rm)
+        local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+            cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
+        end
+        local dst_pk: u32 = ((tx as u32) & 63) | (((tz as u32) & 63) << 8) | ((rm as u32) << 16) | ((nc.last_walk_seq as u32) << 24)
+        local _ok: bool = wpred.walk_pred_begin_tile(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, dst_pk)
+        wpred.walk_pred_set_start_ns(pred, now_ns)
+        turn_toward_pred(pred as *const wpred.WalkPredState, pm, (tx as f32) + 0.5, (tz as f32) + 0.5)
+    end
+
+    // npc_op_run_atk = (npc_id & 0xFFFF) | ((op & 0x3F) << 16) | ((run_mode & 1) << 22) | ((is_attack & 1) << 23)
+    function begin_online_interact_npc(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, npc_op_run_atk: u32, now_ns: u64)
+        local npc_id: u16 = (npc_op_run_atk & 0xFFFF) as u16
+        local op: u8      = ((npc_op_run_atk >> 16) & 0x3F) as u8
+        local rm: u8      = ((npc_op_run_atk >> 22) & 1) as u8
+        local is_atk: u8  = ((npc_op_run_atk >> 23) & 1) as u8
+        local rov: u8     = run_mode_to_override(rm)
+        if is_atk ~= 0 then
+            local _s: bool = netc.net_client_send_attack_npc_run(nc, npc_id, rov)
+        else
+            local _s: bool = netc.net_client_send_interact_npc_run(nc, npc_id, op, rov)
+        end
+        local nx: u32 = 0
+        local nz: u32 = 0
+        if resolve_online_entity_tile(nc as *const netc.NetClient, terr_mod.PICK_NPC, npc_id as u32, &nx, &nz) then
+            local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+            if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+                cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
+            end
+            local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | (1 << 16) | ((rm as u32) << 20) | ((nc.last_walk_seq as u32) << 24)
+            local _ok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, npc_pk)
+            wpred.walk_pred_set_start_ns(pred, now_ns)
+            turn_toward_pred(pred as *const wpred.WalkPredState, pm, (nx as f32) + 0.5, (nz as f32) + 0.5)
+        end
+    end
+
+    // loc_idx_opt_run = (loc_idx & 0xFFFFFFFF) | ((opt & 3) << 32) | ((run_mode & 1) << 34)
+    function begin_online_interact_loc(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, loc_idx_opt_run: u64, now_ns: u64)
+        local li: usize = (loc_idx_opt_run & 0xFFFFFFFF) as usize
+        local opt: u16  = ((loc_idx_opt_run >> 32) & 3) as u16
+        local rm: u8    = ((loc_idx_opt_run >> 34) & 1) as u8
+        local rov: u16  = run_mode_to_override(rm) as u16
+        if vsc == (0 as *const vpak_scene.VpakScene) or li >= vsc.loc_count or vsc.locs == (0 as *vpak.VpakLocPlacement) then
+            return
+        end
+        local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li]
+        local plane_opt_run: u16 = ((loc_p.plane as u16) & 3) | ((rov & 3) << 2) | ((opt & 3) << 8)
+        local _s: bool = netc.net_client_send_interact_loc(nc, loc_p.obj_id, loc_p.x as u16, loc_p.y as u16, plane_opt_run)
+        local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+        if vsc.has_coll ~= 0 then
+            cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
+        end
+        local rot: u32 = (loc_p.flags & 3) as u32
+        local ltype: u32 = ((loc_p.flags >> 2) & 31) as u32
+        local is_door: u32 = 0
+        if ltype == 0 then
+            is_door = 1
+        end
+        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (2 << 19) | ((rm as u32) << 21) | ((nc.last_walk_seq as u32) << 24)
+        local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
+        wpred.walk_pred_set_start_ns(pred, now_ns)
+        turn_toward_pred(pred as *const wpred.WalkPredState, pm, (loc_p.x as f32) + 0.5, (loc_p.y as f32) + 0.5)
+    end
+
+    function update_player_motion(pm: *PlayerMotionState, nc: *const netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, now_ns: u64, dt_s: f32)
         local prev_px: f32 = pm.x
         local prev_pz: f32 = pm.z
         pm.moving = 0
         pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_STAND as u8
         if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 then
             if nc.local_player.active ~= 0 then
-                // Clear minimap flag once authoritative position reaches destination
-                if pred ~= (0 as *WalkPredState) and pred.flag_active ~= 0 then
-                    if nc.local_player.curr_x == pred.flag_x and nc.local_player.curr_y == pred.flag_y then
-                        local age_f: u64 = 0
-                        if now_ns >= nc.local_player.step_tick_ns then
-                            age_f = now_ns - nc.local_player.step_tick_ns
-                        end
-                        if age_f >= 560_000_000 or (nc.local_player.prev_x == nc.local_player.curr_x and nc.local_player.prev_y == nc.local_player.curr_y) then
-                            pred.flag_active = 0
-                        end
-                    end
+                local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+                if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+                    cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
                 end
-
-                // Continuous smooth path prediction across the entire BFS route, reconciling seamlessly with server ticks
-                local used_pred: bool = false
-                if pred ~= (0 as *WalkPredState) and pred.active ~= 0 then
-                    if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane or pred.steps.count == 0 then
-                        pred.active = 0
-                        pred.flag_active = 0
-                    else
-                        if nc.local_player.curr_x ~= pred.origin_x or nc.local_player.curr_y ~= pred.origin_y then
-                            pred.server_seen_move = 1
-                        end
-                        local elapsed_ns: u64 = 0
-                        if now_ns >= pred.start_ns then
-                            elapsed_ns = now_ns - pred.start_ns
-                        end
-                        // Check if server stopped moving (blocked/finished) or rejected walk or diverged significantly
-                        local srv_cx: f32 = (nc.local_player.curr_x as f32) + 0.5
-                        local srv_cz: f32 = (nc.local_player.curr_y as f32) + 0.5
-                        local sdx_e: f32 = srv_cx - pm.x
-                        local sdz_e: f32 = srv_cz - pm.z
-                        local srv_err_sq: f32 = sdx_e * sdx_e + sdz_e * sdz_e
-                        local srv_stopped: bool = (pred.server_seen_move ~= 0) and (nc.local_player.move_kind == 0)
-                        local srv_timeout: bool = (pred.server_seen_move == 0) and (elapsed_ns > 1_200_000_000)
-                        if srv_stopped or srv_timeout or srv_err_sq > 12.25 then
-                            pred.active = 0
-                        else
-                            local is_running: bool = (pred.run_mode ~= 0) and (nc.run_energy > 0) and (pred.steps.count >= 2)
-                            local speed_tps: f32 = 1.6666667 // 1 tile / 600ms
-                            if is_running then
-                                speed_tps = 3.3333333        // 2 tiles / 600ms
-                            end
-                            local step_dt: f32 = dt_s
-                            if step_dt < 0.0 then step_dt = 0.0 elseif step_dt > 0.1 then step_dt = 0.1 end
-                            pred.cur_step_f = pred.cur_step_f + step_dt * speed_tps
-                            local total_f: f32 = pred.steps.count as f32
-                            if pred.cur_step_f >= total_f then
-                                local last_i: u32 = pred.steps.count - 1
-                                pm.x = (pred.steps.xs[last_i] as f32) + 0.5
-                                pm.z = (pred.steps.ys[last_i] as f32) + 0.5
-                                // Hold cleanly at destination until server confirms arrival (prevents backward snap on final tick)
-                                if nc.local_player.curr_x == pred.steps.xs[last_i] and nc.local_player.curr_y == pred.steps.ys[last_i] then
-                                    pred.active = 0
-                                end
-                                used_pred = true
-                            else
-                                local seg: u32 = pred.cur_step_f as u32
-                                if seg >= pred.steps.count then seg = pred.steps.count - 1 end
-                                local local_t: f32 = pred.cur_step_f - (seg as f32)
-                                if local_t < 0.0 then local_t = 0.0 elseif local_t > 1.0 then local_t = 1.0 end
-                                local x0: f32 = (pred.origin_x as f32) + 0.5
-                                local z0: f32 = (pred.origin_y as f32) + 0.5
-                                if seg > 0 then
-                                    x0 = (pred.steps.xs[seg - 1] as f32) + 0.5
-                                    z0 = (pred.steps.ys[seg - 1] as f32) + 0.5
-                                end
-                                local x1: f32 = (pred.steps.xs[seg] as f32) + 0.5
-                                local z1: f32 = (pred.steps.ys[seg] as f32) + 0.5
-                                pm.x = x0 + (x1 - x0) * local_t
-                                pm.z = z0 + (z1 - z0) * local_t
-                                pm.moving = 1
-                                if is_running then
-                                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
-                                else
-                                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
-                                end
-                                used_pred = true
-                            end
-                        end
-                    end
-                end
-
-                if not used_pred then
-                    local auth_x: f32 = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
-                    local auth_z: f32 = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
-                    local sdx: i32 = (nc.local_player.curr_x as i32) - (nc.local_player.prev_x as i32)
-                    local sdz: i32 = (nc.local_player.curr_y as i32) - (nc.local_player.prev_y as i32)
-                    local step_age: u64 = 0
-                    if now_ns >= nc.local_player.step_tick_ns then
-                        step_age = now_ns - nc.local_player.step_tick_ns
-                    end
-
-                    // Monotonic forward-only catch-up: if visual pos is already ahead on [prev..curr], never snap backward!
-                    local ex: f32 = auth_x - pm.x
-                    local ez: f32 = auth_z - pm.z
-                    local err_sq: f32 = ex * ex + ez * ez
-                    if nc.local_player.move_kind == 3 or err_sq > 9.0 then
-                        // Teleport / stair / spawn snap
-                        pm.x = auth_x
-                        pm.z = auth_z
-                        if pred ~= (0 as *WalkPredState) then
-                            pred.flag_active = 0
-                        end
-                    elseif (sdx ~= 0 or sdz ~= 0) and step_age < 600_000_000 then
-                        local vx: f32 = sdx as f32
-                        local vz: f32 = sdz as f32
-                        local vlen2: f32 = vx * vx + vz * vz
-                        local px0: f32 = (nc.local_player.prev_x as f32) + 0.5
-                        local pz0: f32 = (nc.local_player.prev_y as f32) + 0.5
-                        local proj: f32 = ((pm.x - px0) * vx + (pm.z - pz0) * vz) / vlen2
-                        local t_auth: f32 = (step_age as f32) / 600_000_000.0
-                        if proj > t_auth and proj <= 1.05 then
-                            // Smoothly advance toward end of step without ever reversing
-                            local goal_x: f32 = (nc.local_player.curr_x as f32) + 0.5
-                            local goal_z: f32 = (nc.local_player.curr_y as f32) + 0.5
-                            local alpha: f32 = dt_s * 6.0
-                            if alpha > 0.5 then alpha = 0.5 end
-                            pm.x = pm.x + (goal_x - pm.x) * alpha
-                            pm.z = pm.z + (goal_z - pm.z) * alpha
-                        else
-                            pm.x = auth_x
-                            pm.z = auth_z
-                        end
-                    else
-                        if err_sq > 0.0004 then
-                            local alpha: f32 = dt_s * 16.0
-                            if alpha > 1.0 then alpha = 1.0 end
-                            pm.x = pm.x + ex * alpha
-                            pm.z = pm.z + ez * alpha
-                        else
-                            pm.x = auth_x
-                            pm.z = auth_z
-                        end
-                    end
-
-                    if (sdx ~= 0 or sdz ~= 0) and step_age < 620000000 then
-                        pm.moving = 1
-                        local adx: i32 = sdx; if adx < 0 then adx = -adx end
-                        local adz: i32 = sdz; if adz < 0 then adz = -adz end
-                        if adx >= 2 or adz >= 2 or (adx + adz) >= 2 then
-                            pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
-                        else
-                            pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
-                        end
-                    end
+                local mout: wpred.MotionStepOut
+                mout.x = pm.x
+                mout.z = pm.z
+                mout.move_state = wpred.MOVE_STATE_STAND
+                mout.moving = 0
+                mout._pad = 0
+                wpred.walk_pred_step(pred, nc, cg, now_ns, dt_s, &mout)
+                pm.x = mout.x
+                pm.z = mout.z
+                pm.moving = mout.moving as u32
+                if mout.move_state == wpred.MOVE_STATE_RUN then
+                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
+                elseif mout.move_state == wpred.MOVE_STATE_WALK then
+                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
+                else
+                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_STAND as u8
                 end
             end
         else
@@ -4534,17 +4415,21 @@ region text
         net_drain.last_loc_seq  = 0
         local click_cross: ClickCross
         click_cross.x = 0; click_cross.y = 0; click_cross.kind = 0; click_cross.start_ns = 0
-        local walk_pred: WalkPredState
-        mem.zero(&walk_pred as *u8, sizeof(WalkPredState))
+        local walk_pred: wpred.WalkPredState
         local bfs_mem: *u8 = vm.alloc_rw(32768)
+        local bfs_ptr: *pathfind.BfsScratch = 0 as *pathfind.BfsScratch
         if bfs_mem ~= (0 as *u8) then
-            walk_pred.bfs = (bfs_mem as u64) as *pathfind.BfsScratch
+            bfs_ptr = (bfs_mem as u64) as *pathfind.BfsScratch
         end
+        wpred.walk_pred_init(&walk_pred, bfs_ptr)
         local talk_head: TalkHeadBuf
         talk_head_init(&talk_head)
+        local pm: PlayerMotionState
 
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
+            pm.x = player_x; pm.z = player_z; pm.yaw = player_yaw; pm.target_yaw = player_target_yaw
+            pm.tx = target_x; pm.tz = target_z; pm.moving = 0; pm.anim_slot = 0
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                 // Periodic C2S_PING keepalive every 10s so idle/orbiting clients are never evicted by the 30s server timeout
                 if nc.logged_in ~= 0 and (last_ping_ns == 0 or (now_ns > last_ping_ns and (now_ns - last_ping_ns) >= 10_000_000_000)) then
@@ -4938,7 +4823,8 @@ region text
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                         if nc.logged_in ~= 0 then
                                             local dpk: u32 = (wtx & 63) | ((wtz & 63) << 8) | ((anim_ctrl.run_mode as u32) << 16)
-                                            begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &player_target_yaw, dpk, now_ns)
+                                            begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, dpk, now_ns)
+                                            player_target_yaw = pm.target_yaw
                                         end
                                     else
                                         target_x = (wtx as f32) + 0.5
@@ -4946,11 +4832,12 @@ region text
                                     end
                                 elseif act == inp.ACT_ATTACK then
                                     click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                    walk_pred.active = 0; walk_pred.flag_active = 0
                                     local atk_id: u32 = router.menu[ridx].target_id
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                         if nc.logged_in ~= 0 then
-                                            netc.net_client_send_attack_npc(nc, atk_id as u16)
+                                            local apk: u32 = (atk_id & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 22) | (1 << 23)
+                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, apk, now_ns)
+                                            player_target_yaw = pm.target_yaw
                                         end
                                     else
                                         target_x = 35.5
@@ -4958,22 +4845,33 @@ region text
                                     end
                                 elseif act == inp.ACT_INTERACT then
                                     click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                    walk_pred.active = 0; walk_pred.flag_active = 0
                                     local talk_id: u32 = router.menu[ridx].target_id
                                     local talk_sub: u8 = router.menu[ridx].target_sub
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
                                             local li_act: usize = 0xFFFFFFFF
                                             local oid_act: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, talk_id, talk_sub, &li_act)
-                                            if oid_act == 1276 or oid_act == 1278 or oid_act == 1281 or oid_act == 1309 or oid_act == 5552 then
-                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
-                                            elseif oid_act == 114 or oid_act == 2728 or oid_act == 36973 then
-                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
+                                            local in_loc_rng: bool = true
+                                            if li_act ~= 0xFFFFFFFF and nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                                                local lp_r: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
+                                                local dxl: i32 = (nc.local_player.curr_x as i32) - (lp_r.x as i32)
+                                                local dyl: i32 = (nc.local_player.curr_y as i32) - (lp_r.y as i32)
+                                                if dxl < -3 or dxl > 3 or dyl < -3 or dyl > 3 then
+                                                    in_loc_rng = false
+                                                end
+                                            end
+                                            if in_loc_rng then
+                                                if oid_act == 1276 or oid_act == 1278 or oid_act == 1281 or oid_act == 1309 or oid_act == 5552 then
+                                                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
+                                                elseif oid_act == 114 or oid_act == 2728 or oid_act == 36973 then
+                                                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
+                                                end
                                             end
                                             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and oid_act > 0 then
                                                 if li_act ~= 0xFFFFFFFF then
-                                                    local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
-                                                    netc.net_client_send_interact_loc(nc, oid_act, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
+                                                    local lpk: u64 = (li_act as u64) | ((anim_ctrl.run_mode as u64) << 34)
+                                                    begin_online_interact_loc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, lpk, now_ns)
+                                                    player_target_yaw = pm.target_yaw
                                                 else
                                                     netc.net_client_send_interact_loc(nc, oid_act, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
                                                 end
@@ -4984,11 +4882,11 @@ region text
                                     else
                                         local ntype: u16 = find_online_npc_type(nc, talk_id)
                                         if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                            if ntype == NPC_TYPE_COOK then
-                                                netc.net_client_send_interact_npc(nc, talk_id as u16, 1)
-                                            else
-                                                netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
-                                            end
+                                            local nop: u32 = 0
+                                            if ntype == NPC_TYPE_COOK then nop = 1 end
+                                            local npk: u32 = (talk_id & 0xFFFF) | (nop << 16) | ((anim_ctrl.run_mode as u32) << 22)
+                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, npk, now_ns)
+                                            player_target_yaw = pm.target_yaw
                                         elseif ntype == NPC_TYPE_COOK then
                                             inp.ctx_menu_clear(&router)
                                             inp.drag_abort(&router)
@@ -5032,7 +4930,8 @@ region text
                             if mm_act == 2 then
                                 running = false
                             elseif mm_act == 1 then
-                                // Handled Help (?) or Run Orb toggle
+                                // Sync live Run Orb toggle into in-flight prediction immediately
+                                walk_pred.run_mode = anim_ctrl.run_mode
                             elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
@@ -5065,7 +4964,8 @@ region text
                                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                     if nc.logged_in ~= 0 then
                                         local dpk: u32 = ((mtx as u32) & 63) | (((mtz as u32) & 63) << 8) | ((anim_ctrl.run_mode as u32) << 16)
-                                        begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &player_target_yaw, dpk, now_ns)
+                                        begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, dpk, now_ns)
+                                        player_target_yaw = pm.target_yaw
                                     end
                                 else
                                     target_x = (mtx as f32) + 0.5
@@ -5135,14 +5035,14 @@ region text
                                     local is_online_ready: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
                                     if pkind == terr_mod.PICK_LOC then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                        walk_pred.active = 0; walk_pred.flag_active = 0
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
                                             local li_l: usize = 0xFFFFFFFF
                                             local oid_l: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, peid, psub, &li_l)
                                             if is_online_ready and oid_l > 0 then
                                                 if li_l ~= 0xFFFFFFFF then
-                                                    local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_l]
-                                                    netc.net_client_send_interact_loc(nc, oid_l, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
+                                                    local lpk: u64 = (li_l as u64) | ((anim_ctrl.run_mode as u64) << 34)
+                                                    begin_online_interact_loc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, lpk, now_ns)
+                                                    player_target_yaw = pm.target_yaw
                                                 else
                                                     netc.net_client_send_interact_loc(nc, oid_l, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
                                                 end
@@ -5196,13 +5096,15 @@ region text
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                        walk_pred.active = 0; walk_pred.flag_active = 0
                                         local ntype: u16 = find_online_npc_type(nc, peid)
                                         if ntype == NPC_TYPE_COOK then
-                                            netc.net_client_send_interact_npc(nc, peid as u16, 1)
+                                            local npk: u32 = (peid & 0xFFFF) | (1 << 16) | ((anim_ctrl.run_mode as u32) << 22)
+                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, npk, now_ns)
                                         else
-                                            netc.net_client_send_attack_npc(nc, peid as u16)
+                                            local apk: u32 = (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 22) | (1 << 23)
+                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, apk, now_ns)
                                         end
+                                        player_target_yaw = pm.target_yaw
                                     else
                                         local ttx: u32 = 0
                                         local ttz: u32 = 0
@@ -5225,7 +5127,8 @@ region text
                                             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                                 if nc.logged_in ~= 0 then
                                                     local dpk: u32 = (ttx & 63) | ((ttz & 63) << 8) | ((anim_ctrl.run_mode as u32) << 16)
-                                                    begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &player_target_yaw, dpk, now_ns)
+                                                    begin_online_walk(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, dpk, now_ns)
+                                                    player_target_yaw = pm.target_yaw
                                                 end
                                             else
                                                 target_x = (ttx as f32) + 0.5
@@ -5315,10 +5218,9 @@ region text
                 end
             end
             prev_frame_ns = now_ns
-            local pm: PlayerMotionState
             pm.x = player_x; pm.z = player_z; pm.yaw = player_yaw; pm.target_yaw = player_target_yaw
             pm.tx = target_x; pm.tz = target_z; pm.moving = 0; pm.anim_slot = 0
-            update_player_motion(&pm, nc as *const netc.NetClient, &walk_pred, now_ns, dt_s)
+            update_player_motion(&pm, nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, &walk_pred, now_ns, dt_s)
             player_x = pm.x; player_z = pm.z; player_yaw = pm.yaw; player_target_yaw = pm.target_yaw
             local player_moving: u32 = pm.moving
             local player_anim_slot: u8 = pm.anim_slot
