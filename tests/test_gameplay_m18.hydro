@@ -227,7 +227,7 @@ region text
 		if rc2 ~= 0 then return rc2 end
 
 		// ---- Gate 3: Live TCP/Noise_XX End-to-End Skilling & Spellcasting ----
-		local w_mem: *u8  = vm.alloc_rw(65536)
+		local w_mem: *u8  = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8  = vm.alloc_rw(262144)
 		local s_mem: *u8  = vm.alloc_rw(262144)
 		local c1_mem: *u8 = vm.alloc_rw(8192)
@@ -409,7 +409,7 @@ region text
 		vm.free(c1_mem, 8192)
 		vm.free(s_mem, 262144)
 		vm.free(r_mem, 262144)
-		vm.free(w_mem, 65536)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 
 		write_msg("[PASS] test_gameplay_m18 (9-chunk .rpak, live WC/FM/Fish/Cook/Smelt/Slayer, Wind Strike, Ice Barrage freeze & Vengeance cooldown)\n")
 		return 0

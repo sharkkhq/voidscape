@@ -243,7 +243,7 @@ region text
 
 	// ---- Gate 3: Interactive Tab Clicks + Modals over Live TCP/Noise_XX ----
 	function test_gate3_live_clicks(hud: *const swfb.HudLayout): i64
-		local w_mem: *u8  = vm.alloc_rw(65536)
+		local w_mem: *u8  = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8  = vm.alloc_rw(262144)
 		local s_mem: *u8  = vm.alloc_rw(262144)
 		local c1_mem: *u8 = vm.alloc_rw(8192)
@@ -251,7 +251,7 @@ region text
 			if (c1_mem as u64) ~= 0 then vm.free(c1_mem, 8192) end
 			if (s_mem as u64) ~= 0 then vm.free(s_mem, 262144) end
 			if (r_mem as u64) ~= 0 then vm.free(r_mem, 262144) end
-			if (w_mem as u64) ~= 0 then vm.free(w_mem, 65536) end
+			if (w_mem as u64) ~= 0 then vm.free(w_mem, world.WORLD_ALLOC_BYTES) end
 			return 30
 		end
 
@@ -269,7 +269,7 @@ region text
 			vm.free(c1_mem, 8192)
 			vm.free(s_mem, 262144)
 			vm.free(r_mem, 262144)
-			vm.free(w_mem, 65536)
+			vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 			return 31
 		end
 		osnet.set_nonblock(lfd, 1)
@@ -281,7 +281,7 @@ region text
 			vm.free(c1_mem, 8192)
 			vm.free(s_mem, 262144)
 			vm.free(r_mem, 262144)
-			vm.free(w_mem, 65536)
+			vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 			return 32
 		end
 		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)
@@ -437,7 +437,7 @@ region text
 		vm.free(c1_mem, 8192)
 		vm.free(s_mem, 262144)
 		vm.free(r_mem, 262144)
-		vm.free(w_mem, 65536)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 		return rc
 	end
 

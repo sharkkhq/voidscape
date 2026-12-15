@@ -394,7 +394,13 @@ region text
 		end
 
 		local out_ct: *u8 = ((dst as u64) + (NOISE_PREFIX_SIZE as u64)) as *u8
-		local ct_len, ok = noise.cipher_encrypt(cs, 0 as *const u8, 0, pt, pt_len, out_ct)
+		local cp: noise.CipherParams
+		cp.ad = 0
+		cp.ad_len = 0
+		cp.src = pt as u64
+		cp.src_len = pt_len as u64
+		cp.dst = out_ct as u64
+		local ct_len, ok = noise.cipher_encrypt(cs, &cp)
 		if not ok or ct_len ~= pt_len + NOISE_TAG_SIZE then
 			return 0
 		end
@@ -437,7 +443,13 @@ region text
 		end
 
 		local ct_ptr: *const u8 = ((src as u64) + (NOISE_PREFIX_SIZE as u64)) as *const u8
-		local pt_len, ok = noise.cipher_decrypt(cs, 0 as *const u8, 0, ct_ptr, ct_len, dst)
+		local cp: noise.CipherParams
+		cp.ad = 0
+		cp.ad_len = 0
+		cp.src = ct_ptr as u64
+		cp.src_len = ct_len as u64
+		cp.dst = dst as u64
+		local pt_len, ok = noise.cipher_decrypt(cs, &cp)
 		if not ok or pt_len ~= max_pt then
 			return -1
 		end

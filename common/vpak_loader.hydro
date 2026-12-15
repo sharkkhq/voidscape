@@ -248,6 +248,45 @@ region text
 		return buf
 	end
 
+	// Extracts RPAK_TYPE_REGION_COLL (22) for region_id ONCE and populates all 4 planes out_grids[0..3].
+	export function vpak_load_collision_planes(v: *const VpakArchive, region_id: u32, out_grids: *col.CollisionPlane): bool
+		if v == (0 as *const VpakArchive) or v.loaded == 0 or out_grids == (0 as *col.CollisionPlane) then
+			return false
+		end
+
+		local scratch: *u8 = vm.alloc_rw(VPAK_COLL_CHUNK_BYTES)
+		if scratch == (0 as *u8) then
+			return false
+		end
+
+		local got: isize = vpak_extract_chunk(v, rpak.RPAK_TYPE_REGION_COLL, region_id, scratch, VPAK_COLL_CHUNK_BYTES)
+		if got ~= (VPAK_COLL_CHUNK_BYTES as isize) then
+			local _ = vm.free(scratch, VPAK_COLL_CHUNK_BYTES)
+			return false
+		end
+
+		local rx: u16 = (region_id >> 8) as u16
+		local ry: u16 = (region_id & 0xFF) as u16
+		local p: u8 = 0
+		while p < 4 do
+			local g: *col.CollisionPlane = &out_grids[p as usize]
+			g.region_x = rx
+			g.region_y = ry
+			g.plane = p
+			g._pad[0] = 0
+			g._pad[1] = 0
+			g._pad[2] = 0
+			local src_off: u64 = (p as u64) * (VPAK_COLL_PLANE_BYTES as u64)
+			local src_ptr: *const u8 = ((scratch as u64) + src_off) as *const u8
+			local dst_ptr: *u8 = (&g.flags[0] as u64) as *u8
+			smem.copy(dst_ptr, src_ptr, VPAK_COLL_PLANE_BYTES)
+			p += 1
+		end
+
+		vm.free(scratch, VPAK_COLL_CHUNK_BYTES)
+		return true
+	end
+
 	// Extracts RPAK_TYPE_REGION_COLL (22) for region_id and populates out_grid for the requested plane (0..3).
 	export function vpak_load_collision_plane(v: *const VpakArchive, region_id: u32, plane: u8, out_grid: *col.CollisionPlane): bool
 		if v == (0 as *const VpakArchive) or v.loaded == 0 or out_grid == (0 as *col.CollisionPlane) or plane >= 4 then

@@ -554,7 +554,12 @@ region text
 
 		local hs_buf: [256]u8
 		// Noise_XX Msg 1 (Client -> Server): -> e
-		local m1_len, ok1 = noise.write_message(st, 0 as *const u8, 0, &hs_buf[0], 256)
+		local mp1: noise.MessageParams
+		mp1.src = 0
+		mp1.src_len = 0
+		mp1.dst = (&hs_buf[0] as u64)
+		mp1.dst_cap = 256
+		local m1_len, ok1 = noise.write_message(st, &mp1)
 		if not ok1 or not send_u16_prefixed(fd, &hs_buf[0], m1_len) then
 			smem.secure_zero(st as *u8, 328)
 			osnet.close(fd as i32)
@@ -597,7 +602,12 @@ region text
 			nc.fd = -1
 			return false
 		end
-		local _, ok2 = noise.read_message(st, &hs_buf[0], m2_len, &pt_buf[0], 256)
+		local mp2: noise.MessageParams
+		mp2.src = (&hs_buf[0] as u64)
+		mp2.src_len = m2_len as u64
+		mp2.dst = (&pt_buf[0] as u64)
+		mp2.dst_cap = 256
+		local _, ok2 = noise.read_message(st, &mp2)
 		if not ok2 then
 			smem.secure_zero(st as *u8, 328)
 			osnet.close(fd as i32)
@@ -606,7 +616,12 @@ region text
 		end
 
 		// Noise_XX Msg 3 (Client -> Server): -> s, se
-		local m3_len, ok3 = noise.write_message(st, 0 as *const u8, 0, &hs_buf[0], 256)
+		local mp3: noise.MessageParams
+		mp3.src = 0
+		mp3.src_len = 0
+		mp3.dst = (&hs_buf[0] as u64)
+		mp3.dst_cap = 256
+		local m3_len, ok3 = noise.write_message(st, &mp3)
 		if not ok3 or not send_u16_prefixed(fd, &hs_buf[0], m3_len) then
 			smem.secure_zero(st as *u8, 328)
 			osnet.close(fd as i32)

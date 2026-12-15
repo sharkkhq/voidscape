@@ -114,7 +114,7 @@ main:
 		let t0 @ abi.t0, t1 @ abi.t1
 		let sv0 @ abi.s0, sv1 @ abi.s1, sv2 @ abi.s2
 
-		frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(cli_st: noise.NoiseState, srv_st: noise.NoiseState, cli_cfg: noise.NoiseConfig, srv_cfg: noise.NoiseConfig, cli_tx: noise.NoiseCipher, cli_rx: noise.NoiseCipher, srv_tx: noise.NoiseCipher, srv_rx: noise.NoiseCipher, keys: u8[128], buf_a: u8[256], buf_b: u8[256], buf_c: u8[256], hdr: proto.PktHeader, poff: u64, self_out: sync.PlayerSyncDelta, others_out: u8[64]), align 16
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(cli_st: noise.NoiseState, srv_st: noise.NoiseState, cli_cfg: noise.NoiseConfig, srv_cfg: noise.NoiseConfig, cli_tx: noise.NoiseCipher, cli_rx: noise.NoiseCipher, srv_tx: noise.NoiseCipher, srv_rx: noise.NoiseCipher, mp: noise.MessageParams, keys: u8[128], buf_a: u8[256], buf_b: u8[256], buf_c: u8[256], hdr: proto.PktHeader, poff: u64, self_out: sync.PlayerSyncDelta, others_out: u8[64]), align 16
 			// ================================================================
 			// Test 1: Noise_XX_25519_ChaChaPoly_SHA256 3-Message Handshake
 			// ================================================================
@@ -182,11 +182,16 @@ main:
 			end
 
 			// Msg 1 (Client -> Server): -> e
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 4
@@ -194,11 +199,16 @@ main:
 			end
 			sv0 = r0
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = sv0
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			addr_stack @a1, frame.buf_a
-			a2 = sv0
-			addr_stack @a3, frame.buf_b
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 5
@@ -206,11 +216,16 @@ main:
 			end
 
 			// Msg 2 (Server -> Client): <- e, ee, s, es
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 6
@@ -218,11 +233,16 @@ main:
 			end
 			sv0 = r0
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = sv0
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			addr_stack @a1, frame.buf_a
-			a2 = sv0
-			addr_stack @a3, frame.buf_b
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 7
@@ -230,11 +250,16 @@ main:
 			end
 
 			// Msg 3 (Client -> Server): -> s, se
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 8
@@ -242,11 +267,16 @@ main:
 			end
 			sv0 = r0
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = sv0
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			addr_stack @a1, frame.buf_a
-			a2 = sv0
-			addr_stack @a3, frame.buf_b
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 9

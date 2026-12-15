@@ -152,7 +152,7 @@ region text
 		end
 
 		// ---- 3. Allocate WorldState, Reactor, and 2 NetClients ----
-		local w_mem: *u8 = vm.alloc_rw(65536)
+		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8 = vm.alloc_rw(262144)
 		local c1_mem: *u8 = vm.alloc_rw(4096)
 		local c2_mem: *u8 = vm.alloc_rw(4096)
@@ -366,7 +366,7 @@ region text
 		vm.free(c2_mem, 4096)
 		vm.free(c1_mem, 4096)
 		vm.free(r_mem, 262144)
-		vm.free(w_mem, 65536)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 
 		write_msg("[PASS] test_multiplayer_m10 (2 concurrent Noise_XX clients, GPI/GNI, 600ms interp, eviction)\n", 93)
 		return 0

@@ -27,7 +27,7 @@ const STDERR_FD: i64 = 2
 const TICK_NS_REAL: u64 = 600_000_000
 const TICK_NS_SMOKE: u64 = 1_000_000
 const MAX_CMD_TICKS: u64 = 1_000_000_000
-const WORLD_ARENA_BYTES: usize = 65536
+const WORLD_ARENA_BYTES: usize = world.WORLD_ALLOC_BYTES
 const REACTOR_ARENA_BYTES: usize = reactor.REACTOR_ARENA_BYTES
 const SIM_ARENA_BYTES: usize = 262144
 const QVM_ARENA_BYTES: usize = 8192
@@ -346,11 +346,11 @@ function cmd_smoke(envp: **const u8, assets_path: *const u8): i64
 		end
 		local aw: *world.WorldState = (amem as u64) as *world.WorldState
 		world.world_init(aw)
-		local coll_ok: bool = vpak.vpak_load_collision_plane(&assets_arc, 12850, 0, &aw.grid)
+		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &aw.grids[0])
 		vpak.vpak_close(&assets_arc)
 		vm.free(amem, WORLD_ARENA_BYTES)
 		if not coll_ok then
-			print_cstr(STDERR_FD, "[ERR] vpak_load_collision_plane(12850, 0) failed\n")
+			print_cstr(STDERR_FD, "[ERR] vpak_load_collision_planes(12850) failed\n")
 			return 29
 		end
 	end
@@ -414,7 +414,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			print_cstr(STDERR_FD, "[ERR] failed to open --assets archive\n")
 			return 6
 		end
-		local coll_ok: bool = vpak.vpak_load_collision_plane(&assets_arc, 12850, 0, &w.grid)
+		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &w.grids[0])
 		vpak.vpak_close(&assets_arc)
 		if not coll_ok then
 			vm.free(mem, WORLD_ARENA_BYTES)

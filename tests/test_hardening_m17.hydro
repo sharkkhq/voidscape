@@ -167,7 +167,7 @@ region text
 		bad_wire[24] = bad_wire[24] ^ 1
 
 		// Start live loopback TCP Reactor
-		local w_mem: *u8  = vm.alloc_rw(65536)
+		local w_mem: *u8  = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8  = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
 		local c1_mem: *u8 = vm.alloc_rw(8192)
 		local c2_mem: *u8 = vm.alloc_rw(8192)
@@ -259,7 +259,7 @@ region text
 		vm.free(c2_mem, 8192)
 		vm.free(c1_mem, 8192)
 		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
-		vm.free(w_mem, 65536)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 		return 0
 	end
 

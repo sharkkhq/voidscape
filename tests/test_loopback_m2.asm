@@ -25,7 +25,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 
 // Compile-time invariants
-assert world.WorldState.SIZE == 42200
+assert world.WorldState.SIZE == 91376
 assert world.PlayerSlot.SIZE == 284
 assert sync.PlayerSyncDelta.SIZE == 16
 assert proto.PktHeader.SIZE == 4
@@ -34,7 +34,7 @@ assert proto.PktLoginOk.SIZE == 8
 assert proto.PktRebuildNormal.SIZE == 10
 assert proto.PktOrbsUpdate.SIZE == 8
 
-WORLD_ARENA_BYTES = 65536
+WORLD_ARENA_BYTES = 131072
 LOOPBACK_IPV4_NET = 0x0100007F
 PROLOGUE_LEN      = 12
 PLAYER1_OFF       = world.WorldState.players + world.PlayerSlot.SIZE
@@ -285,7 +285,7 @@ main:
 		let t0 @ abi.t0, t1 @ abi.t1
 		let w_ptr @ abi.s0, lfd @ abi.s1, cli_fd @ abi.s2, srv_fd @ abi.s3, cli_x @ abi.s4, cli_y @ abi.s5
 
-		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(exit_code: i64, cli_st: noise.NoiseState, srv_st: noise.NoiseState, cli_cfg: noise.NoiseConfig, srv_cfg: noise.NoiseConfig, cli_tx: noise.NoiseCipher, cli_rx: noise.NoiseCipher, srv_tx: noise.NoiseCipher, srv_rx: noise.NoiseCipher, keys: u8[128], buf_a: u8[256], buf_b: u8[256], hdr: proto.PktHeader, self_out: sync.PlayerSyncDelta, pkt_tmp: u8[16]), align 16
+		frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, abi.s4, abi.s5, locals(exit_code: i64, cli_st: noise.NoiseState, srv_st: noise.NoiseState, cli_cfg: noise.NoiseConfig, srv_cfg: noise.NoiseConfig, cli_tx: noise.NoiseCipher, cli_rx: noise.NoiseCipher, srv_tx: noise.NoiseCipher, srv_rx: noise.NoiseCipher, mp: noise.MessageParams, keys: u8[128], buf_a: u8[256], buf_b: u8[256], hdr: proto.PktHeader, self_out: sync.PlayerSyncDelta, pkt_tmp: u8[16]), align 16
 			w_ptr = 0
 			lfd = -1
 			cli_fd = -1
@@ -428,11 +428,16 @@ main:
 			end
 
 			// Msg 1: Client -> TCP -> Server (-> e)
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 13
@@ -458,11 +463,16 @@ main:
 				goto .cleanup
 			end
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = cli_x
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			addr_stack @a1, frame.buf_b
-			a2 := cli_x
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 16
@@ -470,11 +480,16 @@ main:
 			end
 
 			// Msg 2: Server -> TCP -> Client (<- e, ee, s, es)
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 17
@@ -500,11 +515,16 @@ main:
 				goto .cleanup
 			end
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = cli_x
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			addr_stack @a1, frame.buf_b
-			a2 := cli_x
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 20
@@ -512,11 +532,16 @@ main:
 			end
 
 			// Msg 3: Client -> TCP -> Server (-> s, se)
+			addr_stack @t0, frame.mp
+			t1 = 0
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = t1
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.cli_st
-			a1 = 0
-			a2 = 0
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.write_message
 			if r1 == 0 then
 				r0 = 21
@@ -542,11 +567,16 @@ main:
 				goto .cleanup
 			end
 
+			addr_stack @t0, frame.mp
+			addr_stack @t1, frame.buf_b
+			mem64[t0 + noise.MessageParams.src] = t1
+			mem64[t0 + noise.MessageParams.src_len] = cli_x
+			addr_stack @t1, frame.buf_a
+			mem64[t0 + noise.MessageParams.dst] = t1
+			t1 = 256
+			mem64[t0 + noise.MessageParams.dst_cap] = t1
 			addr_stack @a0, frame.srv_st
-			addr_stack @a1, frame.buf_b
-			a2 := cli_x
-			addr_stack @a3, frame.buf_a
-			a4 = 256
+			a1 := t0
 			invoke noise.read_message
 			if r1 == 0 then
 				r0 = 24

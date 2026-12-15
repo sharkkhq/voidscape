@@ -218,7 +218,13 @@ region text
 
 		local msg: [32]u8
 		_encode_token_sign_msg(&msg[0], account_id, issued_tick, expires_tick)
-		ed25519.sign(&out_tok.sig[0], &msg[0], 32, seed32, pub32)
+		local sp: ed25519.SignParams
+		sp.sig     = (&out_tok.sig[0]) as u64
+		sp.msg     = (&msg[0]) as u64
+		sp.msg_len = 32
+		sp.seed    = seed32 as u64
+		sp.pub     = pub32 as u64
+		ed25519.sign(&sp)
 		return true
 	end
 

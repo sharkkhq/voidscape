@@ -85,26 +85,39 @@ const assert(offsetof(NpcSlot, target_player) == 12)
 const assert(offsetof(NpcSlot, move_kind) == 14)
 const assert(offsetof(NpcSlot, dir1) == 15)
 
+export const WORLD_ALLOC_BYTES: usize = 131072
+
 export struct WorldState
 	tick_count:   u64
 	player_count: u32
 	npc_count:    u32
-	grid:         col.CollisionPlane
+	grids:        [4]col.CollisionPlane
 	bfs:          pathfind.BfsScratch
 	players:      [16]PlayerSlot
 	npcs:         [16]NpcSlot
 end
-const assert(sizeof(WorldState) == 42200)
+const assert(sizeof(WorldState) == 91376)
+const assert(sizeof(WorldState) <= WORLD_ALLOC_BYTES)
 const assert(alignof(WorldState) == 8)
 const assert(offsetof(WorldState, tick_count) == 0)
 const assert(offsetof(WorldState, player_count) == 8)
 const assert(offsetof(WorldState, npc_count) == 12)
-const assert(offsetof(WorldState, grid) == 16)
-const assert(offsetof(WorldState, bfs) == 16408)
-const assert(offsetof(WorldState, players) == 37400)
-const assert(offsetof(WorldState, npcs) == 41944)
+const assert(offsetof(WorldState, grids) == 16)
+const assert(offsetof(WorldState, bfs) == 65584)
+const assert(offsetof(WorldState, players) == 86576)
+const assert(offsetof(WorldState, npcs) == 91120)
 
 region text
+
+	export function world_grid(w: *const WorldState, plane: u8): *const col.CollisionPlane
+		local p: usize = (plane & 3) as usize
+		return &w.grids[p]
+	end
+
+	export function world_grid_mut(w: *WorldState, plane: u8): *col.CollisionPlane
+		local p: usize = (plane & 3) as usize
+		return &w.grids[p]
+	end
 
 	export function dir_from_delta(dx: i32, dy: i32): u8
 		if dy > 0 then
@@ -149,16 +162,20 @@ region text
 		end
 	end
 
-	// Initializes 64x64 Lumbridge collision plane + spawns Goblin NPC at (38, 32).
+	// Initializes 4x 64x64 Lumbridge collision planes + spawns Goblin NPC at (38, 32) and Cook at (32, 33).
 	export function world_init(w: *WorldState)
 		w.tick_count = 0
 		w.player_count = 0
 		w.npc_count = 0
 
-		w.grid.region_x = 50
-		w.grid.region_y = 50
-		w.grid.plane = 0
-		col.clip_clear(&w.grid)
+		local pl: u8 = 0
+		while pl < 4 do
+			w.grids[pl as usize].region_x = 50
+			w.grids[pl as usize].region_y = 50
+			w.grids[pl as usize].plane = pl
+			col.clip_clear(&w.grids[pl as usize])
+			pl += 1
+		end
 
 		// River Lum: impassable water at x=44..50 except wooden bridge at y=30..33
 		local rx: u32 = 44
@@ -166,7 +183,7 @@ region text
 			local ry: u32 = 0
 			while ry < col.PLANE_SIZE do
 				if ry < 30 or ry > 33 then
-					col.clip_add_flag(&w.grid, rx, ry, types.CLIP_GROUND)
+					col.clip_add_flag(&w.grids[0], rx, ry, types.CLIP_GROUND)
 				end
 				ry += 1
 			end
@@ -176,11 +193,11 @@ region text
 		// Lumbridge Castle courtyard wall obstacles (west of spawn (32, 32))
 		// North wall (x=18..24, y=38), South wall (x=18..24, y=26), West wall (x=18, y=26..38),
 		// East wall (x=24, y=26..30 and y=34..38, leaving open gateway at y=31..33).
-		col.clip_add_solid_loc(&w.grid, 18, 38, 7, 1, true)
-		col.clip_add_solid_loc(&w.grid, 18, 26, 7, 1, true)
-		col.clip_add_solid_loc(&w.grid, 18, 27, 1, 11, true)
-		col.clip_add_solid_loc(&w.grid, 24, 27, 1, 4, true)
-		col.clip_add_solid_loc(&w.grid, 24, 34, 1, 4, true)
+		col.clip_add_solid_loc(&w.grids[0], 18, 38, 7, 1, true)
+		col.clip_add_solid_loc(&w.grids[0], 18, 26, 7, 1, true)
+		col.clip_add_solid_loc(&w.grids[0], 18, 27, 1, 11, true)
+		col.clip_add_solid_loc(&w.grids[0], 24, 27, 1, 4, true)
+		col.clip_add_solid_loc(&w.grids[0], 24, 34, 1, 4, true)
 
 		// Clear all player slots
 		local pi: u32 = 0
@@ -235,14 +252,14 @@ region text
 		w.npcs[0].move_kind = sync.MOVE_NONE
 		w.npcs[0].dir1 = 0
 
-		// Spawn stationary Lumbridge Cook NPC in slot 1 at (32, 34) in open courtyard
+		// Spawn stationary Lumbridge Cook NPC in slot 1 at (32, 33) adjacent to default spawn (32, 32)
 		w.npcs[1].active = 1
 		w.npcs[1].size = 1
 		w.npcs[1].plane = 0
 		w.npcs[1].x = 32
-		w.npcs[1].y = 34
+		w.npcs[1].y = 33
 		w.npcs[1].spawn_x = 32
-		w.npcs[1].spawn_y = 34
+		w.npcs[1].spawn_y = 33
 		w.npcs[1].target_player = 0
 		w.npcs[1].move_kind = sync.MOVE_NONE
 		w.npcs[1].dir1 = 0
@@ -326,7 +343,8 @@ region text
 		end
 		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
 		local dst_xy: u32 = pathfind.pack_xy(dest_x as u32, dest_y as u32)
-		return pathfind.bfs_find_path(&w.grid, &w.bfs, src_xy, dst_xy, &w.players[pid].steps)
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		return pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &w.players[pid].steps)
 	end
 
 	// Executes one deterministic authoritative 600ms world tick.
@@ -342,11 +360,12 @@ region text
 				w.npcs[ni].dir1 = 0
 				if ni ~= 1 then
 					local tpid: u32 = w.npcs[ni].target_player as u32
-					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 then
+					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
 						local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
 						local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
 						local out_xy: u32 = 0
-						if pathfind.npc_dumb_step(&w.grid, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
+						local ng: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+						if pathfind.npc_dumb_step(ng, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
 							local nx: u32 = pathfind.unpack_x(out_xy)
 							local ny: u32 = pathfind.unpack_y(out_xy)
 							local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
@@ -367,6 +386,7 @@ region text
 		while pi < MAX_PLAYERS do
 			if w.players[pi].active ~= 0 then
 				local p: *PlayerSlot = &w.players[pi]
+				local pg: *const col.CollisionPlane = world_grid(w, p.plane)
 				p.prev_x = p.x
 				p.prev_y = p.y
 				p.move_kind = sync.MOVE_NONE
@@ -385,7 +405,7 @@ region text
 					local dx1: i32 = (nx1 as i32) - (p.x as i32)
 					local dy1: i32 = (ny1 as i32) - (p.y as i32)
 
-					if col.clip_can_step(&w.grid, p.x as u32, p.y as u32, dx1, dy1) then
+					if col.clip_can_step(pg, p.x as u32, p.y as u32, dx1, dy1) then
 						p.steps.head = h1 + 1
 						p.dir1 = dir_from_delta(dx1, dy1)
 						p.x = nx1
@@ -399,7 +419,7 @@ region text
 							local dx2: i32 = (nx2 as i32) - (p.x as i32)
 							local dy2: i32 = (ny2 as i32) - (p.y as i32)
 
-							if col.clip_can_step(&w.grid, p.x as u32, p.y as u32, dx2, dy2) then
+							if col.clip_can_step(pg, p.x as u32, p.y as u32, dx2, dy2) then
 								p.steps.head = h2 + 1
 								p.dir2 = dir_from_delta(dx2, dy2)
 								p.x = nx2

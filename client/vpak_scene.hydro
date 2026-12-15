@@ -5,6 +5,7 @@
 import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/skel_anim.hydro.asm" as skel
@@ -139,8 +140,16 @@ export struct VpakScene
 	model_ndotl_off_alloc: usize
 	face_ndotl:            *u32
 	face_ndotl_alloc:      usize
+	coll_planes:           *col.CollisionPlane
+	coll_alloc:            usize
+	loc_orig_xy:           *u16
+	loc_orig_alloc:        usize
+	loc_toggled:           *u8
+	loc_toggled_alloc:     usize
+	has_coll:              u8
+	_pad3:                 [7]u8
 end
-const assert(sizeof(VpakScene) == 1488)
+const assert(sizeof(VpakScene) == 1544)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -623,6 +632,15 @@ region text
 		if sc.face_ndotl ~= (0 as *u32) and sc.face_ndotl_alloc > 0 then
 			vm.free(sc.face_ndotl as *u8, sc.face_ndotl_alloc)
 		end
+		if sc.coll_planes ~= (0 as *col.CollisionPlane) and sc.coll_alloc > 0 then
+			vm.free(sc.coll_planes as *u8, sc.coll_alloc)
+		end
+		if sc.loc_orig_xy ~= (0 as *u16) and sc.loc_orig_alloc > 0 then
+			vm.free(sc.loc_orig_xy as *u8, sc.loc_orig_alloc)
+		end
+		if sc.loc_toggled ~= (0 as *u8) and sc.loc_toggled_alloc > 0 then
+			vm.free(sc.loc_toggled, sc.loc_toggled_alloc)
+		end
 
 		sc.region_id = 0
 		sc.has_region = 0
@@ -647,6 +665,13 @@ region text
 		sc.model_ndotl_off_alloc = 0
 		sc.face_ndotl = 0 as *u32
 		sc.face_ndotl_alloc = 0
+		sc.coll_planes = 0 as *col.CollisionPlane
+		sc.coll_alloc = 0
+		sc.loc_orig_xy = 0 as *u16
+		sc.loc_orig_alloc = 0
+		sc.loc_toggled = 0 as *u8
+		sc.loc_toggled_alloc = 0
+		sc.has_coll = 0
 	end
 
 	// Opens a validated .rpak archive, extracts RPAK_TYPE_LOC_DEFS (27, id=0), and loads Build 578 UI chrome sprites.
@@ -1094,6 +1119,20 @@ region text
 			idx += 1
 		end
 
+		// 1b. Load all 4 collision planes (RPAK_TYPE_REGION_COLL = 22) for client LOS & synced door state
+		local coll_sz: usize = page_round_up(sizeof(col.CollisionPlane) * 4)
+		local coll_mem: *u8 = vm.alloc_rw(coll_sz)
+		if coll_mem ~= (0 as *u8) then
+			local cplanes: *col.CollisionPlane = (coll_mem as u64) as *col.CollisionPlane
+			if vpak.vpak_load_collision_planes(&sc.arc, region_id, cplanes) then
+				sc.coll_planes = cplanes
+				sc.coll_alloc = coll_sz
+				sc.has_coll = 1
+			else
+				vm.free(coll_mem, coll_sz)
+			end
+		end
+
 		// 2. Optionally extract RPAK_TYPE_REGION_LOCS (23, region_id)
 		local locs_len: usize = 0
 		local locs_alloc: usize = 0
@@ -1281,10 +1320,44 @@ region text
 			li += 1
 		end
 
+		// 6. Snapshot original (x | (y << 6) | (rot << 12)) & toggle flags per placement for dynamic doors
+		local orig_alloc: usize = page_round_up(count * 2)
+		local tog_alloc: usize  = page_round_up(count)
+		if orig_alloc > 0 and tog_alloc > 0 then
+			local omem: *u8 = vm.alloc_rw(orig_alloc)
+			local tmem: *u8 = vm.alloc_rw(tog_alloc)
+			if omem ~= (0 as *u8) and tmem ~= (0 as *u8) then
+				local oxy: *u16 = (omem as u64) as *u16
+				smem.zero(tmem, count)
+				li = 0
+				while li < count do
+					local ox: u16 = (sc.locs[li].x as u16) & 63
+					local oy: u16 = (sc.locs[li].y as u16) & 63
+					local orot: u16 = (sc.locs[li].flags & 3) as u16
+					oxy[li] = ox | (oy << 6) | (orot << 12)
+					li += 1
+				end
+				sc.loc_orig_xy = oxy
+				sc.loc_orig_alloc = orig_alloc
+				sc.loc_toggled = tmem
+				sc.loc_toggled_alloc = tog_alloc
+			else
+				if omem ~= (0 as *u8) then vm.free(omem, orig_alloc) end
+				if tmem ~= (0 as *u8) then vm.free(tmem, tog_alloc) end
+			end
+		end
+
 		sc.region_id = region_id
 		sc.has_region = 1
 		vm.free(scratch, VPAK_SCRATCH_BYTES)
 		return true
+	end
+
+	export function vpak_scene_coll_plane(sc: *const VpakScene, plane: u8): *const col.CollisionPlane
+		if sc == (0 as *const VpakScene) or sc.has_coll == 0 or sc.coll_planes == (0 as *col.CollisionPlane) then
+			return 0 as *const col.CollisionPlane
+		end
+		return &sc.coll_planes[(plane & 3) as usize]
 	end
 
 	// Exact RS2 4-corner footprint average height on plane pl + optional Q6 ground slope into out_slope[0..1].

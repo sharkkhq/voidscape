@@ -596,7 +596,7 @@ region text
 		local spawn_y: u16 = 32
 		// When real Lumbridge (12850) collision is loaded from --assets (River Lum water at (36,35) blocked),
 		// spawn new players in authentic Lumbridge Castle Courtyard (3222, 3218 = local 22, 18).
-		if r.world.grid.region_x == 50 and r.world.grid.region_y == 50 and r.world.grid.flags[(36 << 6) | 35] ~= 0 then
+		if r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 and r.world.grids[0].flags[(36 << 6) | 35] ~= 0 then
 			spawn_x = 22
 			spawn_y = 18
 		end
@@ -641,10 +641,10 @@ region text
 
 		if burst_ok then
 			local reb: [10]u8
-			reb[0] = (w.grid.region_x & 0xFF) as u8
-			reb[1] = ((w.grid.region_x >> 8) & 0xFF) as u8
-			reb[2] = (w.grid.region_y & 0xFF) as u8
-			reb[3] = ((w.grid.region_y >> 8) & 0xFF) as u8
+			reb[0] = (w.grids[0].region_x & 0xFF) as u8
+			reb[1] = ((w.grids[0].region_x >> 8) & 0xFF) as u8
+			reb[2] = (w.grids[0].region_y & 0xFF) as u8
+			reb[3] = ((w.grids[0].region_y >> 8) & 0xFF) as u8
 			reb[4] = lok[2]
 			reb[5] = lok[3]
 			reb[6] = lok[4]
@@ -914,18 +914,18 @@ region text
 		if edge_kind == 0 and ty + 1 < 64 then
 			// North wall of (tx, ty) <-> South wall of (tx, ty + 1)
 			local i1: u32 = ((tx & 63) << 6) | ((ty + 1) & 63)
-			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_NORTH
-			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_SOUTH
+			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_NORTH
+			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_SOUTH
 		elseif edge_kind == 1 and tx > 0 then
 			// West wall of (tx, ty) <-> East wall of (tx - 1, ty)
 			local i1: u32 = (((tx - 1) & 63) << 6) | (ty & 63)
-			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_WEST
-			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_EAST
+			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_WEST
+			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_EAST
 		elseif edge_kind == 2 and tx + 1 < 64 then
 			// East wall of (tx, ty) <-> West wall of (tx + 1, ty)
 			local i1: u32 = (((tx + 1) & 63) << 6) | (ty & 63)
-			w.grid.flags[i0] = w.grid.flags[i0] ^ types.CLIP_WALL_EAST
-			w.grid.flags[i1] = w.grid.flags[i1] ^ types.CLIP_WALL_WEST
+			w.grids[0].flags[i0] = w.grids[0].flags[i0] ^ types.CLIP_WALL_EAST
+			w.grids[0].flags[i1] = w.grids[0].flags[i1] ^ types.CLIP_WALL_WEST
 		end
 	end
 
@@ -1226,13 +1226,23 @@ region text
 				return 0
 			end
 			local pt_buf: [256]u8
-			local _, ok1 = noise.read_message(&slot.hs, &slot.rx_buf[2], m1_len, &pt_buf[0], 256)
+			local mp1: noise.MessageParams
+			mp1.src = (&slot.rx_buf[2] as u64)
+			mp1.src_len = m1_len as u64
+			mp1.dst = (&pt_buf[0] as u64)
+			mp1.dst_cap = 256
+			local _, ok1 = noise.read_message(&slot.hs, &mp1)
 			rx_consume(slot, 2 + m1_len)
 			if not ok1 then
 				return -1
 			end
 			local hs_buf: [256]u8
-			local m2_len, ok2 = noise.write_message(&slot.hs, 0 as *const u8, 0, &hs_buf[0], 256)
+			local mp2: noise.MessageParams
+			mp2.src = 0
+			mp2.src_len = 0
+			mp2.dst = (&hs_buf[0] as u64)
+			mp2.dst_cap = 256
+			local m2_len, ok2 = noise.write_message(&slot.hs, &mp2)
 			if not ok2 then
 				return -1
 			end
@@ -1255,7 +1265,12 @@ region text
 				return 0
 			end
 			local pt_buf: [256]u8
-			local _, ok3 = noise.read_message(&slot.hs, &slot.rx_buf[2], m3_len, &pt_buf[0], 256)
+			local mp3: noise.MessageParams
+			mp3.src = (&slot.rx_buf[2] as u64)
+			mp3.src_len = m3_len as u64
+			mp3.dst = (&pt_buf[0] as u64)
+			mp3.dst_cap = 256
+			local _, ok3 = noise.read_message(&slot.hs, &mp3)
 			rx_consume(slot, 2 + m3_len)
 			if not ok3 then
 				return -1
