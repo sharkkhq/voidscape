@@ -271,7 +271,42 @@ region text
 			end
 
 			// Execution price is ALWAYS the resting maker's unit_price (Spec §5.3.3).
+			// Cap fill_qty so neither side's settled coins can exceed INT32_MAX (2,147,483,647).
 			local exec_price: u64 = b.offers[best].unit_price as u64
+			local max_i32: u64 = 2147483647
+			if in_is_sell == 0 then
+				if b.offers[best].coins_settled >= max_i32 then
+					break
+				end
+				local mk_rem_c: u64 = max_i32 - b.offers[best].coins_settled
+				local max_mk_qty: u64 = mk_rem_c / exec_price
+				if max_mk_qty < (fill_qty as u64) then
+					fill_qty = max_mk_qty as u32
+				end
+				local buy_u64_chk: u64 = in_price as u64
+				if buy_u64_chk > exec_price then
+					if b.offers[slot].coins_settled >= max_i32 then
+						break
+					end
+					local in_rem_c: u64 = max_i32 - b.offers[slot].coins_settled
+					local max_in_qty: u64 = in_rem_c / (buy_u64_chk - exec_price)
+					if max_in_qty < (fill_qty as u64) then
+						fill_qty = max_in_qty as u32
+					end
+				end
+			else
+				if b.offers[slot].coins_settled >= max_i32 then
+					break
+				end
+				local in_rem_c: u64 = max_i32 - b.offers[slot].coins_settled
+				local max_in_qty: u64 = in_rem_c / exec_price
+				if max_in_qty < (fill_qty as u64) then
+					fill_qty = max_in_qty as u32
+				end
+			end
+			if fill_qty == 0 then
+				break
+			end
 			local fill_u64: u64 = fill_qty as u64
 
 			b.offers[slot].qty_filled += fill_qty

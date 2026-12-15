@@ -1,6 +1,7 @@
 // server/gameplay.hydro — Voidscape Authoritative Live Gameplay Simulation Layer (Milestone M11)
 // 100% deterministic integer-only math (ZERO f32/f64) for x86_64 == aarch64 replay parity.
 
+import "std/mem.asm" as smem
 import "build/gen/common/types.hydro.asm" as types
 import "build/gen/engine/sim/xp.hydro.asm" as xp
 import "build/gen/engine/sim/container.hydro.asm" as container
@@ -198,8 +199,9 @@ export struct SimWorld
 	npc_freeze_until: [16]u32
 	players:          [16]PlayerSim
 	content:          *const content.ContentStore
+	ge_scratch:       ge.GeBook
 end
-const assert(sizeof(SimWorld) == 153064)
+const assert(sizeof(SimWorld) == 156144)
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
 const assert(offsetof(SimWorld, tick_count) == 0)
@@ -210,6 +212,7 @@ const assert(offsetof(SimWorld, npcs) == 3104)
 const assert(offsetof(SimWorld, npc_freeze_until) == 3360)
 const assert(offsetof(SimWorld, players) == 3424)
 const assert(offsetof(SimWorld, content) == 153056)
+const assert(offsetof(SimWorld, ge_scratch) == 153064)
 
 region text
 
@@ -301,6 +304,95 @@ region text
 		when ITEM_RING_OF_FORGING then return EQUIP_RING as i32
 		else return -1
 		end
+	end
+
+	// Checks whether `p` can accept a single (item_id, amount) credit into inv or bank, updating simulated free slot counts.
+	function can_credit_one_sim(
+		cs: *const content.ContentStore,
+		p: *const PlayerSim,
+		item_id: u32,
+		amount: u32,
+		inv_free: *u32,
+		bank_free: *u32
+	): bool
+		if amount == 0 or item_id == 0 then
+			return true
+		end
+		if amount > container.INT32_MAX then
+			return false
+		end
+		local stk: bool = item_is_stackable(cs, item_id)
+		// Check inventory first (mirrors credit_player_item order)
+		if stk then
+			local i: u32 = 0
+			while i < container.INV_SLOTS do
+				if p.inv_slots[i as usize].item_id == item_id then
+					if ((p.inv_slots[i as usize].amount as u64) + (amount as u64)) <= (container.INT32_MAX as u64) then
+						return true
+					end
+					break
+				end
+				i += 1
+			end
+			if i >= container.INV_SLOTS and inv_free[0] >= 1 then
+				inv_free[0] -= 1
+				return true
+			end
+		else
+			if inv_free[0] >= amount then
+				inv_free[0] -= amount
+				return true
+			end
+		end
+		// Fallback to bank (always stacks)
+		local bi: u32 = 0
+		while bi < SIM_BANK_SLOTS do
+			if p.bank_slots[bi as usize].item_id == item_id then
+				return ((p.bank_slots[bi as usize].amount as u64) + (amount as u64)) <= (container.INT32_MAX as u64)
+			end
+			bi += 1
+		end
+		if bank_free[0] >= 1 then
+			bank_free[0] -= 1
+			return true
+		end
+		return false
+	end
+
+	// Statefully verifies that `p` can receive BOTH (item_id, item_amt) and (ITEM_COINS, coin_amt) without losing either.
+	function can_credit_pair(
+		cs: *const content.ContentStore,
+		p: *const PlayerSim,
+		item_id: u32,
+		item_amt: u32,
+		coin_amt: u64
+	): bool
+		if coin_amt > (container.INT32_MAX as u64) then
+			return false
+		end
+		local inv_free: u32 = 0
+		local ii: u32 = 0
+		while ii < container.INV_SLOTS do
+			if p.inv_slots[ii as usize].item_id == 0 then inv_free += 1 end
+			ii += 1
+		end
+		local bank_free: u32 = 0
+		local bi: u32 = 0
+		while bi < SIM_BANK_SLOTS do
+			if p.bank_slots[bi as usize].item_id == 0 then bank_free += 1 end
+			bi += 1
+		end
+		if item_amt > 0 then
+			if not can_credit_one_sim(cs, p, item_id, item_amt, &inv_free, &bank_free) then
+				return false
+			end
+		end
+		if coin_amt > 0 then
+			if not can_credit_one_sim(cs, p, ITEM_COINS, coin_amt as u32, &inv_free, &bank_free) then
+				return false
+			end
+		end
+		return true
 	end
 
 	// Credits items/coins to player inventory via atomic ContainerTx, falling back to bank if inventory is full.
@@ -626,6 +718,7 @@ region text
 	end
 
 	// Cancels and refunds any resting GE offers owned by `pid` back into the player's inventory/bank.
+	// Preserves the offer intact if inventory & bank are full so escrow is never silently vaporized.
 	export function sim_player_cancel_ge(s: *SimWorld, pid: u32)
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return
@@ -642,21 +735,123 @@ region text
 				if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
 					rem_qty = s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled
 				end
+				local refunded: bool = true
 				if rem_qty > 0 then
 					if s.ge_book.offers[i].is_sell ~= 0 then
-						credit_player_item(s.content, p, s.ge_book.offers[i].item_id, rem_qty)
+						refunded = credit_player_item(s.content, p, s.ge_book.offers[i].item_id, rem_qty)
 					else
 						local refund_gp: u64 = (rem_qty as u64) * (s.ge_book.offers[i].unit_price as u64)
 						if refund_gp > 0 and refund_gp <= (container.INT32_MAX as u64) then
-							credit_player_item(s.content, p, ITEM_COINS, refund_gp as u32)
+							refunded = credit_player_item(s.content, p, ITEM_COINS, refund_gp as u32)
+						else
+							refunded = false
 						end
 					end
 				end
-				s.ge_book.offers[i].state = ge.GE_ABORTED
-				s.ge_book.offers[i].player_id = 0
+				if refunded then
+					s.ge_book.offers[i].state = ge.GE_ABORTED
+					s.ge_book.offers[i].player_id = 0
+				end
 			end
 			i += 1
 		end
+	end
+
+	// Helper: adds (item_id, amt) directly into a PlayerSaveBlob's inv/bank slots (for crash-safe escrow folding).
+	function blob_credit_escrow(cs: *const content.ContentStore, blob: *persist.PlayerSaveBlob, item_id: u32, amt: u32)
+		if item_id == 0 or amt == 0 then
+			return
+		end
+		local stk: bool = item_is_stackable(cs, item_id)
+		local rem: u32 = amt
+		if stk then
+			local ii: u32 = 0
+			while ii < container.INV_SLOTS do
+				if blob.inv_item_id[ii as usize] == item_id then
+					local sum: u64 = (blob.inv_amount[ii as usize] as u64) + (rem as u64)
+					if sum <= (container.INT32_MAX as u64) then
+						blob.inv_amount[ii as usize] = sum as u32
+						return
+					end
+					break
+				end
+				ii += 1
+			end
+			if ii >= container.INV_SLOTS then
+				local ei: u32 = 0
+				while ei < container.INV_SLOTS do
+					if blob.inv_item_id[ei as usize] == 0 then
+						blob.inv_item_id[ei as usize] = item_id
+						blob.inv_amount[ei as usize] = rem
+						return
+					end
+					ei += 1
+				end
+			end
+		else
+			local ei: u32 = 0
+			while ei < container.INV_SLOTS and rem > 0 do
+				if blob.inv_item_id[ei as usize] == 0 then
+					blob.inv_item_id[ei as usize] = item_id
+					blob.inv_amount[ei as usize] = 1
+					rem -= 1
+				end
+				ei += 1
+			end
+			if rem == 0 then
+				return
+			end
+		end
+		// Fallback to bank (always stacks)
+		local bi: u32 = 0
+		while bi < SIM_BANK_SLOTS do
+			if blob.bank_item_id[bi as usize] == item_id then
+				local sum: u64 = (blob.bank_amount[bi as usize] as u64) + (rem as u64)
+				if sum > (container.INT32_MAX as u64) then sum = container.INT32_MAX as u64 end
+				blob.bank_amount[bi as usize] = sum as u32
+				return
+			end
+			bi += 1
+		end
+		bi = 0
+		while bi < SIM_BANK_SLOTS do
+			if blob.bank_item_id[bi as usize] == 0 then
+				blob.bank_item_id[bi as usize] = item_id
+				blob.bank_amount[bi as usize] = rem
+				return
+			end
+			bi += 1
+		end
+	end
+
+	// Exports active player `pid` state into a PlayerSaveBlob AND folds any active GE escrow into the blob
+	// without mutating live SimWorld/GeBook, so a SIGKILL crash mid-GE never loses or duplicates escrow.
+	export function sim_player_export_blob_crashsafe(s: *const SimWorld, w: *const world.WorldState, pid: u32, out_blob: *persist.PlayerSaveBlob): bool
+		if not sim_player_export_blob(s, w, pid, out_blob) then
+			return false
+		end
+		local i: u32 = 0
+		while i < ge.GE_MAX_OFFERS do
+			local st: u8 = s.ge_book.offers[i].state
+			if s.ge_book.offers[i].player_id == pid and (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) then
+				local rem_qty: u32 = 0
+				if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
+					rem_qty = s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled
+				end
+				if rem_qty > 0 then
+					if s.ge_book.offers[i].is_sell ~= 0 then
+						blob_credit_escrow(s.content, out_blob, s.ge_book.offers[i].item_id, rem_qty)
+					else
+						local gp: u64 = (rem_qty as u64) * (s.ge_book.offers[i].unit_price as u64)
+						if gp > 0 and gp <= (container.INT32_MAX as u64) then
+							blob_credit_escrow(s.content, out_blob, ITEM_COINS, gp as u32)
+						end
+					end
+				end
+			end
+			i += 1
+		end
+		return true
 	end
 
 	// Exports active player `pid` state into a packed PlayerSaveBlob for crash-safe persistence.
@@ -739,7 +934,7 @@ region text
 			return false
 		end
 
-		// Validate inventory slots before mutating state
+		// Validate inventory slots (including duplicate stackable item_id rejection) before mutating state
 		local vi: u32 = 0
 		while vi < container.INV_SLOTS do
 			local iid: u32 = blob.inv_item_id[vi as usize]
@@ -748,8 +943,18 @@ region text
 				if amt == 0 or amt > container.INT32_MAX then
 					return false
 				end
-				if not item_is_stackable(s.content, iid) and amt > 1 then
-					return false
+				if item_is_stackable(s.content, iid) then
+					local prev_i: u32 = 0
+					while prev_i < vi do
+						if blob.inv_item_id[prev_i as usize] == iid then
+							return false
+						end
+						prev_i += 1
+					end
+				else
+					if amt > 1 then
+						return false
+					end
 				end
 			end
 			vi += 1
@@ -926,6 +1131,15 @@ region text
 			return
 		end
 		sim_player_cancel_ge(s, pid)
+		// Ensure disconnected PID never owns stale GE slots if reused later
+		local gi: u32 = 0
+		while gi < ge.GE_MAX_OFFERS do
+			if s.ge_book.offers[gi].player_id == pid then
+				s.ge_book.offers[gi].state = ge.GE_ABORTED
+				s.ge_book.offers[gi].player_id = 0
+			end
+			gi += 1
+		end
 		s.players[pid].active = 0
 		s.players[pid].attack_cd = 0
 		s.players[pid].target_npc = 0
@@ -989,8 +1203,69 @@ region text
 		return true
 	end
 
-	// Toggles a Standard Prayer or Ancient Curse, enforcing canonical 2009 mutual exclusions.
-	// Validates book, prayer_idx range, and positive prayer points BEFORE mutating book/active_mask.
+	// Canonical December 2009 Prayer & Ancient Curse level requirements (Spec §3.2.2 & §3.3.3).
+	function required_prayer_level(book: u8, prayer_idx: u32): u8
+		if book == prayer.BOOK_STANDARD then
+			match prayer_idx
+			when 0  then return 1   // Thick Skin
+			when 1  then return 4   // Burst of Strength
+			when 2  then return 7   // Clarity of Thought
+			when 3  then return 8   // Sharp Eye
+			when 4  then return 9   // Mystic Will
+			when 5  then return 10  // Rock Skin
+			when 6  then return 13  // Superhuman Strength
+			when 7  then return 16  // Improved Reflexes
+			when 8  then return 19  // Rapid Restore
+			when 9  then return 22  // Rapid Heal
+			when 10 then return 25  // Protect Item
+			when 11 then return 26  // Hawk Eye
+			when 12 then return 27  // Mystic Lore
+			when 13 then return 28  // Steel Skin
+			when 14 then return 31  // Ultimate Strength
+			when 15 then return 34  // Incredible Reflexes
+			when 16 then return 35  // Protect from Summoning
+			when 17 then return 37  // Protect from Magic
+			when 18 then return 40  // Protect from Missiles
+			when 19 then return 43  // Protect from Melee
+			when 20 then return 44  // Eagle Eye
+			when 21 then return 45  // Mystic Might
+			when 22 then return 46  // Retribution
+			when 23 then return 49  // Redemption
+			when 24 then return 52  // Smite
+			when 25 then return 60  // Chivalry
+			when 26 then return 70  // Piety
+			else return 99
+			end
+		elseif book == prayer.BOOK_CURSES then
+			match prayer_idx
+			when 0  then return 50  // Protect Item
+			when 1  then return 50  // Sap Warrior
+			when 2  then return 52  // Sap Ranger
+			when 3  then return 54  // Sap Mage
+			when 4  then return 56  // Sap Spirit
+			when 5  then return 59  // Berserker
+			when 6  then return 62  // Deflect Summoning
+			when 7  then return 65  // Deflect Magic
+			when 8  then return 68  // Deflect Missiles
+			when 9  then return 71  // Deflect Melee
+			when 10 then return 74  // Leech Attack
+			when 11 then return 76  // Leech Ranged
+			when 12 then return 78  // Leech Magic
+			when 13 then return 80  // Leech Defence
+			when 14 then return 82  // Leech Strength
+			when 15 then return 84  // Leech Energy
+			when 16 then return 86  // Leech Special Attack
+			when 17 then return 89  // Wrath
+			when 18 then return 92  // Soul Split
+			when 19 then return 95  // Turmoil
+			else return 99
+			end
+		end
+		return 99
+	end
+
+	// Toggles a Standard Prayer or Ancient Curse, enforcing canonical 2009 mutual exclusions,
+	// prayer level requirements, and refusing mid-world book switching (which would reset drain_counter).
 	export function sim_handle_toggle_prayer(s: *SimWorld, pid: u32, book: u8, prayer_idx: u32): bool
 		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
@@ -1010,14 +1285,18 @@ region text
 			return false
 		end
 		local p: *PlayerSim = &s.players[pid]
+		// Do not allow arbitrary book switching or resetting drain_counter via toggle packet
+		if p.pray.book ~= book then
+			return false
+		end
 		if p.pray.points == 0 then
 			return false
 		end
-		if p.pray.book ~= book then
-			p.pray.book = book
-			p.prayer_book = book
-			p.pray.active_mask = 0
-			p.pray.drain_counter = 0
+		local bit: u32 = (1 as u32) << prayer_idx
+		if (p.pray.active_mask & bit) == 0 then
+			if p.base_lvl[SKILL_PRAYER] < required_prayer_level(book, prayer_idx) then
+				return false
+			end
 		end
 		return prayer.prayer_toggle(&p.pray, prayer_idx)
 	end
@@ -1312,6 +1591,13 @@ region text
 		if total_cost == 0 or total_cost > (container.INT32_MAX as u64) then
 			return -1
 		end
+		if is_sell ~= 0 then
+			// Ensure max possible maker settlement (+5% guide band) can never exceed INT32_MAX.
+			local max_band_settle: u64 = (ge.ge_guide_max(guide) as u64) * (qty as u64)
+			if max_band_settle > (container.INT32_MAX as u64) then
+				return -1
+			end
+		end
 
 		local p: *PlayerSim = &s.players[pid]
 
@@ -1327,15 +1613,8 @@ region text
 			return -1
 		end
 
-		// Snapshot existing book fill/settlement state to compute exact match deltas
-		local prev_filled: [64]u32
-		local prev_coins: [64]u64
-		local i: u32 = 0
-		while i < ge.GE_MAX_OFFERS do
-			prev_filled[i] = s.ge_book.offers[i].qty_filled
-			prev_coins[i] = s.ge_book.offers[i].coins_settled
-			i += 1
-		end
+		// Copy live book into s.ge_scratch (zero stack bloat) and run match speculatively first.
+		smem.copy(&s.ge_scratch as *u8, &s.ge_book as *const u8, sizeof(ge.GeBook))
 
 		local offer: ge.GeOffer
 		offer.offer_id = 0
@@ -1359,7 +1638,7 @@ region text
 		offer._pad[4] = 0
 		offer._pad[5] = 0
 
-		local slot: i32 = ge.ge_place_and_match(&s.ge_book, &offer, guide)
+		local slot: i32 = ge.ge_place_and_match(&s.ge_scratch, &offer, guide)
 		if slot < 0 then
 			// Refund escrowed coins/items on placement failure
 			if is_sell == 0 then
@@ -1372,56 +1651,93 @@ region text
 
 		local slot_u: u32 = slot as u32
 
-		// Credit incoming offer's immediate fills & coin settlements
-		local in_filled: u32 = s.ge_book.offers[slot_u].qty_filled
-		local in_coins: u64 = s.ge_book.offers[slot_u].coins_settled
-		if is_sell == 0 then
-			if in_filled > 0 then
-				credit_player_item(s.content, p, item_id, in_filled)
-			end
-			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
-				credit_player_item(s.content, p, ITEM_COINS, in_coins as u32)
-			end
-		else
-			if in_coins > 0 and in_coins <= (container.INT32_MAX as u64) then
-				credit_player_item(s.content, p, ITEM_COINS, in_coins as u32)
-			end
+		// Aggregate total pending item & coin credits per player_id to verify capacity BEFORE committing book.
+		local tot_item: [16]u64
+		local tot_coins: [16]u64
+		local pi_z: u32 = 0
+		while pi_z < SIM_MAX_PLAYERS do
+			tot_item[pi_z] = 0
+			tot_coins[pi_z] = 0
+			pi_z += 1
 		end
 
-		// Credit all matched resting counterparty offers
-		i = 0
+		local in_filled: u32 = s.ge_scratch.offers[slot_u].qty_filled
+		local in_coins: u64 = s.ge_scratch.offers[slot_u].coins_settled
+		if is_sell == 0 then
+			tot_item[pid] += in_filled as u64
+			tot_coins[pid] += in_coins
+		else
+			tot_coins[pid] += in_coins
+		end
+
+		local i: u32 = 0
 		while i < ge.GE_MAX_OFFERS do
 			if i ~= slot_u then
-				local cur_f: u32 = s.ge_book.offers[i].qty_filled
-				local cur_c: u64 = s.ge_book.offers[i].coins_settled
+				local cur_f: u32 = s.ge_scratch.offers[i].qty_filled
+				local cur_c: u64 = s.ge_scratch.offers[i].coins_settled
+				local prev_f: u32 = s.ge_book.offers[i].qty_filled
+				local prev_c: u64 = s.ge_book.offers[i].coins_settled
 				local df: u32 = 0
-				if cur_f > prev_filled[i] then
-					df = cur_f - prev_filled[i]
-				end
+				if cur_f > prev_f then df = cur_f - prev_f end
 				local dc: u64 = 0
-				if cur_c > prev_coins[i] then
-					dc = cur_c - prev_coins[i]
-				end
+				if cur_c > prev_c then dc = cur_c - prev_c end
 				if df > 0 or dc > 0 then
-					local cpid: u32 = s.ge_book.offers[i].player_id
-					if cpid >= 1 and cpid < SIM_MAX_PLAYERS and s.players[cpid].active ~= 0 then
-						local cp: *PlayerSim = &s.players[cpid]
-						if s.ge_book.offers[i].is_sell ~= 0 then
-							if dc > 0 and dc <= (container.INT32_MAX as u64) then
-								credit_player_item(s.content, cp, ITEM_COINS, dc as u32)
-							end
+					local cpid: u32 = s.ge_scratch.offers[i].player_id
+					if cpid < 1 or cpid >= SIM_MAX_PLAYERS or s.players[cpid].active == 0 then
+						if is_sell == 0 then
+							credit_player_item(s.content, p, ITEM_COINS, total_cost as u32)
 						else
-							if df > 0 then
-								credit_player_item(s.content, cp, s.ge_book.offers[i].item_id, df)
-							end
-							if dc > 0 and dc <= (container.INT32_MAX as u64) then
-								credit_player_item(s.content, cp, ITEM_COINS, dc as u32)
-							end
+							credit_player_item(s.content, p, item_id, qty)
 						end
+						return -1
+					end
+					if s.ge_scratch.offers[i].is_sell ~= 0 then
+						tot_coins[cpid] += dc
+					else
+						tot_item[cpid] += df as u64
+						tot_coins[cpid] += dc
 					end
 				end
 			end
 			i += 1
+		end
+
+		// Pre-validate every affected player has container/bank capacity for BOTH items & coins (zero vaporization).
+		local chk_pid: u32 = 1
+		while chk_pid < SIM_MAX_PLAYERS do
+			if tot_item[chk_pid] > 0 or tot_coins[chk_pid] > 0 then
+				if tot_item[chk_pid] > (container.INT32_MAX as u64) or tot_coins[chk_pid] > (container.INT32_MAX as u64) then
+					if is_sell == 0 then
+						credit_player_item(s.content, p, ITEM_COINS, total_cost as u32)
+					else
+						credit_player_item(s.content, p, item_id, qty)
+					end
+					return -1
+				end
+				if not can_credit_pair(s.content, &s.players[chk_pid], item_id, tot_item[chk_pid] as u32, tot_coins[chk_pid]) then
+					if is_sell == 0 then
+						credit_player_item(s.content, p, ITEM_COINS, total_cost as u32)
+					else
+						credit_player_item(s.content, p, item_id, qty)
+					end
+					return -1
+				end
+			end
+			chk_pid += 1
+		end
+
+		// Commit speculative book and apply all verified credits atomically.
+		smem.copy(&s.ge_book as *u8, &s.ge_scratch as *const u8, sizeof(ge.GeBook))
+
+		local cred_pid: u32 = 1
+		while cred_pid < SIM_MAX_PLAYERS do
+			if tot_item[cred_pid] > 0 then
+				credit_player_item(s.content, &s.players[cred_pid], item_id, tot_item[cred_pid] as u32)
+			end
+			if tot_coins[cred_pid] > 0 then
+				credit_player_item(s.content, &s.players[cred_pid], ITEM_COINS, tot_coins[cred_pid] as u32)
+			end
+			cred_pid += 1
 		end
 
 		return slot
@@ -1548,7 +1864,7 @@ region text
 		if pid == 0 or pid >= SIM_MAX_PLAYERS then
 			return false
 		end
-		if s.players[pid].active == 0 then
+		if s.players[pid].active == 0 or w.players[pid].active == 0 or w.players[pid].hp_cur == 0 then
 			return false
 		end
 
@@ -1557,6 +1873,9 @@ region text
 		local cres: skilling.SpellCastResult
 
 		if spell_id == skilling.SPELL_VENGEANCE then
+			if p.veng_ready_tick > 0 and now_tick >= p.veng_ready_tick then
+				p.veng_armed = 0
+			end
 			if p.veng_armed ~= 0 then
 				return false
 			end
@@ -1618,6 +1937,7 @@ region text
 
 		if cres.freeze_applied ~= 0 then
 			s.npc_freeze_until[nidx] = cres.freeze_until_tick
+			w.npc_freeze_until[nidx] = cres.freeze_until_tick as u64
 		end
 
 		local r_dmg: u64 = rng_next(&p.combat_rng)
@@ -1645,7 +1965,9 @@ region text
 			if hp_xp > 0 then
 				local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
 				local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, hp_xp)
-				w.players[pid].hp_max = new_hp_lvl
+				local eff_hp_max: u8 = new_hp_lvl
+				if eff_hp_max < 10 then eff_hp_max = 10 end
+				w.players[pid].hp_max = eff_hp_max
 				if new_hp_lvl > old_hp_lvl then
 					w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
 				end
@@ -1656,6 +1978,7 @@ region text
 			s.npcs[nidx].alive = 0
 			s.npcs[nidx].respawn_cd = GOBLIN_RESPAWN_TICKS
 			s.npc_freeze_until[nidx] = 0
+			w.npc_freeze_until[nidx] = 0
 			local t_pid: u32 = 1
 			while t_pid < SIM_MAX_PLAYERS do
 				if s.players[t_pid].active ~= 0 and s.players[t_pid].target_npc == target_idx + 1 then
@@ -1767,7 +2090,9 @@ region text
 								local old_hp_lvl: u8 = p.base_lvl[SKILL_HITPOINTS]
 								local new_hp_lvl: u8 = sim_add_xp(s, pid, SKILL_HITPOINTS, dmg)
 								if w ~= (0 as *world.WorldState) then
-									w.players[pid].hp_max = new_hp_lvl
+									local eff_hp_max: u8 = new_hp_lvl
+									if eff_hp_max < 10 then eff_hp_max = 10 end
+									w.players[pid].hp_max = eff_hp_max
 									if new_hp_lvl > old_hp_lvl then
 										w.players[pid].hp_cur = p.cur_lvl[SKILL_HITPOINTS]
 									end
@@ -1782,6 +2107,7 @@ region text
 								if w ~= (0 as *world.WorldState) and nidx < world.MAX_NPCS then
 									w.npcs[nidx].active = 0
 									w.npcs[nidx].target_player = 0
+									w.npc_freeze_until[nidx] = 0
 								end
 
 								// Roll 2009 weighted Goblin drop table

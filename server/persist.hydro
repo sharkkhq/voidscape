@@ -15,10 +15,12 @@ const PLAYER_SAVE_V1_VERSION: u16        = 1
 const PLAYER_SAVE_V1_SIZE: usize         = 688
 const PLAYER_SAVE_V1_CRC_LEN: usize      = 684
 
-export const PERSIST_INDEX_CAP: usize     = 1024
-export const PERSIST_ENTRIES_BYTES: usize = 24576   // 1024 * sizeof(hm.HmEntry) (24B)
-export const PERSIST_SCRATCH_CAP: usize   = 4096
-export const PERSIST_ARENA_BYTES: usize   = 32768   // 32 KiB (16 KiB page-aligned across all 6 ABIs)
+export const PERSIST_INDEX_CAP: usize       = 1024
+export const PERSIST_ENTRIES_BYTES: usize   = 24576   // 1024 * sizeof(hm.HmEntry) (24B)
+export const PERSIST_SCRATCH_CAP: usize     = 4096
+export const PERSIST_ARENA_BYTES: usize     = 32768   // 32 KiB (16 KiB page-aligned across all 6 ABIs)
+export const PERSIST_META_WORLD_TICK_KEY: u64 = 0xFFFFFFFFFFFFFFFF
+const PERSIST_ERR_ENOSPC: isize             = -28
 
 // ---- Packed Player Save Blob (704 bytes, CRC32C-protected) ----
 
@@ -98,7 +100,64 @@ region text
 		return 0
 	end
 
+	function page_round_up_16k(n: usize): usize
+		local mask: usize = 16383
+		return (n + mask) & (~mask)
+	end
+
+	// Rehashes the in-memory KKV HashMap into a 2x larger vm.alloc_rw arena so account count is uncapped.
+	function persist_ensure_index_cap(ps: *PersistStore, db: *kkv.Kkv): bool
+		local cur_cap: usize = (db.index.cap_mask + 1) as usize
+		if cur_cap == 0 then
+			return false
+		end
+		local used: usize = (db.index.len + db.index.tombstones + 1) as usize
+		if (used * 2) < cur_cap then
+			return true
+		end
+		local new_cap: usize = cur_cap * 2
+		if new_cap <= cur_cap then
+			return false
+		end
+		local entries_bytes: usize = new_cap * sizeof(hm.HmEntry)
+		local total_bytes: usize = page_round_up_16k(entries_bytes + PERSIST_SCRATCH_CAP)
+		local new_arena: *u8 = vm.alloc_rw(total_bytes)
+		if new_arena == (0 as *u8) then
+			return false
+		end
+		local new_hm: hm.HashMap
+		if not hm.init(&new_hm, (new_arena as u64) as *hm.HmEntry, new_cap) then
+			vm.free(new_arena, total_bytes)
+			return false
+		end
+		local old_entries: *const hm.HmEntry = db.index.entries as *const hm.HmEntry
+		local i: usize = 0
+		while i < cur_cap do
+			if old_entries[i].state == 1 then
+				local _, ok = hm.put(&new_hm, old_entries[i].key, old_entries[i].val)
+				if not ok then
+					vm.free(new_arena, total_bytes)
+					return false
+				end
+			end
+			i += 1
+		end
+		db.index.entries    = new_hm.entries
+		db.index.cap_mask   = new_hm.cap_mask
+		db.index.len        = new_hm.len
+		db.index.tombstones = new_hm.tombstones
+		db.scratch          = (new_arena as u64) + (entries_bytes as u64)
+		db.scratch_cap      = PERSIST_SCRATCH_CAP as u64
+		if ps.arena ~= (0 as *u8) and ps.arena_bytes > 0 then
+			vm.free(ps.arena, ps.arena_bytes)
+		end
+		ps.arena       = new_arena
+		ps.arena_bytes = total_bytes
+		return true
+	end
+
 	// Opens (or creates + crash-recovers) a KKV player save database at `path`.
+	// Automatically grows the initial index capacity on replay if the WAL holds > 1024 accounts.
 	export function persist_open(ps: *PersistStore, path: *const u8): bool
 		if ps == (0 as *PersistStore) or path == (0 as *const u8) then
 			return false
@@ -109,40 +168,71 @@ region text
 		ps.arena = 0 as *u8
 		ps.arena_bytes = 0
 		ps.opened = 0
+		ps._pad[0] = 0
 
-		local arena: *u8 = vm.alloc_rw(PERSIST_ARENA_BYTES)
-		if arena == (0 as *u8) then
+		local cap: usize = PERSIST_INDEX_CAP
+		while cap > 0 do
+			local entries_bytes: usize = cap * sizeof(hm.HmEntry)
+			local total_bytes: usize = page_round_up_16k(entries_bytes + PERSIST_SCRATCH_CAP)
+			local arena: *u8 = vm.alloc_rw(total_bytes)
+			if arena == (0 as *u8) then
+				return false
+			end
+
+			local cfg: kkv.KkvOpenConfig
+			cfg.entries = arena as u64
+			cfg.capacity = cap as u64
+			cfg.scratch = (arena as u64) + (entries_bytes as u64)
+			cfg.scratch_cap = PERSIST_SCRATCH_CAP as u64
+
+			local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+			local rc: isize = kkv.open_cfg(db, path, &cfg)
+			if rc >= 0 then
+				ps.arena = arena
+				ps.arena_bytes = total_bytes
+				ps.opened = 1
+				return true
+			end
+			vm.free(arena, total_bytes)
+			if rc ~= PERSIST_ERR_ENOSPC then
+				return false
+			end
+			local next_cap: usize = cap * 2
+			if next_cap <= cap then
+				return false
+			end
+			cap = next_cap
+		end
+		return false
+	end
+
+	// Flushes any pending unsynced WAL writes to disk.
+	export function persist_sync_if_dirty(ps: *PersistStore): bool
+		if ps == (0 as *PersistStore) or ps.opened == 0 then
 			return false
 		end
-
-		local cfg: kkv.KkvOpenConfig
-		cfg.entries = arena as u64
-		cfg.capacity = PERSIST_INDEX_CAP as u64
-		cfg.scratch = (arena as u64) + (PERSIST_ENTRIES_BYTES as u64)
-		cfg.scratch_cap = PERSIST_SCRATCH_CAP as u64
-
+		if ps._pad[0] == 0 then
+			return true
+		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
-		local rc: isize = kkv.open_cfg(db, path, &cfg)
-		if rc < 0 then
-			vm.free(arena, PERSIST_ARENA_BYTES)
+		if kkv.sync(db) < 0 then
 			return false
 		end
-
-		ps.arena = arena
-		ps.arena_bytes = PERSIST_ARENA_BYTES
-		ps.opened = 1
+		ps._pad[0] = 0
 		return true
 	end
 
-	// Closes the KKV database and releases the backing vm.alloc_rw arena.
+	// Closes the KKV database (flushing any dirty writes) and releases the backing vm.alloc_rw arena.
 	export function persist_close(ps: *PersistStore)
 		if ps == (0 as *PersistStore) then
 			return
 		end
 		if ps.opened ~= 0 then
+			persist_sync_if_dirty(ps)
 			local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
 			kkv.close(db)
 			ps.opened = 0
+			ps._pad[0] = 0
 		end
 		if ps.arena ~= (0 as *u8) and ps.arena_bytes > 0 then
 			vm.free(ps.arena, ps.arena_bytes)
@@ -151,9 +241,9 @@ region text
 		end
 	end
 
-	// Stamps magic/version/flags/CRC32C, appends to KKV WAL, and fsyncs to disk.
-	export function persist_save_blob(ps: *PersistStore, account_id: u64, blob: *PlayerSaveBlob): bool
-		if ps == (0 as *PersistStore) or ps.opened == 0 or blob == (0 as *PlayerSaveBlob) then
+	// Stamps magic/version/flags/CRC32C and appends to KKV WAL without immediate fsync (call persist_sync_if_dirty to flush).
+	export function persist_save_blob_nosync(ps: *PersistStore, account_id: u64, blob: *PlayerSaveBlob): bool
+		if ps == (0 as *PersistStore) or ps.opened == 0 or blob == (0 as *PlayerSaveBlob) or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
 			return false
 		end
 		blob.magic = PLAYER_SAVE_MAGIC
@@ -164,21 +254,86 @@ region text
 		blob.crc32c = crc32c.hash(raw, PLAYER_SAVE_CRC_LEN)
 
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		if not persist_ensure_index_cap(ps, db) then
+			return false
+		end
 		local rc: isize = kkv.put(db, account_id, raw, sizeof(PlayerSaveBlob))
+		if rc == PERSIST_ERR_ENOSPC then
+			if not persist_ensure_index_cap(ps, db) then
+				return false
+			end
+			rc = kkv.put(db, account_id, raw, sizeof(PlayerSaveBlob))
+		end
 		if rc < 0 then
 			return false
 		end
-		if kkv.sync(db) < 0 then
+		ps._pad[0] = 1
+		return true
+	end
+
+	// Stamps magic/version/flags/CRC32C, appends to KKV WAL, and fsyncs to disk.
+	export function persist_save_blob(ps: *PersistStore, account_id: u64, blob: *PlayerSaveBlob): bool
+		if not persist_save_blob_nosync(ps, account_id, blob) then
 			return false
 		end
+		return persist_sync_if_dirty(ps)
+	end
+
+	// Persists the monotonic server world.tick_count under a reserved KKV metadata key so restarts never rewind tokens.
+	export function persist_save_world_tick(ps: *PersistStore, tick_count: u64, do_sync: bool): bool
+		if ps == (0 as *PersistStore) or ps.opened == 0 then
+			return false
+		end
+		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		if not persist_ensure_index_cap(ps, db) then
+			return false
+		end
+		local buf: [8]u8
+		buf[0] = (tick_count & 0xFF) as u8
+		buf[1] = ((tick_count >> 8) & 0xFF) as u8
+		buf[2] = ((tick_count >> 16) & 0xFF) as u8
+		buf[3] = ((tick_count >> 24) & 0xFF) as u8
+		buf[4] = ((tick_count >> 32) & 0xFF) as u8
+		buf[5] = ((tick_count >> 40) & 0xFF) as u8
+		buf[6] = ((tick_count >> 48) & 0xFF) as u8
+		buf[7] = ((tick_count >> 56) & 0xFF) as u8
+		local rc: isize = kkv.put(db, PERSIST_META_WORLD_TICK_KEY, &buf[0] as *const u8, 8)
+		if rc < 0 then
+			return false
+		end
+		ps._pad[0] = 1
+		if do_sync then
+			return persist_sync_if_dirty(ps)
+		end
 		return true
+	end
+
+	// Loads the persisted monotonic server world.tick_count (returns 0 if not yet stored).
+	export function persist_load_world_tick(ps: *PersistStore): u64
+		if ps == (0 as *PersistStore) or ps.opened == 0 then
+			return 0
+		end
+		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		local buf: [8]u8
+		local got_len, found = kkv.get(db, PERSIST_META_WORLD_TICK_KEY, &buf[0], 8)
+		if not found or got_len ~= 8 then
+			return 0
+		end
+		return (buf[0] as u64)
+			| ((buf[1] as u64) << 8)
+			| ((buf[2] as u64) << 16)
+			| ((buf[3] as u64) << 24)
+			| ((buf[4] as u64) << 32)
+			| ((buf[5] as u64) << 40)
+			| ((buf[6] as u64) << 48)
+			| ((buf[7] as u64) << 56)
 	end
 
 	// Loads a player save blob into a staging buffer, verifies existence, size, magic, version,
 	// CRC32C, and coordinate bounds BEFORE copying into out_blob (never taints out_blob on failure).
 	// Returns: 1 = found and valid, 0 = key not found (new account), -1 = invalid args or corrupt save.
 	export function persist_load_blob_status(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): i32
-		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) or account_id == 0 then
+		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
 			return -1
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
@@ -234,7 +389,7 @@ region text
 
 	// Appends a tombstone record for account_id and fsyncs to disk.
 	export function persist_delete_blob(ps: *PersistStore, account_id: u64): bool
-		if ps == (0 as *PersistStore) or ps.opened == 0 then
+		if ps == (0 as *PersistStore) or ps.opened == 0 or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
 			return false
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
