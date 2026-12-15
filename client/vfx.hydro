@@ -1,10 +1,12 @@
 // client/vfx.hydro — Milestone M22 3D Visual Effects & Overhead Badges
 // Portable zero-global, zero-heap Hydro module:
-//   - Spell projectiles (Wind Strike, Fire Surge, Ice Barrage) with smooth parabolic arc
-//   - 3D Ice Barrage crystal freeze block (4 shimmering frost pillars)
-//   - Vengeance skull overhead badge & 3D crimson burst
-//   - Overhead Prayer icons (Protect Melee / Magic / Range)
-//   - Skilling & combat 3D burst particles (wood, ore, fire, hit, ice) with gravity
+//   - Full 32-spell magic projectiles (Wind, Water, Earth, Fire, Bind/Snare/Entangle, Ice, Blood)
+//   - Ranged arrows & bolts (Bronze..Rune arrows, crossbow bolts) with flat fast arc & 3D orientation
+//   - SpotAnims & bursts (Magic Splash, Freeze, Vengeance, Teleport beam, Redemption/Soul Split, Spec flashes)
+//   - Multi-target 3D Ice Barrage crystal freeze blocks (up to 4 simultaneous targets)
+//   - Vengeance skull overhead badge & 3D rotating crimson skull
+//   - Extended Overhead Prayer & Ancient Curse icons (Protects, Retribution, Redemption, Smite, Deflects, Wrath, Soul Split)
+//   - Skilling & combat 3D burst particles with gravity
 
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
@@ -12,22 +14,47 @@ import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/client/cache_assets.hydro.asm" as assets
 
-export const VFX_MAX_PROJ: usize = 8
+export const VFX_MAX_PROJ: usize  = 8
 export const VFX_MAX_PARTS: usize = 16
-export const VFX_BURST_WOOD: u8 = 1
-export const VFX_BURST_ORE: u8  = 2
-export const VFX_BURST_FIRE: u8 = 3
-export const VFX_BURST_HIT: u8  = 4
-export const VFX_BURST_ICE: u8  = 5
+export const VFX_MAX_ICE: usize   = 4
+export const VFX_MAX_SPOTS: usize = 4
 
-const PROJ_DUR_NS: u64   = 450000000
-const PART_DUR_NS: u64   = 650000000
-const ICE_DUR_NS: u64    = 3500000000
-const VENG_DUR_NS: u64   = 5000000000
+export const VFX_BURST_WOOD: u8   = 1
+export const VFX_BURST_ORE: u8    = 2
+export const VFX_BURST_FIRE: u8   = 3
+export const VFX_BURST_HIT: u8    = 4
+export const VFX_BURST_ICE: u8    = 5
+export const VFX_BURST_BLOOD: u8  = 6
+export const VFX_BURST_SPLASH: u8 = 7
+export const VFX_BURST_TELE: u8   = 8
+export const VFX_BURST_HEAL: u8   = 9
+export const VFX_BURST_SPEC: u8   = 10
+export const VFX_BURST_BIND: u8   = 11
 
-const PRAY_PROT_MAGIC: u32 = 1 << 17
-const PRAY_PROT_RANGE: u32 = 1 << 18
-const PRAY_PROT_MELEE: u32 = 1 << 19
+const PROJ_DUR_NS: u64       = 450000000
+const ARROW_DUR_NS: u64      = 300000000
+const PART_DUR_NS: u64       = 650000000
+const ICE_DUR_NS: u64        = 3500000000
+const VENG_DUR_NS: u64       = 5000000000
+const SPOT_SPLASH_NS: u64    = 450000000
+const SPOT_TELE_NS: u64      = 700000000
+const SPOT_HEAL_NS: u64      = 600000000
+const SPOT_SPEC_NS: u64      = 400000000
+
+// Standard Prayer overhead bits
+const PRAY_PROT_MAGIC: u32   = 1 << 17
+const PRAY_PROT_RANGE: u32   = 1 << 18
+const PRAY_PROT_MELEE: u32   = 1 << 19
+const PRAY_RETRIBUTION: u32  = 1 << 22
+const PRAY_REDEMPTION: u32   = 1 << 23
+const PRAY_SMITE: u32        = 1 << 24
+
+// Ancient Curse overhead bits
+const CURSE_DEFLECT_MAGIC: u32 = 1 << 7
+const CURSE_DEFLECT_RANGE: u32 = 1 << 8
+const CURSE_DEFLECT_MELEE: u32 = 1 << 9
+const CURSE_WRATH: u32         = 1 << 17
+const CURSE_SOUL_SPLIT: u32    = 1 << 18
 
 export struct VfxPos3
 	x: f32
@@ -86,6 +113,40 @@ const assert(offsetof(VfxParticle, col) == 28)
 const assert(offsetof(VfxParticle, start_ns) == 32)
 const assert(offsetof(VfxParticle, dur_ns) == 40)
 
+export struct VfxIceBlock
+	active:   u8
+	_pad:     [3]u8
+	x:        f32
+	z:        f32
+	_pad2:    u32
+	until_ns: u64
+end
+const assert(sizeof(VfxIceBlock) == 24)
+const assert(alignof(VfxIceBlock) == 8)
+const assert(offsetof(VfxIceBlock, active) == 0)
+const assert(offsetof(VfxIceBlock, x) == 4)
+const assert(offsetof(VfxIceBlock, z) == 8)
+const assert(offsetof(VfxIceBlock, until_ns) == 16)
+
+export struct VfxSpotAnim
+	active:   u8
+	_pad0:    u8
+	kind:     u16
+	wx:       f32
+	wz:       f32
+	_pad1:    u32
+	start_ns: u64
+	dur_ns:   u64
+end
+const assert(sizeof(VfxSpotAnim) == 32)
+const assert(alignof(VfxSpotAnim) == 8)
+const assert(offsetof(VfxSpotAnim, active) == 0)
+const assert(offsetof(VfxSpotAnim, kind) == 2)
+const assert(offsetof(VfxSpotAnim, wx) == 4)
+const assert(offsetof(VfxSpotAnim, wz) == 8)
+const assert(offsetof(VfxSpotAnim, start_ns) == 16)
+const assert(offsetof(VfxSpotAnim, dur_ns) == 24)
+
 export struct VfxState
 	projs:             [8]VfxProjectile
 	parts:             [16]VfxParticle
@@ -98,8 +159,10 @@ export struct VfxState
 	active_proj_count: u32
 	active_part_count: u32
 	bank:              *const assets.Rs578AssetBank
+	ice_blocks:        [4]VfxIceBlock
+	spotanims:         [4]VfxSpotAnim
 end
-const assert(sizeof(VfxState) == 1136)
+const assert(sizeof(VfxState) == 1360)
 const assert(sizeof(VfxState) <= 2048)
 const assert(alignof(VfxState) == 8)
 const assert(offsetof(VfxState, projs) == 0)
@@ -111,6 +174,8 @@ const assert(offsetof(VfxState, ice_until_ns) == 1104)
 const assert(offsetof(VfxState, veng_until_ns) == 1112)
 const assert(offsetof(VfxState, active_proj_count) == 1120)
 const assert(offsetof(VfxState, active_part_count) == 1124)
+const assert(offsetof(VfxState, ice_blocks) == 1136)
+const assert(offsetof(VfxState, spotanims) == 1232)
 
 region text
 
@@ -137,6 +202,54 @@ region text
 		return (qz as f32) * 0.00390625
 	end
 
+	function abs_f32(x: f32): f32
+		if x < 0.0 then
+			return -x
+		end
+		return x
+	end
+
+	// Classify magic spell_id (1..32) into element class:
+	//   0 = wind (1, 8, 12, 16, 20)
+	//   1 = water (5, 9, 13, 17, 21)
+	//   2 = earth (6, 10, 14, 18, 22)
+	//   3 = fire (2, 7, 11, 15, 19)
+	//   4 = bind/snare/entangle (23..25)
+	//   5 = ice (3, 26)
+	//   6 = blood (27, 28)
+	//   7 = arcane/other
+	function spell_element_class(sid: u16): u8
+		if sid == 1 or sid == 8 or sid == 12 or sid == 16 or sid == 20 then
+			return 0
+		elseif sid == 5 or sid == 9 or sid == 13 or sid == 17 or sid == 21 then
+			return 1
+		elseif sid == 6 or sid == 10 or sid == 14 or sid == 18 or sid == 22 then
+			return 2
+		elseif sid == 2 or sid == 7 or sid == 11 or sid == 15 or sid == 19 then
+			return 3
+		elseif sid >= 23 and sid <= 25 then
+			return 4
+		elseif sid == 3 or sid == 26 then
+			return 5
+		elseif sid == 27 or sid == 28 then
+			return 6
+		end
+		return 7
+	end
+
+	function arrow_tip_color(kind: u16): u32
+		if kind == 100 then return 0xFFB87333 end // Bronze
+		if kind == 101 then return 0xFF8C9298 end // Iron
+		if kind == 102 then return 0xFFB8C4CE end // Steel
+		if kind == 103 then return 0xFF4A68B8 end // Mithril
+		if kind == 104 then return 0xFF3E8A48 end // Adamant
+		if kind == 105 then return 0xFF3EC8D8 end // Rune
+		if kind == 106 then return 0xFFD0DCE4 end // Crossbow bolt
+		if kind == 107 then return 0xFFE03040 end // Ruby bolt
+		if kind == 108 then return 0xFFF0F6FF end // Diamond bolt
+		return 0xFFB068F0                        // Dragonstone / other bolt
+	end
+
 	function burst_color(kind: u8, idx: usize): u32
 		local variant: usize = idx % 3
 		if kind == VFX_BURST_WOOD then
@@ -159,6 +272,30 @@ region text
 			if variant == 0 then return 0xFF60E8FF end
 			if variant == 1 then return 0xFFC0F8FF end
 			return 0xFF28B8F0
+		elseif kind == VFX_BURST_BLOOD then
+			if variant == 0 then return 0xFFB80C1C end
+			if variant == 1 then return 0xFFEA2838 end
+			return 0xFF780814
+		elseif kind == VFX_BURST_SPLASH then
+			if variant == 0 then return 0xFF78C8FF end
+			if variant == 1 then return 0xFFE4F6FF end
+			return 0xFF3890E8
+		elseif kind == VFX_BURST_TELE then
+			if variant == 0 then return 0xFFA858FF end
+			if variant == 1 then return 0xFF58E8FF end
+			return 0xFFD8A8FF
+		elseif kind == VFX_BURST_HEAL then
+			if variant == 0 then return 0xFFFFD848 end
+			if variant == 1 then return 0xFF48E8C8 end
+			return 0xFFFFF0A0
+		elseif kind == VFX_BURST_SPEC then
+			if variant == 0 then return 0xFFFFC830 end
+			if variant == 1 then return 0xFFE82028 end
+			return 0xFFFFF080
+		elseif kind == VFX_BURST_BIND then
+			if variant == 0 then return 0xFF18D050 end
+			if variant == 1 then return 0xFF70FF98 end
+			return 0xFF109838
 		end
 		return 0xFFE8E8E8
 	end
@@ -183,6 +320,89 @@ region text
 			i += 1
 		end
 		v.active_part_count = qc
+	end
+
+	function spawn_ice_block(v: *VfxState, tx: f32, tz: f32, now_ns: u64)
+		local until_ns: u64 = now_ns + ICE_DUR_NS
+		local slot: usize = 0
+		local found: bool = false
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local oldest_idx: usize = 0
+
+		// Refresh existing block at the same target tile if active
+		local i: usize = 0
+		while i < VFX_MAX_ICE do
+			if v.ice_blocks[i].active ~= 0 and now_ns < v.ice_blocks[i].until_ns then
+				if abs_f32(v.ice_blocks[i].x - tx) < 0.25 and abs_f32(v.ice_blocks[i].z - tz) < 0.25 then
+					slot = i
+					found = true
+					break
+				end
+			end
+			i += 1
+		end
+
+		if not found then
+			i = 0
+			while i < VFX_MAX_ICE do
+				if v.ice_blocks[i].active == 0 or now_ns >= v.ice_blocks[i].until_ns then
+					slot = i
+					found = true
+					break
+				end
+				if v.ice_blocks[i].until_ns < oldest_ns then
+					oldest_ns = v.ice_blocks[i].until_ns
+					oldest_idx = i
+				end
+				i += 1
+			end
+		end
+		if not found then
+			slot = oldest_idx
+		end
+
+		v.ice_blocks[slot].active = 1
+		v.ice_blocks[slot].x = tx
+		v.ice_blocks[slot].z = tz
+		v.ice_blocks[slot].until_ns = until_ns
+
+		// Keep legacy summary fields synchronized
+		v.ice_active = 1
+		v.ice_x = tx
+		v.ice_z = tz
+		v.ice_until_ns = until_ns
+	end
+
+	function spawn_spotanim(v: *VfxState, kind: u16, wx: f32, wz: f32, now_ns: u64, dur_ns: u64)
+		local slot: usize = 0
+		local found: bool = false
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local oldest_idx: usize = 0
+		local i: usize = 0
+		while i < VFX_MAX_SPOTS do
+			if v.spotanims[i].active == 0 or v.spotanims[i].dur_ns == 0 or now_ns < v.spotanims[i].start_ns or (now_ns - v.spotanims[i].start_ns) >= v.spotanims[i].dur_ns then
+				slot = i
+				found = true
+				break
+			end
+			if v.spotanims[i].start_ns < oldest_ns then
+				oldest_ns = v.spotanims[i].start_ns
+				oldest_idx = i
+			end
+			i += 1
+		end
+		if not found then
+			slot = oldest_idx
+		end
+
+		v.spotanims[slot].active = 1
+		v.spotanims[slot]._pad0 = 0
+		v.spotanims[slot].kind = kind
+		v.spotanims[slot].wx = wx
+		v.spotanims[slot].wz = wz
+		v.spotanims[slot]._pad1 = 0
+		v.spotanims[slot].start_ns = now_ns
+		v.spotanims[slot].dur_ns = dur_ns
 	end
 
 	export function vfx_init(v: *VfxState)
@@ -216,6 +436,30 @@ region text
 			v.parts[i].col = 0
 			v.parts[i].start_ns = 0
 			v.parts[i].dur_ns = 0
+			i += 1
+		end
+		i = 0
+		while i < VFX_MAX_ICE do
+			v.ice_blocks[i].active = 0
+			v.ice_blocks[i]._pad[0] = 0
+			v.ice_blocks[i]._pad[1] = 0
+			v.ice_blocks[i]._pad[2] = 0
+			v.ice_blocks[i].x = 0.0
+			v.ice_blocks[i].z = 0.0
+			v.ice_blocks[i]._pad2 = 0
+			v.ice_blocks[i].until_ns = 0
+			i += 1
+		end
+		i = 0
+		while i < VFX_MAX_SPOTS do
+			v.spotanims[i].active = 0
+			v.spotanims[i]._pad0 = 0
+			v.spotanims[i].kind = 0
+			v.spotanims[i].wx = 0.0
+			v.spotanims[i].wz = 0.0
+			v.spotanims[i]._pad1 = 0
+			v.spotanims[i].start_ns = 0
+			v.spotanims[i].dur_ns = 0
 			i += 1
 		end
 		v.ice_active = 0
@@ -319,14 +563,48 @@ region text
 		local tx: f32 = unpack_x(dst_xz)
 		local tz: f32 = unpack_z(dst_xz)
 
-		// Spell 4: Vengeance — 5s glowing skull above player + crimson burst at caster
-		if spell_id == 4 then
+		// Spell 4 or SpotAnim 203: Vengeance — 5s glowing skull above player + crimson burst at caster
+		if spell_id == 4 or spell_id == 203 then
 			v.veng_until_ns = now_ns + VENG_DUR_NS
 			local bpos: VfxPos3
 			bpos.x = sx
 			bpos.y = 1.0
 			bpos.z = sz
 			vfx_spawn_burst(v, VFX_BURST_HIT, &bpos, now_ns)
+			return
+		end
+
+		// SpotAnims / bursts (200..219): no flying projectile
+		if spell_id >= 200 and spell_id <= 219 then
+			local spos: VfxPos3
+			spos.x = tx
+			spos.y = 0.85
+			spos.z = tz
+			if spell_id == 200 then
+				// Magic Splash (blue/white watery ring burst, no damage)
+				spawn_spotanim(v, 200, tx, tz, now_ns, SPOT_SPLASH_NS)
+				vfx_spawn_burst(v, VFX_BURST_SPLASH, &spos, now_ns)
+			elseif spell_id == 202 then
+				// Freeze impact (cyan ice block + ice burst at target)
+				spawn_ice_block(v, tx, tz, now_ns)
+				vfx_spawn_burst(v, VFX_BURST_ICE, &spos, now_ns)
+			elseif spell_id == 204 then
+				// Teleport (purple/cyan vertical beam burst at player)
+				spawn_spotanim(v, 204, tx, tz, now_ns, SPOT_TELE_NS)
+				vfx_spawn_burst(v, VFX_BURST_TELE, &spos, now_ns)
+			elseif spell_id == 205 then
+				// Redemption / Soul Split heal (gold/teal upward burst)
+				spawn_spotanim(v, 205, tx, tz, now_ns, SPOT_HEAL_NS)
+				vfx_spawn_burst(v, VFX_BURST_HEAL, &spos, now_ns)
+			elseif spell_id >= 210 and spell_id <= 212 then
+				// Special Attack flash (Dragon Claws / Whip / DDS)
+				spawn_spotanim(v, spell_id, tx, tz, now_ns, SPOT_SPEC_NS)
+				vfx_spawn_burst(v, VFX_BURST_SPEC, &spos, now_ns)
+			else
+				// Generic spotanim burst
+				vfx_spawn_burst(v, VFX_BURST_SPLASH, &spos, now_ns)
+			end
+			recount_active(v)
 			return
 		end
 
@@ -357,6 +635,11 @@ region text
 			slot = oldest_idx
 		end
 
+		local dur: u64 = PROJ_DUR_NS
+		if spell_id >= 100 and spell_id <= 109 then
+			dur = ARROW_DUR_NS
+		end
+
 		v.projs[slot].active = 1
 		v.projs[slot]._pad0 = 0
 		v.projs[slot].spell_id = spell_id
@@ -365,22 +648,312 @@ region text
 		v.projs[slot].tx = tx
 		v.projs[slot].tz = tz
 		v.projs[slot].start_ns = now_ns
-		v.projs[slot].dur_ns = PROJ_DUR_NS
+		v.projs[slot].dur_ns = dur
 
-		// Spell 3: Ice Barrage — 3.5s 3D crystal freeze block + icy cyan burst at target
-		if spell_id == 3 then
-			v.ice_active = 1
-			v.ice_x = tx
-			v.ice_z = tz
-			v.ice_until_ns = now_ns + ICE_DUR_NS
+		// Ice spells (3, 26): 3.5s 3D crystal freeze block (up to 4 targets) + icy cyan burst
+		if spell_id == 3 or spell_id == 26 then
+			spawn_ice_block(v, tx, tz, now_ns)
 			local ipos: VfxPos3
 			ipos.x = tx
 			ipos.y = 0.8
 			ipos.z = tz
 			vfx_spawn_burst(v, VFX_BURST_ICE, &ipos, now_ns)
+		elseif spell_id == 27 or spell_id == 28 then
+			// Blood spells: crimson drain particles at target
+			local blpos: VfxPos3
+			blpos.x = tx
+			blpos.y = 0.85
+			blpos.z = tz
+			vfx_spawn_burst(v, VFX_BURST_BLOOD, &blpos, now_ns)
+		elseif spell_id >= 23 and spell_id <= 25 then
+			// Bind / Snare / Entangle: emerald vine particles at target
+			local bnpos: VfxPos3
+			bnpos.x = tx
+			bnpos.y = 0.75
+			bnpos.z = tz
+			vfx_spawn_burst(v, VFX_BURST_BIND, &bnpos, now_ns)
 		end
 
 		recount_active(v)
+	end
+
+	// Server-driven projectile / spotanim entry point (5 args, ABI-safe):
+	// src_tile_pk / dst_tile_pk = (tile_x & 0xFFFF) | ((tile_z & 0xFFFF) << 16)
+	export function vfx_spawn_server_proj(v: *VfxState, proj_kind: u16, src_tile_pk: u32, dst_tile_pk: u32, now_ns: u64)
+		if v == nil then
+			return
+		end
+		local sx_u: u32 = src_tile_pk & 0xFFFF
+		local sz_u: u32 = (src_tile_pk >> 16) & 0xFFFF
+		local tx_u: u32 = dst_tile_pk & 0xFFFF
+		local tz_u: u32 = (dst_tile_pk >> 16) & 0xFFFF
+		local sx: f32 = (sx_u as f32) + 0.5
+		local sz: f32 = (sz_u as f32) + 0.5
+		local tx: f32 = (tx_u as f32) + 0.5
+		local tz: f32 = (tz_u as f32) + 0.5
+		vfx_spawn_spell(v, proj_kind, vfx_pack_xz(sx, sz), vfx_pack_xz(tx, tz), now_ns)
+	end
+
+	// Render a procedural ranged arrow or crossbow bolt oriented along travel direction (pick_id = 0)
+	function render_arrow_3d(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, p: *const VfxProjectile, wy: f32, t: f32)
+		local wx: f32 = p.sx + (p.tx - p.sx) * t
+		local wz: f32 = p.sz + (p.tz - p.sz) * t
+		local dx: f32 = p.tx - p.sx
+		local dz: f32 = p.tz - p.sz
+		local dist: f32 = cam_mod.sqrt_f32(dx * dx + dz * dz)
+		local ux: f32 = 1.0
+		local uz: f32 = 0.0
+		if dist > 0.001 then
+			ux = dx / dist
+			uz = dz / dist
+		end
+		local rx: f32 = -uz
+		local rz: f32 = ux
+
+		// Slight pitch along parabolic tangent
+		local slope_y: f32 = 0.88 * (1.0 - 2.0 * t)
+		local uy: f32 = slope_y / (dist + 0.75)
+		if uy > 0.35 then uy = 0.35 end
+		if uy < -0.35 then uy = -0.35 end
+
+		local is_bolt: bool = p.spell_id >= 106
+		local half_len: f32 = 0.24
+		local shaft_w: f32 = 0.032
+		local tip_len: f32 = 0.16
+		local tip_w: f32 = 0.068
+		if is_bolt then
+			half_len = 0.16
+			shaft_w = 0.042
+			tip_len = 0.14
+			tip_w = 0.075
+		end
+
+		local tail_x: f32 = wx - ux * half_len
+		local tail_y: f32 = wy - uy * half_len
+		local tail_z: f32 = wz - uz * half_len
+		local neck_x: f32 = wx + ux * half_len
+		local neck_y: f32 = wy + uy * half_len
+		local neck_z: f32 = wz + uz * half_len
+		local head_x: f32 = neck_x + ux * tip_len
+		local head_y: f32 = neck_y + uy * tip_len
+		local head_z: f32 = neck_z + uz * tip_len
+
+		local shaft_col: u32 = 0xFF7A4E24
+		if is_bolt then
+			shaft_col = 0xFF5A5E66
+		end
+		local tip_col: u32 = arrow_tip_color(p.spell_id)
+		local fletch_col: u32 = 0xFFEFECE6
+
+		local tri: [9]f32
+
+		// Horizontal shaft quad (2 triangles)
+		tri[0] = tail_x - rx * shaft_w; tri[1] = tail_y; tri[2] = tail_z - rz * shaft_w
+		tri[3] = neck_x - rx * shaft_w; tri[4] = neck_y; tri[5] = neck_z - rz * shaft_w
+		tri[6] = neck_x + rx * shaft_w; tri[7] = neck_y; tri[8] = neck_z + rz * shaft_w
+		rast.draw_tri_3d(rt, cam, &tri[0], shaft_col, 0)
+
+		tri[0] = tail_x - rx * shaft_w; tri[1] = tail_y; tri[2] = tail_z - rz * shaft_w
+		tri[3] = neck_x + rx * shaft_w; tri[4] = neck_y; tri[5] = neck_z + rz * shaft_w
+		tri[6] = tail_x + rx * shaft_w; tri[7] = tail_y; tri[8] = tail_z + rz * shaft_w
+		rast.draw_tri_3d(rt, cam, &tri[0], shaft_col, 0)
+
+		// Vertical shaft quad (2 triangles) for side-view visibility
+		tri[0] = tail_x; tri[1] = tail_y - shaft_w; tri[2] = tail_z
+		tri[3] = neck_x; tri[4] = neck_y - shaft_w; tri[5] = neck_z
+		tri[6] = neck_x; tri[7] = neck_y + shaft_w; tri[8] = neck_z
+		rast.draw_tri_3d(rt, cam, &tri[0], shaft_col, 0)
+
+		tri[0] = tail_x; tri[1] = tail_y - shaft_w; tri[2] = tail_z
+		tri[3] = neck_x; tri[4] = neck_y + shaft_w; tri[5] = neck_z
+		tri[6] = tail_x; tri[7] = tail_y + shaft_w; tri[8] = tail_z
+		rast.draw_tri_3d(rt, cam, &tri[0], shaft_col, 0)
+
+		// Metallic arrowhead tip (horizontal + vertical diamond triangles)
+		tri[0] = neck_x - rx * tip_w; tri[1] = neck_y; tri[2] = neck_z - rz * tip_w
+		tri[3] = head_x;              tri[4] = head_y; tri[5] = head_z
+		tri[6] = neck_x + rx * tip_w; tri[7] = neck_y; tri[8] = neck_z + rz * tip_w
+		rast.draw_tri_3d(rt, cam, &tri[0], tip_col, 0)
+
+		tri[0] = neck_x; tri[1] = neck_y - tip_w; tri[2] = neck_z
+		tri[3] = head_x; tri[4] = head_y;         tri[5] = head_z
+		tri[6] = neck_x; tri[7] = neck_y + tip_w; tri[8] = neck_z
+		rast.draw_tri_3d(rt, cam, &tri[0], tip_col, 0)
+
+		// Tail fletching feathers (for arrows 100..105)
+		if not is_bolt then
+			local f_x: f32 = tail_x + ux * 0.12
+			local f_y: f32 = tail_y + uy * 0.12
+			local f_z: f32 = tail_z + uz * 0.12
+			tri[0] = tail_x - rx * 0.065; tri[1] = tail_y; tri[2] = tail_z - rz * 0.065
+			tri[3] = f_x;                 tri[4] = f_y;    tri[5] = f_z
+			tri[6] = tail_x + rx * 0.065; tri[7] = tail_y; tri[8] = tail_z + rz * 0.065
+			rast.draw_tri_3d(rt, cam, &tri[0], fletch_col, 0)
+		end
+	end
+
+	// Render procedural 3D magic projectile orb (fallback when RS578 models unavailable)
+	function render_magic_orb_box(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, sid: u16, wx: f32, wy: f32, wz: f32)
+		local box: [6]f32
+		local cls: u8 = spell_element_class(sid)
+		if cls == 3 then
+			// Fire spells (2, 7, 11, 15, 19): fiery orange core + bright yellow upper glow
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.28; box[4] = 0.28; box[5] = 0.28
+			rast.render_box_entity(rt, cam, &box[0], 0xFFFF6818, 0)
+
+			box[0] = wx; box[1] = wy + 0.14; box[2] = wz
+			box[3] = 0.18; box[4] = 0.18; box[5] = 0.18
+			rast.render_box_entity(rt, cam, &box[0], 0xFFFFD840, 0)
+		elseif cls == 5 then
+			// Ice spells (3, 26): cyan crystal orb
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.30; box[4] = 0.30; box[5] = 0.30
+			rast.render_box_entity(rt, cam, &box[0], 0xFF60E8FF, 0)
+		elseif cls == 1 then
+			// Water spells (5, 9, 13, 17, 21): deep ocean blue orb + bright aqua crest
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.26; box[4] = 0.26; box[5] = 0.26
+			rast.render_box_entity(rt, cam, &box[0], 0xFF1868D8, 0)
+
+			box[0] = wx; box[1] = wy + 0.12; box[2] = wz
+			box[3] = 0.16; box[4] = 0.16; box[5] = 0.16
+			rast.render_box_entity(rt, cam, &box[0], 0xFF58C0FF, 0)
+		elseif cls == 2 then
+			// Earth spells (6, 10, 14, 18, 22): brown/olive earth boulder
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.30; box[4] = 0.28; box[5] = 0.30
+			rast.render_box_entity(rt, cam, &box[0], 0xFF7A5A32, 0)
+
+			box[0] = wx; box[1] = wy + 0.12; box[2] = wz
+			box[3] = 0.20; box[4] = 0.14; box[5] = 0.20
+			rast.render_box_entity(rt, cam, &box[0], 0xFF5E7A38, 0)
+		elseif cls == 4 then
+			// Bind / Snare / Entangle (23..25): bright emerald green vine orb
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.26; box[4] = 0.26; box[5] = 0.26
+			rast.render_box_entity(rt, cam, &box[0], 0xFF18C848, 0)
+
+			box[0] = wx; box[1] = wy + 0.10; box[2] = wz
+			box[3] = 0.16; box[4] = 0.16; box[5] = 0.16
+			rast.render_box_entity(rt, cam, &box[0], 0xFF78FFA0, 0)
+		elseif cls == 6 then
+			// Blood spells (27, 28): crimson blood orb + bright scarlet core
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.28; box[4] = 0.28; box[5] = 0.28
+			rast.render_box_entity(rt, cam, &box[0], 0xFFB81020, 0)
+
+			box[0] = wx; box[1] = wy + 0.12; box[2] = wz
+			box[3] = 0.16; box[4] = 0.16; box[5] = 0.16
+			rast.render_box_entity(rt, cam, &box[0], 0xFFFF3848, 0)
+		elseif cls == 7 then
+			// Arcane / other magic spells (29..32): violet arcane orb
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.26; box[4] = 0.26; box[5] = 0.26
+			rast.render_box_entity(rt, cam, &box[0], 0xFFA868FF, 0)
+		else
+			// Wind spells (1, 8, 12, 16, 20): pale sky-blue/white orb
+			box[0] = wx; box[1] = wy; box[2] = wz
+			box[3] = 0.24; box[4] = 0.24; box[5] = 0.24
+			rast.render_box_entity(rt, cam, &box[0], 0xFFE8F8FF, 0)
+		end
+	end
+
+	// Render active 3D SpotAnims (Splash ring, Teleport beam, Redemption/Soul Split glow, Spec slashes)
+	function render_spotanims_3d(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, now_ns: u64)
+		local box: [6]f32
+		local tri: [9]f32
+		local i: usize = 0
+		while i < VFX_MAX_SPOTS do
+			if v.spotanims[i].active ~= 0 then
+				if v.spotanims[i].dur_ns == 0 or now_ns < v.spotanims[i].start_ns or (now_ns - v.spotanims[i].start_ns) >= v.spotanims[i].dur_ns then
+					v.spotanims[i].active = 0
+				else
+					local dt_ns: u64 = now_ns - v.spotanims[i].start_ns
+					local t: f32 = (dt_ns as f32) / (v.spotanims[i].dur_ns as f32)
+					if t < 0.0 then t = 0.0 end
+					if t > 1.0 then t = 1.0 end
+
+					local sx: f32 = v.spotanims[i].wx
+					local sz: f32 = v.spotanims[i].wz
+					local gy: f32 = rast.terrain_surface_height(chunk, sx, sz)
+					local kind: u16 = v.spotanims[i].kind
+
+					if kind == 200 then
+						// Magic Splash: expanding 4-droplet blue/white watery ring
+						local r: f32 = 0.18 + 0.45 * t
+						local dy: f32 = gy + 0.90 + 0.25 * (1.0 - t)
+						local s: f32 = 0.14 * (1.0 - 0.45 * t)
+						box[3] = s; box[4] = s; box[5] = s
+						box[0] = sx + r; box[1] = dy; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFF70C8FF, 0)
+						box[0] = sx - r; box[1] = dy; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFFE8F8FF, 0)
+						box[0] = sx; box[1] = dy; box[2] = sz + r
+						rast.render_box_entity(rt, cam, &box[0], 0xFF70C8FF, 0)
+						box[0] = sx; box[1] = dy; box[2] = sz - r
+						rast.render_box_entity(rt, cam, &box[0], 0xFFE8F8FF, 0)
+					elseif kind == 204 then
+						// Teleport: tall shimmering purple/cyan vertical energy beam + rising halo
+						local beam_w: f32 = 0.34 * (1.0 - 0.4 * t)
+						local beam_h: f32 = 2.60 + 0.60 * t
+						box[0] = sx; box[1] = gy; box[2] = sz
+						box[3] = beam_w; box[4] = beam_h; box[5] = beam_w
+						rast.render_box_entity(rt, cam, &box[0], 0xFF9848FF, 0)
+
+						local ring_y: f32 = gy + 0.20 + 2.10 * t
+						local rr: f32 = 0.38
+						box[3] = 0.14; box[4] = 0.14; box[5] = 0.14
+						box[0] = sx + rr; box[1] = ring_y; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFF58E8FF, 0)
+						box[0] = sx - rr; box[1] = ring_y; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFF58E8FF, 0)
+						box[0] = sx; box[1] = ring_y; box[2] = sz + rr
+						rast.render_box_entity(rt, cam, &box[0], 0xFFE0B8FF, 0)
+						box[0] = sx; box[1] = ring_y; box[2] = sz - rr
+						rast.render_box_entity(rt, cam, &box[0], 0xFFE0B8FF, 0)
+					elseif kind == 205 then
+						// Redemption / Soul Split heal: rising gold/teal vertical glow pillars
+						local hy: f32 = gy + 0.30 + 1.40 * t
+						local w: f32 = 0.22 * (1.0 - 0.35 * t)
+						box[0] = sx; box[1] = hy; box[2] = sz
+						box[3] = w; box[4] = 0.85; box[5] = w
+						rast.render_box_entity(rt, cam, &box[0], 0xFFFFD848, 0)
+
+						local hr: f32 = 0.32 * (1.0 - 0.3 * t)
+						box[3] = 0.12; box[4] = 0.35; box[5] = 0.12
+						box[0] = sx + hr; box[1] = hy + 0.20; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFF48E8C8, 0)
+						box[0] = sx - hr; box[1] = hy + 0.20; box[2] = sz
+						rast.render_box_entity(rt, cam, &box[0], 0xFF48E8C8, 0)
+					elseif kind >= 210 and kind <= 212 then
+						// Special Attack slash flash (210=Dragon Claws, 211=Whip, 212=DDS)
+						local cy: f32 = gy + 1.05
+						local span: f32 = 0.45 + 0.35 * t
+						local col_a: u32 = 0xFFFFD038
+						local col_b: u32 = 0xFFE82028
+						if kind == 211 then
+							col_a = 0xFFFF4040
+							col_b = 0xFFFFA040
+						elseif kind == 212 then
+							col_a = 0xFFE02028
+							col_b = 0xFF58E860
+						end
+						// Diagonal slash 1
+						tri[0] = sx - span; tri[1] = cy + span * 0.7; tri[2] = sz - 0.10
+						tri[3] = sx + span; tri[4] = cy - span * 0.7; tri[5] = sz + 0.10
+						tri[6] = sx + 0.08; tri[7] = cy + 0.16;       tri[8] = sz
+						rast.draw_tri_3d(rt, cam, &tri[0], col_a, 0)
+						// Diagonal slash 2 (cross)
+						tri[0] = sx - span; tri[1] = cy - span * 0.7; tri[2] = sz + 0.10
+						tri[3] = sx + span; tri[4] = cy + span * 0.7; tri[5] = sz - 0.10
+						tri[6] = sx - 0.08; tri[7] = cy + 0.16;       tri[8] = sz
+						rast.draw_tri_3d(rt, cam, &tri[0], col_b, 0)
+					end
+				end
+			end
+			i += 1
+		end
 	end
 
 	function render_burst_particles(v: *VfxState, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, now_ns: u64)
@@ -425,7 +998,7 @@ region text
 
 		local box: [6]f32
 
-		// 1. Active spell projectiles
+		// 1. Active spell & ranged projectiles
 		local active_projs: u32 = 0
 		local i: usize = 0
 		while i < VFX_MAX_PROJ do
@@ -443,28 +1016,15 @@ region text
 					local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
 					local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
 					local gy: f32 = sy_g + t * (ty_g - sy_g)
-					local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
 
 					local sid: u16 = v.projs[i].spell_id
-					if sid == 2 then
-						// Fire Surge: fiery orange core + bright yellow upper glow
-						box[0] = wx; box[1] = wy; box[2] = wz
-						box[3] = 0.28; box[4] = 0.28; box[5] = 0.28
-						rast.render_box_entity(rt, cam, &box[0], 0xFFFF6818, 0)
-
-						box[0] = wx; box[1] = wy + 0.14; box[2] = wz
-						box[3] = 0.18; box[4] = 0.18; box[5] = 0.18
-						rast.render_box_entity(rt, cam, &box[0], 0xFFFFD840, 0)
-					elseif sid == 3 then
-						// Ice Barrage: cyan crystal orb + frost core
-						box[0] = wx; box[1] = wy; box[2] = wz
-						box[3] = 0.30; box[4] = 0.30; box[5] = 0.30
-						rast.render_box_entity(rt, cam, &box[0], 0xFF60E8FF, 0)
+					if sid >= 100 and sid <= 109 then
+						// Ranged arrow/bolt: flatter, faster parabolic arc
+						local wy: f32 = gy + 0.95 + 0.22 * 4.0 * t * (1.0 - t)
+						render_arrow_3d(rt, cam, &v.projs[i], wy, t)
 					else
-						// Wind Strike (1) & default
-						box[0] = wx; box[1] = wy; box[2] = wz
-						box[3] = 0.24; box[4] = 0.24; box[5] = 0.24
-						rast.render_box_entity(rt, cam, &box[0], 0xFFE8F8FF, 0)
+						local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
+						render_magic_orb_box(rt, cam, sid, wx, wy, wz)
 					end
 					active_projs += 1
 				end
@@ -473,41 +1033,51 @@ region text
 		end
 		v.active_proj_count = active_projs
 
-		// 2. 3D Ice Barrage crystal freeze block (4 shimmering frost pillars)
-		if v.ice_active ~= 0 then
-			if now_ns >= v.ice_until_ns then
-				v.ice_active = 0
-			else
-				local ix: f32 = v.ice_x
-				local iz: f32 = v.ice_z
-				local iy: f32 = rast.terrain_surface_height(chunk, ix, iz)
-				local shimmer: u64 = (now_ns >> 25) & 1
-				local col_a: u32 = 0xFF60E8FF
-				local col_b: u32 = 0xFFA8F4FF
-				if shimmer ~= 0 then
-					col_a = 0xFFA8F4FF
-					col_b = 0xFF60E8FF
-				end
-
-				box[0] = ix - 0.34; box[1] = iy; box[2] = iz - 0.34
-				box[3] = 0.24; box[4] = 1.65; box[5] = 0.24
-				rast.render_box_entity(rt, cam, &box[0], col_a, 0)
-
-				box[0] = ix + 0.34; box[1] = iy; box[2] = iz - 0.34
-				box[3] = 0.24; box[4] = 1.80; box[5] = 0.24
-				rast.render_box_entity(rt, cam, &box[0], col_b, 0)
-
-				box[0] = ix - 0.34; box[1] = iy; box[2] = iz + 0.34
-				box[3] = 0.24; box[4] = 1.75; box[5] = 0.24
-				rast.render_box_entity(rt, cam, &box[0], col_b, 0)
-
-				box[0] = ix + 0.34; box[1] = iy; box[2] = iz + 0.34
-				box[3] = 0.24; box[4] = 1.60; box[5] = 0.24
-				rast.render_box_entity(rt, cam, &box[0], col_a, 0)
-			end
+		// 2. Multi-target 3D Ice Barrage crystal freeze blocks (up to 4 targets, 4 shimmering frost pillars each)
+		local any_ice: u8 = 0
+		local shimmer: u64 = (now_ns >> 25) & 1
+		local col_a: u32 = 0xFF60E8FF
+		local col_b: u32 = 0xFFA8F4FF
+		if shimmer ~= 0 then
+			col_a = 0xFFA8F4FF
+			col_b = 0xFF60E8FF
 		end
+		i = 0
+		while i < VFX_MAX_ICE do
+			if v.ice_blocks[i].active ~= 0 then
+				if now_ns >= v.ice_blocks[i].until_ns then
+					v.ice_blocks[i].active = 0
+				else
+					local ix: f32 = v.ice_blocks[i].x
+					local iz: f32 = v.ice_blocks[i].z
+					local iy: f32 = rast.terrain_surface_height(chunk, ix, iz)
 
-		// 3. Active rising 3D burst particles (gravity -1.8 * dt^2)
+					box[0] = ix - 0.34; box[1] = iy; box[2] = iz - 0.34
+					box[3] = 0.24; box[4] = 1.65; box[5] = 0.24
+					rast.render_box_entity(rt, cam, &box[0], col_a, 0)
+
+					box[0] = ix + 0.34; box[1] = iy; box[2] = iz - 0.34
+					box[3] = 0.24; box[4] = 1.80; box[5] = 0.24
+					rast.render_box_entity(rt, cam, &box[0], col_b, 0)
+
+					box[0] = ix - 0.34; box[1] = iy; box[2] = iz + 0.34
+					box[3] = 0.24; box[4] = 1.75; box[5] = 0.24
+					rast.render_box_entity(rt, cam, &box[0], col_b, 0)
+
+					box[0] = ix + 0.34; box[1] = iy; box[2] = iz + 0.34
+					box[3] = 0.24; box[4] = 1.60; box[5] = 0.24
+					rast.render_box_entity(rt, cam, &box[0], col_a, 0)
+					any_ice = 1
+				end
+			end
+			i += 1
+		end
+		v.ice_active = any_ice
+
+		// 3. Active 3D SpotAnims (Splash, Teleport beam, Redemption/Soul Split, Spec slashes)
+		render_spotanims_3d(v, rt, cam, chunk, now_ns)
+
+		// 4. Active rising 3D burst particles (gravity -1.8 * dt^2)
 		render_burst_particles(v, rt, cam, chunk, now_ns)
 	end
 
@@ -529,7 +1099,7 @@ region text
 		xf._pad[1] = 0
 		xf._pad[2] = 0
 
-		// 1. Active spell projectiles using real Build 578 GFX models
+		// 1. Active spell & ranged projectiles using Build 578 GFX models + procedural arrows
 		local active_projs: u32 = 0
 		local i: usize = 0
 		while i < VFX_MAX_PROJ do
@@ -547,23 +1117,58 @@ region text
 					local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
 					local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
 					local gy: f32 = sy_g + t * (ty_g - sy_g)
-					local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
-
-					xf.wx = wx
-					xf.wy = wy
-					xf.wz = wz
-					xf.yaw_rad = 0.0
 
 					local sid: u16 = v.projs[i].spell_id
-					if sid == 2 then
-						xf.scale = 0.85
-						rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
-					elseif sid == 3 then
-						xf.scale = 0.35
-						rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+					if sid >= 100 and sid <= 109 then
+						local wy: f32 = gy + 0.95 + 0.22 * 4.0 * t * (1.0 - t)
+						render_arrow_3d(rt, cam, &v.projs[i], wy, t)
 					else
-						xf.scale = 0.75
-						rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
+						xf.wx = wx
+						xf.wy = wy
+						xf.wz = wz
+						xf.yaw_rad = 0.0
+						xf.tint_rgb = 0
+
+						local cls: u8 = spell_element_class(sid)
+						if cls == 3 then
+							// Fire spells
+							xf.scale = 0.85
+							rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
+						elseif cls == 5 then
+							// Ice spells
+							xf.scale = 0.35
+							rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+						elseif cls == 1 then
+							// Water spells: ocean blue tinted wind orb
+							xf.scale = 0.78
+							xf.tint_rgb = 0x002888FF
+							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						elseif cls == 2 then
+							// Earth spells: olive-brown tinted boulder
+							xf.scale = 0.80
+							xf.tint_rgb = 0x008A6838
+							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						elseif cls == 4 then
+							// Bind / Snare / Entangle: emerald green orb
+							xf.scale = 0.78
+							xf.tint_rgb = 0x0020E058
+							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						elseif cls == 6 then
+							// Blood spells: crimson tinted surge
+							xf.scale = 0.82
+							xf.tint_rgb = 0x00D81828
+							rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
+						elseif cls == 7 then
+							// Arcane / other
+							xf.scale = 0.78
+							xf.tint_rgb = 0x00A868FF
+							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						else
+							// Wind spells
+							xf.scale = 0.75
+							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
+						end
 					end
 					active_projs += 1
 				end
@@ -572,22 +1177,33 @@ region text
 		end
 		v.active_proj_count = active_projs
 
-		// 2. 3D Ice Barrage freeze block model grounded at target (model 6387, Y: [-248..24])
-		if v.ice_active ~= 0 then
-			if now_ns >= v.ice_until_ns then
-				v.ice_active = 0
-			else
-				local ice_gy: f32 = rast.terrain_surface_height(chunk, v.ice_x, v.ice_z)
-				xf.wx = v.ice_x
-				xf.wy = ice_gy
-				xf.wz = v.ice_z
-				xf.yaw_rad = 0.0
-				xf.scale = 0.85
-				rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+		// 2. Multi-target 3D Ice Barrage freeze block models grounded at targets (up to 4)
+		local any_ice: u8 = 0
+		xf.tint_rgb = 0
+		xf.yaw_rad = 0.0
+		xf.scale = 0.85
+		i = 0
+		while i < VFX_MAX_ICE do
+			if v.ice_blocks[i].active ~= 0 then
+				if now_ns >= v.ice_blocks[i].until_ns then
+					v.ice_blocks[i].active = 0
+				else
+					local ice_gy: f32 = rast.terrain_surface_height(chunk, v.ice_blocks[i].x, v.ice_blocks[i].z)
+					xf.wx = v.ice_blocks[i].x
+					xf.wy = ice_gy
+					xf.wz = v.ice_blocks[i].z
+					rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
+					any_ice = 1
+				end
 			end
+			i += 1
 		end
+		v.ice_active = any_ice
 
-		// 3. Active rising 3D burst particles (gravity -1.8 * dt^2)
+		// 3. Active 3D SpotAnims (Splash, Teleport beam, Redemption/Soul Split, Spec slashes)
+		render_spotanims_3d(v, rt, cam, chunk, now_ns)
+
+		// 4. Active rising 3D burst particles (gravity -1.8 * dt^2)
 		render_burst_particles(v, rt, cam, chunk, now_ns)
 	end
 
@@ -619,7 +1235,8 @@ region text
 		rast.render_rs578_model(rt, cam, &bank.vfx_vengeance, &xf)
 	end
 
-	export function vfx_render_overheads(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, pray_mask: u32, now_ns: u64)
+	// Shared overhead renderer; mask_and_book = (pray_mask as u64) | ((is_curses as u64) << 32)
+	function render_overheads_impl(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, mask_and_book: u64, now_ns: u64)
 		if fb == nil or cam == nil or pos == nil then
 			return
 		end
@@ -641,33 +1258,126 @@ region text
 		local sy: i32 = sy_u as i32
 		local next_y: i32 = sy - 22
 
-		// 1. RS2009 Overhead Prayer icon badge (18x18 dark stone plate + gold/cyan rim + M/G/R)
-		local prot_bits: u32 = pray_mask & (PRAY_PROT_MELEE | PRAY_PROT_MAGIC | PRAY_PROT_RANGE)
-		if prot_bits ~= 0 then
-			local bx: i32 = sx - 9
-			local by: i32 = next_y
-			local rim_col: u32 = 0xFFD9A638
-			local glyph_col: u32 = 0xFFE6ECF2
-			local lbl: [2]u8
-			lbl[1] = 0
+		local pray_mask: u32 = (mask_and_book & 0xFFFFFFFF) as u32
+		local is_curses: bool = (mask_and_book >> 32) ~= 0
 
+		local has_overhead: bool = false
+		local bg_col: u32 = 0xFF241E18
+		local inner_col: u32 = 0xFF4A3F32
+		local rim_col: u32 = 0xFFD9A638
+		local glyph_col: u32 = 0xFFE6ECF2
+		local lbl: [2]u8
+		lbl[0] = 0
+		lbl[1] = 0
+
+		if is_curses then
+			// Ancient Curses overhead book
+			if (pray_mask & CURSE_DEFLECT_MELEE) ~= 0 then
+				has_overhead = true
+				lbl[0] = 77 // 'M' — Deflect Melee
+				bg_col = 0xFF261420
+				inner_col = 0xFF6E2448
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFFE6ECF2
+			elseif (pray_mask & CURSE_DEFLECT_MAGIC) ~= 0 then
+				has_overhead = true
+				lbl[0] = 71 // 'G' — Deflect Magic
+				bg_col = 0xFF161A2E
+				inner_col = 0xFF4E2A78
+				rim_col = 0xFF42C8E8
+				glyph_col = 0xFF7CEEFF
+			elseif (pray_mask & CURSE_DEFLECT_RANGE) ~= 0 then
+				has_overhead = true
+				lbl[0] = 82 // 'R' — Deflect Missiles
+				bg_col = 0xFF16241C
+				inner_col = 0xFF4E2A78
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFF78F078
+			elseif (pray_mask & CURSE_SOUL_SPLIT) ~= 0 then
+				has_overhead = true
+				lbl[0] = 83 // 'S' — Soul Split
+				bg_col = 0xFF10242A
+				inner_col = 0xFF287888
+				rim_col = 0xFF5CE8FF
+				glyph_col = 0xFFFFE880
+			elseif (pray_mask & CURSE_WRATH) ~= 0 then
+				has_overhead = true
+				lbl[0] = 87 // 'W' — Wrath
+				bg_col = 0xFF2C1018
+				inner_col = 0xFF882438
+				rim_col = 0xFFFF7830
+				glyph_col = 0xFFFFD888
+			end
+		else
+			// Standard Prayer book (Protect Melee/Magic/Range 100% identical to M22 baseline)
 			if (pray_mask & PRAY_PROT_MELEE) ~= 0 then
+				has_overhead = true
 				lbl[0] = 77 // 'M' — Protect from Melee (silver)
 				rim_col = 0xFFD9A638
 				glyph_col = 0xFFE6ECF2
 			elseif (pray_mask & PRAY_PROT_MAGIC) ~= 0 then
+				has_overhead = true
 				lbl[0] = 71 // 'G' — Protect from Magic (cyan)
 				rim_col = 0xFF42C8E8
 				glyph_col = 0xFF5CE8FF
-			else
+			elseif (pray_mask & PRAY_PROT_RANGE) ~= 0 then
+				has_overhead = true
 				lbl[0] = 82 // 'R' — Protect from Missiles (green)
 				rim_col = 0xFFD9A638
 				glyph_col = 0xFF68E868
+			elseif (pray_mask & PRAY_RETRIBUTION) ~= 0 then
+				has_overhead = true
+				lbl[0] = 84 // 'T' — Retribution
+				bg_col = 0xFF2E1410
+				inner_col = 0xFF7A2818
+				rim_col = 0xFFFF7828
+				glyph_col = 0xFFFFE090
+			elseif (pray_mask & PRAY_REDEMPTION) ~= 0 then
+				has_overhead = true
+				lbl[0] = 72 // 'H' — Redemption
+				bg_col = 0xFF282214
+				inner_col = 0xFF786428
+				rim_col = 0xFFFFD848
+				glyph_col = 0xFFFFF8D0
+			elseif (pray_mask & PRAY_SMITE) ~= 0 then
+				has_overhead = true
+				lbl[0] = 83 // 'S' — Smite
+				bg_col = 0xFF1A202C
+				inner_col = 0xFF4A5C78
+				rim_col = 0xFFB8D4F0
+				glyph_col = 0xFFE8F4FF
+			elseif (pray_mask & CURSE_DEFLECT_MELEE) ~= 0 then
+				has_overhead = true
+				lbl[0] = 77 // 'M' — Deflect Melee fallback
+				bg_col = 0xFF261420
+				inner_col = 0xFF6E2448
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFFE6ECF2
+			elseif (pray_mask & CURSE_DEFLECT_MAGIC) ~= 0 then
+				has_overhead = true
+				lbl[0] = 71 // 'G' — Deflect Magic fallback
+				bg_col = 0xFF161A2E
+				inner_col = 0xFF4E2A78
+				rim_col = 0xFF42C8E8
+				glyph_col = 0xFF7CEEFF
+			elseif (pray_mask & CURSE_DEFLECT_RANGE) ~= 0 then
+				has_overhead = true
+				lbl[0] = 82 // 'R' — Deflect Missiles fallback
+				bg_col = 0xFF16241C
+				inner_col = 0xFF4E2A78
+				rim_col = 0xFFD9A638
+				glyph_col = 0xFF78F078
 			end
+		end
 
-			swfb.draw_rect_filled(fb, bx, by, 18, 18, 0xFF241E18)
+		// 1. RS2009 Overhead Prayer / Curse icon badge (18x18 plate + rim + glyph)
+		if has_overhead then
+			local bx: i32 = sx - 9
+			local by: i32 = next_y
+
+			swfb.draw_rect_filled(fb, bx, by, 18, 18, bg_col)
 			swfb.draw_rect_outline(fb, bx, by, 18, 18, rim_col)
-			swfb.draw_rect_outline(fb, bx + 1, by + 1, 16, 16, 0xFF4A3F32)
+			swfb.draw_rect_outline(fb, bx + 1, by + 1, 16, 16, inner_col)
 			if v ~= nil and v.bank ~= nil and v.bank.has_fonts ~= 0 then
 				assets.assets_draw_text_centered(fb, &v.bank.font_b12, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(18, 18), &lbl[0], glyph_col)
 			else
@@ -696,6 +1406,15 @@ region text
 				assets.assets_draw_text_centered(fb, nil, assets.assets_pack_xy(vx, vy), assets.assets_pack_wh(18, 18), &vlbl[0], 0xFFFFF4DC)
 			end
 		end
+	end
+
+	export function vfx_render_overheads(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, pray_mask: u32, now_ns: u64)
+		render_overheads_impl(v, fb, cam, pos, pray_mask as u64, now_ns)
+	end
+
+	export function vfx_render_overhead_curse(v: *const VfxState, fb: *swfb.SwFb, cam: *const cam_mod.OrbitCamera, pos: *const VfxPos3, curse_mask: u32, now_ns: u64)
+		local packed: u64 = (curse_mask as u64) | (1 << 32)
+		render_overheads_impl(v, fb, cam, pos, packed, now_ns)
 	end
 
 	export function vfx_set_assets(v: *VfxState, bank: *const assets.Rs578AssetBank)

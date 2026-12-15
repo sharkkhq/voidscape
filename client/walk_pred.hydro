@@ -304,8 +304,27 @@ region text
 		end
 	end
 
+	// Encodes attack range into 3-bit code (0..7) for bits 21..23 of npc_pk.
+	// 0 = melee (<=1, backwards-compatible default), 1..6 = ranges 4..9, 7 = range >= 10.
+	export function walk_pred_pack_range_code(atk_range: u32): u32
+		if atk_range <= 1 then return 0 end
+		if atk_range <= 4 then return 1 end
+		if atk_range == 5 then return 2 end
+		if atk_range == 6 then return 3 end
+		if atk_range == 7 then return 4 end
+		if atk_range == 8 then return 5 end
+		if atk_range == 9 then return 6 end
+		return 7
+	end
+
+	function unpack_range_code(code: u32): i32
+		if code == 0 then return 1 end
+		if code >= 7 then return 10 end
+		return (code as i32) + 3
+	end
+
 	// Non-blocking NPC talk/attack approach prediction using shared perimeter BFS.
-	// npc_pk = (nx & 63) | ((ny & 63) << 8) | ((size & 15) << 16) | ((run_mode & 1) << 20) | ((seq & 0xFF) << 24)
+	// npc_pk = (nx & 63) | ((ny & 63) << 8) | ((size & 15) << 16) | ((run_mode & 1) << 20) | ((range_code & 7) << 21) | ((seq & 0xFF) << 24)
 	export function walk_pred_begin_npc(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, npc_pk: u32): bool
 		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
 			return false
@@ -318,10 +337,11 @@ region text
 		local sz: u32 = (npc_pk >> 16) & 15
 		if sz < 1 then sz = 1 end
 		local rm: u8  = ((npc_pk >> 20) & 1) as u8
+		local range_code: u32 = (npc_pk >> 21) & 7
+		local atk_range: i32  = unpack_range_code(range_code)
 
 		local sx: u32 = (nc.local_player.curr_x as u32) & 63
 		local sy: u32 = (nc.local_player.curr_y as u32) & 63
-		// Already cardinally adjacent to NPC footprint with clear edge & LOS? No walk needed.
 		local ix: i32 = sx as i32
 		local iy: i32 = sy as i32
 		local inx: i32 = nx as i32
@@ -335,16 +355,57 @@ region text
 		local mdy: i32 = cy - iy
 		local amx: i32 = mdx; if amx < 0 then amx = -amx end
 		local amy: i32 = mdy; if amy < 0 then amy = -amy end
-		if amx + amy == 1 and col.clip_edge_clear(cg, sx, sy, mdx, mdy) and col.clip_has_los(cg, sx, sy, cx as u32, cy as u32) then
-			// Preserve visual continuity when already in range (no backward snap!)
-			pred.flag_active = 0
-			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
-			return false
+
+		if atk_range <= 1 then
+			// Already cardinally adjacent to NPC footprint with clear edge & LOS? No walk needed.
+			if amx + amy == 1 and col.clip_edge_clear(cg, sx, sy, mdx, mdy) and col.clip_has_los(cg, sx, sy, cx as u32, cy as u32) then
+				// Preserve visual continuity when already in range (no backward snap!)
+				pred.flag_active = 0
+				handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+				return false
+			end
+		else
+			// Ranged/Magic: already outside NPC footprint, within Chebyshev atk_range & clear LoS? Instant stop + fire.
+			local outside: bool = ix < inx or ix >= inx + isz or iy < iny or iy >= iny + isz
+			local cheb: i32 = amx
+			if amy > cheb then cheb = amy end
+			if outside and cheb <= atk_range and col.clip_has_los(cg, sx, sy, cx as u32, cy as u32) then
+				pred.flag_active = 0
+				handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+				return false
+			end
 		end
 
 		local src_xy: u32 = pathfind.pack_xy(sx, sy)
 		local perim_pk: u32 = (nx & 0xFF) | ((ny & 0xFF) << 8) | ((sz & 0xFF) << 16)
 		if pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, perim_pk, &pred.steps) and pred.steps.count > 0 then
+			if atk_range > 1 then
+				// Truncate predicted path at first tile outside NPC footprint within atk_range + LoS
+				// (matches server/world.hydro:world_queue_walk_to_npc_range to the exact tile).
+				local cnt: u32 = pred.steps.count
+				local k: u32 = 0
+				while k < cnt do
+					local tx: i32 = pred.steps.xs[k] as i32
+					local ty: i32 = pred.steps.ys[k] as i32
+					if tx < inx or tx >= inx + isz or ty < iny or ty >= iny + isz then
+						local tcx: i32 = tx
+						if tcx < inx then tcx = inx elseif tcx > inx + isz - 1 then tcx = inx + isz - 1 end
+						local tcy: i32 = ty
+						if tcy < iny then tcy = iny elseif tcy > iny + isz - 1 then tcy = iny + isz - 1 end
+						local adx: i32 = tcx - tx
+						if adx < 0 then adx = -adx end
+						local ady: i32 = tcy - ty
+						if ady < 0 then ady = -ady end
+						local dist: i32 = adx
+						if ady > dist then dist = ady end
+						if dist <= atk_range and col.clip_has_los(cg, tx as u32, ty as u32, tcx as u32, tcy as u32) then
+							pred.steps.count = k + 1
+							break
+						end
+					end
+					k += 1
+				end
+			end
 			commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
 			return true
 		end
