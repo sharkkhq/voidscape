@@ -1,3 +1,6 @@
 [submodule "vendor/kahlua"]
 	path = vendor/kahlua
 	url = https://github.com/sharkkhq/kahlua.git
+[submodule "vendor/vapor"]
+	path = vendor/vapor
+	url = https://github.com/sharkkhq/vapor.git

@@ -33,9 +33,9 @@ CHECK_TARGETS_FULL  ?= sysv_x64,aapcs64,darwin_a64,darwin_x64,win64_a64
 BUILD_DIR           := build/$(HOST_ABI)
 GEN_DIR             := build/gen
 
-HYDRO_CHECK_FLAGS := -S $(STD_DIR) -I . -I $(GEN_DIR) -I vendor/kahlua
+HYDRO_CHECK_FLAGS := -S $(STD_DIR) -I . -I $(GEN_DIR) -I vendor/kahlua -I vendor/vapor
 HYDRO_FLAGS       := -t portable $(HYDRO_CHECK_FLAGS)
-SAPPHIRE_FLAGS    := -S $(STD_DIR) -I . -I $(GEN_DIR) -I vendor/kahlua
+SAPPHIRE_FLAGS    := -S $(STD_DIR) -I . -I $(GEN_DIR) -I vendor/kahlua -I vendor/vapor
 
 all: server client toolkit
 

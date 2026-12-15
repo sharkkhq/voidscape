@@ -2,6 +2,7 @@
 
 [packages]
 kahlua  = "vendor/kahlua/kahlua"
+vapor   = "vendor/vapor/vapor"
 common  = "common"
 engine  = "engine"
 render  = "render"
