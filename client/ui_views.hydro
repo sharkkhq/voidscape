@@ -21,19 +21,28 @@ export const UI_ACT_OPEN_CHAR_CREATE: u32 = 4
 export const UI_ACT_ITEM_FEEDBACK: u32    = 5
 
 export struct UiState
-	modal_kind:      u8
-	combat_style:    u8
-	auto_retaliate:  u8
-	music_muted:     u8
-	last_spell_id:   u16
-	last_emote_id:   u8
-	dialogue_step:   u8
-	dialogue_npc_id: u16
-	use_slot:        u8
-	use_active:      u8
-	ge_status:       u32
+	modal_kind:            u8
+	combat_style:          u8
+	auto_retaliate:        u8
+	music_muted:           u8
+	last_spell_id:         u16
+	last_emote_id:         u8
+	dialogue_step:         u8
+	dialogue_npc_id:       u16
+	use_slot:              u8
+	use_active:            u8
+	ge_status:             u32
+	cast_spell_id:         u16
+	autocast_spell:        u16
+	interactive_cast_mode: u8
+	prayer_page:           u8
+	magic_page:            u8
+	autocast_select_mode:  u8
+	spec_armed:            u8
+	spec_energy:           u8
+	_pad0:                 u16
 end
-const assert(sizeof(UiState) == 16)
+const assert(sizeof(UiState) == 28)
 const assert(alignof(UiState) == 4)
 const assert(offsetof(UiState, modal_kind) == 0)
 const assert(offsetof(UiState, combat_style) == 1)
@@ -46,6 +55,65 @@ const assert(offsetof(UiState, dialogue_npc_id) == 8)
 const assert(offsetof(UiState, use_slot) == 10)
 const assert(offsetof(UiState, use_active) == 11)
 const assert(offsetof(UiState, ge_status) == 12)
+const assert(offsetof(UiState, cast_spell_id) == 16)
+const assert(offsetof(UiState, autocast_spell) == 18)
+const assert(offsetof(UiState, interactive_cast_mode) == 20)
+const assert(offsetof(UiState, prayer_page) == 21)
+const assert(offsetof(UiState, magic_page) == 22)
+const assert(offsetof(UiState, autocast_select_mode) == 23)
+const assert(offsetof(UiState, spec_armed) == 24)
+const assert(offsetof(UiState, spec_energy) == 25)
+const assert(offsetof(UiState, _pad0) == 26)
+
+// ---- Combat Command, Weapon Category & Spell Constants (mirrors net/proto.hydro, engine/sim/combat.hydro & skilling.hydro) ----
+const COMBAT_CMD_STYLE: u8        = 1
+const COMBAT_CMD_AUTO_RET: u8     = 2
+const COMBAT_CMD_SPEC_TOGGLE: u8  = 3
+const COMBAT_CMD_AUTOCAST: u8     = 4
+const COMBAT_CMD_QUICK_PRAYER: u8 = 5
+const COMBAT_CMD_PRAYER_BOOK: u8  = 6
+const COMBAT_CMD_SPELLBOOK: u8    = 7
+const COMBAT_CMD_HIGH_ALCH: u8    = 8
+
+export const WCAT_UNARMED: u32  = 0
+export const WCAT_SCIMITAR: u32 = 1
+export const WCAT_DAGGER: u32   = 2
+export const WCAT_WHIP: u32     = 3
+export const WCAT_TWO_HAND: u32 = 4
+export const WCAT_MACE: u32     = 5
+export const WCAT_STAFF: u32    = 6
+export const WCAT_BOW: u32      = 7
+export const WCAT_CROSSBOW: u32 = 8
+export const WCAT_THROWN: u32   = 9
+
+const SPELL_WIND_STRIKE: u16    = 1
+const SPELL_FIRE_SURGE: u16     = 2
+const SPELL_ICE_BARRAGE: u16    = 3
+const SPELL_VENGEANCE: u16      = 4
+const SPELL_WATER_STRIKE: u16   = 5
+const SPELL_EARTH_STRIKE: u16   = 6
+const SPELL_FIRE_STRIKE: u16    = 7
+const SPELL_WIND_BOLT: u16      = 8
+const SPELL_WATER_BOLT: u16     = 9
+const SPELL_EARTH_BOLT: u16     = 10
+const SPELL_FIRE_BOLT: u16      = 11
+const SPELL_WIND_BLAST: u16     = 12
+const SPELL_WATER_BLAST: u16    = 13
+const SPELL_EARTH_BLAST: u16    = 14
+const SPELL_FIRE_BLAST: u16     = 15
+const SPELL_WIND_WAVE: u16      = 16
+const SPELL_WATER_WAVE: u16     = 17
+const SPELL_EARTH_WAVE: u16     = 18
+const SPELL_FIRE_WAVE: u16      = 19
+const SPELL_BIND: u16           = 23
+const SPELL_SNARE: u16          = 24
+const SPELL_ENTANGLE: u16       = 25
+const SPELL_ICE_BLITZ: u16      = 26
+const SPELL_BLOOD_BLITZ: u16    = 27
+const SPELL_BLOOD_BARRAGE: u16  = 28
+const SPELL_HOME_TELEPORT: u16  = 29
+const SPELL_LUMBRIDGE_TELE: u16 = 30
+const SPELL_HIGH_ALCH: u16      = 31
 
 export struct Rect
 	x: i32
@@ -54,6 +122,20 @@ export struct Rect
 	h: i32
 end
 const assert(sizeof(Rect) == 16)
+
+struct UiEquipBonuses
+	stab_atk:  i32
+	slash_atk: i32
+	crush_atk: i32
+	magic_atk: i32
+	rng_atk:   i32
+	stab_def:  i32
+	slash_def: i32
+	crush_def: i32
+	melee_str: i32
+	rng_str:   i32
+	pray_bon:  i32
+end
 
 // ---- RS2 Dec 2009 Stone & Parchment Palette (0xAARRGGBB) ----
 const COL_PANEL_BG:    u32 = 0xFF2B241C
@@ -144,6 +226,17 @@ region text
 
 	function ui_u32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
 		assets.assets_draw_u32(fb, ui_font_p12(bank), x, y, val, rgba)
+	end
+
+	function ui_i32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: i32, rgba: u32)
+		if val < 0 then
+			local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+			assets.assets_draw_text(fb, fp, x, y, "-", rgba)
+			local mw: i32 = assets.assets_measure_text(fp, "-")
+			assets.assets_draw_u32(fb, fp, x + mw, y, (-val) as u32, rgba)
+		else
+			assets.assets_draw_u32(fb, ui_font_p12(bank), x, y, val as u32, rgba)
+		end
 	end
 
 	function panel_content_rect(hud: *const swfb.HudLayout, out: *Rect): bool
@@ -303,12 +396,66 @@ region text
 		u.use_slot = 0xFF
 		u.use_active = 0
 		u.ge_status = 0
+		u.cast_spell_id = 0
+		u.autocast_spell = 0
+		u.interactive_cast_mode = 0
+		u.prayer_page = 0
+		u.magic_page = 0
+		u.autocast_select_mode = 0
+		u.spec_armed = 0
+		u.spec_energy = 100
+		u._pad0 = 0
+	end
+
+	export function ui_weapon_category(wid: u32): u32
+		match wid
+		when 1321, 1323, 1325, 1329, 1331, 1333, 14484 then return WCAT_SCIMITAR
+		when 1205, 1215, 5698, 1277 then return WCAT_DAGGER
+		when 4151 then return WCAT_WHIP
+		when 1351, 1265 then return WCAT_MACE
+		when 1381, 1383, 1385, 1387, 4675 then return WCAT_STAFF
+		when 841, 843, 849, 853, 857, 861 then return WCAT_BOW
+		when 9185 then return WCAT_CROSSBOW
+		else return WCAT_UNARMED
+		end
+	end
+
+	function ui_weapon_is_4style(cat: u32): bool
+		return cat == WCAT_SCIMITAR or cat == WCAT_DAGGER or cat == WCAT_MACE or cat == WCAT_TWO_HAND
+	end
+
+	export function ui_player_attack_range(nc: *const netc.NetClient): u32
+		if nc == nil then
+			return 1
+		end
+		if nc.autocast_spell ~= 0 then
+			return 10
+		end
+		local wid: u32 = 0
+		if nc.equip_amt[3] > 0 then
+			wid = nc.equip_id[3]
+		end
+		local cat: u32 = ui_weapon_category(wid)
+		if cat == WCAT_BOW or cat == WCAT_CROSSBOW then
+			if nc.combat_style >= 2 then
+				return 9
+			end
+			return 7
+		elseif cat == WCAT_THROWN then
+			if nc.combat_style >= 2 then
+				return 6
+			end
+			return 4
+		end
+		return 1
 	end
 
 	function ui_weapon_name(wep_id: u32): *const u8
 		match wep_id
 		when 0     then return "Unarmed"
 		when 1205  then return "Bronze dagger"
+		when 1215  then return "Dragon dagger"
+		when 5698  then return "Dragon dagger(p++)"
 		when 1277  then return "Bronze sword"
 		when 1321  then return "Bronze scimitar"
 		when 1323  then return "Iron scimitar"
@@ -319,135 +466,315 @@ region text
 		when 1351  then return "Bronze hatchet"
 		when 1265  then return "Bronze pickaxe"
 		when 841   then return "Shortbow"
+		when 843   then return "Oak shortbow"
+		when 849   then return "Willow shortbow"
+		when 853   then return "Maple shortbow"
+		when 857   then return "Yew shortbow"
+		when 861   then return "Magic shortbow"
+		when 9185  then return "Rune crossbow"
 		when 1381  then return "Staff of air"
+		when 1383  then return "Staff of water"
+		when 1385  then return "Staff of earth"
+		when 1387  then return "Staff of fire"
+		when 4675  then return "Ancient staff"
 		when 4151  then return "Abyssal whip"
 		when 14484 then return "Dragon claws"
 		else return "Weapon"
 		end
 	end
 
-	function ui_item_offence(item_id: u32): (i32, i32)
-		match item_id
-		when 1205  then return 4, 3
-		when 1277  then return 4, 5
-		when 1321  then return 7, 6
-		when 1323  then return 10, 9
-		when 1325  then return 15, 14
-		when 1329  then return 21, 20
-		when 1331  then return 29, 28
-		when 1333  then return 45, 44
-		when 1351  then return 4, 5
-		when 1265  then return 4, 5
-		when 1381  then return 2, 3
-		when 4151  then return 82, 82
-		when 14484 then return 57, 56
-		when 1704  then return 10, 6
-		when 1725  then return 0, 10
-		when 1731  then return 6, 6
-		when 4131  then return 0, 2
-		when 6737  then return 0, 4
-		else return 0, 0
+	function ui_style_label(cat: u32, idx: u32): *const u8
+		match cat
+		when WCAT_SCIMITAR then
+			match idx
+			when 0 then return "Chop"
+			when 1 then return "Slash"
+			when 2 then return "Lunge"
+			else return "Block"
+			end
+		when WCAT_DAGGER then
+			match idx
+			when 0 then return "Stab"
+			when 1 then return "Lunge"
+			when 2 then return "Slash"
+			else return "Block"
+			end
+		when WCAT_MACE then
+			match idx
+			when 0 then return "Pound"
+			when 1 then return "Pummel"
+			when 2 then return "Spike"
+			else return "Block"
+			end
+		when WCAT_WHIP then
+			match idx
+			when 0 then return "Flick"
+			when 1 then return "Lash"
+			else return "Deflect"
+			end
+		when WCAT_STAFF then
+			match idx
+			when 0 then return "Bash"
+			when 1 then return "Pound"
+			else return "Focus"
+			end
+		when WCAT_BOW, WCAT_CROSSBOW, WCAT_THROWN then
+			match idx
+			when 0 then return "Accurate"
+			when 1 then return "Rapid"
+			else return "Longrange"
+			end
+		else
+			match idx
+			when 0 then return "Punch"
+			when 1 then return "Kick"
+			else return "Block"
+			end
 		end
 	end
 
-	function ui_item_defence(item_id: u32): i32
+	function ui_accum_item_bonuses(item_id: u32, b: *UiEquipBonuses)
 		match item_id
-		when 1321, 1323, 1325, 1329, 1331, 1333 then return 1
-		when 1381  then return 2
-		when 14484 then return 26
-		when 1139  then return 4
-		when 1155  then return 6
-		when 1153  then return 9
-		when 1163  then return 32
-		when 1169  then return 7
-		when 1007  then return 1
-		when 1019  then return 2
-		when 1052  then return 7
-		when 1704  then return 3
-		when 1731  then return 6
-		when 1103  then return 9
-		when 1117  then return 15
-		when 1115  then return 21
-		when 1127  then return 82
-		when 1129  then return 8
-		when 1171  then return 4
-		when 1189  then return 7
-		when 1191  then return 10
-		when 1193  then return 14
-		when 1201  then return 48
-		when 1075  then return 8
-		when 1067  then return 11
-		when 1079  then return 51
-		when 1095  then return 4
-		when 1059  then return 2
-		when 1061  then return 1
-		when 4121  then return 4
-		when 4131  then return 13
-		else return 0
+		// Weapons - Melee
+		when 1205  then b.stab_atk += 4; b.slash_atk += 2; b.crush_atk -= 4; b.magic_atk += 1; b.melee_str += 3
+		when 1215, 5698 then b.stab_atk += 40; b.slash_atk += 25; b.crush_atk -= 4; b.magic_atk += 1; b.melee_str += 40
+		when 1277  then b.stab_atk += 4; b.slash_atk += 3; b.crush_atk -= 2; b.melee_str += 5
+		when 1321  then b.stab_atk += 1; b.slash_atk += 7; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 6
+		when 1323  then b.stab_atk += 2; b.slash_atk += 10; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 9
+		when 1325  then b.stab_atk += 3; b.slash_atk += 15; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 14
+		when 1329  then b.stab_atk += 5; b.slash_atk += 21; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 20
+		when 1331  then b.stab_atk += 7; b.slash_atk += 29; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 28
+		when 1333  then b.stab_atk += 7; b.slash_atk += 45; b.crush_atk -= 2; b.slash_def += 1; b.melee_str += 44
+		when 1351, 1265 then b.stab_atk += 2; b.slash_atk += 4; b.crush_atk += 4; b.melee_str += 5
+		when 4151  then b.slash_atk += 82; b.melee_str += 82
+		when 14484 then b.stab_atk += 41; b.slash_atk += 57; b.crush_atk -= 4; b.stab_def += 13; b.slash_def += 26; b.crush_def += 7; b.melee_str += 56
+		// Weapons - Staves
+		when 1381, 1383, 1385, 1387 then b.crush_atk += 7; b.magic_atk += 10; b.stab_def += 2; b.slash_def += 3; b.crush_def += 1; b.melee_str += 3
+		when 4675  then b.stab_atk += 10; b.slash_atk -= 1; b.crush_atk += 40; b.magic_atk += 15; b.stab_def += 2; b.slash_def += 3; b.crush_def += 1; b.melee_str += 50; b.pray_bon -= 1
+		// Weapons - Bows & Crossbows
+		when 841   then b.rng_atk += 8
+		when 843   then b.rng_atk += 14
+		when 849   then b.rng_atk += 20
+		when 853   then b.rng_atk += 29
+		when 857   then b.rng_atk += 47
+		when 861   then b.rng_atk += 69
+		when 9185  then b.rng_atk += 90
+		// Ammo
+		when 882   then b.rng_str += 7
+		when 884   then b.rng_str += 10
+		when 886   then b.rng_str += 16
+		when 888   then b.rng_str += 22
+		when 890   then b.rng_str += 31
+		when 892   then b.rng_str += 49
+		when 9144  then b.rng_str += 115
+		// Head
+		when 1139  then b.stab_def += 4; b.slash_def += 5; b.crush_def += 3; b.magic_atk -= 3; b.rng_atk -= 1
+		when 1155  then b.stab_def += 6; b.slash_def += 7; b.crush_def += 5; b.magic_atk -= 6; b.rng_atk -= 2
+		when 1153  then b.stab_def += 9; b.slash_def += 10; b.crush_def += 8; b.magic_atk -= 6; b.rng_atk -= 2
+		when 1163  then b.stab_def += 30; b.slash_def += 32; b.crush_def += 27; b.magic_atk -= 6; b.rng_atk -= 2
+		when 1169  then b.rng_atk += 2; b.stab_def += 4; b.slash_def += 7; b.crush_def += 6
+		when 13263 then b.stab_def += 30; b.slash_def += 32; b.crush_def += 27
+		// Cape
+		when 1007  then b.stab_def += 1; b.slash_def += 1; b.crush_def += 1
+		when 1019  then b.stab_def += 2; b.slash_def += 2; b.crush_def += 2
+		when 1052  then b.stab_def += 7; b.slash_def += 7; b.crush_def += 7
+		when 10499 then b.rng_atk += 4; b.stab_def += 1; b.slash_def += 2; b.crush_def += 2
+		// Neck
+		when 1704  then b.stab_atk += 10; b.slash_atk += 10; b.crush_atk += 10; b.magic_atk += 10; b.rng_atk += 10; b.stab_def += 3; b.slash_def += 3; b.crush_def += 3; b.melee_str += 6; b.pray_bon += 3
+		when 1725  then b.melee_str += 10
+		when 1727  then b.magic_atk += 10
+		when 1731  then b.stab_atk += 6; b.slash_atk += 6; b.crush_atk += 6; b.magic_atk += 6; b.rng_atk += 6; b.stab_def += 6; b.slash_def += 6; b.crush_def += 6; b.melee_str += 6; b.pray_bon += 1
+		when 4081, 10588 then b.pray_bon += 3
+		// Body
+		when 1103  then b.stab_def += 7; b.slash_def += 9; b.crush_def += 11; b.magic_atk -= 15
+		when 1117  then b.stab_def += 15; b.slash_def += 14; b.crush_def += 9; b.magic_atk -= 30; b.rng_atk -= 10
+		when 1115  then b.stab_def += 21; b.slash_def += 20; b.crush_def += 14; b.magic_atk -= 30; b.rng_atk -= 10
+		when 1127  then b.stab_def += 82; b.slash_def += 80; b.crush_def += 72; b.magic_atk -= 30; b.rng_atk -= 10
+		when 1129  then b.rng_atk += 2; b.stab_def += 4; b.slash_def += 8; b.crush_def += 6
+		// Shield
+		when 1171  then b.stab_def += 4; b.slash_def += 5; b.crush_def += 3
+		when 1189  then b.stab_def += 7; b.slash_def += 8; b.crush_def += 6; b.magic_atk -= 8; b.rng_atk -= 2
+		when 1191  then b.stab_def += 10; b.slash_def += 11; b.crush_def += 9; b.magic_atk -= 8; b.rng_atk -= 2
+		when 1193  then b.stab_def += 14; b.slash_def += 15; b.crush_def += 13; b.magic_atk -= 8; b.rng_atk -= 2
+		when 1201  then b.stab_def += 44; b.slash_def += 48; b.crush_def += 46; b.magic_atk -= 8; b.rng_atk -= 2
+		// Legs
+		when 1075  then b.stab_def += 8; b.slash_def += 7; b.crush_def += 6; b.magic_atk -= 21; b.rng_atk -= 7
+		when 1067  then b.stab_def += 11; b.slash_def += 10; b.crush_def += 9; b.magic_atk -= 21; b.rng_atk -= 7
+		when 1079  then b.stab_def += 51; b.slash_def += 49; b.crush_def += 47; b.magic_atk -= 21; b.rng_atk -= 7
+		when 1095  then b.rng_atk += 4; b.stab_def += 3; b.slash_def += 4; b.crush_def += 5
+		// Hands & Feet & Ring
+		when 1059  then b.stab_def += 1; b.slash_def += 2; b.crush_def += 1
+		when 1061  then b.stab_def += 1; b.slash_def += 1; b.crush_def += 1
+		when 4121  then b.stab_def += 4; b.slash_def += 4; b.crush_def += 4
+		when 4131  then b.stab_def += 11; b.slash_def += 13; b.crush_def += 12; b.melee_str += 2
+		when 6737  then b.crush_def += 4; b.melee_str += 4
+		else return
 		end
 	end
 
 	function ui_item_has_primary_click(iid: u32): bool
 		match iid
-		when 1139, 1155, 1153, 1163, 1169 then return true
-		when 1007, 1019, 1052 then return true
-		when 1704, 1725, 1727, 1731 then return true
-		when 1205, 1277, 1321, 1323, 1325, 1329, 1331, 1333, 1351, 1265, 841, 1381, 4151, 14484 then return true
+		// Head
+		when 1139, 1155, 1153, 1163, 1169, 13263 then return true
+		// Cape
+		when 1007, 1019, 1052, 10499 then return true
+		// Neck
+		when 1704, 1725, 1727, 1731, 4081, 10588 then return true
+		// Melee weapons
+		when 1205, 1215, 5698, 1277, 1321, 1323, 1325, 1329, 1331, 1333, 1351, 1265, 4151, 14484 then return true
+		// Bows & Crossbows
+		when 841, 843, 849, 853, 857, 861, 9185 then return true
+		// Staves
+		when 1381, 1383, 1385, 1387, 4675 then return true
+		// Body, Shield, Legs, Hands, Feet
 		when 1103, 1117, 1115, 1127, 1129 then return true
 		when 1171, 1189, 1191, 1193, 1201 then return true
 		when 1075, 1067, 1079, 1095 then return true
 		when 1059, 1061, 4121, 4131 then return true
+		// Rings
 		when 2568, 2550, 6737 then return true
-		when 882, 884, 892 then return true
-		when 315, 333, 379, 385, 15272, 2309, 1891, 1965 then return true
+		// Arrows & Bolts
+		when 882, 884, 886, 888, 890, 892, 9144 then return true
+		// Food
+		when 315, 329, 333, 373, 379, 385, 1891, 1893, 1895, 1965, 2309, 3144, 15272 then return true
+		// Potions (Attack, Str, Def, Super Atk/Str/Def, Ranging, Magic, Prayer, Super Restore, Sara Brew, Antipoison)
+		when 2428, 121, 123, 125 then return true
+		when 113, 115, 117, 119 then return true
+		when 2432, 133, 135, 137 then return true
+		when 2436, 145, 147, 149 then return true
+		when 2440, 157, 159, 161 then return true
+		when 2442, 163, 165, 167 then return true
+		when 2444, 169, 171, 173 then return true
+		when 3040, 3042, 3044, 3046 then return true
+		when 2434, 139, 141, 143 then return true
+		when 3024, 3026, 3028, 3030 then return true
+		when 6685, 6687, 6689, 6691 then return true
+		when 2446, 175, 177, 179, 2448, 181, 183, 185 then return true
+		// Bones & Logs
 		when 526, 536 then return true
 		when 1511, 1521, 1519, 1515, 1513 then return true
 		else return false
 		end
 	end
 
+	function spell_short_name(sp: u16): *const u8
+		match sp
+		when SPELL_WIND_STRIKE    then return "Wind Stk"
+		when SPELL_WATER_STRIKE   then return "Watr Stk"
+		when SPELL_EARTH_STRIKE   then return "Erth Stk"
+		when SPELL_FIRE_STRIKE    then return "Fire Stk"
+		when SPELL_WIND_BOLT      then return "Wind Blt"
+		when SPELL_WATER_BOLT     then return "Watr Blt"
+		when SPELL_EARTH_BOLT     then return "Erth Blt"
+		when SPELL_FIRE_BOLT      then return "Fire Blt"
+		when SPELL_WIND_BLAST     then return "Wind Bls"
+		when SPELL_WATER_BLAST    then return "Watr Bls"
+		when SPELL_EARTH_BLAST    then return "Erth Bls"
+		when SPELL_FIRE_BLAST     then return "Fire Bls"
+		when SPELL_WIND_WAVE      then return "Wind Wav"
+		when SPELL_WATER_WAVE     then return "Watr Wav"
+		when SPELL_EARTH_WAVE     then return "Erth Wav"
+		when SPELL_FIRE_WAVE      then return "Fire Wav"
+		when SPELL_FIRE_SURGE     then return "Fire Srg"
+		when SPELL_BIND           then return "Bind"
+		when SPELL_SNARE          then return "Snare"
+		when SPELL_ENTANGLE       then return "Entangle"
+		when SPELL_ICE_BLITZ      then return "Ice Blz"
+		when SPELL_ICE_BARRAGE    then return "Ice Brg"
+		when SPELL_BLOOD_BLITZ    then return "Bld Blz"
+		when SPELL_BLOOD_BARRAGE  then return "Bld Brg"
+		when SPELL_VENGEANCE      then return "Veng"
+		when SPELL_HOME_TELEPORT  then return "Home Tel"
+		when SPELL_LUMBRIDGE_TELE then return "Lumb Tel"
+		when SPELL_HIGH_ALCH      then return "Hi Alch"
+		else return "Spell"
+		end
+	end
+
 	// ---- Individual Tab Drawers (each <= 6 params) ----
 
 	function draw_tab_combat(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Combat Options", COL_TEXT_ORANGE)
+		ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Combat Options", COL_TEXT_ORANGE)
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
-		local wl_w: i32 = assets.assets_measure_text(fp, "Weapon: ")
-		ui_text(fb, bank, r.x + 4, r.y + 18, "Weapon: ", COL_TEXT_GOLD)
+		local wl_w: i32 = assets.assets_measure_text(fp, "Wep: ")
+		ui_text(fb, bank, r.x + 4, r.y + 16, "Wep: ", COL_TEXT_GOLD)
 		local wep_id: u32 = 0
-		if nc ~= nil then
+		if nc ~= nil and nc.equip_amt[3] > 0 then
 			wep_id = nc.equip_id[3]
 		end
-		assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(r.x + 4 + wl_w, r.y + 18), r.x + r.w - 4, ui_weapon_name(wep_id), COL_TEXT_WHITE)
+		assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(r.x + 4 + wl_w, r.y + 16), r.x + r.w - 4, ui_weapon_name(wep_id), COL_TEXT_WHITE)
 
-		local by0: i32 = r.y + 32
-		local bh: i32 = clamp_i32((r.h - 48) / 4, 16, 28)
+		local cat: u32 = ui_weapon_category(wep_id)
+		local is_4s: bool = ui_weapon_is_4style(cat)
+
+		local by0: i32 = r.y + 30
+		local bh: i32 = clamp_i32((r.h - 46) / 4, 16, 28)
 		local bw: i32 = r.w - 8
 		local style: u8 = 0
 		local autoret: u8 = 1
+		local spec_armed: u8 = 0
+		local spec_en: u8 = 100
+		local ac_sp: u16 = 0
+		local cmb_lvl: u32 = 3
 		if ui ~= nil then
 			style = ui.combat_style
 			autoret = ui.auto_retaliate
+			spec_armed = ui.spec_armed
+			spec_en = ui.spec_energy
+			ac_sp = ui.autocast_spell
+		end
+		if nc ~= nil then
+			if is_online(nc) then
+				style = nc.combat_style
+				autoret = nc.auto_retaliate
+				spec_armed = nc.spec_armed
+				spec_en = nc.spec_energy
+				ac_sp = nc.autocast_spell
+			end
+			if nc.combat_level > 0 then
+				cmb_lvl = nc.combat_level as u32
+			end
 		end
 
 		local c0: u32 = COL_BTN_BG
 		local c1: u32 = COL_BTN_BG
 		local c2: u32 = COL_BTN_BG
+		local c3: u32 = COL_BTN_BG
 		if style == 0 then
 			c0 = COL_BTN_ACTIVE
 		elseif style == 1 then
 			c1 = COL_BTN_ACTIVE
-		else
+		elseif style == 2 or not is_4s then
 			c2 = COL_BTN_ACTIVE
+		else
+			c3 = COL_BTN_ACTIVE
 		end
+
+		// Row 0: Style 0
 		draw_btn(fb, r.x + 4, by0, bw, bh, c0)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0), assets.assets_pack_wh(bw, bh), "Accurate", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0), assets.assets_pack_wh(bw, bh), ui_style_label(cat, 0), COL_TEXT_WHITE)
 
-		draw_btn(fb, r.x + 4, by0 + (bh + 4), bw, bh, c1)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0 + (bh + 4)), assets.assets_pack_wh(bw, bh), "Aggressive", COL_TEXT_WHITE)
+		// Row 1: Style 1
+		local ry1: i32 = by0 + (bh + 4)
+		draw_btn(fb, r.x + 4, ry1, bw, bh, c1)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry1), assets.assets_pack_wh(bw, bh), ui_style_label(cat, 1), COL_TEXT_WHITE)
 
-		draw_btn(fb, r.x + 4, by0 + (bh + 4) * 2, bw, bh, c2)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0 + (bh + 4) * 2), assets.assets_pack_wh(bw, bh), "Defensive", COL_TEXT_WHITE)
+		// Row 2: Style 2 (or [Style 2 | Style 3] for 4-style weapons)
+		local ry2: i32 = by0 + (bh + 4) * 2
+		if is_4s then
+			local hw: i32 = (bw - 4) / 2
+			local rx3: i32 = r.x + 4 + hw + 4
+			local hw2: i32 = bw - hw - 4
+			draw_btn(fb, r.x + 4, ry2, hw, bh, c2)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry2), assets.assets_pack_wh(hw, bh), ui_style_label(cat, 2), COL_TEXT_WHITE)
+			draw_btn(fb, rx3, ry2, hw2, bh, c3)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(rx3, ry2), assets.assets_pack_wh(hw2, bh), ui_style_label(cat, 3), COL_TEXT_WHITE)
+		else
+			draw_btn(fb, r.x + 4, ry2, bw, bh, c2)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry2), assets.assets_pack_wh(bw, bh), ui_style_label(cat, 2), COL_TEXT_WHITE)
+		end
 
+		// Row 3: Auto Retaliate
 		local ret_bg: u32 = COL_BTN_BG
 		if autoret ~= 0 then
 			ret_bg = COL_BTN_ACTIVE
@@ -458,6 +785,53 @@ region text
 			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry3), assets.assets_pack_wh(bw, bh), "Auto Retaliate: On", COL_TEXT_GREEN)
 		else
 			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry3), assets.assets_pack_wh(bw, bh), "Auto Retaliate: Off", COL_TEXT_MUTED)
+		end
+
+		// Row 4: Special Attack Bar (drawn when r.h >= 188)
+		if r.h >= 188 then
+			local ry4: i32 = by0 + (bh + 4) * 4
+			local sh: i32 = 24
+			swfb.draw_rect_filled(fb, r.x + 4, ry4, bw, sh, COL_SLOT_BG)
+			local sp_pct: i32 = spec_en as i32
+			if sp_pct > 100 then sp_pct = 100 end
+			local fill_w: i32 = ((bw - 2) * sp_pct) / 100
+			if fill_w > 0 then
+				local fill_col: u32 = 0xFF287E62
+				if spec_armed ~= 0 then fill_col = 0xFF34A878 end
+				swfb.draw_rect_filled(fb, r.x + 5, ry4 + 1, fill_w, sh - 2, fill_col)
+			end
+			local brd_col: u32 = COL_BORDER_HI
+			local lbl_col: u32 = COL_TEXT_WHITE
+			if spec_armed ~= 0 then
+				brd_col = COL_TEXT_GOLD
+				lbl_col = COL_TEXT_YELLOW
+			end
+			swfb.draw_rect_outline(fb, r.x + 4, ry4, bw, sh, brd_col)
+			local sp_ty: i32 = assets.assets_center_y(fp, ry4, sh)
+			local sl_w: i32 = assets.assets_measure_text(fp, "Spec: ")
+			local sn_w: i32 = assets.assets_measure_u32(fp, sp_pct as u32)
+			local sp_w: i32 = assets.assets_measure_text(fp, "%")
+			local sx0: i32 = r.x + 4 + (bw - (sl_w + sn_w + sp_w)) / 2
+			ui_text(fb, bank, sx0, sp_ty, "Spec: ", lbl_col)
+			ui_u32(fb, bank, sx0 + sl_w, sp_ty, sp_pct as u32, lbl_col)
+			ui_text(fb, bank, sx0 + sl_w + sn_w, sp_ty, "%", lbl_col)
+		end
+
+		// Footer: Combat Level & active Autocast indicator (drawn when r.h >= 200)
+		if r.h >= 200 then
+			local fy: i32 = r.y + 188
+			local cl_w: i32 = assets.assets_measure_text(fp, "Combat Lvl: ")
+			ui_text(fb, bank, r.x + 4, fy, "Combat Lvl: ", COL_TEXT_ORANGE)
+			ui_u32(fb, bank, r.x + 4 + cl_w, fy, cmb_lvl, COL_TEXT_GOLD)
+			if ac_sp ~= 0 and r.h >= 216 then
+				local ay: i32 = r.y + 204
+				swfb.draw_rect_filled(fb, r.x + 4, ay, bw, 16, COL_BTN_CYAN)
+				swfb.draw_rect_outline(fb, r.x + 4, ay, bw, 16, COL_TEXT_CYAN)
+				local aty: i32 = assets.assets_center_y(fp, ay, 16)
+				local al_w: i32 = assets.assets_measure_text(fp, "Auto: ")
+				ui_text(fb, bank, r.x + 8, aty, "Auto: ", COL_TEXT_CYAN)
+				assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(r.x + 8 + al_w, aty), r.x + r.w - 8, spell_short_name(ac_sp), COL_TEXT_WHITE)
+			end
 		end
 	end
 
@@ -633,8 +1007,12 @@ region text
 		if r == nil or slot >= 11 or r.w < 48 or r.h < 64 then
 			return false
 		end
-		local footer_h: i32 = 22
-		if r.h < 140 then footer_h = 0 end
+		local footer_h: i32 = 34
+		if r.h < 140 then
+			footer_h = 0
+		elseif r.h < 180 then
+			footer_h = 22
+		end
 		local avail_h: i32 = r.h - footer_h - 8
 		local row_h: i32 = avail_h / 5
 		if row_h < 14 then row_h = 14 end
@@ -720,9 +1098,11 @@ region text
 		end
 
 		// 2. Render all 11 Build 578 paperdoll slots with sprite 170 box, silhouette icon (156..166), or 3D item icon
-		local tot_a: i32 = 0
-		local tot_s: i32 = 0
-		local tot_d: i32 = 0
+		local bon: UiEquipBonuses
+		bon.stab_atk = 0; bon.slash_atk = 0; bon.crush_atk = 0
+		bon.magic_atk = 0; bon.rng_atk = 0
+		bon.stab_def = 0; bon.slash_def = 0; bon.crush_def = 0
+		bon.melee_str = 0; bon.rng_str = 0; bon.pray_bon = 0
 		local i: u32 = 0
 		while i < 11 do
 			local xy: u64 = 0
@@ -744,10 +1124,7 @@ region text
 					eq_amt = nc.equip_amt[i as usize]
 				end
 				if eq_id ~= 0 and eq_amt > 0 then
-					local ia, is_v = ui_item_offence(eq_id)
-					tot_a += ia
-					tot_s += is_v
-					tot_d += ui_item_defence(eq_id)
+					ui_accum_item_bonuses(eq_id, &bon)
 					draw_item_in_slot(fb, bank, eq_id, ex, ey, wh)
 					if eq_amt > 1 then
 						draw_stack_count(fb, bank, ex + 2, ey + 1, eq_amt)
@@ -763,107 +1140,473 @@ region text
 			i += 1
 		end
 
-		// 3. Live Equipment Bonus footer strip (Atk / Str / Def)
+		// 3. Live Equipment Bonus footer strip (Atk/Str/Def + Rng/Mag/Pry)
 		if r.h >= 140 then
-			local fy: i32 = r.y + r.h - 20
-			swfb.draw_rect_filled(fb, r.x + 6, fy - 2, r.w - 12, 18, 0xFF28221A)
-			swfb.draw_rect_outline(fb, r.x + 6, fy - 2, r.w - 12, 18, COL_BORDER)
+			local tot_a: i32 = bon.stab_atk
+			if bon.slash_atk > tot_a then tot_a = bon.slash_atk end
+			if bon.crush_atk > tot_a then tot_a = bon.crush_atk end
+			local tot_d: i32 = bon.stab_def
+			if bon.slash_def > tot_d then tot_d = bon.slash_def end
+			if bon.crush_def > tot_d then tot_d = bon.crush_def end
 			local fp: *const rs578.Rs578Font = ui_font_p12(bank)
-			local ty: i32 = assets.assets_center_y(fp, fy - 2, 18)
-			local bx: i32 = r.x + 12
-			local sec_w: i32 = (r.w - 24) / 3
-			local da: u32 = 0; if tot_a > 0 then da = tot_a as u32 end
-			local ds: u32 = 0; if tot_s > 0 then ds = tot_s as u32 end
-			local dd: u32 = 0; if tot_d > 0 then dd = tot_d as u32 end
-			ui_text(fb, bank, bx, ty, "Atk:", COL_TEXT_ORANGE)
-			local aw: i32 = assets.assets_measure_text(fp, "Atk:")
-			ui_u32(fb, bank, bx + aw + 2, ty, da, COL_TEXT_GOLD)
+			local bx: i32 = r.x + 8
+			local sec_w: i32 = (r.w - 16) / 3
+			if r.h >= 180 then
+				local fy: i32 = r.y + r.h - 34
+				swfb.draw_rect_filled(fb, r.x + 4, fy, r.w - 8, 32, 0xFF28221A)
+				swfb.draw_rect_outline(fb, r.x + 4, fy, r.w - 8, 32, COL_BORDER)
+				local ty0: i32 = assets.assets_center_y(fp, fy + 1, 15)
+				local ty1: i32 = assets.assets_center_y(fp, fy + 16, 15)
 
-			ui_text(fb, bank, bx + sec_w, ty, "Str:", COL_TEXT_ORANGE)
-			local sw_t: i32 = assets.assets_measure_text(fp, "Str:")
-			ui_u32(fb, bank, bx + sec_w + sw_t + 2, ty, ds, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx, ty0, "Atk:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + assets.assets_measure_text(fp, "Atk:") + 1, ty0, tot_a, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx + sec_w, ty0, "Str:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + sec_w + assets.assets_measure_text(fp, "Str:") + 1, ty0, bon.melee_str, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx + sec_w * 2, ty0, "Def:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + sec_w * 2 + assets.assets_measure_text(fp, "Def:") + 1, ty0, tot_d, COL_TEXT_GOLD)
 
-			ui_text(fb, bank, bx + sec_w * 2, ty, "Def:", COL_TEXT_ORANGE)
-			local dw: i32 = assets.assets_measure_text(fp, "Def:")
-			ui_u32(fb, bank, bx + sec_w * 2 + dw + 2, ty, dd, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx, ty1, "Rng:", COL_TEXT_GREEN)
+				ui_i32(fb, bank, bx + assets.assets_measure_text(fp, "Rng:") + 1, ty1, bon.rng_atk, COL_TEXT_WHITE)
+				ui_text(fb, bank, bx + sec_w, ty1, "Mag:", COL_TEXT_CYAN)
+				ui_i32(fb, bank, bx + sec_w + assets.assets_measure_text(fp, "Mag:") + 1, ty1, bon.magic_atk, COL_TEXT_WHITE)
+				ui_text(fb, bank, bx + sec_w * 2, ty1, "Pry:", COL_TEXT_YELLOW)
+				ui_i32(fb, bank, bx + sec_w * 2 + assets.assets_measure_text(fp, "Pry:") + 1, ty1, bon.pray_bon, COL_TEXT_WHITE)
+			else
+				local fy: i32 = r.y + r.h - 20
+				swfb.draw_rect_filled(fb, r.x + 6, fy - 2, r.w - 12, 18, 0xFF28221A)
+				swfb.draw_rect_outline(fb, r.x + 6, fy - 2, r.w - 12, 18, COL_BORDER)
+				local ty: i32 = assets.assets_center_y(fp, fy - 2, 18)
+				ui_text(fb, bank, bx, ty, "Atk:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + assets.assets_measure_text(fp, "Atk:") + 1, ty, tot_a, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx + sec_w, ty, "Str:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + sec_w + assets.assets_measure_text(fp, "Str:") + 1, ty, bon.melee_str, COL_TEXT_GOLD)
+				ui_text(fb, bank, bx + sec_w * 2, ty, "Def:", COL_TEXT_ORANGE)
+				ui_i32(fb, bank, bx + sec_w * 2 + assets.assets_measure_text(fp, "Def:") + 1, ty, tot_d, COL_TEXT_GOLD)
+			end
+		end
+	end
+
+	function prayer_short_label(book: u8, idx: u32): *const u8
+		if book == 0 then
+			match idx
+			when 0  then return "TSk"
+			when 1  then return "BSt"
+			when 2  then return "Cla"
+			when 3  then return "ShE"
+			when 4  then return "MyW"
+			when 5  then return "RSk"
+			when 6  then return "SSt"
+			when 7  then return "IRf"
+			when 8  then return "RRs"
+			when 9  then return "RHl"
+			when 10 then return "PIt"
+			when 11 then return "HkE"
+			when 12 then return "MyL"
+			when 13 then return "SSk"
+			when 14 then return "USt"
+			when 15 then return "InR"
+			when 16 then return "PSu"
+			when 17 then return "PMa"
+			when 18 then return "PMi"
+			when 19 then return "PMe"
+			when 20 then return "Eag"
+			when 21 then return "MyM"
+			when 22 then return "Ret"
+			when 23 then return "Red"
+			when 24 then return "Smi"
+			when 25 then return "Chi"
+			when 26 then return "Pie"
+			else return "---"
+			end
+		end
+		match idx
+		when 0  then return "PIt"
+		when 1  then return "SaW"
+		when 2  then return "SaR"
+		when 3  then return "SaM"
+		when 4  then return "SaS"
+		when 5  then return "Ber"
+		when 6  then return "DSu"
+		when 7  then return "DMa"
+		when 8  then return "DMi"
+		when 9  then return "DMe"
+		when 10 then return "LAt"
+		when 11 then return "LRn"
+		when 12 then return "LMa"
+		when 13 then return "LDe"
+		when 14 then return "LSt"
+		when 15 then return "LEn"
+		when 16 then return "LSp"
+		when 17 then return "Wra"
+		when 18 then return "SSp"
+		when 19 then return "Tur"
+		else return "---"
+		end
+	end
+
+	function prayer_req_lvl(book: u8, idx: u32): u32
+		if book == 0 then
+			match idx
+			when 0  then return 1
+			when 1  then return 4
+			when 2  then return 7
+			when 3  then return 8
+			when 4  then return 9
+			when 5  then return 10
+			when 6  then return 13
+			when 7  then return 16
+			when 8  then return 19
+			when 9  then return 22
+			when 10 then return 25
+			when 11 then return 26
+			when 12 then return 27
+			when 13 then return 28
+			when 14 then return 31
+			when 15 then return 34
+			when 16 then return 35
+			when 17 then return 37
+			when 18 then return 40
+			when 19 then return 43
+			when 20 then return 44
+			when 21 then return 45
+			when 22 then return 46
+			when 23 then return 49
+			when 24 then return 52
+			when 25 then return 60
+			when 26 then return 70
+			else return 99
+			end
+		end
+		match idx
+		when 0  then return 50
+		when 1  then return 50
+		when 2  then return 52
+		when 3  then return 54
+		when 4  then return 56
+		when 5  then return 59
+		when 6  then return 62
+		when 7  then return 65
+		when 8  then return 68
+		when 9  then return 71
+		when 10 then return 74
+		when 11 then return 76
+		when 12 then return 78
+		when 13 then return 80
+		when 14 then return 82
+		when 15 then return 84
+		when 16 then return 86
+		when 17 then return 89
+		when 18 then return 92
+		when 19 then return 95
+		else return 99
 		end
 	end
 
 	function draw_tab_prayer(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Prayer", COL_TEXT_ORANGE)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local book: u8 = 0
 		local mask: u32 = 0
 		local pts: u32 = 1
+		local max_pts: u32 = 1
+		local pray_lvl: u32 = 1
 		if nc ~= nil then
+			book = nc.prayer_book
 			mask = nc.pray_active_mask
 			pts = nc.pray_cur as u32
+			max_pts = nc.pray_max as u32
+			if max_pts == 0 then max_pts = 1 end
+			if nc.skill_lvl[5] > 0 then
+				pray_lvl = nc.skill_lvl[5] as u32
+			end
 		end
-		local py0: i32 = r.y + 20
-		local rh: i32 = clamp_i32((r.h - 48) / 4, 18, 28)
-		local bw: i32 = r.w - 8
-
-		local bg0: u32 = COL_BTN_BG
-		local tc0: u32 = COL_TEXT_WHITE
-		if (mask & (1 << 19)) ~= 0 then
-			bg0 = COL_BTN_CYAN
-			tc0 = COL_TEXT_CYAN
+		if book == 1 then
+			ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Ancient Curses", COL_TEXT_CYAN)
+		else
+			ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Prayer", COL_TEXT_ORANGE)
 		end
-		draw_btn(fb, r.x + 4, py0, bw, rh, bg0)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0), assets.assets_pack_wh(bw, rh), "Protect from Melee", tc0)
 
-		local bg1: u32 = COL_BTN_BG
-		local tc1: u32 = COL_TEXT_WHITE
-		if (mask & (1 << 17)) ~= 0 then
-			bg1 = COL_BTN_CYAN
-			tc1 = COL_TEXT_CYAN
+		local count: u32 = 27
+		local rows: i32 = 6
+		if book == 1 then
+			count = 20
+			rows = 4
 		end
-		draw_btn(fb, r.x + 4, py0 + (rh + 6), bw, rh, bg1)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0 + (rh + 6)), assets.assets_pack_wh(bw, rh), "Protect from Magic", tc1)
-
-		local bg2: u32 = COL_BTN_BG
-		local tc2: u32 = COL_TEXT_WHITE
-		if (mask & (1 << 18)) ~= 0 then
-			bg2 = COL_BTN_CYAN
-			tc2 = COL_TEXT_CYAN
+		local gx0: i32 = r.x + 3
+		local gy0: i32 = r.y + 18
+		local gw: i32 = r.w - 6
+		local gh: i32 = r.h - 40
+		local cw: i32 = gw / 5
+		local ch: i32 = gh / rows
+		if cw >= 12 and ch >= 10 then
+			local idx: u32 = 0
+			while idx < count do
+				local col: i32 = (idx % 5) as i32
+				local row: i32 = (idx / 5) as i32
+				local tx: i32 = gx0 + col * cw + 1
+				local ty: i32 = gy0 + row * ch + 1
+				local tw: i32 = cw - 2
+				local th: i32 = ch - 2
+				local active: bool = (mask & ((1 as u32) << idx)) ~= 0
+				local unlocked: bool = pray_lvl >= prayer_req_lvl(book, idx)
+				local bg: u32 = COL_SLOT_BG
+				local brd: u32 = COL_BORDER
+				local tc: u32 = COL_TEXT_MUTED
+				if active then
+					bg = COL_BTN_CYAN
+					brd = COL_TEXT_CYAN
+					tc = COL_TEXT_CYAN
+				elseif unlocked then
+					bg = COL_BTN_BG
+					brd = COL_BORDER_HI
+					tc = COL_TEXT_WHITE
+				end
+				swfb.draw_rect_filled(fb, tx, ty, tw, th, bg)
+				swfb.draw_rect_outline(fb, tx, ty, tw, th, brd)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(tx, ty), assets.assets_pack_wh(tw, th), prayer_short_label(book, idx), tc)
+				idx += 1
+			end
 		end
-		draw_btn(fb, r.x + 4, py0 + (rh + 6) * 2, bw, rh, bg2)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0 + (rh + 6) * 2), assets.assets_pack_wh(bw, rh), "Protect from Missiles", tc2)
 
-		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
-		local pw_lbl: i32 = assets.assets_measure_text(fb_f, "Prayer: ")
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "Prayer: ", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 4 + pw_lbl, foot_y, pts, COL_TEXT_CYAN)
+		// Footer: Pray: cur/max, [Std|Crs], [QP]
+		local fy: i32 = r.y + r.h - 20
+		local fty: i32 = assets.assets_center_y(fp, fy, 18)
+		ui_u32(fb, bank, r.x + 4, fty, pts, COL_TEXT_CYAN)
+		local pw0: i32 = assets.assets_measure_u32(fp, pts)
+		ui_text(fb, bank, r.x + 4 + pw0, fty, "/", COL_TEXT_MUTED)
+		local sw0: i32 = assets.assets_measure_text(fp, "/")
+		ui_u32(fb, bank, r.x + 4 + pw0 + sw0, fty, max_pts, COL_TEXT_GOLD)
+
+		local qp_w: i32 = 28
+		local bk_w: i32 = 44
+		local qp_x: i32 = r.x + r.w - 4 - qp_w
+		local bk_x: i32 = qp_x - 3 - bk_w
+		draw_btn(fb, bk_x, fy, bk_w, 18, COL_BTN_BG)
+		if book == 1 then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(bk_x, fy), assets.assets_pack_wh(bk_w, 18), "Curse", COL_TEXT_CYAN)
+		else
+			ui_text_centered(fb, bank, assets.assets_pack_xy(bk_x, fy), assets.assets_pack_wh(bk_w, 18), "Std", COL_TEXT_GOLD)
+		end
+		local qp_bg: u32 = COL_BTN_BG
+		if mask ~= 0 then qp_bg = COL_BTN_CYAN end
+		draw_btn(fb, qp_x, fy, qp_w, 18, qp_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(qp_x, fy), assets.assets_pack_wh(qp_w, 18), "QP", COL_TEXT_WHITE)
 	end
 
-	function draw_tab_magic(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Magic", COL_TEXT_ORANGE)
-		local sy0: i32 = r.y + 20
-		local rh: i32 = clamp_i32((r.h - 36) / 4, 18, 34)
-		local bw: i32 = r.w - 8
+	function magic_grid_spell(book: u8, page: u8, slot: u32): u16
+		if book == 0 then
+			if page == 0 then
+				match slot
+				when 0 then return SPELL_WIND_STRIKE
+				when 1 then return SPELL_WATER_STRIKE
+				when 2 then return SPELL_EARTH_STRIKE
+				when 3 then return SPELL_FIRE_STRIKE
+				when 4 then return SPELL_WIND_BOLT
+				when 5 then return SPELL_WATER_BOLT
+				when 6 then return SPELL_EARTH_BOLT
+				when 7 then return SPELL_FIRE_BOLT
+				when 8 then return SPELL_WIND_BLAST
+				when 9 then return SPELL_FIRE_BLAST
+				else return 0
+				end
+			else
+				match slot
+				when 0 then return SPELL_WIND_WAVE
+				when 1 then return SPELL_FIRE_WAVE
+				when 2 then return SPELL_FIRE_SURGE
+				when 3 then return SPELL_BIND
+				when 4 then return SPELL_SNARE
+				when 5 then return SPELL_ENTANGLE
+				when 6 then return SPELL_HOME_TELEPORT
+				when 7 then return SPELL_LUMBRIDGE_TELE
+				when 8 then return SPELL_HIGH_ALCH
+				else return 0
+				end
+			end
+		elseif book == 1 then
+			match slot
+			when 0 then return SPELL_ICE_BLITZ
+			when 1 then return SPELL_ICE_BARRAGE
+			when 2 then return SPELL_BLOOD_BLITZ
+			when 3 then return SPELL_BLOOD_BARRAGE
+			else return 0
+			end
+		elseif book == 2 then
+			if slot == 0 then return SPELL_VENGEANCE end
+			return 0
+		end
+		return 0
+	end
+
+	function spell_req_lvl(sp: u16): u32
+		match sp
+		when SPELL_WIND_STRIKE    then return 1
+		when SPELL_WATER_STRIKE   then return 5
+		when SPELL_EARTH_STRIKE   then return 9
+		when SPELL_FIRE_STRIKE    then return 13
+		when SPELL_WIND_BOLT      then return 17
+		when SPELL_WATER_BOLT     then return 23
+		when SPELL_EARTH_BOLT     then return 29
+		when SPELL_FIRE_BOLT      then return 35
+		when SPELL_WIND_BLAST     then return 41
+		when SPELL_FIRE_BLAST     then return 59
+		when SPELL_WIND_WAVE      then return 62
+		when SPELL_FIRE_WAVE      then return 75
+		when SPELL_FIRE_SURGE     then return 95
+		when SPELL_BIND           then return 20
+		when SPELL_SNARE          then return 50
+		when SPELL_ENTANGLE       then return 79
+		when SPELL_ICE_BLITZ      then return 82
+		when SPELL_ICE_BARRAGE    then return 94
+		when SPELL_BLOOD_BLITZ    then return 80
+		when SPELL_BLOOD_BARRAGE  then return 92
+		when SPELL_VENGEANCE      then return 94
+		when SPELL_HOME_TELEPORT  then return 1
+		when SPELL_LUMBRIDGE_TELE then return 31
+		when SPELL_HIGH_ALCH      then return 55
+		else return 99
+		end
+	end
+
+	function spell_is_self_or_tele(sp: u16): bool
+		return sp == SPELL_VENGEANCE or sp == SPELL_HOME_TELEPORT or sp == SPELL_LUMBRIDGE_TELE
+	end
+
+	function spell_is_combat(sp: u16): bool
+		return sp ~= 0 and not spell_is_self_or_tele(sp) and sp ~= SPELL_HIGH_ALCH
+	end
+
+	function draw_tab_magic(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local book: u8 = 0
+		local mag_lvl: u32 = 1
+		local ac_sp: u16 = 0
+		local ac_def: u8 = 0
+		if nc ~= nil then
+			book = nc.spellbook
+			if nc.skill_lvl[6] > 0 then mag_lvl = nc.skill_lvl[6] as u32 end
+			ac_sp = nc.autocast_spell
+			ac_def = nc.autocast_def
+		end
+		local page: u8 = 0
+		local cast_sp: u16 = 0
 		local last_sp: u16 = 0
+		local ac_mode: u8 = 0
 		if ui ~= nil then
+			page = ui.magic_page
+			cast_sp = ui.cast_spell_id
 			last_sp = ui.last_spell_id
+			ac_mode = ui.autocast_select_mode
+		end
+		if book ~= 0 then page = 0 end
+
+		if book == 1 then
+			ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Ancient Magicks", COL_TEXT_CYAN)
+		elseif book == 2 then
+			ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Lunar Spells", COL_TEXT_GOLD)
+		else
+			ui_text_bold(fb, bank, r.x + 4, r.y + 2, "Modern Magic", COL_TEXT_ORANGE)
+		end
+		if ac_mode ~= 0 then
+			ui_text(fb, bank, r.x + r.w - 50, r.y + 2, "Pick AC", COL_TEXT_CYAN)
+		elseif book == 0 then
+			if page == 0 then
+				ui_text(fb, bank, r.x + r.w - 24, r.y + 2, "1/2", COL_TEXT_MUTED)
+			else
+				ui_text(fb, bank, r.x + r.w - 24, r.y + 2, "2/2", COL_TEXT_MUTED)
+			end
 		end
 
-		local bg0: u32 = COL_BTN_BG
-		if last_sp == 1 then bg0 = COL_BTN_ACTIVE end
-		draw_btn(fb, r.x + 4, sy0, bw, rh, bg0)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0), assets.assets_pack_wh(bw, rh), "Wind Strike (1)", COL_TEXT_WHITE)
+		local sy0: i32 = r.y + 20
+		local grid_h: i32 = r.h - 46
+		local rh: i32 = clamp_i32((grid_h - 16) / 5, 16, 28)
+		local col_w: i32 = (r.w - 12) / 2
+		if col_w < 24 then col_w = 24 end
+		local c0x: i32 = r.x + 4
+		local c1x: i32 = r.x + 8 + col_w
+		local slot: u32 = 0
+		while slot < 10 do
+			local sp: u16 = magic_grid_spell(book, page, slot)
+			if sp ~= 0 then
+				local row: i32 = (slot / 2) as i32
+				local sx: i32 = c0x
+				if (slot & 1) ~= 0 then sx = c1x end
+				local sy: i32 = sy0 + row * (rh + 3)
+				local unlocked: bool = mag_lvl >= spell_req_lvl(sp)
+				local bg: u32 = COL_SLOT_BG
+				local brd: u32 = COL_BORDER
+				local tc: u32 = COL_TEXT_MUTED
+				if unlocked then
+					bg = COL_BTN_BG
+					brd = COL_BORDER_HI
+					tc = COL_TEXT_WHITE
+				end
+				if last_sp == sp then bg = COL_BTN_ACTIVE end
+				if ac_sp == sp then
+					bg = COL_BTN_CYAN
+					brd = COL_TEXT_CYAN
+					tc = COL_TEXT_CYAN
+				end
+				if cast_sp == sp then
+					brd = COL_TEXT_GOLD
+					tc = COL_TEXT_YELLOW
+				end
+				swfb.draw_rect_filled(fb, sx, sy, col_w, rh, bg)
+				swfb.draw_rect_outline(fb, sx, sy, col_w, rh, brd)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(sx, sy), assets.assets_pack_wh(col_w, rh), spell_short_name(sp), tc)
+			end
+			slot += 1
+		end
 
-		local bg1: u32 = COL_BTN_BG
-		if last_sp == 2 then bg1 = COL_BTN_ACTIVE end
-		draw_btn(fb, r.x + 4, sy0 + (rh + 4), bw, rh, bg1)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4)), assets.assets_pack_wh(bw, rh), "Fire Surge (95)", COL_TEXT_ORANGE)
+		// Bottom control bar: [Pg] [M] [A] [L] [Auto] [Def]
+		local by: i32 = r.y + r.h - 22
+		local bh: i32 = 18
+		local tot_w: i32 = r.w - 8
+		local bw6: i32 = (tot_w - 10) / 6
+		if bw6 < 18 then bw6 = 18 end
+		local bx0: i32 = r.x + 4
 
-		local bg2: u32 = COL_BTN_BG
-		if last_sp == 3 then bg2 = COL_BTN_ACTIVE end
-		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 2, bw, rh, bg2)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4) * 2), assets.assets_pack_wh(bw, rh), "Ice Barrage (94)", COL_TEXT_CYAN)
+		// 0: Page toggle
+		local pg_bg: u32 = COL_BTN_BG
+		if book == 0 and page ~= 0 then pg_bg = COL_BTN_ACTIVE end
+		draw_btn(fb, bx0, by, bw6, bh, pg_bg)
+		if page == 0 then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(bx0, by), assets.assets_pack_wh(bw6, bh), ">", COL_TEXT_GOLD)
+		else
+			ui_text_centered(fb, bank, assets.assets_pack_xy(bx0, by), assets.assets_pack_wh(bw6, bh), "<", COL_TEXT_GOLD)
+		end
 
-		local bg3: u32 = COL_BTN_BG
-		if last_sp == 4 then bg3 = COL_BTN_ACTIVE end
-		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 3, bw, rh, bg3)
-		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4) * 3), assets.assets_pack_wh(bw, rh), "Vengeance (94)", COL_TEXT_GOLD)
+		// 1: Mod
+		local bx1: i32 = bx0 + bw6 + 2
+		local m_bg: u32 = COL_BTN_BG; if book == 0 then m_bg = COL_BTN_ACTIVE end
+		draw_btn(fb, bx1, by, bw6, bh, m_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(bx1, by), assets.assets_pack_wh(bw6, bh), "Mod", COL_TEXT_WHITE)
+
+		// 2: Anc
+		local bx2: i32 = bx1 + bw6 + 2
+		local a_bg: u32 = COL_BTN_BG; if book == 1 then a_bg = COL_BTN_CYAN end
+		draw_btn(fb, bx2, by, bw6, bh, a_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(bx2, by), assets.assets_pack_wh(bw6, bh), "Anc", COL_TEXT_CYAN)
+
+		// 3: Lun
+		local bx3: i32 = bx2 + bw6 + 2
+		local l_bg: u32 = COL_BTN_BG; if book == 2 then l_bg = COL_BTN_ACTIVE end
+		draw_btn(fb, bx3, by, bw6, bh, l_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(bx3, by), assets.assets_pack_wh(bw6, bh), "Lun", COL_TEXT_GOLD)
+
+		// 4: Auto
+		local bx4: i32 = bx3 + bw6 + 2
+		local ac_bg: u32 = COL_BTN_BG
+		if ac_mode ~= 0 or ac_sp ~= 0 then ac_bg = COL_BTN_CYAN end
+		draw_btn(fb, bx4, by, bw6, bh, ac_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(bx4, by), assets.assets_pack_wh(bw6, bh), "AC", COL_TEXT_WHITE)
+
+		// 5: Def
+		local bx5: i32 = bx4 + bw6 + 2
+		local dw: i32 = (r.x + r.w - 4) - bx5
+		if dw < 14 then dw = 14 end
+		local df_bg: u32 = COL_BTN_BG
+		if ac_def ~= 0 then df_bg = COL_BTN_ACTIVE end
+		draw_btn(fb, bx5, by, dw, bh, df_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(bx5, by), assets.assets_pack_wh(dw, bh), "Def", COL_TEXT_WHITE)
 	end
 
 	// ---- Public 14-Tab Stone HUD Renderer ----
@@ -897,7 +1640,7 @@ region text
 		when 5 then
 			draw_tab_prayer(fb, &r, nc, bank)
 		when 6 then
-			draw_tab_magic(fb, &r, bank, ui)
+			draw_tab_magic(fb, &r, nc, bank, ui)
 		when 7 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Clan Chat", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
@@ -1145,26 +1888,61 @@ region text
 			local by0: i32 = r.y + 30
 			local bh: i32 = clamp_i32((r.h - 46) / 4, 16, 28)
 			local bw: i32 = r.w - 8
-			local changed: bool = false
+			local wep_id: u32 = 0
+			if nc ~= nil and nc.equip_amt[3] > 0 then
+				wep_id = nc.equip_id[3]
+			end
+			local cat: u32 = ui_weapon_category(wep_id)
+			local is_4s: bool = ui_weapon_is_4style(cat)
+
 			if pt_in_rect(mx, my, r.x + 4, by0, bw, bh) then
 				ui.combat_style = 0
-				changed = true
+				if is_online(nc) then
+					nc.combat_style = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_STYLE, 0, 0)
+				end
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4), bw, bh) then
 				ui.combat_style = 1
-				changed = true
+				if is_online(nc) then
+					nc.combat_style = 1
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_STYLE, 1, 0)
+				end
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4) * 2, bw, bh) then
-				ui.combat_style = 2
-				changed = true
+				local st: u8 = 2
+				if is_4s then
+					local hw: i32 = (bw - 4) / 2
+					if mx >= r.x + 4 + hw + 4 then
+						st = 3
+					end
+				end
+				ui.combat_style = st
+				if is_online(nc) then
+					nc.combat_style = st
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_STYLE, st, 0)
+				end
 			elseif pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4) * 3, bw, bh) then
 				if ui.auto_retaliate ~= 0 then
 					ui.auto_retaliate = 0
 				else
 					ui.auto_retaliate = 1
 				end
-				changed = true
-			end
-			if changed and is_online(nc) then
-				netc.net_client_send_skill_action(nc, 8, ui.combat_style, ui.auto_retaliate as u16)
+				if is_online(nc) then
+					nc.auto_retaliate = ui.auto_retaliate
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_AUTO_RET, ui.auto_retaliate, 0)
+				end
+			elseif r.h >= 188 and pt_in_rect(mx, my, r.x + 4, by0 + (bh + 4) * 4, bw, 24) then
+				ui.spec_armed = ui.spec_armed ^ 1
+				if is_online(nc) then
+					nc.spec_armed = ui.spec_armed
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_SPEC_TOGGLE, ui.spec_armed, 0)
+				end
+			elseif r.h >= 216 and pt_in_rect(mx, my, r.x + 4, r.y + 204, bw, 16) then
+				if is_online(nc) and nc.autocast_spell ~= 0 then
+					nc.autocast_spell = 0
+					nc.autocast_def = 0
+					ui.autocast_spell = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_AUTOCAST, 0, 0)
+				end
 			end
 			return UI_ACT_NONE
 		when 3 then
@@ -1230,37 +2008,189 @@ region text
 			end
 			return UI_ACT_NONE
 		when 5 then
-			local py0: i32 = r.y + 20
-			local rh: i32 = clamp_i32((r.h - 48) / 4, 18, 28)
-			local bw: i32 = r.w - 8
+			local book: u8 = 0
+			if nc ~= nil then
+				book = nc.prayer_book
+			end
+			local count: u32 = 27
+			local rows: i32 = 6
+			if book == 1 then
+				count = 20
+				rows = 4
+			end
+			local gx0: i32 = r.x + 3
+			local gy0: i32 = r.y + 18
+			local gw: i32 = r.w - 6
+			local gh: i32 = r.h - 40
+			local cw: i32 = gw / 5
+			local ch: i32 = gh / rows
 			if is_online(nc) then
-				if pt_in_rect(mx, my, r.x + 4, py0, bw, rh) then
-					netc.net_client_send_toggle_prayer(nc, 0, 19)
-				elseif pt_in_rect(mx, my, r.x + 4, py0 + (rh + 6), bw, rh) then
-					netc.net_client_send_toggle_prayer(nc, 0, 17)
-				elseif pt_in_rect(mx, my, r.x + 4, py0 + (rh + 6) * 2, bw, rh) then
-					netc.net_client_send_toggle_prayer(nc, 0, 18)
+				// Footer buttons: [Std|Curse] and [QP]
+				local fy: i32 = r.y + r.h - 20
+				local qp_w: i32 = 28
+				local bk_w: i32 = 44
+				local qp_x: i32 = r.x + r.w - 4 - qp_w
+				local bk_x: i32 = qp_x - 3 - bk_w
+				if pt_in_rect(mx, my, bk_x, fy, bk_w, 18) then
+					local nb: u8 = 1
+					if book == 1 then nb = 0 end
+					nc.prayer_book = nb
+					nc.pray_active_mask = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_PRAYER_BOOK, nb, 0)
+					return UI_ACT_NONE
+				elseif pt_in_rect(mx, my, qp_x, fy, qp_w, 18) then
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_QUICK_PRAYER, 0, 0)
+					return UI_ACT_NONE
+				end
+				if cw >= 12 and ch >= 10 and pt_in_rect(mx, my, gx0, gy0, cw * 5, ch * rows) then
+					local col: i32 = (mx - gx0) / cw
+					local row: i32 = (my - gy0) / ch
+					if col >= 0 and col < 5 and row >= 0 and row < rows then
+						local idx: u32 = (row * 5 + col) as u32
+						if idx < count then
+							netc.net_client_send_toggle_prayer(nc, book, idx as u8)
+						end
+					end
 				end
 			end
 			return UI_ACT_NONE
 		when 6 then
-			local sy0: i32 = r.y + 20
-			local rh: i32 = clamp_i32((r.h - 36) / 4, 18, 34)
-			local bw: i32 = r.w - 8
-			local spell_id: u16 = 0
-			if pt_in_rect(mx, my, r.x + 4, sy0, bw, rh) then
-				spell_id = 1
-			elseif pt_in_rect(mx, my, r.x + 4, sy0 + (rh + 4), bw, rh) then
-				spell_id = 2
-			elseif pt_in_rect(mx, my, r.x + 4, sy0 + (rh + 4) * 2, bw, rh) then
-				spell_id = 3
-			elseif pt_in_rect(mx, my, r.x + 4, sy0 + (rh + 4) * 3, bw, rh) then
-				spell_id = 4
+			local book: u8 = 0
+			if nc ~= nil then
+				book = nc.spellbook
 			end
+			local page: u8 = ui.magic_page
+			if book ~= 0 then page = 0 end
+
+			// Bottom control bar: [Pg] [Mod] [Anc] [Lun] [AC] [Def]
+			local by: i32 = r.y + r.h - 22
+			local bh: i32 = 18
+			local tot_w: i32 = r.w - 8
+			local bw6: i32 = (tot_w - 10) / 6
+			if bw6 < 18 then bw6 = 18 end
+			local bx0: i32 = r.x + 4
+			local bx1: i32 = bx0 + bw6 + 2
+			local bx2: i32 = bx1 + bw6 + 2
+			local bx3: i32 = bx2 + bw6 + 2
+			local bx4: i32 = bx3 + bw6 + 2
+			local bx5: i32 = bx4 + bw6 + 2
+			local dw: i32 = (r.x + r.w - 4) - bx5
+			if dw < 14 then dw = 14 end
+
+			if pt_in_rect(mx, my, bx0, by, bw6, bh) then
+				if book == 0 then
+					ui.magic_page = ui.magic_page ^ 1
+				end
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, bx1, by, bw6, bh) then
+				if is_online(nc) then
+					nc.spellbook = 0
+					nc.autocast_spell = 0
+					nc.autocast_def = 0
+					ui.magic_page = 0
+					ui.cast_spell_id = 0
+					ui.autocast_spell = 0
+					ui.autocast_select_mode = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_SPELLBOOK, 0, 0)
+				end
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, bx2, by, bw6, bh) then
+				if is_online(nc) then
+					nc.spellbook = 1
+					nc.autocast_spell = 0
+					nc.autocast_def = 0
+					ui.magic_page = 0
+					ui.cast_spell_id = 0
+					ui.autocast_spell = 0
+					ui.autocast_select_mode = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_SPELLBOOK, 1, 0)
+				end
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, bx3, by, bw6, bh) then
+				if is_online(nc) then
+					nc.spellbook = 2
+					nc.autocast_spell = 0
+					nc.autocast_def = 0
+					ui.magic_page = 0
+					ui.cast_spell_id = 0
+					ui.autocast_spell = 0
+					ui.autocast_select_mode = 0
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_SPELLBOOK, 2, 0)
+				end
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, bx4, by, bw6, bh) then
+				if is_online(nc) then
+					if ui.autocast_select_mode ~= 0 then
+						ui.autocast_select_mode = 0
+						if nc.autocast_spell ~= 0 then
+							nc.autocast_spell = 0
+							nc.autocast_def = 0
+							ui.autocast_spell = 0
+							netc.net_client_send_combat_cmd(nc, COMBAT_CMD_AUTOCAST, 0, 0)
+						end
+					else
+						ui.autocast_select_mode = 1
+						ui.cast_spell_id = 0
+					end
+				end
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, bx5, by, dw, bh) then
+				if is_online(nc) and nc.autocast_spell ~= 0 then
+					local nd: u8 = nc.autocast_def ^ 1
+					nc.autocast_def = nd
+					netc.net_client_send_combat_cmd(nc, COMBAT_CMD_AUTOCAST, nd, nc.autocast_spell)
+				end
+				return UI_ACT_NONE
+			end
+
+			// 2x5 Spell Grid
+			local sy0: i32 = r.y + 20
+			local grid_h: i32 = r.h - 46
+			local rh: i32 = clamp_i32((grid_h - 16) / 5, 16, 28)
+			local col_w: i32 = (r.w - 12) / 2
+			if col_w < 24 then col_w = 24 end
+			local c0x: i32 = r.x + 4
+			local c1x: i32 = r.x + 8 + col_w
+			local spell_id: u16 = 0
+			local slot: u32 = 0
+			while slot < 10 do
+				local sp: u16 = magic_grid_spell(book, page, slot)
+				if sp ~= 0 then
+					local row: i32 = (slot / 2) as i32
+					local sx: i32 = c0x
+					if (slot & 1) ~= 0 then sx = c1x end
+					local sy: i32 = sy0 + row * (rh + 3)
+					if pt_in_rect(mx, my, sx, sy, col_w, rh) then
+						spell_id = sp
+						break
+					end
+				end
+				slot += 1
+			end
+
 			if spell_id ~= 0 and is_online(nc) then
-				if netc.net_client_send_cast_spell(nc, spell_id, 0) then
-					ui.last_spell_id = spell_id
-					return UI_ACT_CAST_SPELL_VFX | ((spell_id as u32) << 8)
+				if ui.autocast_select_mode ~= 0 then
+					ui.autocast_select_mode = 0
+					if spell_is_combat(spell_id) then
+						nc.autocast_spell = spell_id
+						ui.autocast_spell = spell_id
+						netc.net_client_send_combat_cmd(nc, COMBAT_CMD_AUTOCAST, nc.autocast_def, spell_id)
+					end
+					return UI_ACT_NONE
+				end
+				if ui.interactive_cast_mode == 0 or spell_is_self_or_tele(spell_id) then
+					if netc.net_client_send_cast_spell(nc, spell_id, 0) then
+						ui.last_spell_id = spell_id
+						ui.cast_spell_id = 0
+						return UI_ACT_CAST_SPELL_VFX | ((spell_id as u32) << 8)
+					end
+				else
+					if ui.cast_spell_id == spell_id then
+						ui.cast_spell_id = 0
+					else
+						ui.cast_spell_id = spell_id
+						ui.last_spell_id = spell_id
+					end
 				end
 			end
 			return UI_ACT_NONE
