@@ -11,6 +11,7 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/random.asm" as rng
 import "build/gen/common/types.hydro.asm" as types
 import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/server/world.hydro.asm" as world
 import "build/gen/engine/sim/container.hydro.asm" as cont
 import "build/gen/engine/sim/varp.hydro.asm" as varp_mod
@@ -42,11 +43,12 @@ export const MAX_WIRE_FRAME: usize     = 530 // 2B len + 512B max plaintext + 16
 export const POLLER_MEM_QWORDS: usize  = 256
 export const POLLER_MEM_BYTES: usize   = 2048
 
-const LISTEN_USER_DATA: u64 = 0xFFFF
-const STOP_USER_DATA: u64   = 0xFFFE
-const MAX_ACCEPTS_PER_STEP: u32 = 16
+const LISTEN_USER_DATA: u64     = 0xFFFF
+const STOP_USER_DATA: u64       = 0xFFFE
+const MAX_ACCEPTS_PER_STEP: u32 = 15
 const MAX_FRAMES_PER_DRAIN: u32 = 32
 const MAX_WALKS_PER_TICK: u8    = 4
+const MAX_TX_DYN_CAP: usize     = 1048576 // 1 MiB ceiling prevents u32 tx_len wrap & slow-reader OOM
 
 export struct ConnSlot
 	fd:                i64
@@ -188,15 +190,22 @@ region text
 	end
 
 	function tx_grow(slot: *ConnSlot, need_total: usize): bool
+		if need_total > MAX_TX_DYN_CAP then
+			return false
+		end
 		local cur_cap: usize = tx_buf_cap(slot)
 		local new_cap: usize = cur_cap * 2
 		if new_cap < 16384 then new_cap = 16384 end
 		while new_cap < need_total do
 			local next_c: usize = new_cap * 2
-			if next_c <= new_cap then
-				return false
+			if next_c <= new_cap or next_c > MAX_TX_DYN_CAP then
+				new_cap = MAX_TX_DYN_CAP
+				break
 			end
 			new_cap = next_c
+		end
+		if new_cap < need_total then
+			return false
 		end
 		local nmem: *u8 = vm.alloc_rw(new_cap)
 		if nmem == (0 as *u8) then
@@ -261,7 +270,7 @@ region text
 			if chunk > contig then
 				chunk = contig
 			end
-			local n: isize = nbsend.send_some(slot.fd as i32, ((buf as u64) + (head as u64)) as *const u8, chunk)
+			local n: isize = nbsend.send_some(slot.fd, ((buf as u64) + (head as u64)) as *const u8, chunk)
 			if n > 0 then
 				slot.tx_head = ((head + (n as usize)) & mask) as u32
 				slot.tx_len -= n as u32
@@ -578,8 +587,8 @@ region text
 			osnet.set_nonblock(cfd, 1)
 			osnet.set_sockopt(cfd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
 
-			// Find a free connection slot; if all full, evict oldest idle pre-handshake (CONN_HS_MSG1) slot
-			// so unauthenticated raw TCP socket floods cannot lock out legitimate players.
+			// Find a free connection slot; if all full, evict oldest unauthenticated pre-world slot
+			// (excluding slots accepted in this same step so burst traffic cannot self-evict before drain_conn).
 			local free_idx: u32 = MAX_CONNS
 			local oldest_pre: u32 = MAX_CONNS
 			local oldest_dl: u64 = 0xFFFFFFFFFFFFFFFF
@@ -589,7 +598,7 @@ region text
 				if st_i == CONN_FREE then
 					free_idx = i
 					break
-				elseif st_i == CONN_HS_MSG1 and r.conns[i as usize].rx_len == 0 then
+				elseif st_i < CONN_IN_WORLD and (accepted_mask & ((1 as u32) << i)) == 0 then
 					if r.conns[i as usize].deadline_ns < oldest_dl then
 						oldest_dl = r.conns[i as usize].deadline_ns
 						oldest_pre = i
@@ -1195,6 +1204,26 @@ region text
 				ny -= 3200
 			end
 			if nx < 64 and ny < 64 and (ares.new_plane as u32) < 4 then
+				// Authoritative proximity checks for Lumbridge staircases so spoofed C2S_INTERACT_LOC coords cannot remote-teleport
+				local tele_ok: bool = true
+				if obj_id >= 36773 and obj_id <= 36775 then
+					if abs_diff_u32(p.x as u32, 5) > 4 or abs_diff_u32(p.y as u32, 9) > 4 then
+						tele_ok = false
+					end
+				elseif obj_id >= 36776 and obj_id <= 36778 then
+					if abs_diff_u32(p.x as u32, 5) > 4 or abs_diff_u32(p.y as u32, 28) > 4 then
+						tele_ok = false
+					end
+				end
+				if tele_ok then
+					local dest_g: *const col.CollisionPlane = world.world_grid(r.world, ares.new_plane)
+					if (col.clip_get(dest_g, nx, ny) & (types.CLIP_GROUND | types.CLIP_LOC)) ~= 0 then
+						tele_ok = false
+					end
+				end
+				if not tele_ok then
+					return 1
+				end
 				slot.bank_open = 0
 				p.x = nx as u16
 				p.y = ny as u16
@@ -1239,9 +1268,12 @@ region text
 			end
 			return 1
 		elseif ares.effect == region_vm.REGION_EFFECT_OPEN_BANK then
-			slot.bank_open = 1
-			if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
-				return -1
+			// Authoritative Lumbridge Castle 2nd-floor bank room check (plane 2, tiles [5..15, 13..24])
+			if p.plane == 2 and p.x >= 5 and p.x <= 15 and p.y >= 13 and p.y <= 24 then
+				slot.bank_open = 1
+				if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
+					return -1
+				end
 			end
 			return 1
 		elseif ares.effect == region_vm.REGION_EFFECT_MESSAGE then
@@ -1422,6 +1454,13 @@ region text
 	function handle_item_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, packed_op: u32, iid: u32): i32
 		if r.sim == (0 as *gameplay.SimWorld) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
 			return 1
+		end
+		local cid_chk: u32 = packed_op & 0xFF
+		local act_chk: u32 = (packed_op >> 16) & 0xFF
+		if cid_chk == (gameplay.CONT_BANK as u32) or (act_chk >= 4 and act_chk <= 7) then
+			if slot.bank_open == 0 then
+				return 1
+			end
 		end
 		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 		local prev_inv_id: [28]u32
@@ -2194,6 +2233,10 @@ region text
 			end
 			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
 				handle_hot_reload(r)
+			end
+			// Persist monotonic world.tick_count periodically when token auth is active so even SIGKILL cannot resurrect expired tokens
+			if r.persist ~= (0 as *persist.PersistStore) and r.require_auth_token ~= 0 and (r.world.tick_count % 2) == 0 then
+				persist.persist_save_world_tick(r.persist, r.world.tick_count, false)
 			end
 			r.next_tick_ns += r.tick_ns
 			if now_ns >= r.next_tick_ns + r.tick_ns * 4 then

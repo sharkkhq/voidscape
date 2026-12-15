@@ -1937,7 +1937,7 @@ region text
 
 		if cres.freeze_applied ~= 0 then
 			s.npc_freeze_until[nidx] = cres.freeze_until_tick
-			w.npc_freeze_until[nidx] = cres.freeze_until_tick as u64
+			w.npc_freeze_until[nidx] = w.tick_count + ((cres.freeze_until_tick - now_tick) as u64)
 		end
 
 		local r_dmg: u64 = rng_next(&p.combat_rng)

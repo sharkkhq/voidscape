@@ -76,7 +76,7 @@ elseif_abi win64
 			end
 		end
 
-		// hydro: function send_some(fd: i32, buf: *const u8, len: usize): isize
+		// hydro: function send_some(fd: i64, buf: *const u8, len: usize): isize
 		if_abi win64
 			contract send_some
 				inputs    abi.arg0, abi.arg1, abi.arg2

@@ -397,10 +397,8 @@ region text
 		if rc < 0 then
 			return false
 		end
-		if kkv.sync(db) < 0 then
-			return false
-		end
-		return true
+		ps._pad[0] = 1
+		return persist_sync_if_dirty(ps)
 	end
 
 end

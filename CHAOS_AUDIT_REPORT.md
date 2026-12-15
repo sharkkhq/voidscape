@@ -110,9 +110,31 @@ Generated via native **Hydro + Sapphire** integration with [`sharkkhq/vapor`](ht
 
 ---
 
-## 4. Recommended Fix Priority Order
+## 4. Resolution & Before/After Verification Scorecard (All P0 + P1 Fixed)
 
-1. **P0 — Durability & Economy Conservation**: Add `SIGTERM`/`SIGINT` graceful shutdown + periodic autosave + atomic persistence on GE settlement; enforce maker-price `u64` / `INT32_MAX` settlement cap before matching; make `credit_player_item` atomic/fallible (or overflow to GE collection box) so items/GP can never vaporize.
-2. **P0 — Server Security & Stability**: Cap `accept_pending`/`drain_conn` per tick + enforce 4-walk/tick coalescing; gate `C2S_SKILL_ACTION(100)` and `C2S_BANK_OP` with server-side proximity/session checks; reject `C2S_PING` pre-auth; handle `C2S_CHAT`; flush `tx_buf` incrementally during `handle_login`; persist `world.tick_count` (or use wall-clock UTC + nonce) for `SessionToken`; fix `reactor_configure_auth` rollback on invalid key; fix Darwin `SO_NOSIGPIPE` & Win64 partial-send contract in `net/nb_send.asm`.
-3. **P0 — Memory Safety & Client Resilience**: Bounds-check `vert_count <= 1024` & `face_count <= 2048` in `precompute_model_lighting`; cap `vpak_extract_alloc` `raw_size`; guard `camera_update` against singular `fov`/`near==far` & fix `sqrt_f32` initial guess; gate `client/net_client.hydro` handlers on `logged_in`, raise `MAX_OPEN_CT`/`RX_BUF_CAP` to match protocol, reject duplicate `S2C_LOGIN_OK` & duplicate GPI/GNI IDs, fix 16-bit `S2C_COMBAT_HIT` matching, clear all state on disconnect, and reject `step_q16 == 0` in `audio/mixer.hydro`.
-4. **P1 — Performance**: Fix `reactor_step` sleep to `ceil_ms` + `POLL_READ` readiness (198 Hz -> ~1.7 Hz idle); check `stat` `mtime`/size before `handle_hot_reload` reads/mmaps; offload or batch `fsync`; replace O(N²) `rpak_validate_archive` duplicate check with hash/sort (covering `N > 8192` too!); optimize `vpak_scene_render` (spatial bucketing, precomputed static ground slopes, front-to-back sort, SIMD scanline rasterizer) to get Lumbridge 1280×720 well under 16.67 ms/frame.
+All P0 and P1 findings above (plus follow-up adversarial review findings from Carbon) have been resolved and verified end-to-end (`make check`, `make test` 26/26, `make test-vapor-chaos`, `make audit-release` 15/15 cross-OS/arch binaries, and `x86_64 == aarch64` `qemu-aarch64` bit-exact VAPOR parity):
+
+### Invariant Flip Summary
+| Suite | Before Fixes | After Fixes | Cross-Arch / Contracts |
+|---|---|---|---|
+| `make test-vapor-econ-world` | **11/11 `[CAUGHT]`** (all shrunk via `ddmin`) | **11/11 `[HOLD]`** (`0` breaks) | 529/529 contracts; **11/11 bit-exact `x86_64 == aarch64`** |
+| `make test-vapor-net-persist` | **1 `[HOLD]` / 7 `[CAUGHT]`** | **8/8 `[HOLD]`** (`0` breaks) | 1,346/1,346 contracts |
+| `make test-vapor-client-render` | **12/12 `[CAUGHT]`** | **12/12 `[HOLD]`** (`0` breaks) | 615/615 contracts |
+| `make test-live-chaos` (Server) | **2 `[HOLD]` / 8 `[CAUGHT]`** | **10/10 `[HOLD]`** | Real `voidscape-server` + TCP fault proxy |
+| `make test` (Existing Suite) | 26/26 PASS | **26/26 PASS** | + strengthened negative bank-auth check in `m11` |
+| `make audit-release` | — | **15/15 binaries** | `sysv_x64`, `aapcs64`, `darwin_a64`, `darwin_x64`, `win64_a64` |
+
+### Before vs. After Performance Metrics
+| Benchmark / Metric | Before | After | Improvement |
+|---|---:|---:|---:|
+| Idle server wakeups (`0` clients) | `198.5 /sec` | **`1.7 /sec`** | **116× fewer wakeups** |
+| Untouched `.rpak` hot-reload reads (`6s`) | `10,356 B` (`2 syscr`, `272 KiB` mmap) | **`0 B` (`0 syscr`)** | **Zero read/alloc churn** |
+| `SIGTERM` clean shutdown exit code | `-15` (killed, 0 saves) | **`0`** (0 ms wake, saves all) | Clean durability |
+| 14-peer simultaneous `conn_close` `fsync` (disk) | `31.7–38.9 ms` | **`2.9–12.8 ms`** (1 batched `fsync`) | **3–13× faster** |
+| `rpak_validate_archive(N=8192)` | `31,505 µs` (O(N²) + 8193 cliff) | **`690 µs`** (O(N), uncapped) | **45.7× faster** |
+| Client `--bench-lumbridge` (1280×720, 30f) | `19 ms/f` (`580 ms` total, `vpak=16ms`) | **`14 ms/f`** (`439–448 ms`, `vpak=12ms`) | **Under 16.67 ms (60+ FPS)** |
+
+### VAPOR Engine & `ddmin` Repro Speed Report
+- **Clean deterministic episode speed (`test_vapor_econ_world`)**: **47–157 µs per full 10–12-tick multi-player simulation episode** (total **`722 µs`** across all 11 scenarios = **~15,200 full episodes/sec**, or **~160,000+ simulated 600 ms game ticks/sec** — ~96,000× faster than real time).
+- **Counterexample shrinking speed (`scenario_shrink` Zeller `ddmin` + double-replay verification + `repro.toml` write)**: Across all 11 failing scenarios before fixes (12–15 moves shrunk down to 1–4 moves, zeroing/reinitializing ~247 KiB of `WorldState + SimWorld` on every candidate replay), **all 11 full `ddmin` shrinks combined completed in ~58 ms (~5.3 ms per minimal verified `repro.toml`)**.
+- **Deterministic cross-architecture replay**: Every VAPOR `trace_hash` matches **bit-for-bit identically** between native `sysv_x64` and `qemu-aarch64` (`aapcs64`).

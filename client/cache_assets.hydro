@@ -865,10 +865,13 @@ region text
 			return
 		end
 		if font == nil or font.loaded == 0 then
-			local cx: i32 = x
+			local cx: i64 = x as i64
+			local max_x64: i64 = fb.w as i64
 			local i: usize = 0
-			while s[i] ~= 0 do
-				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+			while s[i] ~= 0 and cx < max_x64 do
+				if cx >= -5 then
+					swfb.draw_char_5x7(fb, cx as i32, y, s[i], rgba)
+				end
 				cx += 6
 				i += 1
 			end

@@ -221,34 +221,42 @@ region text
 									crosses = (cand_price >= in_price)
 								end
 								if crosses then
-									if best >= GE_MAX_OFFERS then
-										best = j
-									else
-										local best_price: u32 = b.offers[best].unit_price
-										local better: bool = false
-										if in_is_sell == 0 then
-											if cand_price < best_price then
-												better = true
-											elseif cand_price == best_price then
-												if b.offers[j].created_tick < b.offers[best].created_tick then
-													better = true
-												elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
-													better = true
-												end
-											end
-										else
-											if cand_price > best_price then
-												better = true
-											elseif cand_price == best_price then
-												if b.offers[j].created_tick < b.offers[best].created_tick then
-													better = true
-												elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
-													better = true
-												end
-											end
+									local mk_capped: bool = false
+									if in_is_sell == 0 then
+										if (b.offers[j].coins_settled >= 2147483647) or ((2147483647 - b.offers[j].coins_settled) < (cand_price as u64)) then
+											mk_capped = true
 										end
-										if better then
+									end
+									if not mk_capped then
+										if best >= GE_MAX_OFFERS then
 											best = j
+										else
+											local best_price: u32 = b.offers[best].unit_price
+											local better: bool = false
+											if in_is_sell == 0 then
+												if cand_price < best_price then
+													better = true
+												elseif cand_price == best_price then
+													if b.offers[j].created_tick < b.offers[best].created_tick then
+														better = true
+													elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
+														better = true
+													end
+												end
+											else
+												if cand_price > best_price then
+													better = true
+												elseif cand_price == best_price then
+													if b.offers[j].created_tick < b.offers[best].created_tick then
+														better = true
+													elseif (b.offers[j].created_tick == b.offers[best].created_tick) and (b.offers[j].offer_id < b.offers[best].offer_id) then
+														better = true
+													end
+												end
+											end
+											if better then
+												best = j
+											end
 										end
 									end
 								end

@@ -723,13 +723,6 @@ region text
 			return -1
 		end
 
-		if cs.loaded ~= 0 and cs.rpak_buf ~= (0 as *u8) and cs.rpak_len == rlen then
-			if smem.eq(stage, cs.rpak_buf as *const u8, rpak.RPAK_HEADER_SIZE) then
-				local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
-				return 0
-			end
-		end
-
 		local ok: bool = content_load_rpak_buf(cs, stage, rlen)
 		local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
 		if not ok then

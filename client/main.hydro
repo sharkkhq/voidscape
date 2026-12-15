@@ -4946,7 +4946,7 @@ region text
                                                     local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
                                                     netc.net_client_send_interact_loc(nc, oid_act, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
                                                 else
-                                                    netc.net_client_send_skill_action(nc, 100, ((oid_act >> 16) & 0x3F) as u8, (oid_act & 0xFFFF) as u16)
+                                                    netc.net_client_send_interact_loc(nc, oid_act, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
                                                 end
                                             elseif oid_act == 36786 or oid_act == 36788 then
                                                 ui_st.modal_kind = uiviews.MODAL_BANK
@@ -5115,7 +5115,7 @@ region text
                                                     local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_l]
                                                     netc.net_client_send_interact_loc(nc, oid_l, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
                                                 else
-                                                    netc.net_client_send_skill_action(nc, 100, ((oid_l >> 16) & 0x3F) as u8, (oid_l & 0xFFFF) as u16)
+                                                    netc.net_client_send_interact_loc(nc, oid_l, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
                                                 end
                                             elseif oid_l == 36786 or oid_l == 36788 then
                                                 ui_st.modal_kind = uiviews.MODAL_BANK
@@ -5384,7 +5384,7 @@ region text
 
             tick = tick + 1
             local frame_end_ns: u64 = ostime.clock_monotonic_ns()
-            if frame_end_ns > now_ns then
+            if frame_end_ns >= now_ns then
                 local spent_ns: u64 = frame_end_ns - now_ns
                 if spent_ns < 16666667 then
                     ostime.sleep_ns(16666667 - spent_ns)

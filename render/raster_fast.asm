@@ -237,226 +237,7 @@ raster_scan_half:
 			end
 			ret
 		else
-			push rbx
-			push rbp
-			push rsi
-			push r12
-			push r13
-			push r14
-			mov rbx, rdi
-
-			mov r12d, dword [rbx + 32]
-			mov r13d, dword [rbx + 36]
-			cmp r12d, r13d
-			jge .hs_ret
-
-			mov r14, qword [rbx + 24]
-			movsxd rax, r12d
-			imul rax, r14
-			mov rbp, qword [rbx + 0]
-			add rbp, rax
-			mov rsi, qword [rbx + 8]
-			add rsi, rax
-			sub r13d, r12d
-			mov r12, qword [rbx + 16]
-			add r12, rax
-
-			// Hoist loop-invariant vectors into SysV volatile xmm5..xmm15
-			// xmm0 = [xl_f, xr_f, 0, 0], xmm10 = [dxl, dxr, 0, 0]
-			movss xmm0, dword [rbx + 52]
-			movss xmm1, dword [rbx + 56]
-			unpcklps xmm0, xmm1
-			movss xmm10, dword [rbx + 60]
-			movss xmm11, dword [rbx + 64]
-			unpcklps xmm10, xmm11
-			movss xmm2, dword [rbx + 68]
-			mov ecx, 0x3F000000
-			movd xmm5, ecx
-			pshufd xmm5, xmm5, 0
-			movss xmm6, dword [rbx + 84]
-			pshufd xmm6, xmm6, 0
-			pxor xmm7, xmm7
-			movss xmm8, dword [rbx + 76]
-			movss xmm12, dword [rbx + 72]
-			movss xmm11, dword [rbx + 80]
-
-		.hs_row:
-			// Branchless 2-wide SSE2 [ix0, ix1] = clamp_ceil([xl_f, xr_f] - 0.5, 0, iw)
-			movaps xmm3, xmm0
-			subps xmm3, xmm5
-			maxps xmm3, xmm7
-			minps xmm3, xmm6
-			cvttps2dq xmm4, xmm3
-			cvtdq2ps xmm1, xmm4
-			cmpps xmm1, xmm3, 1
-			psubd xmm4, xmm1
-			movd eax, xmm4
-			pshufd xmm1, xmm4, 1
-			movd edx, xmm1
-
-			sub edx, eax
-			jle .hs_next_row
-
-			// z = z_row + ((ix0 + 0.5) - sx0) * dz_dx -> xmm3
-			cvtdq2ps xmm3, xmm4
-			addss xmm3, xmm5
-			subss xmm3, xmm11
-			mulss xmm3, xmm8
-			addss xmm3, xmm2
-
-			// Pixel pointers: r8=depth, r9=color, r10=pick; r11d=cnt; eax=final_col; ecx=pick_id
-			mov r11d, edx
-			shl rax, 2
-			lea r8, [rbp + rax]
-			lea r9, [rsi + rax]
-			lea r10, [r12 + rax]
-			mov eax, dword [rbx + 44]
-			mov ecx, dword [rbx + 48]
-			test ecx, ecx
-			jz .hs_nopick_entry
-
-			// 4-wide SSE2 SIMD path when span >= 4 pixels (with pick)
-			cmp r11d, 4
-			jb .hs_pick
-			movaps xmm9, xmm3
-			addss xmm3, xmm8
-			unpcklps xmm9, xmm3
-			addss xmm3, xmm8
-			movaps xmm4, xmm3
-			addss xmm3, xmm8
-			unpcklps xmm4, xmm3
-			movlhps xmm9, xmm4
-			movaps xmm13, xmm8
-			addss xmm13, xmm13
-			addss xmm13, xmm13
-			pshufd xmm13, xmm13, 0
-			movd xmm14, eax
-			pshufd xmm14, xmm14, 0
-			movd xmm15, ecx
-			pshufd xmm15, xmm15, 0
-
-		.hs_pick4:
-			movups xmm4, oword [r8]
-			movaps xmm3, xmm9
-			cmpps xmm3, xmm4, 1
-			movmskps edx, xmm3
-			test edx, edx
-			jz .hs_pick4_next
-			minps xmm4, xmm9
-			movups oword [r8], xmm4
-			movdqu xmm1, oword [r9]
-			movaps xmm4, xmm14
-			xorps xmm4, xmm1
-			andps xmm4, xmm3
-			xorps xmm4, xmm1
-			movdqu oword [r9], xmm4
-			movdqu xmm1, oword [r10]
-			movaps xmm4, xmm15
-			xorps xmm4, xmm1
-			andps xmm4, xmm3
-			xorps xmm4, xmm1
-			movdqu oword [r10], xmm4
-		.hs_pick4_next:
-			addps xmm9, xmm13
-			add r8, 16
-			add r9, 16
-			add r10, 16
-			sub r11d, 4
-			cmp r11d, 4
-			jae .hs_pick4
-
-			test r11d, r11d
-			jz .hs_next_row
-			movaps xmm3, xmm9
-
-		.hs_pick:
-			ucomiss xmm3, dword [r8]
-			jae .hs_skip_pick
-			movss dword [r8], xmm3
-			mov dword [r9], eax
-			mov dword [r10], ecx
-		.hs_skip_pick:
-			addss xmm3, xmm8
-			add r8, 4
-			add r9, 4
-			add r10, 4
-			sub r11d, 1
-			jnz .hs_pick
-			jmp .hs_next_row
-
-		.hs_nopick_entry:
-			cmp r11d, 4
-			jb .hs_nopick
-			movaps xmm9, xmm3
-			addss xmm3, xmm8
-			unpcklps xmm9, xmm3
-			addss xmm3, xmm8
-			movaps xmm4, xmm3
-			addss xmm3, xmm8
-			unpcklps xmm4, xmm3
-			movlhps xmm9, xmm4
-			movaps xmm13, xmm8
-			addss xmm13, xmm13
-			addss xmm13, xmm13
-			pshufd xmm13, xmm13, 0
-			movd xmm14, eax
-			pshufd xmm14, xmm14, 0
-
-		.hs_nopick4:
-			movups xmm4, oword [r8]
-			movaps xmm3, xmm9
-			cmpps xmm3, xmm4, 1
-			movmskps edx, xmm3
-			test edx, edx
-			jz .hs_nopick4_next
-			minps xmm4, xmm9
-			movups oword [r8], xmm4
-			movdqu xmm1, oword [r9]
-			movaps xmm4, xmm14
-			xorps xmm4, xmm1
-			andps xmm4, xmm3
-			xorps xmm4, xmm1
-			movdqu oword [r9], xmm4
-		.hs_nopick4_next:
-			addps xmm9, xmm13
-			add r8, 16
-			add r9, 16
-			sub r11d, 4
-			cmp r11d, 4
-			jae .hs_nopick4
-
-			test r11d, r11d
-			jz .hs_next_row
-			movaps xmm3, xmm9
-
-		.hs_nopick:
-			ucomiss xmm3, dword [r8]
-			jae .hs_skip_nopick
-			movss dword [r8], xmm3
-			mov dword [r9], eax
-		.hs_skip_nopick:
-			addss xmm3, xmm8
-			add r8, 4
-			add r9, 4
-			sub r11d, 1
-			jnz .hs_nopick
-
-		.hs_next_row:
-			addps xmm0, xmm10
-			addss xmm2, xmm12
-			add rbp, r14
-			add rsi, r14
-			add r12, r14
-			sub r13d, 1
-			jnz .hs_row
-
-		.hs_ret:
-			pop r14
-			pop r13
-			pop r12
-			pop rsi
-			pop rbp
-			pop rbx
+			// SysV/Darwin x64 raster_tri_fast inlines scanline rasterization directly; unreachable stub.
 			ret
 		end
 	elseif_arch aarch64
@@ -1545,6 +1326,17 @@ raster_tri_fast:
 				ucomiss xmm3, xmm4
 				jb .tfs_ret
 
+				// Explicitly reject NaN vertex depths before minps/maxps (SSE minps/maxps swallows NaN in dst)
+				pshufd xmm8, xmm0, 2
+				ucomiss xmm8, xmm8
+				jp .tfs_ret
+				pshufd xmm8, xmm1, 2
+				ucomiss xmm8, xmm8
+				jp .tfs_ret
+				pshufd xmm8, xmm2, 2
+				ucomiss xmm8, xmm8
+				jp .tfs_ret
+
 				// Packed min/max across all 3 vertices: xmm6=[min_x,min_y,min_z], xmm7=[max_x,max_y,max_z]
 				movaps xmm6, xmm0
 				minps xmm6, xmm1
@@ -1908,8 +1700,9 @@ raster_tri_fast:
 				movaps xmm3, xmm9
 
 			.tfs_pick:
-				ucomiss xmm3, dword [r8]
-				jae .tfs_skip_pick
+				movss xmm4, dword [r8]
+				ucomiss xmm4, xmm3
+				jbe .tfs_skip_pick
 				movss dword [r8], xmm3
 				mov dword [r9], ebx
 				mov dword [r10], ecx
@@ -1968,8 +1761,9 @@ raster_tri_fast:
 				movaps xmm3, xmm9
 
 			.tfs_nopick:
-				ucomiss xmm3, dword [r8]
-				jae .tfs_skip_nopick
+				movss xmm4, dword [r8]
+				ucomiss xmm4, xmm3
+				jbe .tfs_skip_nopick
 				movss dword [r8], xmm3
 				mov dword [r9], ebx
 			.tfs_skip_nopick:
