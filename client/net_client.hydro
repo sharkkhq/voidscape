@@ -119,7 +119,7 @@ const assert(offsetof(NetEntity, hit_max) == 44)
 const assert(offsetof(NetEntity, hit_active) == 46)
 const assert(offsetof(NetEntity, hit_until_ns) == 48)
 
-// ---- NetClient (37808 bytes, C-aligned; caller allocates via vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)) ----
+// ---- NetClient (<= 49152 bytes, C-aligned; caller allocates via vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)) ----
 
 export const NET_CLIENT_ALLOC_BYTES: usize = 49152
 export const NET_CHAT_RING_CAP: u32        = 4
@@ -260,6 +260,26 @@ export struct NetClient
 	spellbook:             u8
 	pray_mask_synced:      u8
 	_cmb_pad:              [7]u8
+	// Skilling varps (108..114)
+	diary_mask:            u32
+	slayer_task:           u32 // low 16 = npc_type, bits 16..23 = rem, bits 24..31 = streak
+	slayer_points:         u32
+	familiar_state:        u32 // low 16 = familiar_id, bits 16..23 = timer, bits 24..31 = summ_cur
+	farm_patches:          u32 // 4 packed patch states, 1 byte per patch
+	random_event_ready:    u32
+	skill_unlocks:         u32
+	// Pending Skill Menu (S2C_SKILL_MENU = 0x0111)
+	pending_skill_menu:    u8
+	skill_menu_kind:       u8
+	skill_menu_sub:        u8
+	skill_menu_qty:        u8
+	skill_menu_aux:        u32
+	// Level-Up Detection (post-login S2C_SKILL_UPDATE)
+	level_up_seq:          u32
+	level_up_skill:        u8
+	level_up_lvl:          u8
+	_sk_pad:               u16
+	level_up_until_ns:     u64
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -656,6 +676,23 @@ region text
 		nc.prayer_book = 0
 		nc.spellbook = 0
 		nc.pray_mask_synced = 0
+		nc.diary_mask = 0
+		nc.slayer_task = 0
+		nc.slayer_points = 0
+		nc.familiar_state = 0
+		nc.farm_patches = 0
+		nc.random_event_ready = 0
+		nc.skill_unlocks = 0
+		nc.pending_skill_menu = 0
+		nc.skill_menu_kind = 0
+		nc.skill_menu_sub = 0
+		nc.skill_menu_qty = 0
+		nc.skill_menu_aux = 0
+		nc.level_up_seq = 0
+		nc.level_up_skill = 0
+		nc.level_up_lvl = 0
+		nc._sk_pad = 0
+		nc.level_up_until_ns = 0
 		local xdi: usize = 0
 		while xdi < 4 do
 			nc.xp_drop_skill[xdi] = 0
@@ -1502,6 +1539,58 @@ region text
 		return true
 	end
 
+	export function net_client_send_item_on_item(nc: *NetClient, slot_a: u8, slot_b: u8, item_a: u32, item_b: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local pkt: proto.PktItemOnItem
+		pkt.slot_a = slot_a
+		pkt.slot_b = slot_b
+		pkt._pad   = 0
+		pkt.item_a = item_a
+		pkt.item_b = item_b
+		local payload: [12]u8
+		local n: usize = proto.encode_item_on_item(&payload[0], 12, &pkt)
+		if n ~= 12 or not send_noise_pkt(nc, proto.C2S_ITEM_ON_ITEM, &payload[0], 12) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_item_on_loc(nc: *NetClient, inv_slot: u8, xy_plane_pk: u32, item_id: u32, obj_id: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local pkt: proto.PktItemOnLoc
+		pkt.inv_slot = inv_slot
+		pkt.x        = (xy_plane_pk & 0xFF) as u8
+		pkt.y        = ((xy_plane_pk >> 8) & 0xFF) as u8
+		pkt.plane    = ((xy_plane_pk >> 16) & 0xFF) as u8
+		pkt.item_id  = item_id
+		pkt.obj_id   = obj_id
+		local payload: [12]u8
+		local n: usize = proto.encode_item_on_loc(&payload[0], 12, &pkt)
+		if n ~= 12 or not send_noise_pkt(nc, proto.C2S_ITEM_ON_LOC, &payload[0], 12) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_make_x(nc: *NetClient, menu_kind: u8, recipe_idx: u8, qty: u8, aux: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [8]u8
+		local n: usize = proto.encode_make_x(&payload[0], 8, menu_kind, recipe_idx, qty, aux)
+		if n ~= 8 or not send_noise_pkt(nc, proto.C2S_MAKE_X, &payload[0], 8) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
 	// Non-blocking poll: drains TCP bytes, decrypts all complete AEAD frames, updates entity & orb state.
 	// Returns number of packets processed (>= 0), or -1 on disconnect / protocol error.
 	export function net_client_poll(nc: *NetClient, now_ns: u64): i32
@@ -1870,6 +1959,20 @@ region text
 						nc.spellbook = (vval & 0xFF) as u8
 					elseif vid == proto.VARP_QUICK_PRAYER_MASK then
 						nc.quick_pray_mask = vval
+					elseif vid == proto.VARP_DIARY_MASK then
+						nc.diary_mask = vval
+					elseif vid == proto.VARP_SLAYER_TASK then
+						nc.slayer_task = vval
+					elseif vid == proto.VARP_SLAYER_POINTS then
+						nc.slayer_points = vval
+					elseif vid == proto.VARP_FAMILIAR_STATE then
+						nc.familiar_state = vval
+					elseif vid == proto.VARP_FARM_PATCHES then
+						nc.farm_patches = vval
+					elseif vid == proto.VARP_RANDOM_EVENT then
+						nc.random_event_ready = vval
+					elseif vid == proto.VARP_SKILL_UNLOCKS then
+						nc.skill_unlocks = vval
 					end
 					nc.varp_count += 1
 				elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
@@ -1891,6 +1994,13 @@ region text
 							nc.xp_drop_amt[xslot] = sxp - old_xp
 							nc.xp_drop_start_ns[xslot] = now_ns
 							nc.xp_drop_head = (nc.xp_drop_head + 1) & 3
+						end
+						local old_lvl: u8 = nc.skill_lvl[sid as usize]
+						if slvl > old_lvl and old_lvl > 0 and nc.skill_count >= 24 then
+							nc.level_up_skill = sid
+							nc.level_up_lvl = slvl
+							nc.level_up_until_ns = now_ns + 4800000000
+							nc.level_up_seq += 1
 						end
 						nc.skill_lvl[sid as usize] = slvl
 						nc.skill_xp[sid as usize] = sxp
@@ -2271,6 +2381,19 @@ region text
 						lc.toggled = nc.rx_pt[poff + 10]
 						lc._pad    = 0
 						nc.loc_change_seq += 1
+					end
+				elseif hdr.opcode == proto.S2C_SKILL_MENU then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local sm: proto.PktSkillMenu
+					if proto.decode_skill_menu(&nc.rx_pt[poff], hdr.length as usize, &sm) then
+						nc.skill_menu_kind = sm.menu_kind
+						nc.skill_menu_sub = sm.sub_tier
+						nc.skill_menu_qty = sm.default_qty
+						nc.skill_menu_aux = sm.aux
+						nc.pending_skill_menu = 1
 					end
 				end
 			end

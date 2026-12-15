@@ -23,6 +23,9 @@ export const C2S_SET_APPEARANCE: u16 = 0x000F
 export const C2S_ITEM_ACTION: u16  = 0x0010
 export const C2S_TAKE_GROUND_ITEM: u16 = 0x0011
 export const C2S_COMBAT_CMD: u16   = 0x0012
+export const C2S_ITEM_ON_ITEM: u16 = 0x0013
+export const C2S_ITEM_ON_LOC: u16  = 0x0014
+export const C2S_MAKE_X: u16       = 0x0015
 
 // ---- C2S_COMBAT_CMD Command Kinds ----
 
@@ -64,6 +67,7 @@ export const S2C_LOC_CHANGE: u16        = 0x010D
 export const S2C_GROUND_ITEMS: u16      = 0x010E
 export const S2C_PROJECTILE: u16        = 0x010F
 export const S2C_COMBAT_HIT_EX: u16     = 0x0110
+export const S2C_SKILL_MENU: u16        = 0x0111
 
 // ---- Canonical Combat Varp IDs (S2C_VARP_UPDATE) ----
 
@@ -75,6 +79,16 @@ export const VARP_COMBAT_LEVEL: u16      = 104 // 3..138
 export const VARP_PRAYER_BOOK: u16       = 105 // 0 = Standard, 1 = Ancient Curses
 export const VARP_SPELLBOOK: u16         = 106 // 0 = Modern, 1 = Ancient, 2 = Lunar
 export const VARP_QUICK_PRAYER_MASK: u16 = 107 // 32-bit quick prayer selection mask
+
+// ---- Canonical Skilling Varp IDs (S2C_VARP_UPDATE) ----
+
+export const VARP_DIARY_MASK: u16     = 108
+export const VARP_SLAYER_TASK: u16    = 109
+export const VARP_SLAYER_POINTS: u16  = 110
+export const VARP_FAMILIAR_STATE: u16 = 111
+export const VARP_FARM_PATCHES: u16   = 112
+export const VARP_RANDOM_EVENT: u16   = 113
+export const VARP_SKILL_UNLOCKS: u16  = 114
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -473,6 +487,68 @@ const assert(offsetof(PktCombatHitEx, target_hp) == 6)
 const assert(offsetof(PktCombatHitEx, hp_max) == 8)
 const assert(offsetof(PktCombatHitEx, attacker_pk) == 10)
 
+export struct PktItemOnItem, packed
+	slot_a: u8
+	slot_b: u8
+	_pad:   u16
+	item_a: u32
+	item_b: u32
+end
+const assert(sizeof(PktItemOnItem) == 12)
+const assert(alignof(PktItemOnItem) == 1)
+const assert(offsetof(PktItemOnItem, slot_a) == 0)
+const assert(offsetof(PktItemOnItem, slot_b) == 1)
+const assert(offsetof(PktItemOnItem, _pad) == 2)
+const assert(offsetof(PktItemOnItem, item_a) == 4)
+const assert(offsetof(PktItemOnItem, item_b) == 8)
+
+export struct PktItemOnLoc, packed
+	inv_slot: u8
+	plane:    u8
+	x:        u8
+	y:        u8
+	item_id:  u32
+	obj_id:   u32
+end
+const assert(sizeof(PktItemOnLoc) == 12)
+const assert(alignof(PktItemOnLoc) == 1)
+const assert(offsetof(PktItemOnLoc, inv_slot) == 0)
+const assert(offsetof(PktItemOnLoc, plane) == 1)
+const assert(offsetof(PktItemOnLoc, x) == 2)
+const assert(offsetof(PktItemOnLoc, y) == 3)
+const assert(offsetof(PktItemOnLoc, item_id) == 4)
+const assert(offsetof(PktItemOnLoc, obj_id) == 8)
+
+export struct PktMakeX, packed
+	menu_kind:  u8
+	recipe_idx: u8
+	qty:        u8
+	aux:        u8
+	_pad:       u32
+end
+const assert(sizeof(PktMakeX) == 8)
+const assert(alignof(PktMakeX) == 1)
+const assert(offsetof(PktMakeX, menu_kind) == 0)
+const assert(offsetof(PktMakeX, recipe_idx) == 1)
+const assert(offsetof(PktMakeX, qty) == 2)
+const assert(offsetof(PktMakeX, aux) == 3)
+const assert(offsetof(PktMakeX, _pad) == 4)
+
+export struct PktSkillMenu, packed
+	menu_kind:   u8
+	sub_tier:    u8
+	default_qty: u8
+	flags:       u8
+	aux:         u32
+end
+const assert(sizeof(PktSkillMenu) == 8)
+const assert(alignof(PktSkillMenu) == 1)
+const assert(offsetof(PktSkillMenu, menu_kind) == 0)
+const assert(offsetof(PktSkillMenu, sub_tier) == 1)
+const assert(offsetof(PktSkillMenu, default_qty) == 2)
+const assert(offsetof(PktSkillMenu, flags) == 3)
+const assert(offsetof(PktSkillMenu, aux) == 4)
+
 // ---- Wire Framing & Noise AEAD Record Codec ----
 
 region text
@@ -719,6 +795,133 @@ region text
 		out.target_hp   = (buf[6] as u16) | ((buf[7] as u16) << 8)
 		out.hp_max      = (buf[8] as u16) | ((buf[9] as u16) << 8)
 		out.attacker_pk = (buf[10] as u16) | ((buf[11] as u16) << 8)
+		return true
+	end
+
+	// ---- Skilling Protocol Payload Codecs (Little-Endian) ----
+
+	// Encodes PktItemOnItem (12 bytes) into out[0..12). Returns 12 on success, 0 on error.
+	export function encode_item_on_item(out: *u8, cap: usize, pkt: *const PktItemOnItem): usize
+		if out == (0 as *u8) or pkt == (0 as *const PktItemOnItem) or cap < 12 then
+			return 0
+		end
+		out[0]  = pkt.slot_a
+		out[1]  = pkt.slot_b
+		out[2]  = 0
+		out[3]  = 0
+		out[4]  = (pkt.item_a & 0xFF) as u8
+		out[5]  = ((pkt.item_a >> 8) & 0xFF) as u8
+		out[6]  = ((pkt.item_a >> 16) & 0xFF) as u8
+		out[7]  = ((pkt.item_a >> 24) & 0xFF) as u8
+		out[8]  = (pkt.item_b & 0xFF) as u8
+		out[9]  = ((pkt.item_b >> 8) & 0xFF) as u8
+		out[10] = ((pkt.item_b >> 16) & 0xFF) as u8
+		out[11] = ((pkt.item_b >> 24) & 0xFF) as u8
+		return 12
+	end
+
+	// Decodes PktItemOnItem (12 bytes) from buf[0..len). Returns true on success.
+	export function decode_item_on_item(buf: *const u8, len: usize, out: *PktItemOnItem): bool
+		if buf == (0 as *const u8) or out == (0 as *PktItemOnItem) or len < 12 then
+			return false
+		end
+		out.slot_a = buf[0]
+		out.slot_b = buf[1]
+		out._pad   = (buf[2] as u16) | ((buf[3] as u16) << 8)
+		out.item_a = (buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24)
+		out.item_b = (buf[8] as u32) | ((buf[9] as u32) << 8) | ((buf[10] as u32) << 16) | ((buf[11] as u32) << 24)
+		return true
+	end
+
+	// Encodes PktItemOnLoc (12 bytes) into out[0..12). Returns 12 on success, 0 on error.
+	export function encode_item_on_loc(out: *u8, cap: usize, pkt: *const PktItemOnLoc): usize
+		if out == (0 as *u8) or pkt == (0 as *const PktItemOnLoc) or cap < 12 then
+			return 0
+		end
+		out[0]  = pkt.inv_slot
+		out[1]  = pkt.plane
+		out[2]  = pkt.x
+		out[3]  = pkt.y
+		out[4]  = (pkt.item_id & 0xFF) as u8
+		out[5]  = ((pkt.item_id >> 8) & 0xFF) as u8
+		out[6]  = ((pkt.item_id >> 16) & 0xFF) as u8
+		out[7]  = ((pkt.item_id >> 24) & 0xFF) as u8
+		out[8]  = (pkt.obj_id & 0xFF) as u8
+		out[9]  = ((pkt.obj_id >> 8) & 0xFF) as u8
+		out[10] = ((pkt.obj_id >> 16) & 0xFF) as u8
+		out[11] = ((pkt.obj_id >> 24) & 0xFF) as u8
+		return 12
+	end
+
+	// Decodes PktItemOnLoc (12 bytes) from buf[0..len). Returns true on success.
+	export function decode_item_on_loc(buf: *const u8, len: usize, out: *PktItemOnLoc): bool
+		if buf == (0 as *const u8) or out == (0 as *PktItemOnLoc) or len < 12 then
+			return false
+		end
+		out.inv_slot = buf[0]
+		out.plane    = buf[1]
+		out.x        = buf[2]
+		out.y        = buf[3]
+		out.item_id  = (buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24)
+		out.obj_id   = (buf[8] as u32) | ((buf[9] as u32) << 8) | ((buf[10] as u32) << 16) | ((buf[11] as u32) << 24)
+		return true
+	end
+
+	// Encodes PktMakeX (8 bytes) into out[0..8). Returns 8 on success, 0 on error.
+	export function encode_make_x(out: *u8, cap: usize, menu_kind: u8, recipe_idx: u8, qty: u8, aux: u8): usize
+		if out == (0 as *u8) or cap < 8 then
+			return 0
+		end
+		out[0] = menu_kind
+		out[1] = recipe_idx
+		out[2] = qty
+		out[3] = aux
+		out[4] = 0
+		out[5] = 0
+		out[6] = 0
+		out[7] = 0
+		return 8
+	end
+
+	// Decodes PktMakeX (8 bytes) from buf[0..len). Returns true on success.
+	export function decode_make_x(buf: *const u8, len: usize, out: *PktMakeX): bool
+		if buf == (0 as *const u8) or out == (0 as *PktMakeX) or len < 8 then
+			return false
+		end
+		out.menu_kind  = buf[0]
+		out.recipe_idx = buf[1]
+		out.qty        = buf[2]
+		out.aux        = buf[3]
+		out._pad       = (buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24)
+		return true
+	end
+
+	// Encodes PktSkillMenu (8 bytes) into out[0..8). Returns 8 on success, 0 on error.
+	export function encode_skill_menu(out: *u8, cap: usize, pkt: *const PktSkillMenu): usize
+		if out == (0 as *u8) or pkt == (0 as *const PktSkillMenu) or cap < 8 then
+			return 0
+		end
+		out[0] = pkt.menu_kind
+		out[1] = pkt.sub_tier
+		out[2] = pkt.default_qty
+		out[3] = pkt.flags
+		out[4] = (pkt.aux & 0xFF) as u8
+		out[5] = ((pkt.aux >> 8) & 0xFF) as u8
+		out[6] = ((pkt.aux >> 16) & 0xFF) as u8
+		out[7] = ((pkt.aux >> 24) & 0xFF) as u8
+		return 8
+	end
+
+	// Decodes PktSkillMenu (8 bytes) from buf[0..len). Returns true on success.
+	export function decode_skill_menu(buf: *const u8, len: usize, out: *PktSkillMenu): bool
+		if buf == (0 as *const u8) or out == (0 as *PktSkillMenu) or len < 8 then
+			return false
+		end
+		out.menu_kind   = buf[0]
+		out.sub_tier    = buf[1]
+		out.default_qty = buf[2]
+		out.flags       = buf[3]
+		out.aux         = (buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24)
 		return true
 	end
 

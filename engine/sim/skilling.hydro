@@ -5,12 +5,46 @@
 import "build/gen/engine/sim/era2009.hydro.asm" as era
 
 // ---- Canonical Skill IDs (mirrors common/types.hydro SkillId) ----
-const SKILL_COOKING: u8     = 7
-const SKILL_WOODCUTTING: u8 = 8
-const SKILL_FISHING: u8     = 10
-const SKILL_FIREMAKING: u8  = 11
-const SKILL_SMITHING: u8    = 13
-const SKILL_MINING: u8      = 14
+const SKILL_ATTACK: u8       = 0
+const SKILL_DEFENCE: u8      = 1
+const SKILL_STRENGTH: u8     = 2
+const SKILL_HITPOINTS: u8    = 3
+const SKILL_RANGED: u8       = 4
+const SKILL_PRAYER: u8       = 5
+const SKILL_MAGIC: u8        = 6
+const SKILL_COOKING: u8      = 7
+const SKILL_WOODCUTTING: u8  = 8
+const SKILL_FLETCHING: u8    = 9
+const SKILL_FISHING: u8      = 10
+const SKILL_FIREMAKING: u8   = 11
+const SKILL_CRAFTING: u8     = 12
+const SKILL_SMITHING: u8     = 13
+const SKILL_MINING: u8       = 14
+const SKILL_HERBLORE: u8     = 15
+const SKILL_AGILITY: u8      = 16
+const SKILL_THIEVING: u8     = 17
+const SKILL_SLAYER: u8       = 18
+const SKILL_FARMING: u8      = 19
+const SKILL_RUNECRAFTING: u8 = 20
+const SKILL_HUNTER: u8       = 21
+const SKILL_CONSTRUCTION: u8 = 22
+const SKILL_SUMMONING: u8    = 23
+
+// ---- Menu Kind Constants (Make-X & Skilling Interfaces) ----
+export const SKILL_MENU_COOK: u8      = 1
+export const SKILL_MENU_SMELT: u8     = 2
+export const SKILL_MENU_SMITH: u8     = 3
+export const SKILL_MENU_FLETCH: u8    = 4
+export const SKILL_MENU_CRAFT: u8     = 5
+export const SKILL_MENU_HERBLORE: u8  = 6
+export const SKILL_MENU_RUNECRAFT: u8 = 7
+export const SKILL_MENU_FARM: u8      = 8
+export const SKILL_MENU_SUMMON: u8    = 9
+export const SKILL_MENU_CONSTRUCT: u8 = 10
+export const SKILL_MENU_SLAYER: u8    = 11
+export const SKILL_MENU_DIARY: u8     = 12
+export const SKILL_MENU_RANDOM: u8    = 13
+export const SKILL_MENU_SKILLCAPE: u8 = 14
 
 // ---- Skill Action Kind Constants ----
 export const SKILL_ACT_WOODCUT: u8     = 1
@@ -50,6 +84,131 @@ export const ITEM_SHARK: u32        = 385
 export const ITEM_ROCKTAIL: u32     = 15272
 export const ITEM_BURNT_FISH: u32   = 323
 export const ITEM_ASHES: u32        = 592
+
+// ---- Extended Canonical 2009 Skilling Item IDs ----
+// Tools
+export const ITEM_TINDERBOX: u32   = 590
+export const ITEM_KNIFE: u32       = 946
+export const ITEM_CHISEL: u32      = 1755
+export const ITEM_HAMMER: u32      = 2347
+export const ITEM_NEEDLE: u32      = 1733
+export const ITEM_THREAD: u32      = 1734
+export const ITEM_RAKE: u32        = 5341
+export const ITEM_SEED_DIBBER: u32 = 5343
+export const ITEM_SPADE: u32       = 952
+export const ITEM_SECATEURS: u32   = 7409
+export const ITEM_SAW: u32         = 8794
+export const ITEM_BIRD_SNARE: u32  = 10006
+export const ITEM_BOX_TRAP: u32    = 10008
+
+// Extended Ores, Essence & Bars
+export const ITEM_TIN_ORE: u32             = 438
+export const ITEM_SILVER_ORE: u32          = 442
+export const ITEM_GOLD_ORE: u32            = 444
+export const ITEM_ADAMANT_ORE: u32         = 449
+export const ITEM_PURE_ESSENCE: u32        = 7936
+export const ITEM_RUNE_ESSENCE: u32        = 1436
+export const ITEM_BRONZE_BAR: u32          = 2349
+export const ITEM_SILVER_BAR: u32          = 2355
+export const ITEM_STEEL_BAR: u32           = 2353
+export const ITEM_GOLD_BAR: u32            = 2357
+export const ITEM_MITHRIL_BAR: u32         = 2359
+export const ITEM_ADAMANT_BAR: u32         = 2361
+export const ITEM_RUNITE_BAR: u32          = 2363
+export const ITEM_GOLDSMITH_GAUNTLETS: u32 = 776
+
+// Logs & Fletching
+export const ITEM_MAPLE_LOGS: u32        = 1517
+export const ITEM_ARROW_SHAFT: u32       = 52
+export const ITEM_FEATHER: u32           = 314
+export const ITEM_HEADLESS_ARROW: u32    = 53
+export const ITEM_BOWSTRING: u32         = 1777
+export const ITEM_FLAX: u32              = 1779
+export const ITEM_SHORTBOW_U: u32        = 50
+export const ITEM_OAK_SHORTBOW_U: u32    = 54
+export const ITEM_WILLOW_SHORTBOW_U: u32 = 60
+export const ITEM_MAPLE_SHORTBOW_U: u32  = 64
+export const ITEM_YEW_SHORTBOW_U: u32    = 68
+export const ITEM_MAGIC_SHORTBOW_U: u32  = 72
+export const ITEM_BRONZE_ARROWTIPS: u32  = 39
+export const ITEM_IRON_ARROWTIPS: u32    = 40
+export const ITEM_RUNE_ARROWTIPS: u32    = 44
+
+// Crafting
+export const ITEM_WOOL: u32              = 1737
+export const ITEM_BALL_OF_WOOL: u32      = 1759
+export const ITEM_LEATHER: u32           = 1741
+export const ITEM_SOFT_CLAY: u32         = 1761
+export const ITEM_POT_UNFIRED: u32       = 1787
+export const ITEM_POT: u32               = 1931
+export const ITEM_UNCUT_SAPPHIRE: u32    = 1623
+export const ITEM_SAPPHIRE: u32          = 1607
+export const ITEM_UNCUT_EMERALD: u32     = 1621
+export const ITEM_EMERALD: u32           = 1605
+export const ITEM_UNCUT_RUBY: u32        = 1619
+export const ITEM_RUBY: u32              = 1603
+export const ITEM_UNCUT_DIAMOND: u32     = 1617
+export const ITEM_DIAMOND: u32           = 1601
+export const ITEM_UNCUT_DRAGONSTONE: u32 = 1631
+export const ITEM_DRAGONSTONE: u32       = 1615
+
+// Herblore
+export const ITEM_VIAL_WATER: u32       = 227
+export const ITEM_GRIMY_GUAM: u32       = 199
+export const ITEM_CLEAN_GUAM: u32       = 249
+export const ITEM_GUAM_UNF: u32         = 91
+export const ITEM_GRIMY_RANARR: u32     = 207
+export const ITEM_CLEAN_RANARR: u32     = 257
+export const ITEM_RANARR_UNF: u32       = 99
+export const ITEM_GRIMY_SNAPDRAGON: u32 = 3051
+export const ITEM_CLEAN_SNAPDRAGON: u32 = 3000
+export const ITEM_SNAPDRAGON_UNF: u32   = 3004
+export const ITEM_GRIMY_TORSTOL: u32    = 219
+export const ITEM_CLEAN_TORSTOL: u32    = 269
+export const ITEM_EYE_OF_NEWT: u32      = 221
+export const ITEM_SNAPE_GRASS: u32      = 231
+export const ITEM_RED_SPIDERS_EGGS: u32 = 223
+export const ITEM_CRUSHED_NEST: u32     = 6693
+export const ITEM_EXTREME_ATK_3: u32    = 15309
+export const ITEM_EXTREME_STR_3: u32    = 15313
+export const ITEM_EXTREME_DEF_3: u32    = 15317
+export const ITEM_EXTREME_MAG_3: u32    = 15321
+export const ITEM_EXTREME_RNG_3: u32    = 15325
+export const ITEM_OVERLOAD_3: u32       = 15333
+export const ITEM_OVERLOAD_4: u32       = 15332
+export const ITEM_OVERLOAD_2: u32       = 15334
+export const ITEM_OVERLOAD_1: u32       = 15335
+
+// Farming, Construction, Summoning, Hunter, Fish & Rewards
+export const ITEM_POTATO_SEED: u32       = 5318
+export const ITEM_POTATO: u32            = 1942
+export const ITEM_GUAM_SEED: u32         = 5291
+export const ITEM_RANARR_SEED: u32       = 5295
+export const ITEM_TORSTOL_SEED: u32      = 5304
+export const ITEM_COMPOST: u32           = 6032
+export const ITEM_SUPERCOMPOST: u32      = 6034
+export const ITEM_PLANT_CURE: u32        = 6036
+export const ITEM_PLANK: u32             = 960
+export const ITEM_OAK_PLANK: u32         = 8778
+export const ITEM_TEAK_PLANK: u32        = 8780
+export const ITEM_MAHOGANY_PLANK: u32    = 8782
+export const ITEM_GOLD_CHARM: u32        = 12158
+export const ITEM_GREEN_CHARM: u32       = 12159
+export const ITEM_CRIMSON_CHARM: u32     = 12160
+export const ITEM_BLUE_CHARM: u32        = 12163
+export const ITEM_EMPTY_POUCH: u32       = 12155
+export const ITEM_SPIRIT_SHARDS: u32     = 12183
+export const ITEM_POUCH_WOLF: u32        = 12047
+export const ITEM_POUCH_TERRORBIRD: u32  = 12007
+export const ITEM_POUCH_TORTOISE: u32    = 12031
+export const ITEM_POUCH_BUNYIP: u32      = 12029
+export const ITEM_POUCH_PACK_YAK: u32    = 12093
+export const ITEM_POUCH_STEEL_TITAN: u32 = 12790
+export const ITEM_EXPLORERS_RING: u32    = 13560
+export const ITEM_XP_LAMP: u32           = 2528
+export const ITEM_RED_CHINCHOMPA: u32    = 10034
+export const ITEM_RAW_SALMON: u32        = 331
+export const ITEM_RAW_SWORDFISH: u32     = 371
 
 // ---- Canonical 2009 Rune Item IDs ----
 export const RUNE_FIRE: u16   = 554
@@ -194,6 +353,56 @@ const assert(offsetof(SpellMeta, aoe_radius) == 15)
 const assert(offsetof(SpellMeta, heal_pct) == 16)
 const assert(offsetof(SpellMeta, freeze_ticks) == 17)
 const assert(offsetof(SpellMeta, _pad0) == 18)
+
+// ---- Unified Make-X / Processing Recipe Struct: RecipeDef (32 bytes) ----
+export struct RecipeDef
+	ok:        u8
+	skill_id:  u8
+	req_lvl:   u8
+	ticks:     u8
+	xp_award:  u32
+	in0_id:    u32
+	in1_id:    u32
+	out_id:    u32
+	in0_qty:   u16
+	in1_qty:   u16
+	out_qty:   u16
+	tool_id:   u16
+	_pad0:     u32
+end
+const assert(sizeof(RecipeDef) == 32)
+const assert(alignof(RecipeDef) == 4)
+const assert(offsetof(RecipeDef, ok) == 0)
+const assert(offsetof(RecipeDef, skill_id) == 1)
+const assert(offsetof(RecipeDef, req_lvl) == 2)
+const assert(offsetof(RecipeDef, ticks) == 3)
+const assert(offsetof(RecipeDef, xp_award) == 4)
+const assert(offsetof(RecipeDef, in0_id) == 8)
+const assert(offsetof(RecipeDef, in1_id) == 12)
+const assert(offsetof(RecipeDef, out_id) == 16)
+const assert(offsetof(RecipeDef, in0_qty) == 20)
+const assert(offsetof(RecipeDef, in1_qty) == 22)
+const assert(offsetof(RecipeDef, out_qty) == 24)
+const assert(offsetof(RecipeDef, tool_id) == 26)
+const assert(offsetof(RecipeDef, _pad0) == 28)
+
+// ---- Skill Guide Milestone Struct: SkillMilestone (16 bytes) ----
+export struct SkillMilestone
+	req_lvl:  u8
+	_pad0:    u8
+	xp_hint:  u16
+	item_id:  u32
+	label_id: u32
+	_pad1:    u32
+end
+const assert(sizeof(SkillMilestone) == 16)
+const assert(alignof(SkillMilestone) == 4)
+const assert(offsetof(SkillMilestone, req_lvl) == 0)
+const assert(offsetof(SkillMilestone, _pad0) == 1)
+const assert(offsetof(SkillMilestone, xp_hint) == 2)
+const assert(offsetof(SkillMilestone, item_id) == 4)
+const assert(offsetof(SkillMilestone, label_id) == 8)
+const assert(offsetof(SkillMilestone, _pad1) == 12)
 
 region text
 
@@ -1114,6 +1323,1305 @@ region text
 		else
 			return false
 		end
+	end
+
+	// =========================================================================
+	// Unified Make-X / Processing Recipe Table (Dec 2009)
+	// =========================================================================
+	function zero_recipe_def(out: *RecipeDef)
+		out.ok = 0
+		out.skill_id = 0
+		out.req_lvl = 0
+		out.ticks = 0
+		out.xp_award = 0
+		out.in0_id = 0
+		out.in1_id = 0
+		out.out_id = 0
+		out.in0_qty = 0
+		out.in1_qty = 0
+		out.out_qty = 0
+		out.tool_id = 0
+		out._pad0 = 0
+	end
+
+	function recipe_cook(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_COOKING
+		out.ticks = 4
+		out.in0_qty = 1
+		out.out_qty = 1
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 30
+			out.in0_id = ITEM_RAW_SHRIMPS; out.out_id = ITEM_SHRIMPS
+		when 1 then
+			out.req_lvl = 15; out.xp_award = 70
+			out.in0_id = ITEM_RAW_TROUT; out.out_id = ITEM_TROUT
+		when 2 then
+			out.req_lvl = 25; out.xp_award = 90
+			out.in0_id = ITEM_RAW_SALMON; out.out_id = 329
+		when 3 then
+			out.req_lvl = 40; out.xp_award = 120
+			out.in0_id = ITEM_RAW_LOBSTER; out.out_id = ITEM_LOBSTER
+		when 4 then
+			out.req_lvl = 45; out.xp_award = 140
+			out.in0_id = ITEM_RAW_SWORDFISH; out.out_id = 373
+		when 5 then
+			out.req_lvl = 80; out.xp_award = 210
+			out.in0_id = ITEM_RAW_SHARK; out.out_id = ITEM_SHARK
+		when 6 then
+			out.req_lvl = 93; out.xp_award = 225
+			out.in0_id = ITEM_RAW_ROCKTAIL; out.out_id = ITEM_ROCKTAIL
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_smelt(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_SMITHING
+		out.ticks = 4
+		out.in0_qty = 1
+		out.out_qty = 1
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 6
+			out.in0_id = ITEM_COPPER_ORE; out.in1_id = ITEM_TIN_ORE; out.in1_qty = 1
+			out.out_id = ITEM_BRONZE_BAR
+		when 1 then
+			out.req_lvl = 15; out.xp_award = 13
+			out.in0_id = ITEM_IRON_ORE; out.out_id = ITEM_IRON_BAR
+		when 2 then
+			out.req_lvl = 20; out.xp_award = 14
+			out.in0_id = ITEM_SILVER_ORE; out.out_id = ITEM_SILVER_BAR
+		when 3 then
+			out.req_lvl = 30; out.xp_award = 18
+			out.in0_id = ITEM_IRON_ORE; out.in1_id = ITEM_COAL; out.in1_qty = 2
+			out.out_id = ITEM_STEEL_BAR
+		when 4 then
+			out.req_lvl = 40; out.xp_award = 23
+			out.in0_id = ITEM_GOLD_ORE; out.out_id = ITEM_GOLD_BAR
+		when 5 then
+			out.req_lvl = 50; out.xp_award = 30
+			out.in0_id = ITEM_MITHRIL_ORE; out.in1_id = ITEM_COAL; out.in1_qty = 4
+			out.out_id = ITEM_MITHRIL_BAR
+		when 6 then
+			out.req_lvl = 70; out.xp_award = 38
+			out.in0_id = ITEM_ADAMANT_ORE; out.in1_id = ITEM_COAL; out.in1_qty = 6
+			out.out_id = ITEM_ADAMANT_BAR
+		when 7 then
+			out.req_lvl = 85; out.xp_award = 50
+			out.in0_id = ITEM_RUNITE_ORE; out.in1_id = ITEM_COAL; out.in1_qty = 8
+			out.out_id = ITEM_RUNITE_BAR
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function smith_item_id(sub_tier: u8, recipe_idx: u8): u32
+		match recipe_idx
+		when 0 then
+			match sub_tier
+			when 0 then return 1205
+			when 1 then return 1203
+			when 2 then return 1207
+			when 3 then return 1209
+			when 4 then return 1211
+			when 5 then return 1213
+			else return 0
+			end
+		when 1 then
+			match sub_tier
+			when 0 then return 1321
+			when 1 then return 1323
+			when 2 then return 1325
+			when 3 then return 1329
+			when 4 then return 1331
+			when 5 then return 1333
+			else return 0
+			end
+		when 2 then
+			match sub_tier
+			when 0 then return 1155
+			when 1 then return 1153
+			when 2 then return 1157
+			when 3 then return 1159
+			when 4 then return 1161
+			when 5 then return 1163
+			else return 0
+			end
+		when 3 then
+			match sub_tier
+			when 0 then return 1189
+			when 1 then return 1191
+			when 2 then return 1193
+			when 3 then return 1197
+			when 4 then return 1199
+			when 5 then return 1201
+			else return 0
+			end
+		when 4 then
+			match sub_tier
+			when 0 then return 1075
+			when 1 then return 1067
+			when 2 then return 1069
+			when 3 then return 1071
+			when 4 then return 1073
+			when 5 then return 1079
+			else return 0
+			end
+		when 5 then
+			match sub_tier
+			when 0 then return 1117
+			when 1 then return 1115
+			when 2 then return 1119
+			when 3 then return 1121
+			when 4 then return 1123
+			when 5 then return 1127
+			else return 0
+			end
+		when 6 then
+			match sub_tier
+			when 0 then return ITEM_BRONZE_ARROWTIPS
+			when 1 then return ITEM_IRON_ARROWTIPS
+			when 2 then return 41
+			when 3 then return 42
+			when 4 then return 43
+			when 5 then return ITEM_RUNE_ARROWTIPS
+			else return 0
+			end
+		else
+			return 0
+		end
+	end
+
+	function recipe_smith(sub_tier: u8, recipe_idx: u8, out: *RecipeDef): bool
+		local base_lvl: u32 = 0
+		local xp_per_bar: u32 = 0
+		local bar_id: u32 = 0
+		match sub_tier
+		when 0 then
+			base_lvl = 1; xp_per_bar = 13; bar_id = ITEM_BRONZE_BAR
+		when 1 then
+			base_lvl = 15; xp_per_bar = 25; bar_id = ITEM_IRON_BAR
+		when 2 then
+			base_lvl = 30; xp_per_bar = 38; bar_id = ITEM_STEEL_BAR
+		when 3 then
+			base_lvl = 50; xp_per_bar = 50; bar_id = ITEM_MITHRIL_BAR
+		when 4 then
+			base_lvl = 70; xp_per_bar = 63; bar_id = ITEM_ADAMANT_BAR
+		when 5 then
+			base_lvl = 85; xp_per_bar = 75; bar_id = ITEM_RUNITE_BAR
+		else
+			return false
+		end
+
+		local bars: u16 = 0
+		local lvl_off: u32 = 0
+		local out_qty: u16 = 1
+		match recipe_idx
+		when 0 then
+			bars = 1; lvl_off = 0
+		when 1 then
+			bars = 2; lvl_off = 5
+		when 2 then
+			bars = 2; lvl_off = 7
+		when 3 then
+			bars = 3; lvl_off = 12
+		when 4 then
+			bars = 3; lvl_off = 16
+		when 5 then
+			bars = 5; lvl_off = 18
+		when 6 then
+			bars = 1; lvl_off = 5; out_qty = 15
+		else
+			return false
+		end
+
+		local req: u32 = base_lvl + lvl_off
+		if sub_tier == 0 and lvl_off > 0 then
+			req = req - 1
+		end
+		if req > 99 then
+			req = 99
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_SMITHING
+		out.req_lvl = req as u8
+		out.ticks = 5
+		out.xp_award = xp_per_bar * (bars as u32)
+		out.in0_id = bar_id
+		out.in0_qty = bars
+		out.out_id = smith_item_id(sub_tier, recipe_idx)
+		out.out_qty = out_qty
+		out.tool_id = ITEM_HAMMER as u16
+		return true
+	end
+
+	function recipe_fletch(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_FLETCHING
+		out.ticks = 3
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 5
+			out.in0_id = ITEM_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_ARROW_SHAFT; out.out_qty = 15
+			out.tool_id = ITEM_KNIFE as u16
+		when 1 then
+			out.req_lvl = 1; out.xp_award = 15
+			out.in0_id = ITEM_ARROW_SHAFT; out.in0_qty = 15
+			out.in1_id = ITEM_FEATHER; out.in1_qty = 15
+			out.out_id = ITEM_HEADLESS_ARROW; out.out_qty = 15
+		when 2 then
+			out.req_lvl = 1; out.xp_award = 20
+			out.in0_id = ITEM_HEADLESS_ARROW; out.in0_qty = 15
+			out.in1_id = ITEM_BRONZE_ARROWTIPS; out.in1_qty = 15
+			out.out_id = 882; out.out_qty = 15
+		when 3 then
+			out.req_lvl = 75; out.xp_award = 188
+			out.in0_id = ITEM_HEADLESS_ARROW; out.in0_qty = 15
+			out.in1_id = ITEM_RUNE_ARROWTIPS; out.in1_qty = 15
+			out.out_id = 892; out.out_qty = 15
+		when 4 then
+			out.req_lvl = 5; out.xp_award = 5
+			out.in0_id = ITEM_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_SHORTBOW_U; out.out_qty = 1
+			out.tool_id = ITEM_KNIFE as u16
+		when 5 then
+			out.req_lvl = 5; out.xp_award = 5
+			out.in0_id = ITEM_SHORTBOW_U; out.in0_qty = 1
+			out.in1_id = ITEM_BOWSTRING; out.in1_qty = 1
+			out.out_id = 841; out.out_qty = 1
+		when 6 then
+			out.req_lvl = 20; out.xp_award = 17
+			out.in0_id = ITEM_OAK_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_OAK_SHORTBOW_U; out.out_qty = 1
+			out.tool_id = ITEM_KNIFE as u16
+		when 7 then
+			out.req_lvl = 20; out.xp_award = 17
+			out.in0_id = ITEM_OAK_SHORTBOW_U; out.in0_qty = 1
+			out.in1_id = ITEM_BOWSTRING; out.in1_qty = 1
+			out.out_id = 843; out.out_qty = 1
+		when 8 then
+			out.req_lvl = 35; out.xp_award = 33
+			out.in0_id = ITEM_WILLOW_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_WILLOW_SHORTBOW_U; out.out_qty = 1
+			out.tool_id = ITEM_KNIFE as u16
+		when 9 then
+			out.req_lvl = 35; out.xp_award = 33
+			out.in0_id = ITEM_WILLOW_SHORTBOW_U; out.in0_qty = 1
+			out.in1_id = ITEM_BOWSTRING; out.in1_qty = 1
+			out.out_id = 849; out.out_qty = 1
+		when 10 then
+			out.req_lvl = 65; out.xp_award = 68
+			out.in0_id = ITEM_YEW_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_YEW_SHORTBOW_U; out.out_qty = 1
+			out.tool_id = ITEM_KNIFE as u16
+		when 11 then
+			out.req_lvl = 65; out.xp_award = 68
+			out.in0_id = ITEM_YEW_SHORTBOW_U; out.in0_qty = 1
+			out.in1_id = ITEM_BOWSTRING; out.in1_qty = 1
+			out.out_id = 857; out.out_qty = 1
+		when 12 then
+			out.req_lvl = 80; out.xp_award = 83
+			out.in0_id = ITEM_MAGIC_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_MAGIC_SHORTBOW_U; out.out_qty = 1
+			out.tool_id = ITEM_KNIFE as u16
+		when 13 then
+			out.req_lvl = 80; out.xp_award = 83
+			out.in0_id = ITEM_MAGIC_SHORTBOW_U; out.in0_qty = 1
+			out.in1_id = ITEM_BOWSTRING; out.in1_qty = 1
+			out.out_id = 861; out.out_qty = 1
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_craft(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_CRAFTING
+		out.ticks = 3
+		out.in0_qty = 1
+		out.out_qty = 1
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 3
+			out.in0_id = ITEM_WOOL; out.out_id = ITEM_BALL_OF_WOOL
+		when 1 then
+			out.req_lvl = 10; out.xp_award = 15
+			out.in0_id = ITEM_FLAX; out.out_id = ITEM_BOWSTRING
+		when 2 then
+			out.req_lvl = 1; out.xp_award = 14
+			out.in0_id = ITEM_LEATHER; out.in1_id = ITEM_THREAD; out.in1_qty = 1
+			out.out_id = 1059; out.tool_id = ITEM_NEEDLE as u16
+		when 3 then
+			out.req_lvl = 7; out.xp_award = 16
+			out.in0_id = ITEM_LEATHER; out.in1_id = ITEM_THREAD; out.in1_qty = 1
+			out.out_id = 1061; out.tool_id = ITEM_NEEDLE as u16
+		when 4 then
+			out.req_lvl = 14; out.xp_award = 25
+			out.in0_id = ITEM_LEATHER; out.in1_id = ITEM_THREAD; out.in1_qty = 1
+			out.out_id = 1129; out.tool_id = ITEM_NEEDLE as u16
+		when 5 then
+			out.req_lvl = 20; out.xp_award = 50
+			out.in0_id = ITEM_UNCUT_SAPPHIRE; out.out_id = ITEM_SAPPHIRE
+			out.tool_id = ITEM_CHISEL as u16
+		when 6 then
+			out.req_lvl = 27; out.xp_award = 68
+			out.in0_id = ITEM_UNCUT_EMERALD; out.out_id = ITEM_EMERALD
+			out.tool_id = ITEM_CHISEL as u16
+		when 7 then
+			out.req_lvl = 34; out.xp_award = 85
+			out.in0_id = ITEM_UNCUT_RUBY; out.out_id = ITEM_RUBY
+			out.tool_id = ITEM_CHISEL as u16
+		when 8 then
+			out.req_lvl = 43; out.xp_award = 108
+			out.in0_id = ITEM_UNCUT_DIAMOND; out.out_id = ITEM_DIAMOND
+			out.tool_id = ITEM_CHISEL as u16
+		when 9 then
+			out.req_lvl = 55; out.xp_award = 138
+			out.in0_id = ITEM_UNCUT_DRAGONSTONE; out.out_id = ITEM_DRAGONSTONE
+			out.tool_id = ITEM_CHISEL as u16
+		when 10 then
+			out.req_lvl = 1; out.xp_award = 13
+			out.in0_id = ITEM_SOFT_CLAY; out.out_id = ITEM_POT
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_herblore(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_HERBLORE
+		out.ticks = 2
+		out.in0_qty = 1
+		out.out_qty = 1
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 3; out.xp_award = 3
+			out.in0_id = ITEM_GRIMY_GUAM; out.out_id = ITEM_CLEAN_GUAM
+		when 1 then
+			out.req_lvl = 3; out.xp_award = 0
+			out.in0_id = ITEM_CLEAN_GUAM; out.in1_id = ITEM_VIAL_WATER; out.in1_qty = 1
+			out.out_id = ITEM_GUAM_UNF
+		when 2 then
+			out.req_lvl = 3; out.xp_award = 25
+			out.in0_id = ITEM_GUAM_UNF; out.in1_id = ITEM_EYE_OF_NEWT; out.in1_qty = 1
+			out.out_id = 121
+		when 3 then
+			out.req_lvl = 25; out.xp_award = 8
+			out.in0_id = ITEM_GRIMY_RANARR; out.out_id = ITEM_CLEAN_RANARR
+		when 4 then
+			out.req_lvl = 30; out.xp_award = 0
+			out.in0_id = ITEM_CLEAN_RANARR; out.in1_id = ITEM_VIAL_WATER; out.in1_qty = 1
+			out.out_id = ITEM_RANARR_UNF
+		when 5 then
+			out.req_lvl = 38; out.xp_award = 88
+			out.in0_id = ITEM_RANARR_UNF; out.in1_id = ITEM_SNAPE_GRASS; out.in1_qty = 1
+			out.out_id = 139
+		when 6 then
+			out.req_lvl = 59; out.xp_award = 12
+			out.in0_id = ITEM_GRIMY_SNAPDRAGON; out.out_id = ITEM_CLEAN_SNAPDRAGON
+		when 7 then
+			out.req_lvl = 63; out.xp_award = 0
+			out.in0_id = ITEM_CLEAN_SNAPDRAGON; out.in1_id = ITEM_VIAL_WATER; out.in1_qty = 1
+			out.out_id = ITEM_SNAPDRAGON_UNF
+		when 8 then
+			out.req_lvl = 63; out.xp_award = 143
+			out.in0_id = ITEM_SNAPDRAGON_UNF; out.in1_id = ITEM_RED_SPIDERS_EGGS; out.in1_qty = 1
+			out.out_id = 3026
+		when 9 then
+			out.req_lvl = 81; out.xp_award = 180
+			out.in0_id = ITEM_SNAPDRAGON_UNF; out.in1_id = ITEM_CRUSHED_NEST; out.in1_qty = 1
+			out.out_id = 6687
+		when 10 then
+			out.req_lvl = 75; out.xp_award = 15
+			out.in0_id = ITEM_GRIMY_TORSTOL; out.out_id = ITEM_CLEAN_TORSTOL
+		when 11 then
+			out.req_lvl = 96; out.xp_award = 1000
+			out.in0_id = ITEM_EXTREME_ATK_3; out.in1_id = ITEM_CLEAN_TORSTOL; out.in1_qty = 1
+			out.out_id = ITEM_OVERLOAD_3
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_runecraft(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_RUNECRAFTING
+		out.ticks = 2
+		out.in0_qty = 1
+		out.out_qty = 1
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 5
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_AIR as u32
+		when 1 then
+			out.req_lvl = 2; out.xp_award = 6
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_MIND as u32
+		when 2 then
+			out.req_lvl = 5; out.xp_award = 6
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_WATER as u32
+		when 3 then
+			out.req_lvl = 9; out.xp_award = 7
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_EARTH as u32
+		when 4 then
+			out.req_lvl = 14; out.xp_award = 7
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_FIRE as u32
+		when 5 then
+			out.req_lvl = 20; out.xp_award = 8
+			out.in0_id = ITEM_RUNE_ESSENCE; out.out_id = RUNE_BODY as u32
+		when 6 then
+			out.req_lvl = 27; out.xp_award = 8
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_COSMIC as u32
+		when 7 then
+			out.req_lvl = 35; out.xp_award = 9
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_CHAOS as u32
+		when 8 then
+			out.req_lvl = 44; out.xp_award = 9
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_NATURE as u32
+		when 9 then
+			out.req_lvl = 54; out.xp_award = 10
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_LAW as u32
+		when 10 then
+			out.req_lvl = 65; out.xp_award = 10
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_DEATH as u32
+		when 11 then
+			out.req_lvl = 77; out.xp_award = 11
+			out.in0_id = ITEM_PURE_ESSENCE; out.out_id = RUNE_BLOOD as u32
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_construct(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_CONSTRUCTION
+		out.ticks = 3
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 5
+			out.in0_id = ITEM_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_PLANK; out.out_qty = 1
+			out.tool_id = ITEM_SAW as u16
+		when 1 then
+			out.req_lvl = 15; out.xp_award = 15
+			out.in0_id = ITEM_OAK_LOGS; out.in0_qty = 1
+			out.out_id = ITEM_OAK_PLANK; out.out_qty = 1
+			out.tool_id = ITEM_SAW as u16
+		when 2 then
+			out.req_lvl = 1; out.xp_award = 58
+			out.in0_id = ITEM_PLANK; out.in0_qty = 2
+			out.tool_id = ITEM_HAMMER as u16
+		when 3 then
+			out.req_lvl = 33; out.xp_award = 480
+			out.in0_id = ITEM_OAK_PLANK; out.in0_qty = 8
+			out.tool_id = ITEM_HAMMER as u16
+		when 4 then
+			out.req_lvl = 52; out.xp_award = 840
+			out.in0_id = ITEM_MAHOGANY_PLANK; out.in0_qty = 6
+			out.tool_id = ITEM_HAMMER as u16
+		when 5 then
+			out.req_lvl = 75; out.xp_award = 1200
+			out.in0_id = ITEM_MAHOGANY_PLANK; out.in0_qty = 4
+			out.tool_id = ITEM_HAMMER as u16
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_summon(recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_SUMMONING
+		out.ticks = 2
+		out.in0_qty = 1
+		out.in1_id = ITEM_SPIRIT_SHARDS
+		out.out_qty = 1
+		out.tool_id = ITEM_EMPTY_POUCH as u16
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1; out.xp_award = 5
+			out.in0_id = ITEM_GOLD_CHARM; out.in1_qty = 7
+			out.out_id = ITEM_POUCH_WOLF
+		when 1 then
+			out.req_lvl = 52; out.xp_award = 68
+			out.in0_id = ITEM_GOLD_CHARM; out.in1_qty = 12
+			out.out_id = ITEM_POUCH_TERRORBIRD
+		when 2 then
+			out.req_lvl = 67; out.xp_award = 59
+			out.in0_id = ITEM_GOLD_CHARM; out.in1_qty = 1
+			out.out_id = ITEM_POUCH_TORTOISE
+		when 3 then
+			out.req_lvl = 68; out.xp_award = 119
+			out.in0_id = ITEM_GREEN_CHARM; out.in1_qty = 110
+			out.out_id = ITEM_POUCH_BUNYIP
+		when 4 then
+			out.req_lvl = 96; out.xp_award = 422
+			out.in0_id = ITEM_CRIMSON_CHARM; out.in1_qty = 211
+			out.out_id = ITEM_POUCH_PACK_YAK
+		when 5 then
+			out.req_lvl = 99; out.xp_award = 435
+			out.in0_id = ITEM_BLUE_CHARM; out.in1_qty = 178
+			out.out_id = ITEM_POUCH_STEEL_TITAN
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	function recipe_farm(sub_tier: u8, recipe_idx: u8, out: *RecipeDef): bool
+		out.ok = 1
+		out.skill_id = SKILL_FARMING
+		out.ticks = 3
+		out.tool_id = ITEM_SEED_DIBBER as u16
+		match recipe_idx
+		when 0 then
+			out.req_lvl = 1
+			if sub_tier == 1 then out.xp_award = 9 else out.xp_award = 8 end
+			out.in0_id = ITEM_POTATO_SEED; out.in0_qty = 3
+			out.out_id = ITEM_POTATO; out.out_qty = 6
+		when 1 then
+			out.req_lvl = 9
+			if sub_tier == 1 then out.xp_award = 13 else out.xp_award = 11 end
+			out.in0_id = ITEM_GUAM_SEED; out.in0_qty = 1
+			out.out_id = ITEM_GRIMY_GUAM; out.out_qty = 5
+		when 2 then
+			out.req_lvl = 32
+			if sub_tier == 1 then out.xp_award = 31 else out.xp_award = 27 end
+			out.in0_id = ITEM_RANARR_SEED; out.in0_qty = 1
+			out.out_id = ITEM_GRIMY_RANARR; out.out_qty = 5
+		when 3 then
+			out.req_lvl = 85
+			if sub_tier == 1 then out.xp_award = 225 else out.xp_award = 200 end
+			out.in0_id = ITEM_TORSTOL_SEED; out.in0_qty = 1
+			out.out_id = ITEM_GRIMY_TORSTOL; out.out_qty = 5
+		else
+			zero_recipe_def(out)
+			return false
+		end
+		return true
+	end
+
+	export function skill_get_recipe(
+		menu_kind: u8,
+		sub_tier: u8,
+		recipe_idx: u8,
+		out: *RecipeDef
+	): bool
+		if out == (0 as *RecipeDef) then
+			return false
+		end
+		zero_recipe_def(out)
+
+		match menu_kind
+		when SKILL_MENU_COOK then
+			return recipe_cook(recipe_idx, out)
+		when SKILL_MENU_SMELT then
+			return recipe_smelt(recipe_idx, out)
+		when SKILL_MENU_SMITH then
+			return recipe_smith(sub_tier, recipe_idx, out)
+		when SKILL_MENU_FLETCH then
+			return recipe_fletch(recipe_idx, out)
+		when SKILL_MENU_CRAFT then
+			return recipe_craft(recipe_idx, out)
+		when SKILL_MENU_HERBLORE then
+			return recipe_herblore(recipe_idx, out)
+		when SKILL_MENU_RUNECRAFT then
+			return recipe_runecraft(recipe_idx, out)
+		when SKILL_MENU_CONSTRUCT then
+			return recipe_construct(recipe_idx, out)
+		when SKILL_MENU_SUMMON then
+			return recipe_summon(recipe_idx, out)
+		when SKILL_MENU_FARM then
+			return recipe_farm(sub_tier, recipe_idx, out)
+		else
+			return false
+		end
+	end
+
+	// =========================================================================
+	// Runecrafting Multi-Rune Multiplier (Dec 2009)
+	// =========================================================================
+	export function skill_rc_multiplier(recipe_idx: u8, rc_lvl: u32): u32
+		match recipe_idx
+		when 0 then return 1 + (rc_lvl / 11)
+		when 1 then return 1 + (rc_lvl / 14)
+		when 2 then return 1 + (rc_lvl / 19)
+		when 3 then return 1 + (rc_lvl / 26)
+		when 4 then return 1 + (rc_lvl / 35)
+		when 5 then return 1 + (rc_lvl / 46)
+		when 6 then
+			if rc_lvl >= 59 then return 2 end
+			return 1
+		when 7 then
+			if rc_lvl >= 74 then return 2 end
+			return 1
+		when 8 then
+			if rc_lvl >= 91 then return 2 end
+			return 1
+		else
+			return 1
+		end
+	end
+
+	// =========================================================================
+	// Choking Ivy (Sep 2009: Lvl 68 Woodcutting, 333 XP, zero inventory item)
+	// =========================================================================
+	export function skill_resolve_choking_ivy(
+		wc_lvl: u32,
+		roll_u8: u8,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+		if wc_lvl < 68 then
+			return false
+		end
+		out.ok = 1
+		out.skill_id = SKILL_WOODCUTTING
+		if gather_roll_succeeds(wc_lvl, 16, 112, roll_u8 as u32) then
+			out.success = 1
+			out.xp_award = 333
+			out.produce_item_id = 0
+			out.produce_amount = 0
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Thieving (Pickpocketing & Stalls, stun ticks = 7 on fail)
+	// =========================================================================
+	export function skill_resolve_thieving(
+		thiev_lvl: u32,
+		target_tier: u8,
+		roll_u8: u8,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local item_id: u32 = 0
+		local amount: u32 = 1
+		local low: u32 = 0
+		local high: u32 = 0
+
+		match target_tier
+		when 0 then
+			req_lvl = 1; xp = 8; item_id = 995; amount = 3
+			low = 120; high = 240
+		when 1 then
+			req_lvl = 5; xp = 16; item_id = 1978; amount = 1
+			low = 256; high = 256
+		when 2 then
+			req_lvl = 20; xp = 24; item_id = 950; amount = 1
+			low = 256; high = 256
+		when 3 then
+			req_lvl = 35; xp = 36; item_id = 948; amount = 1
+			low = 256; high = 256
+		when 4 then
+			req_lvl = 38; xp = 43; amount = 1
+			if (roll_u8 & 7) == 0 then
+				item_id = ITEM_RANARR_SEED
+			elseif (roll_u8 & 3) == 0 then
+				item_id = ITEM_GUAM_SEED
+			else
+				item_id = ITEM_POTATO_SEED
+			end
+			low = 96; high = 235
+		when 5 then
+			req_lvl = 40; xp = 47; item_id = 995; amount = 30
+			low = 88; high = 230
+		when 6 then
+			req_lvl = 55; xp = 84; item_id = 995; amount = 50
+			low = 72; high = 220
+		when 7 then
+			req_lvl = 75; xp = 160; amount = 1
+			if (roll_u8 & 15) == 0 then
+				item_id = ITEM_UNCUT_DIAMOND
+			elseif (roll_u8 & 7) == 0 then
+				item_id = ITEM_UNCUT_RUBY
+			elseif (roll_u8 & 3) == 0 then
+				item_id = ITEM_UNCUT_EMERALD
+			else
+				item_id = ITEM_UNCUT_SAPPHIRE
+			end
+			low = 256; high = 256
+		else
+			return false
+		end
+
+		if thiev_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_THIEVING
+		if gather_roll_succeeds(thiev_lvl, low, high, roll_u8 as u32) then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = item_id
+			out.produce_amount = amount
+		else
+			out.success = 0
+			out.respawn_ticks = 7
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Agility Courses & Obstacles
+	// =========================================================================
+	export function skill_resolve_agility(
+		agil_lvl: u32,
+		obstacle_tier: u8,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		match obstacle_tier
+		when 0 then req_lvl = 1;  xp = 8
+		when 1 then req_lvl = 1;  xp = 87
+		when 2 then req_lvl = 35; xp = 153
+		when 3 then req_lvl = 52; xp = 571
+		when 4 then req_lvl = 85; xp = 725
+		when 5 then req_lvl = 90; xp = 741
+		else return false
+		end
+
+		if agil_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_AGILITY
+		out.success = 1
+		out.xp_award = xp
+		return true
+	end
+
+	// =========================================================================
+	// Hunter (Snaring & Box Trapping)
+	// =========================================================================
+	export function skill_resolve_hunter(
+		hunt_lvl: u32,
+		trap_tier: u8,
+		roll_u8: u8,
+		out: *SkillActionResult
+	): bool
+		if out == (0 as *SkillActionResult) then
+			return false
+		end
+		zero_skill_result(out)
+
+		local req_lvl: u32 = 0
+		local xp: u32 = 0
+		local item_id: u32 = 0
+		local amount: u32 = 1
+		local low: u32 = 0
+		local high: u32 = 0
+
+		match trap_tier
+		when 0 then
+			req_lvl = 1; xp = 34; item_id = 10088; amount = 5
+			low = 96; high = 224
+		when 1 then
+			req_lvl = 9; xp = 61; item_id = 10091; amount = 5
+			low = 80; high = 216
+		when 2 then
+			req_lvl = 63; xp = 265; item_id = ITEM_RED_CHINCHOMPA; amount = 1
+			low = 48; high = 196
+		when 3 then
+			req_lvl = 77; xp = 1100; item_id = 12539; amount = 12
+			low = 36; high = 184
+		else
+			return false
+		end
+
+		if hunt_lvl < req_lvl then
+			return false
+		end
+
+		out.ok = 1
+		out.skill_id = SKILL_HUNTER
+		if gather_roll_succeeds(hunt_lvl, low, high, roll_u8 as u32) then
+			out.success = 1
+			out.xp_award = xp
+			out.produce_item_id = item_id
+			out.produce_amount = amount
+		end
+		return true
+	end
+
+	// =========================================================================
+	// Hatchet & Pickaxe Tier Bonuses
+	// =========================================================================
+	export function skill_hatchet_bonus(item_id: u32, wc_lvl: u32): u32
+		match item_id
+		when 1351 then return 0
+		when 1349 then
+			if wc_lvl >= 1 then return 4 end
+			return 0
+		when 1353 then
+			if wc_lvl >= 6 then return 8 end
+			return 0
+		when 1355 then
+			if wc_lvl >= 21 then return 12 end
+			return 0
+		when 1357 then
+			if wc_lvl >= 31 then return 18 end
+			return 0
+		when 1359 then
+			if wc_lvl >= 41 then return 24 end
+			return 0
+		when 6739 then
+			if wc_lvl >= 61 then return 32 end
+			return 0
+		else
+			return 0
+		end
+	end
+
+	export function skill_pickaxe_bonus(item_id: u32, mine_lvl: u32): u32
+		match item_id
+		when 1265 then return 0
+		when 1267 then
+			if mine_lvl >= 1 then return 4 end
+			return 0
+		when 1269 then
+			if mine_lvl >= 6 then return 8 end
+			return 0
+		when 1273 then
+			if mine_lvl >= 21 then return 12 end
+			return 0
+		when 1271 then
+			if mine_lvl >= 31 then return 18 end
+			return 0
+		when 1275 then
+			if mine_lvl >= 41 then return 24 end
+			return 0
+		when 15259 then
+			if mine_lvl >= 61 then return 32 end
+			return 0
+		else
+			return 0
+		end
+	end
+
+	// =========================================================================
+	// Slayer Master Task Assignment (Packed: npc_type | count<<16 | xp<<24)
+	// =========================================================================
+	export function skill_slayer_task_for_master(master_tier: u8, rng_u8: u8): u32
+		local pick: u32 = ((rng_u8 as u32) + (master_tier as u32)) % 6
+		local npc_type: u32 = 41
+		local base_cnt: u32 = 15
+		local slayer_xp: u32 = 3
+
+		match pick
+		when 0 then
+			npc_type = 41;  base_cnt = 15; slayer_xp = 3
+		when 1 then
+			npc_type = 100; base_cnt = 18; slayer_xp = 5
+		when 2 then
+			npc_type = 81;  base_cnt = 15; slayer_xp = 8
+		when 3 then
+			npc_type = 86;  base_cnt = 16; slayer_xp = 5
+		when 4 then
+			npc_type = 1;   base_cnt = 14; slayer_xp = 7
+		else
+			npc_type = 172; base_cnt = 12; slayer_xp = 24
+		end
+
+		local bonus: u32 = ((rng_u8 >> 3) as u32) % 12 + ((master_tier as u32) * 5)
+		local count: u32 = base_cnt + bonus
+		if count > 255 then
+			count = 255
+		end
+		return (npc_type & 0xFFFF) | ((count & 0xFF) << 16) | ((slayer_xp & 0xFF) << 24)
+	end
+
+	// =========================================================================
+	// Skill Guide Milestone Table (All 24 Skills, 0..23, Ending w/ Lvl 99 Cape)
+	// =========================================================================
+	function zero_milestone(out: *SkillMilestone)
+		out.req_lvl = 0
+		out._pad0 = 0
+		out.xp_hint = 0
+		out.item_id = 0
+		out.label_id = 0
+		out._pad1 = 0
+	end
+
+	function set_milestone(
+		out: *SkillMilestone,
+		req_lvl: u8,
+		xp_hint: u16,
+		item_id: u32,
+		label_id: u32
+	): bool
+		out.req_lvl = req_lvl
+		out._pad0 = 0
+		out.xp_hint = xp_hint
+		out.item_id = item_id
+		out.label_id = label_id
+		out._pad1 = 0
+		return true
+	end
+
+	export function skill_milestone_count(skill_id: u8): u32
+		match skill_id
+		when SKILL_ATTACK       then return 7
+		when SKILL_DEFENCE      then return 7
+		when SKILL_STRENGTH     then return 6
+		when SKILL_HITPOINTS    then return 5
+		when SKILL_RANGED       then return 7
+		when SKILL_PRAYER       then return 7
+		when SKILL_MAGIC        then return 8
+		when SKILL_COOKING      then return 8
+		when SKILL_WOODCUTTING  then return 7
+		when SKILL_FLETCHING    then return 7
+		when SKILL_FISHING      then return 6
+		when SKILL_FIREMAKING   then return 6
+		when SKILL_CRAFTING     then return 7
+		when SKILL_SMITHING     then return 7
+		when SKILL_MINING       then return 6
+		when SKILL_HERBLORE     then return 7
+		when SKILL_AGILITY      then return 6
+		when SKILL_THIEVING     then return 7
+		when SKILL_SLAYER       then return 6
+		when SKILL_FARMING      then return 5
+		when SKILL_RUNECRAFTING then return 8
+		when SKILL_HUNTER       then return 5
+		when SKILL_CONSTRUCTION then return 6
+		when SKILL_SUMMONING    then return 7
+		else return 0
+		end
+	end
+
+	function milestone_combat(skill_id: u8, idx: u32, out: *SkillMilestone): bool
+		local base: u32 = (skill_id as u32) * 100
+		match skill_id
+		when SKILL_ATTACK then
+			match idx
+			when 0 then return set_milestone(out, 1,  0, 1321, base + 0)
+			when 1 then return set_milestone(out, 5,  0, 1325, base + 1)
+			when 2 then return set_milestone(out, 20, 0, 1329, base + 2)
+			when 3 then return set_milestone(out, 40, 0, 1333, base + 3)
+			when 4 then return set_milestone(out, 60, 0, 4587, base + 4)
+			when 5 then return set_milestone(out, 70, 0, 4151, base + 5)
+			when 6 then return set_milestone(out, 99, 0, 9747, base + 99)
+			else return false
+			end
+		when SKILL_DEFENCE then
+			match idx
+			when 0 then return set_milestone(out, 1,  0, 1117, base + 0)
+			when 1 then return set_milestone(out, 5,  0, 1119, base + 1)
+			when 2 then return set_milestone(out, 20, 0, 1121, base + 2)
+			when 3 then return set_milestone(out, 40, 0, 1127, base + 3)
+			when 4 then return set_milestone(out, 60, 0, 1187, base + 4)
+			when 5 then return set_milestone(out, 70, 0, 4712, base + 5)
+			when 6 then return set_milestone(out, 99, 0, 9753, base + 99)
+			else return false
+			end
+		when SKILL_STRENGTH then
+			match idx
+			when 0 then return set_milestone(out, 1,  0, 1337, base + 0)
+			when 1 then return set_milestone(out, 20, 0, 1343, base + 1)
+			when 2 then return set_milestone(out, 40, 0, 1347, base + 2)
+			when 3 then return set_milestone(out, 50, 0, 4153, base + 3)
+			when 4 then return set_milestone(out, 70, 0, 4718, base + 4)
+			when 5 then return set_milestone(out, 99, 0, 9750, base + 99)
+			else return false
+			end
+		when SKILL_HITPOINTS then
+			match idx
+			when 0 then return set_milestone(out, 10, 0, ITEM_SHRIMPS,  base + 0)
+			when 1 then return set_milestone(out, 30, 0, ITEM_TROUT,    base + 1)
+			when 2 then return set_milestone(out, 50, 0, ITEM_LOBSTER,  base + 2)
+			when 3 then return set_milestone(out, 80, 0, ITEM_ROCKTAIL, base + 3)
+			when 4 then return set_milestone(out, 99, 0, 9768,          base + 99)
+			else return false
+			end
+		when SKILL_RANGED then
+			match idx
+			when 0 then return set_milestone(out, 1,  0, 841,  base + 0)
+			when 1 then return set_milestone(out, 20, 0, 849,  base + 1)
+			when 2 then return set_milestone(out, 40, 0, 857,  base + 2)
+			when 3 then return set_milestone(out, 50, 0, 861,  base + 3)
+			when 4 then return set_milestone(out, 61, 0, 9185, base + 4)
+			when 5 then return set_milestone(out, 70, 0, 4734, base + 5)
+			when 6 then return set_milestone(out, 99, 0, 9756, base + 99)
+			else return false
+			end
+		when SKILL_PRAYER then
+			match idx
+			when 0 then return set_milestone(out, 1,  5,   526,  base + 0)
+			when 1 then return set_milestone(out, 25, 15,  532,  base + 1)
+			when 2 then return set_milestone(out, 37, 0,   536,  base + 2)
+			when 3 then return set_milestone(out, 43, 0,   536,  base + 3)
+			when 4 then return set_milestone(out, 70, 72,  536,  base + 4)
+			when 5 then return set_milestone(out, 95, 252, 536,  base + 5)
+			when 6 then return set_milestone(out, 99, 0,   9759, base + 99)
+			else return false
+			end
+		when SKILL_MAGIC then
+			match idx
+			when 0 then return set_milestone(out, 1,  6,  RUNE_AIR as u32,    base + 0)
+			when 1 then return set_milestone(out, 17, 14, RUNE_CHAOS as u32,  base + 1)
+			when 2 then return set_milestone(out, 31, 41, RUNE_LAW as u32,    base + 2)
+			when 3 then return set_milestone(out, 55, 65, RUNE_NATURE as u32, base + 3)
+			when 4 then return set_milestone(out, 75, 43, RUNE_BLOOD as u32,  base + 4)
+			when 5 then return set_milestone(out, 94, 52, RUNE_WATER as u32,  base + 5)
+			when 6 then return set_milestone(out, 95, 61, RUNE_FIRE as u32,   base + 6)
+			when 7 then return set_milestone(out, 99, 0,  9762,               base + 99)
+			else return false
+			end
+		else
+			return false
+		end
+	end
+
+	function milestone_gather(skill_id: u8, idx: u32, out: *SkillMilestone): bool
+		local base: u32 = (skill_id as u32) * 100
+		match skill_id
+		when SKILL_COOKING then
+			match idx
+			when 0 then return set_milestone(out, 1,  30,  ITEM_SHRIMPS,  base + 0)
+			when 1 then return set_milestone(out, 15, 70,  ITEM_TROUT,    base + 1)
+			when 2 then return set_milestone(out, 25, 90,  329,           base + 2)
+			when 3 then return set_milestone(out, 40, 120, ITEM_LOBSTER,  base + 3)
+			when 4 then return set_milestone(out, 45, 140, 373,           base + 4)
+			when 5 then return set_milestone(out, 80, 210, ITEM_SHARK,    base + 5)
+			when 6 then return set_milestone(out, 93, 225, ITEM_ROCKTAIL, base + 6)
+			when 7 then return set_milestone(out, 99, 0,   9801,          base + 99)
+			else return false
+			end
+		when SKILL_WOODCUTTING then
+			match idx
+			when 0 then return set_milestone(out, 1,  25,  ITEM_LOGS,        base + 0)
+			when 1 then return set_milestone(out, 15, 38,  ITEM_OAK_LOGS,    base + 1)
+			when 2 then return set_milestone(out, 30, 68,  ITEM_WILLOW_LOGS, base + 2)
+			when 3 then return set_milestone(out, 60, 175, ITEM_YEW_LOGS,    base + 3)
+			when 4 then return set_milestone(out, 68, 333, 6739,             base + 4)
+			when 5 then return set_milestone(out, 75, 250, ITEM_MAGIC_LOGS,  base + 5)
+			when 6 then return set_milestone(out, 99, 0,   9807,             base + 99)
+			else return false
+			end
+		when SKILL_FLETCHING then
+			match idx
+			when 0 then return set_milestone(out, 1,  5,   ITEM_ARROW_SHAFT, base + 0)
+			when 1 then return set_milestone(out, 5,  5,   841,              base + 1)
+			when 2 then return set_milestone(out, 20, 17,  843,              base + 2)
+			when 3 then return set_milestone(out, 35, 33,  849,              base + 3)
+			when 4 then return set_milestone(out, 65, 68,  857,              base + 4)
+			when 5 then return set_milestone(out, 80, 83,  861,              base + 5)
+			when 6 then return set_milestone(out, 99, 0,   9783,             base + 99)
+			else return false
+			end
+		when SKILL_FISHING then
+			match idx
+			when 0 then return set_milestone(out, 1,  10,  ITEM_RAW_SHRIMPS,  base + 0)
+			when 1 then return set_milestone(out, 20, 50,  ITEM_RAW_TROUT,    base + 1)
+			when 2 then return set_milestone(out, 40, 90,  ITEM_RAW_LOBSTER,  base + 2)
+			when 3 then return set_milestone(out, 76, 110, ITEM_RAW_SHARK,    base + 3)
+			when 4 then return set_milestone(out, 90, 380, ITEM_RAW_ROCKTAIL, base + 4)
+			when 5 then return set_milestone(out, 99, 0,   9798,              base + 99)
+			else return false
+			end
+		when SKILL_FIREMAKING then
+			match idx
+			when 0 then return set_milestone(out, 1,  40,  ITEM_LOGS,        base + 0)
+			when 1 then return set_milestone(out, 15, 60,  ITEM_OAK_LOGS,    base + 1)
+			when 2 then return set_milestone(out, 30, 90,  ITEM_WILLOW_LOGS, base + 2)
+			when 3 then return set_milestone(out, 60, 203, ITEM_YEW_LOGS,    base + 3)
+			when 4 then return set_milestone(out, 75, 304, ITEM_MAGIC_LOGS,  base + 4)
+			when 5 then return set_milestone(out, 99, 0,   9804,             base + 99)
+			else return false
+			end
+		when SKILL_CRAFTING then
+			match idx
+			when 0 then return set_milestone(out, 1,  14,  ITEM_LEATHER,     base + 0)
+			when 1 then return set_milestone(out, 10, 15,  ITEM_BOWSTRING,   base + 1)
+			when 2 then return set_milestone(out, 20, 50,  ITEM_SAPPHIRE,    base + 2)
+			when 3 then return set_milestone(out, 34, 85,  ITEM_RUBY,        base + 3)
+			when 4 then return set_milestone(out, 43, 108, ITEM_DIAMOND,     base + 4)
+			when 5 then return set_milestone(out, 55, 138, ITEM_DRAGONSTONE, base + 5)
+			when 6 then return set_milestone(out, 99, 0,   9780,             base + 99)
+			else return false
+			end
+		when SKILL_SMITHING then
+			match idx
+			when 0 then return set_milestone(out, 1,  6,  ITEM_BRONZE_BAR,  base + 0)
+			when 1 then return set_milestone(out, 15, 13, ITEM_IRON_BAR,    base + 1)
+			when 2 then return set_milestone(out, 30, 18, ITEM_STEEL_BAR,   base + 2)
+			when 3 then return set_milestone(out, 50, 30, ITEM_MITHRIL_BAR, base + 3)
+			when 4 then return set_milestone(out, 70, 38, ITEM_ADAMANT_BAR, base + 4)
+			when 5 then return set_milestone(out, 85, 50, ITEM_RUNITE_BAR,  base + 5)
+			when 6 then return set_milestone(out, 99, 0,  9795,             base + 99)
+			else return false
+			end
+		when SKILL_MINING then
+			match idx
+			when 0 then return set_milestone(out, 1,  18,  ITEM_COPPER_ORE,  base + 0)
+			when 1 then return set_milestone(out, 15, 35,  ITEM_IRON_ORE,    base + 1)
+			when 2 then return set_milestone(out, 30, 50,  ITEM_COAL,        base + 2)
+			when 3 then return set_milestone(out, 55, 80,  ITEM_MITHRIL_ORE, base + 3)
+			when 4 then return set_milestone(out, 85, 125, ITEM_RUNITE_ORE,  base + 4)
+			when 5 then return set_milestone(out, 99, 0,   9792,             base + 99)
+			else return false
+			end
+		else
+			return false
+		end
+	end
+
+	function milestone_support(skill_id: u8, idx: u32, out: *SkillMilestone): bool
+		local base: u32 = (skill_id as u32) * 100
+		match skill_id
+		when SKILL_HERBLORE then
+			match idx
+			when 0 then return set_milestone(out, 3,  25,   121,             base + 0)
+			when 1 then return set_milestone(out, 25, 8,    ITEM_CLEAN_RANARR, base + 1)
+			when 2 then return set_milestone(out, 38, 88,   139,             base + 2)
+			when 3 then return set_milestone(out, 63, 143,  3026,            base + 3)
+			when 4 then return set_milestone(out, 81, 180,  6687,            base + 4)
+			when 5 then return set_milestone(out, 96, 1000, ITEM_OVERLOAD_3, base + 5)
+			when 6 then return set_milestone(out, 99, 0,    9774,            base + 99)
+			else return false
+			end
+		when SKILL_AGILITY then
+			match idx
+			when 0 then return set_milestone(out, 1,  87,  1061, base + 0)
+			when 1 then return set_milestone(out, 35, 153, 1061, base + 1)
+			when 2 then return set_milestone(out, 52, 571, 1061, base + 2)
+			when 3 then return set_milestone(out, 85, 725, 1061, base + 3)
+			when 4 then return set_milestone(out, 90, 741, 1061, base + 4)
+			when 5 then return set_milestone(out, 99, 0,   9771, base + 99)
+			else return false
+			end
+		when SKILL_THIEVING then
+			match idx
+			when 0 then return set_milestone(out, 1,  8,   995,               base + 0)
+			when 1 then return set_milestone(out, 5,  16,  1978,              base + 1)
+			when 2 then return set_milestone(out, 20, 24,  950,               base + 2)
+			when 3 then return set_milestone(out, 38, 43,  ITEM_RANARR_SEED,  base + 3)
+			when 4 then return set_milestone(out, 55, 84,  995,               base + 4)
+			when 5 then return set_milestone(out, 75, 160, ITEM_UNCUT_DIAMOND, base + 5)
+			when 6 then return set_milestone(out, 99, 0,   9777,              base + 99)
+			else return false
+			end
+		when SKILL_SLAYER then
+			match idx
+			when 0 then return set_milestone(out, 1,  3,   4155, base + 0)
+			when 1 then return set_milestone(out, 25, 24,  4155, base + 1)
+			when 2 then return set_milestone(out, 55, 65,  4158, base + 2)
+			when 3 then return set_milestone(out, 75, 105, 4151, base + 3)
+			when 4 then return set_milestone(out, 85, 150, 4151, base + 4)
+			when 5 then return set_milestone(out, 99, 0,   9786, base + 99)
+			else return false
+			end
+		when SKILL_FARMING then
+			match idx
+			when 0 then return set_milestone(out, 1,  8,   ITEM_POTATO_SEED,  base + 0)
+			when 1 then return set_milestone(out, 9,  11,  ITEM_GUAM_SEED,    base + 1)
+			when 2 then return set_milestone(out, 32, 27,  ITEM_RANARR_SEED,  base + 2)
+			when 3 then return set_milestone(out, 85, 200, ITEM_TORSTOL_SEED, base + 3)
+			when 4 then return set_milestone(out, 99, 0,   9810,              base + 99)
+			else return false
+			end
+		when SKILL_RUNECRAFTING then
+			match idx
+			when 0 then return set_milestone(out, 1,  5,  RUNE_AIR as u32,    base + 0)
+			when 1 then return set_milestone(out, 5,  6,  RUNE_WATER as u32,  base + 1)
+			when 2 then return set_milestone(out, 14, 7,  RUNE_FIRE as u32,   base + 2)
+			when 3 then return set_milestone(out, 44, 9,  RUNE_NATURE as u32, base + 3)
+			when 4 then return set_milestone(out, 54, 10, RUNE_LAW as u32,    base + 4)
+			when 5 then return set_milestone(out, 65, 10, RUNE_DEATH as u32,  base + 5)
+			when 6 then return set_milestone(out, 77, 11, RUNE_BLOOD as u32,  base + 6)
+			when 7 then return set_milestone(out, 99, 0,  9765,               base + 99)
+			else return false
+			end
+		when SKILL_HUNTER then
+			match idx
+			when 0 then return set_milestone(out, 1,  34,   ITEM_BIRD_SNARE,     base + 0)
+			when 1 then return set_milestone(out, 9,  61,   ITEM_BIRD_SNARE,     base + 1)
+			when 2 then return set_milestone(out, 63, 265,  ITEM_RED_CHINCHOMPA, base + 2)
+			when 3 then return set_milestone(out, 77, 1100, ITEM_BOX_TRAP,       base + 3)
+			when 4 then return set_milestone(out, 99, 0,    9948,                base + 99)
+			else return false
+			end
+		when SKILL_CONSTRUCTION then
+			match idx
+			when 0 then return set_milestone(out, 1,  58,   ITEM_PLANK,          base + 0)
+			when 1 then return set_milestone(out, 15, 15,   ITEM_OAK_PLANK,      base + 1)
+			when 2 then return set_milestone(out, 33, 480,  ITEM_OAK_PLANK,      base + 2)
+			when 3 then return set_milestone(out, 52, 840,  ITEM_MAHOGANY_PLANK, base + 3)
+			when 4 then return set_milestone(out, 75, 1200, ITEM_MAHOGANY_PLANK, base + 4)
+			when 5 then return set_milestone(out, 99, 0,    9789,                base + 99)
+			else return false
+			end
+		when SKILL_SUMMONING then
+			match idx
+			when 0 then return set_milestone(out, 1,  5,   ITEM_POUCH_WOLF,        base + 0)
+			when 1 then return set_milestone(out, 52, 68,  ITEM_POUCH_TERRORBIRD,  base + 1)
+			when 2 then return set_milestone(out, 67, 59,  ITEM_POUCH_TORTOISE,    base + 2)
+			when 3 then return set_milestone(out, 68, 119, ITEM_POUCH_BUNYIP,      base + 3)
+			when 4 then return set_milestone(out, 96, 422, ITEM_POUCH_PACK_YAK,    base + 4)
+			when 5 then return set_milestone(out, 99, 435, ITEM_POUCH_STEEL_TITAN, base + 5)
+			when 6 then return set_milestone(out, 99, 0,   12169,                  base + 99)
+			else return false
+			end
+		else
+			return false
+		end
+	end
+
+	export function skill_milestone_get(
+		skill_id: u8,
+		idx: u32,
+		out: *SkillMilestone
+	): bool
+		if out == (0 as *SkillMilestone) then
+			return false
+		end
+		zero_milestone(out)
+		if skill_id <= SKILL_MAGIC then
+			return milestone_combat(skill_id, idx, out)
+		end
+		if skill_id <= SKILL_MINING then
+			return milestone_gather(skill_id, idx, out)
+		end
+		if skill_id <= SKILL_SUMMONING then
+			return milestone_support(skill_id, idx, out)
+		end
+		return false
 	end
 
 end

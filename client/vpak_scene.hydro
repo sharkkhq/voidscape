@@ -205,6 +205,9 @@ export struct VpakScene
 	player_equip_hash:     u64
 	upper_tiles:           *u16
 	upper_tiles_alloc:     usize
+	dep_loc_idx:           [64]u32
+	dep_orig_model:        [64]u32
+	dep_active:            [64]u8
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1012,6 +1015,9 @@ region text
 		sc.scenery_anim_count = 0
 		sc.scenery_posed = 0 as *rs578.Rs578Model
 		sc.scenery_posed_alloc = 0
+		smem.zero(&sc.dep_loc_idx[0] as *u8, sizeof([64]u32))
+		smem.zero(&sc.dep_orig_model[0] as *u8, sizeof([64]u32))
+		smem.zero(&sc.dep_active[0], sizeof([64]u8))
 	end
 
 	// Opens a validated .rpak archive, extracts RPAK_TYPE_LOC_DEFS (27, id=0), and loads Build 578 UI chrome sprites.
@@ -2184,6 +2190,42 @@ region text
 					end
 					return true
 				end
+			elseif (ltype == 10 or ltype == 11) and (loc.plane & 3) == pl and loc.obj_id == obj_id and loc.x == ox and loc.y == oy then
+				if sc.loc_model_idx ~= (0 as *u32) then
+					if tog ~= 0 then
+						if sc.loc_model_idx[li] ~= 0xFFFFFFFF then
+							local slot: usize = 64
+							local k: usize = 0
+							while k < 64 do
+								if sc.dep_active[k] ~= 0 and sc.dep_loc_idx[k] == (li as u32) then
+									slot = k
+									break
+								end
+								if slot == 64 and sc.dep_active[k] == 0 then
+									slot = k
+								end
+								k += 1
+							end
+							if slot < 64 then
+								sc.dep_loc_idx[slot] = li as u32
+								sc.dep_orig_model[slot] = sc.loc_model_idx[li]
+								sc.dep_active[slot] = 1
+							end
+							sc.loc_model_idx[li] = 0xFFFFFFFF
+						end
+					else
+						local k: usize = 0
+						while k < 64 do
+							if sc.dep_active[k] ~= 0 and sc.dep_loc_idx[k] == (li as u32) then
+								sc.loc_model_idx[li] = sc.dep_orig_model[k]
+								sc.dep_active[k] = 0
+								break
+							end
+							k += 1
+						end
+					end
+				end
+				return true
 			end
 			li += 1
 		end
