@@ -16,6 +16,7 @@ import "build/gen/server/gameplay.hydro.asm" as gameplay
 import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
 import "build/gen/server/region_vm.hydro.asm" as region_vm
 import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/common/rpak.hydro.asm" as rpak
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/content_loader.hydro.asm" as content
 import "build/gen/server/auth.hydro.asm" as auth
@@ -377,6 +378,109 @@ function cmd_ticks(n_str: *const u8): i64
 	return 0
 end
 
+function rd_le32_u8(buf: *const u8, off: usize): u32
+	return (buf[off] as u32) | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
+end
+
+function cstr_eq_ci4(s: *const u8, c0: u8, c1: u8, c2: u8, c3: u8): bool
+	local exp: [4]u8
+	exp[0] = c0; exp[1] = c1; exp[2] = c2; exp[3] = c3
+	local i: usize = 0
+	while i < 4 do
+		local b: u8 = s[i]
+		if b >= 65 and b <= 90 then b = b + 32 end
+		if b ~= exp[i] then return false end
+		i += 1
+	end
+	return s[4] == 0
+end
+
+function cstr_eq_close(s: *const u8): bool
+	local exp: [5]u8
+	exp[0] = 99; exp[1] = 108; exp[2] = 111; exp[3] = 115; exp[4] = 101
+	local i: usize = 0
+	while i < 5 do
+		local b: u8 = s[i]
+		if b >= 65 and b <= 90 then b = b + 32 end
+		if b ~= exp[i] then return false end
+		i += 1
+	end
+	return s[5] == 0
+end
+
+function load_region_doors_from_vpak(arc: *const vpak.VpakArchive, region_id: u32, w: *world.WorldState): u32
+	local defs_len: usize = 0
+	local defs_alloc: usize = 0
+	local defs_raw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_LOC_DEFS, 0, &defs_len, &defs_alloc)
+	if defs_raw == (0 as *u8) or defs_len < 4 then
+		if defs_raw ~= (0 as *u8) and defs_alloc > 0 then vm.free(defs_raw, defs_alloc) end
+		return 0
+	end
+	local def_cnt: usize = rd_le32_u8(defs_raw as *const u8, 0) as usize
+	if def_cnt > ((defs_len - 4) / sizeof(vpak.VpakLocDef)) then
+		def_cnt = (defs_len - 4) / sizeof(vpak.VpakLocDef)
+	end
+	local defs: *const vpak.VpakLocDef = ((defs_raw as u64) + 4) as *const vpak.VpakLocDef
+
+	local locs_len: usize = 0
+	local locs_alloc: usize = 0
+	local locs_raw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_REGION_LOCS, region_id, &locs_len, &locs_alloc)
+	if locs_raw == (0 as *u8) or locs_len < 4 then
+		if locs_raw ~= (0 as *u8) and locs_alloc > 0 then vm.free(locs_raw, locs_alloc) end
+		vm.free(defs_raw, defs_alloc)
+		return 0
+	end
+	local loc_cnt: usize = rd_le32_u8(locs_raw as *const u8, 0) as usize
+	if loc_cnt > ((locs_len - 4) / sizeof(vpak.VpakLocPlacement)) then
+		loc_cnt = (locs_len - 4) / sizeof(vpak.VpakLocPlacement)
+	end
+	local locs: *const vpak.VpakLocPlacement = ((locs_raw as u64) + 4) as *const vpak.VpakLocPlacement
+
+	// Optional bridge plane flags from RPAK_TYPE_REGION_MAP (plane 1 flags at offset 102400)
+	local map_len: usize = 0
+	local map_alloc: usize = 0
+	local map_raw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_REGION_MAP, region_id, &map_len, &map_alloc)
+
+	local added: u32 = 0
+	local li: usize = 0
+	while li < loc_cnt do
+		local ltype: u8 = (locs[li].flags >> 2) & 31
+		if ltype == 0 then
+			local def: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(defs, def_cnt, locs[li].obj_id)
+			if def ~= (0 as *const vpak.VpakLocDef) then
+				local is_open: bool  = cstr_eq_ci4(&def.action0[0], 111, 112, 101, 110)
+				local is_close: bool = cstr_eq_close(&def.action0[0])
+				if is_open or is_close then
+					local raw_p: u8 = locs[li].plane & 3
+					local eff_p: i32 = raw_p as i32
+					if map_raw ~= (0 as *u8) and map_len >= 106496 then
+						local midx: usize = (((locs[li].y as usize) & 63) << 6) | ((locs[li].x as usize) & 63)
+						if (map_raw[102400 + midx] & 2) ~= 0 then
+							eff_p -= 1
+						end
+					end
+					if eff_p >= 0 and eff_p < 4 then
+						local df: u8 = 0
+						if (def.flags & vpak.VPAK_LOC_FLAG_BLOCKS_PROJ) ~= 0 then df = df | world.DOOR_FLAG_BLOCKS_PROJ end
+						if is_close then df = df | world.DOOR_FLAG_STARTS_OPEN end
+						if (def.flags & vpak.VPAK_LOC_FLAG_MIRROR) ~= 0 then df = df | world.DOOR_FLAG_MIRROR end
+						local spec: u64 = world.world_pack_door_spec(locs[li].x, locs[li].y, locs[li].flags & 3, eff_p as u8, raw_p, df)
+						if world.world_add_door(w, locs[li].obj_id, spec) then
+							added += 1
+						end
+					end
+				end
+			end
+		end
+		li += 1
+	end
+
+	if map_raw ~= (0 as *u8) and map_alloc > 0 then vm.free(map_raw, map_alloc) end
+	vm.free(locs_raw, locs_alloc)
+	vm.free(defs_raw, defs_alloc)
+	return added
+end
+
 // ---- Multi-Client Non-Blocking Noise_XX TCP Listener (--listen <port>) ----
 
 function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *const u8, save_db_path: *const u8, auth_pubkey_hex: *const u8): i64
@@ -415,8 +519,13 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			return 6
 		end
 		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &w.grids[0])
+		local door_cnt: u32 = 0
+		if coll_ok then
+			door_cnt = load_region_doors_from_vpak(&assets_arc, 12850, w)
+		end
 		vpak.vpak_close(&assets_arc)
 		if not coll_ok then
+			world.world_free_doors(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			print_cstr(STDERR_FD, "[ERR] failed to load Lumbridge collision plane 12850 from --assets\n")
 			return 6
@@ -435,7 +544,9 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			w.npcs[1].spawn_x = 11
 			w.npcs[1].spawn_y = 15
 		end
-		print_cstr(STDOUT_FD, "[OK] loaded Lumbridge collision (12850) from --assets: ")
+		print_cstr(STDOUT_FD, "[OK] loaded Lumbridge 4-plane collision (12850) + ")
+		print_u64(STDOUT_FD, door_cnt as u64)
+		print_cstr(STDOUT_FD, " dynamic doors from --assets: ")
 		print_cstr(STDOUT_FD, assets_path)
 		print_cstr(STDOUT_FD, "\n")
 	end
@@ -646,6 +757,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	vm.free(qvm_mem, QVM_ARENA_BYTES)
 	vm.free(sim_mem, SIM_ARENA_BYTES)
 	vm.free(rmem, REACTOR_ARENA_BYTES)
+	world.world_free_doors(w)
 	vm.free(mem, WORLD_ARENA_BYTES)
 	return 0
 end

@@ -1,6 +1,7 @@
 // server/world.hydro — Voidscape Authoritative 600ms Tick World Simulation (Milestone M2)
 // 100% deterministic integer-only math (ZERO f32/f64) for x86_64 == aarch64 replay parity.
 
+import "std/os/vm.asm" as vm
 import "build/gen/common/types.hydro.asm" as types
 import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
@@ -85,6 +86,29 @@ const assert(offsetof(NpcSlot, target_player) == 12)
 const assert(offsetof(NpcSlot, move_kind) == 14)
 const assert(offsetof(NpcSlot, dir1) == 15)
 
+export const DOOR_FLAG_BLOCKS_PROJ: u8  = 1
+export const DOOR_FLAG_STARTS_OPEN: u8  = 2
+export const DOOR_FLAG_TOGGLED: u8      = 4
+export const DOOR_FLAG_HAD_ALT_WALK: u8 = 8
+export const DOOR_FLAG_HAD_ALT_PROJ: u8 = 16
+export const DOOR_FLAG_MIRROR: u8       = 32
+
+export struct DoorEntry
+	obj_id:    u32
+	orig_x:    u8
+	orig_y:    u8
+	orig_rot:  u8
+	plane:     u8
+	alt_x:     u8
+	alt_y:     u8
+	alt_rot:   u8
+	flags:     u8
+	raw_plane: u8
+	_pad:      [3]u8
+end
+const assert(sizeof(DoorEntry) == 16)
+const assert(alignof(DoorEntry) == 4)
+
 export const WORLD_ALLOC_BYTES: usize = 131072
 
 export struct WorldState
@@ -95,8 +119,12 @@ export struct WorldState
 	bfs:          pathfind.BfsScratch
 	players:      [16]PlayerSlot
 	npcs:         [16]NpcSlot
+	doors:        *DoorEntry
+	door_count:   u32
+	door_cap:     u32
+	doors_alloc:  usize
 end
-const assert(sizeof(WorldState) == 91376)
+const assert(sizeof(WorldState) == 91400)
 const assert(sizeof(WorldState) <= WORLD_ALLOC_BYTES)
 const assert(alignof(WorldState) == 8)
 const assert(offsetof(WorldState, tick_count) == 0)
@@ -106,6 +134,10 @@ const assert(offsetof(WorldState, grids) == 16)
 const assert(offsetof(WorldState, bfs) == 65584)
 const assert(offsetof(WorldState, players) == 86576)
 const assert(offsetof(WorldState, npcs) == 91120)
+const assert(offsetof(WorldState, doors) == 91376)
+const assert(offsetof(WorldState, door_count) == 91384)
+const assert(offsetof(WorldState, door_cap) == 91388)
+const assert(offsetof(WorldState, doors_alloc) == 91392)
 
 region text
 
@@ -264,6 +296,23 @@ region text
 		w.npcs[1].move_kind = sync.MOVE_NONE
 		w.npcs[1].dir1 = 0
 		w.npc_count = 2
+		w.doors = 0 as *DoorEntry
+		w.door_count = 0
+		w.door_cap = 0
+		w.doors_alloc = 0
+	end
+
+	export function world_free_doors(w: *WorldState)
+		if w == (0 as *WorldState) then
+			return
+		end
+		if w.doors ~= (0 as *DoorEntry) and w.doors_alloc > 0 then
+			vm.free(w.doors as *u8, w.doors_alloc)
+		end
+		w.doors = 0 as *DoorEntry
+		w.door_count = 0
+		w.door_cap = 0
+		w.doors_alloc = 0
 	end
 
 	// Adds a player at (sx, sy), returning player index 1..15 or -1 if full / out of bounds.
@@ -628,6 +677,381 @@ region text
 			return world_build_gni_masked(w, viewer_pid, 0, 0 as *u16, dst, cap)
 		end
 		return world_build_gni_masked(w, viewer_pid, 0xFFFF, 0 as *u16, dst, cap)
+	end
+
+	// ---- Authoritative Line-of-Sight, Adjacency & Dynamic Door Engine ----
+
+	export function world_has_los_npc(w: *const WorldState, pid: u32, nidx: u32): bool
+		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		return col.clip_has_los(pg, w.players[pid].x as u32, w.players[pid].y as u32, w.npcs[nidx].x as u32, w.npcs[nidx].y as u32)
+	end
+
+	// True iff player is on the same plane and cardinally adjacent (or same tile) with no wall/closed door between them.
+	export function world_can_interact_npc(w: *const WorldState, pid: u32, nidx: u32): bool
+		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		local px: i32 = w.players[pid].x as i32
+		local py: i32 = w.players[pid].y as i32
+		local nx: i32 = w.npcs[nidx].x as i32
+		local ny: i32 = w.npcs[nidx].y as i32
+		local dx: i32 = nx - px
+		local dy: i32 = ny - py
+		if dx == 0 and dy == 0 then
+			return true
+		end
+		local adx: i32 = dx
+		if adx < 0 then adx = -adx end
+		local ady: i32 = dy
+		if ady < 0 then ady = -ady end
+		if adx + ady ~= 1 then
+			return false
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		if not col.clip_edge_clear(pg, px as u32, py as u32, dx, dy) then
+			return false
+		end
+		return col.clip_has_los(pg, px as u32, py as u32, nx as u32, ny as u32)
+	end
+
+	function copy_step_queue(dst: *pathfind.StepQueue, src: *const pathfind.StepQueue)
+		dst.count = src.count
+		dst.head  = src.head
+		local i: u32 = 0
+		while i < src.count and i < pathfind.STEP_QUEUE_CAP do
+			dst.xs[i] = src.xs[i]
+			dst.ys[i] = src.ys[i]
+			i += 1
+		end
+	end
+
+	// Queues shortest BFS path to any unobstructed cardinal neighbor of NPC nidx; returns false if unreachable.
+	export function world_queue_walk_to_npc(w: *WorldState, pid: u32, nidx: u32): bool
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		if world_can_interact_npc(w, pid, nidx) then
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head = 0
+			return true
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
+		local nx: i32 = w.npcs[nidx].x as i32
+		local ny: i32 = w.npcs[nidx].y as i32
+
+		local best_q: pathfind.StepQueue
+		best_q.count = 0
+		best_q.head = 0
+		local found: bool = false
+		local best_len: u32 = 0xFFFFFFFF
+
+		local cand_dx: [4]i32
+		cand_dx[0] = 0; cand_dx[1] = 1; cand_dx[2] = 0; cand_dx[3] = -1
+		local cand_dy: [4]i32
+		cand_dy[0] = -1; cand_dy[1] = 0; cand_dy[2] = 1; cand_dy[3] = 0
+		local ci: usize = 0
+		while ci < 4 do
+			local cx: i32 = nx + cand_dx[ci]
+			local cy: i32 = ny + cand_dy[ci]
+			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
+				if col.clip_edge_clear(pg, cx as u32, cy as u32, nx - cx, ny - cy) and col.clip_has_los(pg, cx as u32, cy as u32, nx as u32, ny as u32) then
+					local tmp_q: pathfind.StepQueue
+					local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
+					if pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &tmp_q) then
+						if tmp_q.count > 0 then
+							local last_x: u16 = tmp_q.xs[tmp_q.count - 1]
+							local last_y: u16 = tmp_q.ys[tmp_q.count - 1]
+							if (last_x as i32) == cx and (last_y as i32) == cy and tmp_q.count < best_len then
+								best_len = tmp_q.count
+								copy_step_queue(&best_q, &tmp_q)
+								found = true
+							end
+						end
+					end
+				end
+			end
+			ci += 1
+		end
+		if not found then
+			return false
+		end
+		copy_step_queue(&w.players[pid].steps, &best_q)
+		return true
+	end
+
+	export function world_pack_door_spec(ox: u8, oy: u8, orot: u8, eff_plane: u8, raw_plane: u8, flags: u8): u64
+		return (ox as u64) | ((oy as u64) << 8) | ((orot as u64) << 16) | ((eff_plane as u64) << 24) | ((raw_plane as u64) << 32) | ((flags as u64) << 40)
+	end
+
+	// Registers a dynamic ltype==0 door on WorldState, computing its universal RS2 open/close alternate edge
+	// and snapshotting static wall bits on the alternate edge so closing never deletes permanent walls.
+	export function world_add_door(w: *WorldState, obj_id: u32, spec: u64): bool
+		if w == (0 as *WorldState) then
+			return false
+		end
+		local ox: u8 = (spec & 0xFF) as u8
+		local oy: u8 = ((spec >> 8) & 0xFF) as u8
+		local orot: u8 = ((spec >> 16) & 3) as u8
+		local eff_plane: u8 = ((spec >> 24) & 3) as u8
+		local raw_plane: u8 = ((spec >> 32) & 3) as u8
+		local flags: u8 = ((spec >> 40) & 0xFF) as u8
+		if ox >= 64 or oy >= 64 then
+			return false
+		end
+
+		if w.door_count >= w.door_cap then
+			local new_alloc: usize = 4096
+			if w.doors_alloc > 0 then
+				new_alloc = w.doors_alloc * 2
+			end
+			local nmem: *u8 = vm.alloc_rw(new_alloc)
+			if nmem == (0 as *u8) then
+				return false
+			end
+			if w.doors ~= (0 as *DoorEntry) and w.door_count > 0 then
+				local nbytes: usize = (w.door_count as usize) * sizeof(DoorEntry)
+				local src_b: *const u8 = w.doors as *const u8
+				local bi: usize = 0
+				while bi < nbytes do
+					nmem[bi] = src_b[bi]
+					bi += 1
+				end
+				vm.free(w.doors as *u8, w.doors_alloc)
+			end
+			w.doors = (nmem as u64) as *DoorEntry
+			w.doors_alloc = new_alloc
+			w.door_cap = (new_alloc / sizeof(DoorEntry)) as u32
+		end
+
+		local mirror: bool = (flags & DOOR_FLAG_MIRROR) ~= 0
+		local starts_open: bool = (flags & DOOR_FLAG_STARTS_OPEN) ~= 0
+		local arot: u8 = 0
+		local ax_i: i32 = ox as i32
+		local ay_i: i32 = oy as i32
+		if not starts_open then
+			if mirror then
+				arot = (orot + 3) & 3
+			else
+				arot = (orot + 1) & 3
+			end
+			ax_i += col.clip_wall_rot_dx(orot)
+			ay_i += col.clip_wall_rot_dy(orot)
+		else
+			if mirror then
+				arot = (orot + 1) & 3
+			else
+				arot = (orot + 3) & 3
+			end
+			ax_i -= col.clip_wall_rot_dx(arot)
+			ay_i -= col.clip_wall_rot_dy(arot)
+		end
+		if ax_i < 0 or ax_i >= 64 or ay_i < 0 or ay_i >= 64 then
+			return false
+		end
+
+		local pg: *const col.CollisionPlane = world_grid(w, eff_plane)
+		local existing_alt: u8 = col.clip_get_cardinal_wall_bits(pg, ax_i as u32, ay_i as u32, arot)
+		local df: u8 = flags & (DOOR_FLAG_BLOCKS_PROJ | DOOR_FLAG_STARTS_OPEN | DOOR_FLAG_MIRROR)
+		if (existing_alt & 1) ~= 0 then df = df | DOOR_FLAG_HAD_ALT_WALK end
+		if (existing_alt & 2) ~= 0 then df = df | DOOR_FLAG_HAD_ALT_PROJ end
+
+		local d: *DoorEntry = &w.doors[w.door_count as usize]
+		d.obj_id    = obj_id
+		d.orig_x    = ox
+		d.orig_y    = oy
+		d.orig_rot  = orot
+		d.plane     = eff_plane
+		d.alt_x     = ax_i as u8
+		d.alt_y     = ay_i as u8
+		d.alt_rot   = arot
+		d.flags     = df
+		d.raw_plane = raw_plane
+		d._pad[0]   = 0
+		d._pad[1]   = 0
+		d._pad[2]   = 0
+		w.door_count += 1
+		return true
+	end
+
+	export function world_door_cur_pos(d: *const DoorEntry, out_xyr: *u8)
+		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 then
+			out_xyr[0] = d.alt_x
+			out_xyr[1] = d.alt_y
+			out_xyr[2] = d.alt_rot
+		else
+			out_xyr[0] = d.orig_x
+			out_xyr[1] = d.orig_y
+			out_xyr[2] = d.orig_rot
+		end
+	end
+
+	export function world_find_door_at(w: *const WorldState, x: u8, y: u8, raw_plane: u8): i32
+		if w == (0 as *const WorldState) or w.doors == (0 as *DoorEntry) then
+			return -1
+		end
+		local i: u32 = 0
+		while i < w.door_count do
+			local d: *const DoorEntry = &w.doors[i as usize]
+			if d.raw_plane == raw_plane or d.plane == raw_plane then
+				local xyr: [3]u8
+				world_door_cur_pos(d, &xyr[0])
+				if xyr[0] == x and xyr[1] == y then
+					return i as i32
+				end
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	export function world_can_reach_door(w: *const WorldState, pid: u32, door_idx: u32): bool
+		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or door_idx >= w.door_count then
+			return false
+		end
+		if w.players[pid].active == 0 then
+			return false
+		end
+		local d: *const DoorEntry = &w.doors[door_idx as usize]
+		if w.players[pid].plane ~= d.plane then
+			return false
+		end
+		local xyr: [3]u8
+		world_door_cur_pos(d, &xyr[0])
+		local px: i32 = w.players[pid].x as i32
+		local py: i32 = w.players[pid].y as i32
+		local dx: i32 = xyr[0] as i32
+		local dy: i32 = xyr[1] as i32
+		if px == dx and py == dy then
+			return true
+		end
+		local nx: i32 = dx + col.clip_wall_rot_dx(xyr[2])
+		local ny: i32 = dy + col.clip_wall_rot_dy(xyr[2])
+		if px == nx and py == ny then
+			return true
+		end
+		return false
+	end
+
+	// Queues shortest BFS path to either side (A or B) of door_idx's current edge.
+	export function world_queue_walk_to_door(w: *WorldState, pid: u32, door_idx: u32): bool
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or door_idx >= w.door_count then
+			return false
+		end
+		if w.players[pid].active == 0 then
+			return false
+		end
+		local d: *const DoorEntry = &w.doors[door_idx as usize]
+		if w.players[pid].plane ~= d.plane then
+			return false
+		end
+		if world_can_reach_door(w, pid, door_idx) then
+			w.players[pid].steps.count = 0
+			w.players[pid].steps.head = 0
+			return true
+		end
+		local xyr: [3]u8
+		world_door_cur_pos(d, &xyr[0])
+		local pg: *const col.CollisionPlane = world_grid(w, d.plane)
+		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
+
+		local cands_x: [2]i32
+		local cands_y: [2]i32
+		cands_x[0] = xyr[0] as i32
+		cands_y[0] = xyr[1] as i32
+		cands_x[1] = cands_x[0] + col.clip_wall_rot_dx(xyr[2])
+		cands_y[1] = cands_y[0] + col.clip_wall_rot_dy(xyr[2])
+
+		local best_q: pathfind.StepQueue
+		best_q.count = 0
+		best_q.head = 0
+		local found: bool = false
+		local best_len: u32 = 0xFFFFFFFF
+
+		local ci: usize = 0
+		while ci < 2 do
+			local cx: i32 = cands_x[ci]
+			local cy: i32 = cands_y[ci]
+			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
+				local tmp_q: pathfind.StepQueue
+				local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
+				if pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &tmp_q) then
+					if tmp_q.count > 0 then
+						local lx: u16 = tmp_q.xs[tmp_q.count - 1]
+						local ly: u16 = tmp_q.ys[tmp_q.count - 1]
+						if (lx as i32) == cx and (ly as i32) == cy and tmp_q.count < best_len then
+							best_len = tmp_q.count
+							copy_step_queue(&best_q, &tmp_q)
+							found = true
+						end
+					end
+				end
+			end
+			ci += 1
+		end
+		if not found then
+			return false
+		end
+		copy_step_queue(&w.players[pid].steps, &best_q)
+		return true
+	end
+
+	// Toggles door_idx's collision edge (preserving permanent static walls on alt edge and respecting blocks_proj).
+	export function world_toggle_door(w: *WorldState, door_idx: u32): bool
+		if w == (0 as *WorldState) or w.doors == (0 as *DoorEntry) or door_idx >= w.door_count then
+			return false
+		end
+		local d: *DoorEntry = &w.doors[door_idx as usize]
+		local pg: *col.CollisionPlane = world_grid_mut(w, d.plane)
+		local bp: bool = (d.flags & DOOR_FLAG_BLOCKS_PROJ) ~= 0
+		local was_toggled: bool = (d.flags & DOOR_FLAG_TOGGLED) ~= 0
+
+		if not was_toggled then
+			// Clear door from orig edge, add to alt edge
+			local clr_mode: u8 = 2
+			if bp then clr_mode = clr_mode | 4 end
+			col.clip_modify_cardinal_wall(pg, d.orig_x as u32, d.orig_y as u32, d.orig_rot, clr_mode)
+
+			local add_mode: u8 = 1 | 2
+			if bp then add_mode = add_mode | 4 end
+			col.clip_modify_cardinal_wall(pg, d.alt_x as u32, d.alt_y as u32, d.alt_rot, add_mode)
+			d.flags = d.flags | DOOR_FLAG_TOGGLED
+		else
+			// Clear door from alt edge ONLY for bits not originally present as static walls, then restore orig edge
+			local clr_mode: u8 = 0
+			if (d.flags & DOOR_FLAG_HAD_ALT_WALK) == 0 then clr_mode = clr_mode | 2 end
+			if bp and (d.flags & DOOR_FLAG_HAD_ALT_PROJ) == 0 then clr_mode = clr_mode | 4 end
+			if clr_mode ~= 0 then
+				col.clip_modify_cardinal_wall(pg, d.alt_x as u32, d.alt_y as u32, d.alt_rot, clr_mode)
+			end
+
+			local add_mode: u8 = 1 | 2
+			if bp then add_mode = add_mode | 4 end
+			col.clip_modify_cardinal_wall(pg, d.orig_x as u32, d.orig_y as u32, d.orig_rot, add_mode)
+			d.flags = d.flags & (~DOOR_FLAG_TOGGLED)
+		end
+		return true
 	end
 
 end

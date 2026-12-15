@@ -1360,6 +1360,100 @@ region text
 		return &sc.coll_planes[(plane & 3) as usize]
 	end
 
+	export function vpak_scene_loc_is_toggled(sc: *const VpakScene, loc_idx: usize): bool
+		if sc == (0 as *const VpakScene) or sc.loc_toggled == (0 as *u8) or loc_idx >= sc.loc_count then
+			return false
+		end
+		return (sc.loc_toggled[loc_idx] & 1) ~= 0
+	end
+
+	// Applies an authoritative S2C_LOC_CHANGE door toggle to both visual sc.locs[i] and synced sc.coll_planes.
+	// orig_xy_plane = orig_x | (orig_y << 8) | (plane << 16)
+	// cur_xy_rot_tog = cur_x | (cur_y << 8) | (cur_rot << 16) | (toggled << 24)
+	export function vpak_scene_apply_door_change(sc: *VpakScene, obj_id: u32, orig_xy_plane: u32, cur_xy_rot_tog: u32): bool
+		if sc == (0 as *VpakScene) or sc.has_region == 0 or sc.locs == (0 as *vpak.VpakLocPlacement) or sc.loc_orig_xy == (0 as *u16) or sc.loc_toggled == (0 as *u8) then
+			return false
+		end
+		local ox: u8  = (orig_xy_plane & 0xFF) as u8
+		local oy: u8  = ((orig_xy_plane >> 8) & 0xFF) as u8
+		local pl: u8  = ((orig_xy_plane >> 16) & 3) as u8
+		local cx: u8  = (cur_xy_rot_tog & 0xFF) as u8
+		local cy: u8  = ((cur_xy_rot_tog >> 8) & 0xFF) as u8
+		local cr: u8  = ((cur_xy_rot_tog >> 16) & 3) as u8
+		local tog: u8 = ((cur_xy_rot_tog >> 24) & 1) as u8
+		if ox >= 64 or oy >= 64 or cx >= 64 or cy >= 64 then
+			return false
+		end
+
+		local li: usize = 0
+		while li < sc.loc_count do
+			local loc: *vpak.VpakLocPlacement = &sc.locs[li]
+			local ltype: u8 = (loc.flags >> 2) & 31
+			if ltype == 0 and (loc.plane & 3) == pl and loc.obj_id == obj_id then
+				local pk: u16 = sc.loc_orig_xy[li]
+				local pox: u8 = (pk & 63) as u8
+				local poy: u8 = ((pk >> 6) & 63) as u8
+				local por: u8 = ((pk >> 12) & 3) as u8
+				if pox == ox and poy == oy then
+					local prev_state: u8 = sc.loc_toggled[li]
+					local prev_tog: u8   = prev_state & 1
+					if prev_tog ~= tog and sc.has_coll ~= 0 and sc.coll_planes ~= (0 as *col.CollisionPlane) then
+						local eff_p: i32 = pl as i32
+						if sc.flags_raw ~= (0 as *u8) then
+							local midx: usize = (((oy as usize) & 63) << 6) | ((ox as usize) & 63)
+							if (sc.flags_raw[4096 + midx] & 2) ~= 0 then
+								eff_p -= 1
+							end
+						end
+						if eff_p >= 0 and eff_p < 4 then
+							local pg: *col.CollisionPlane = &sc.coll_planes[eff_p as usize]
+							local def: *const vpak.VpakLocDef = vpak.vpak_find_loc_def(sc.defs as *const vpak.VpakLocDef, sc.def_count, obj_id)
+							local bp: bool = true
+							if def ~= (0 as *const vpak.VpakLocDef) then
+								bp = (def.flags & vpak.VPAK_LOC_FLAG_BLOCKS_PROJ) ~= 0
+							end
+							if tog == 1 then
+								// Snapshot static alt wall bits on first toggle so closing never deletes permanent walls
+								if (prev_state & 2) == 0 then
+									local ab: u8 = col.clip_get_cardinal_wall_bits(pg, cx as u32, cy as u32, cr)
+									prev_state = prev_state | 2
+									if (ab & 1) ~= 0 then prev_state = prev_state | 4 end
+									if (ab & 2) ~= 0 then prev_state = prev_state | 8 end
+								end
+								local clr_m: u8 = 2
+								if bp then clr_m = clr_m | 4 end
+								col.clip_modify_cardinal_wall(pg, ox as u32, oy as u32, por, clr_m)
+								local add_m: u8 = 1 | 2
+								if bp then add_m = add_m | 4 end
+								col.clip_modify_cardinal_wall(pg, cx as u32, cy as u32, cr, add_m)
+							else
+								local old_x: u32 = loc.x as u32
+								local old_y: u32 = loc.y as u32
+								local old_r: u8  = loc.flags & 3
+								local clr_m: u8 = 0
+								if (prev_state & 4) == 0 then clr_m = clr_m | 2 end
+								if bp and (prev_state & 8) == 0 then clr_m = clr_m | 4 end
+								if clr_m ~= 0 then
+									col.clip_modify_cardinal_wall(pg, old_x, old_y, old_r, clr_m)
+								end
+								local add_m: u8 = 1 | 2
+								if bp then add_m = add_m | 4 end
+								col.clip_modify_cardinal_wall(pg, ox as u32, oy as u32, por, add_m)
+							end
+						end
+					end
+					loc.x = cx
+					loc.y = cy
+					loc.flags = (loc.flags & 0xFC) | (cr & 3)
+					sc.loc_toggled[li] = (prev_state & 0xFE) | tog
+					return true
+				end
+			end
+			li += 1
+		end
+		return false
+	end
+
 	// Exact RS2 4-corner footprint average height on plane pl + optional Q6 ground slope into out_slope[0..1].
 	// tile_packed = x0 | (y0 << 8) | (eff_sx << 16) | (eff_sy << 24)
 	function scene_plane_height_slope(sc: *const VpakScene, pl: u32, tile_packed: u32, out_slope: *u8): f32
@@ -1490,7 +1584,11 @@ region text
 							else
 								xf._pad[2] = 0
 							end
-							xf.pick_id = rast.pick_pack(terr.PICK_LOC, loc.obj_id, 0)
+							if i < 0x1FFFF then
+								xf.pick_id = rast.pick_pack(terr.PICK_LOC, (i + 1) as u32, 1)
+							else
+								xf.pick_id = rast.pick_pack(terr.PICK_LOC, loc.obj_id, 0)
+							end
 							local fn_ptr: *const u32 = 0 as *const u32
 							if ltype ~= 11 and sc.face_ndotl ~= (0 as *u32) and sc.model_ndotl_off ~= (0 as *u32) then
 								local foff: u64 = sc.model_ndotl_off[mi] as u64

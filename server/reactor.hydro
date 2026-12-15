@@ -63,7 +63,10 @@ export struct ConnSlot
 	tx_head:       u32
 	tx_len:        u32
 	want_write:    u8
-	_tx_pad:       [7]u8
+	pend_kind:     u8
+	pend_opt:      u8
+	_pend_pad:     u8
+	pend_id:       u32
 	tx_buf:        [8192]u8
 end
 const assert(sizeof(ConnSlot) == 9280)
@@ -469,6 +472,9 @@ region text
 		slot.tx_head = 0
 		slot.tx_len = 0
 		slot.want_write = 0
+		slot.pend_kind = 0
+		slot.pend_opt = 0
+		slot.pend_id = 0
 		slot.known_players = 0
 		slot.known_npcs = 0
 		slot.state = CONN_FREE
@@ -536,6 +542,9 @@ region text
 						slot.known_npcs = 0
 						slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
 						slot.last_rx_ns = now_ns
+						slot.pend_kind = 0
+						slot.pend_opt = 0
+						slot.pend_id = 0
 						slot.state = CONN_HS_MSG1
 						r.active_conns += 1
 						if r.poller_open ~= 0 then
@@ -546,6 +555,67 @@ region text
 					end
 				end
 			end
+		end
+	end
+
+	function send_chat_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, text: *const u8): bool
+		if text == (0 as *const u8) then
+			return true
+		end
+		local buf: [97]u8
+		local len: usize = 0
+		while len < 95 and text[len] ~= 0 do
+			buf[1 + len] = text[len]
+			len += 1
+		end
+		if len == 0 then
+			return true
+		end
+		buf[0] = len as u8
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_CHAT_MSG, &buf[0], 1 + len)
+	end
+
+	function send_quest_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, kind: u8): bool
+		local buf: [4]u8
+		buf[0] = (npc_idx & 0xFF) as u8
+		buf[1] = ((npc_idx >> 8) & 0xFF) as u8
+		buf[2] = kind
+		buf[3] = 0
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_QUEST_MSG, &buf[0], 4)
+	end
+
+	function send_loc_change_door(r: *Reactor, slot: *ConnSlot, slot_idx: u32, d: *const world.DoorEntry): bool
+		local xyr: [3]u8
+		world.world_door_cur_pos(d, &xyr[0])
+		local tog: u8 = 0
+		if (d.flags & world.DOOR_FLAG_TOGGLED) ~= 0 then
+			tog = 1
+		end
+		local buf: [12]u8
+		buf[0]  = (d.obj_id & 0xFF) as u8
+		buf[1]  = ((d.obj_id >> 8) & 0xFF) as u8
+		buf[2]  = ((d.obj_id >> 16) & 0xFF) as u8
+		buf[3]  = ((d.obj_id >> 24) & 0xFF) as u8
+		buf[4]  = d.orig_x
+		buf[5]  = d.orig_y
+		buf[6]  = xyr[0]
+		buf[7]  = xyr[1]
+		buf[8]  = d.raw_plane
+		buf[9]  = xyr[2]
+		buf[10] = tog
+		buf[11] = 0
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_LOC_CHANGE, &buf[0], 12)
+	end
+
+	function broadcast_loc_change_door(r: *Reactor, d: *const world.DoorEntry)
+		local ci: u32 = 0
+		while ci < MAX_CONNS do
+			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+				if not send_loc_change_door(r, &r.conns[ci as usize], ci, d) then
+					conn_close(r, ci)
+				end
+			end
+			ci += 1
 		end
 	end
 
@@ -708,6 +778,19 @@ region text
 			end
 		end
 
+		if burst_ok and r.world ~= (0 as *world.WorldState) and r.world.doors ~= (0 as *world.DoorEntry) then
+			local di: u32 = 0
+			while di < r.world.door_count and burst_ok do
+				local d: *const world.DoorEntry = &r.world.doors[di as usize]
+				if (d.flags & world.DOOR_FLAG_TOGGLED) ~= 0 then
+					if not send_loc_change_door(r, slot, slot_idx, d) then
+						burst_ok = false
+					end
+				end
+				di += 1
+			end
+		end
+
 		if not burst_ok then
 			if r.sim ~= (0 as *gameplay.SimWorld) then
 				gameplay.sim_player_clear(r.sim, pid)
@@ -738,7 +821,14 @@ region text
 		return 1
 	end
 
-	function handle_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16): i32
+	function execute_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, op: u8): i32
+		if op == 1 then
+			// Approach/open dialogue without advancing quest stage
+			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_DIALOGUE) then
+				return -1
+			end
+			return 1
+		end
 		if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 then
 			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 			local cur_stage: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
@@ -795,6 +885,50 @@ region text
 							end
 						end
 					end
+				end
+			end
+		end
+		return 1
+	end
+
+	function handle_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, op: u8): i32
+		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+			return 1
+		end
+		if (npc_idx as u32) >= world.MAX_NPCS or r.world.npcs[npc_idx as usize].active == 0 then
+			return 1
+		end
+		slot.pend_kind = 0
+		if world.world_can_interact_npc(r.world, slot.pid, npc_idx as u32) then
+			return execute_interact_npc(r, slot, slot_idx, npc_idx, op)
+		end
+		if world.world_queue_walk_to_npc(r.world, slot.pid, npc_idx as u32) then
+			slot.pend_kind = 1
+			slot.pend_opt  = op
+			slot.pend_id   = npc_idx as u32
+			return 1
+		end
+		if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
+			return -1
+		end
+		return 1
+	end
+
+	function execute_door_toggle(r: *Reactor, slot: *ConnSlot, slot_idx: u32, door_idx: u32): i32
+		if r.world == (0 as *world.WorldState) or door_idx >= r.world.door_count then
+			return 1
+		end
+		if world.world_toggle_door(r.world, door_idx) then
+			local d: *const world.DoorEntry = &r.world.doors[door_idx as usize]
+			broadcast_loc_change_door(r, d)
+			local is_open_now: bool = ((d.flags & world.DOOR_FLAG_STARTS_OPEN) == 0) == ((d.flags & world.DOOR_FLAG_TOGGLED) ~= 0)
+			if is_open_now then
+				if not send_chat_msg(r, slot, slot_idx, "You open the door.") then
+					return -1
+				end
+			else
+				if not send_chat_msg(r, slot, slot_idx, "You close the door.") then
+					return -1
 				end
 			end
 		end
@@ -967,12 +1101,44 @@ region text
 						end
 						ci += 1
 					end
+					// Immediate MOVE_TELE GPI flush so climbing stairs/ladders feels instant (< 1ms)
+					local tbuf: [256]u8
+					local new_pm: u16 = 0
+					local tlen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pm, &tbuf[0], 256)
+					if tlen > 0 then
+						if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GPI_SYNC, &tbuf[0], tlen) then
+							return -1
+						end
+						slot.known_players = new_pm
+					end
+					if ares.msg[0] ~= 0 then
+						if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
+							return -1
+						end
+					end
 				end
 				return 1
 			elseif ares.effect == region_vm.REGION_EFFECT_RECHARGE_PRAYER then
 				// Verify proximity to Lumbridge Church Altar (43, 6, p0)
 				if p.plane == 0 and abs_diff_u32(p.x as u32, 43) <= 4 and abs_diff_u32(p.y as u32, 6) <= 4 then
 					p.pray_cur = p.pray_max
+					if ares.msg[0] ~= 0 then
+						if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
+							return -1
+						end
+					end
+				end
+				return 1
+			elseif ares.effect == region_vm.REGION_EFFECT_OPEN_BANK then
+				if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
+					return -1
+				end
+				return 1
+			elseif ares.effect == region_vm.REGION_EFFECT_MESSAGE then
+				if ares.msg[0] ~= 0 then
+					if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
+						return -1
+					end
 				end
 				return 1
 			elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
@@ -1028,6 +1194,40 @@ region text
 			end
 		end
 		return 1
+	end
+
+	function handle_interact_loc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32, xy_plane_opt: u32): i32
+		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+			return 1
+		end
+		local lx: u8 = (xy_plane_opt & 0xFF) as u8
+		local ly: u8 = ((xy_plane_opt >> 8) & 0xFF) as u8
+		local pl: u8 = ((xy_plane_opt >> 16) & 3) as u8
+		local opt: u8 = ((xy_plane_opt >> 24) & 3) as u8
+		slot.pend_kind = 0
+
+		// 1. Universal dynamic door check (all 4 planes)
+		local didx: i32 = world.world_find_door_at(r.world, lx, ly, pl)
+		if didx >= 0 then
+			if world.world_can_reach_door(r.world, slot.pid, didx as u32) then
+				return execute_door_toggle(r, slot, slot_idx, didx as u32)
+			end
+			if world.world_queue_walk_to_door(r.world, slot.pid, didx as u32) then
+				slot.pend_kind = 2
+				slot.pend_opt  = opt
+				slot.pend_id   = didx as u32
+				return 1
+			end
+			if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
+				return -1
+			end
+			return 1
+		end
+
+		// 2. Non-door region loc actions (stairs, bank booth, altar, range, trees, signpost)
+		local nt: u8 = (((opt as u32) & 3) << 6) as u8 | (((obj_id >> 16) & 0x3F) as u8)
+		local af: u16 = (obj_id & 0xFFFF) as u16
+		return handle_skill_action(r, slot, slot_idx, 100, nt, af)
 	end
 
 	function handle_cast_spell(r: *Reactor, slot: *ConnSlot, slot_idx: u32, spell_id: u16, target_idx: u16): i32
@@ -1327,6 +1527,7 @@ region text
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
 					return -1
 				end
+				slot.pend_kind = 0
 				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
 				local rc: u8  = rx_pt[poff + 4]
@@ -1337,7 +1538,22 @@ region text
 					return -1
 				end
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
-				return handle_interact_npc(r, slot, idx, npc_idx)
+				local op: u8       = rx_pt[poff + 2]
+				return handle_interact_npc(r, slot, idx, npc_idx, op)
+			elseif hdr.opcode == proto.C2S_INTERACT_LOC then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 10 then
+					return -1
+				end
+				local obj_id: u32 = (rx_pt[poff + 0] as u32) | ((rx_pt[poff + 1] as u32) << 8) | ((rx_pt[poff + 2] as u32) << 16) | ((rx_pt[poff + 3] as u32) << 24)
+				local lx: u32 = ((rx_pt[poff + 4] as u16) | ((rx_pt[poff + 5] as u16) << 8)) as u32
+				local ly: u32 = ((rx_pt[poff + 6] as u16) | ((rx_pt[poff + 7] as u16) << 8)) as u32
+				local pl: u32 = rx_pt[poff + 8] as u32
+				local opt: u32 = rx_pt[poff + 9] as u32
+				if lx >= 64 or ly >= 64 or pl >= 4 then
+					return 1
+				end
+				local packed: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | ((pl & 3) << 16) | ((opt & 3) << 24)
+				return handle_interact_loc(r, slot, idx, obj_id, packed)
 			elseif hdr.opcode == proto.C2S_ATTACK_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
@@ -1693,6 +1909,43 @@ region text
 		// 4. Authoritative world tick + gameplay sim step + periodic .rpak hot-reload + broadcast
 		if now_ns >= r.next_tick_ns then
 			world.world_step_tick(r.world)
+			// Complete pending walk-to-talk / walk-to-door interactions upon arrival
+			local pi_arr: u32 = 0
+			while pi_arr < MAX_CONNS do
+				if r.conns[pi_arr as usize].state == CONN_IN_WORLD and r.conns[pi_arr as usize].pid ~= 0 and r.conns[pi_arr as usize].pend_kind ~= 0 then
+					local aslot: *ConnSlot = &r.conns[pi_arr as usize]
+					local apid: u32 = aslot.pid
+					if aslot.pend_kind == 1 then
+						if world.world_can_interact_npc(r.world, apid, aslot.pend_id) then
+							local nid_u: u16 = aslot.pend_id as u16
+							local nop_u: u8  = aslot.pend_opt
+							aslot.pend_kind = 0
+							if execute_interact_npc(r, aslot, pi_arr, nid_u, nop_u) < 0 then
+								conn_close(r, pi_arr)
+							end
+						elseif r.world.players[apid].steps.head >= r.world.players[apid].steps.count then
+							aslot.pend_kind = 0
+							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+								conn_close(r, pi_arr)
+							end
+						end
+					elseif aslot.pend_kind == 2 then
+						if world.world_can_reach_door(r.world, apid, aslot.pend_id) then
+							local did_u: u32 = aslot.pend_id
+							aslot.pend_kind = 0
+							if execute_door_toggle(r, aslot, pi_arr, did_u) < 0 then
+								conn_close(r, pi_arr)
+							end
+						elseif r.world.players[apid].steps.head >= r.world.players[apid].steps.count then
+							aslot.pend_kind = 0
+							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+								conn_close(r, pi_arr)
+							end
+						end
+					end
+				end
+				pi_arr += 1
+			end
 			local hits: [16]gameplay.CombatHitEvent
 			local hit_count: u32 = 0
 			local prev_inv_rev: [16]u32

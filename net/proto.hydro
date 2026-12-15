@@ -47,6 +47,7 @@ export const S2C_CONTAINER_SLOT: u16    = 0x0109
 export const S2C_QUEST_MSG: u16         = 0x010A
 export const S2C_COMBAT_HIT: u16        = 0x010B
 export const S2C_PLAYER_APPEARANCE: u16 = 0x010C
+export const S2C_LOC_CHANGE: u16        = 0x010D
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -144,6 +145,58 @@ const assert(alignof(PktInteractNpc) == 1)
 const assert(offsetof(PktInteractNpc, npc_idx) == 0)
 const assert(offsetof(PktInteractNpc, op) == 2)
 const assert(offsetof(PktInteractNpc, _pad) == 3)
+
+export struct PktInteractLoc, packed
+	obj_id: u32
+	x:      u16
+	y:      u16
+	plane:  u8
+	opt:    u8
+end
+const assert(sizeof(PktInteractLoc) == 10)
+const assert(alignof(PktInteractLoc) == 1)
+const assert(offsetof(PktInteractLoc, obj_id) == 0)
+const assert(offsetof(PktInteractLoc, x) == 4)
+const assert(offsetof(PktInteractLoc, y) == 6)
+const assert(offsetof(PktInteractLoc, plane) == 8)
+const assert(offsetof(PktInteractLoc, opt) == 9)
+
+export struct PktLocChange, packed
+	obj_id:  u32
+	orig_x:  u8
+	orig_y:  u8
+	cur_x:   u8
+	cur_y:   u8
+	plane:   u8
+	cur_rot: u8
+	toggled: u8
+	_pad:    u8
+end
+const assert(sizeof(PktLocChange) == 12)
+const assert(alignof(PktLocChange) == 1)
+const assert(offsetof(PktLocChange, obj_id) == 0)
+const assert(offsetof(PktLocChange, orig_x) == 4)
+const assert(offsetof(PktLocChange, orig_y) == 5)
+const assert(offsetof(PktLocChange, cur_x) == 6)
+const assert(offsetof(PktLocChange, cur_y) == 7)
+const assert(offsetof(PktLocChange, plane) == 8)
+const assert(offsetof(PktLocChange, cur_rot) == 9)
+const assert(offsetof(PktLocChange, toggled) == 10)
+const assert(offsetof(PktLocChange, _pad) == 11)
+
+export struct PktQuestMsg, packed
+	npc_idx: u16
+	kind:    u8
+	_pad:    u8
+end
+const assert(sizeof(PktQuestMsg) == 4)
+const assert(alignof(PktQuestMsg) == 1)
+const assert(offsetof(PktQuestMsg, npc_idx) == 0)
+const assert(offsetof(PktQuestMsg, kind) == 2)
+const assert(offsetof(PktQuestMsg, _pad) == 3)
+
+export const QUEST_MSG_OPEN_DIALOGUE: u8 = 1
+export const QUEST_MSG_OPEN_BANK: u8     = 2
 
 export struct PktAttackNpc, packed
 	npc_idx: u16

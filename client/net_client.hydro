@@ -126,11 +126,20 @@ export struct NetClient
 	hitsplat_until_ns: u64
 	hitsplat_x:        f32
 	hitsplat_z:        f32
-	local_appearance:  [16]u8
-	appearance_dirty:  u8
-	_app_pad:          [7]u8
+	local_appearance:      [16]u8
+	appearance_dirty:      u8
+	pending_dialogue_open: u8
+	pending_bank_open:     u8
+	_app_pad0:             u8
+	pending_dialogue_npc:  u16
+	_app_pad1:             u16
+	chat_msg_seq:          u32
+	loc_change_seq:        u32
+	chat_msg_buf:          [96]u8
+	loc_changes:           [8]proto.PktLocChange
 end
-const assert(sizeof(NetClient) == 3784)
+const assert(sizeof(NetClient) == 3984)
+const assert(sizeof(NetClient) <= 4096)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
 const assert(offsetof(NetClient, connected) == 8)
@@ -165,7 +174,11 @@ const assert(offsetof(NetClient, hitsplat_dmg) == 3732)
 const assert(offsetof(NetClient, hitsplat_until_ns) == 3744)
 const assert(offsetof(NetClient, local_appearance) == 3760)
 const assert(offsetof(NetClient, appearance_dirty) == 3776)
-const assert(offsetof(NetClient, _app_pad) == 3777)
+const assert(offsetof(NetClient, pending_dialogue_open) == 3777)
+const assert(offsetof(NetClient, chat_msg_seq) == 3784)
+const assert(offsetof(NetClient, loc_change_seq) == 3788)
+const assert(offsetof(NetClient, chat_msg_buf) == 3792)
+const assert(offsetof(NetClient, loc_changes) == 3888)
 
 region text
 
@@ -770,6 +783,28 @@ region text
 		return true
 	end
 
+	export function net_client_send_interact_loc(nc: *NetClient, obj_id: u32, x: u16, y: u16, plane_opt: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [10]u8
+		payload[0] = (obj_id & 0xFF) as u8
+		payload[1] = ((obj_id >> 8) & 0xFF) as u8
+		payload[2] = ((obj_id >> 16) & 0xFF) as u8
+		payload[3] = ((obj_id >> 24) & 0xFF) as u8
+		payload[4] = (x & 0xFF) as u8
+		payload[5] = ((x >> 8) & 0xFF) as u8
+		payload[6] = (y & 0xFF) as u8
+		payload[7] = ((y >> 8) & 0xFF) as u8
+		payload[8] = (plane_opt & 0xFF) as u8
+		payload[9] = ((plane_opt >> 8) & 0xFF) as u8
+		if not send_noise_pkt(nc, proto.C2S_INTERACT_LOC, &payload[0], 10) then
+			net_client_disconnect(nc)
+			return false
+		end
+		return true
+	end
+
 	export function net_client_send_attack_npc(nc: *NetClient, npc_idx: u16): bool
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
@@ -1331,6 +1366,49 @@ region text
 						ai += 1
 					end
 					nc.appearance_dirty = 1
+				end
+			elseif hdr.opcode == proto.S2C_CHAT_MSG then
+				if hdr.length >= 1 then
+					local mlen: usize = pt[poff + 0] as usize
+					if mlen > (hdr.length as usize) - 1 then
+						mlen = (hdr.length as usize) - 1
+					end
+					if mlen > 95 then
+						mlen = 95
+					end
+					local ci: usize = 0
+					while ci < mlen do
+						nc.chat_msg_buf[ci] = pt[poff + 1 + ci]
+						ci += 1
+					end
+					nc.chat_msg_buf[mlen] = 0
+					nc.chat_msg_seq += 1
+				end
+			elseif hdr.opcode == proto.S2C_QUEST_MSG then
+				if hdr.length == 4 then
+					local qnpc: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
+					local qkind: u8 = pt[poff + 2]
+					if qkind == proto.QUEST_MSG_OPEN_DIALOGUE then
+						nc.pending_dialogue_npc = qnpc
+						nc.pending_dialogue_open = 1
+					elseif qkind == proto.QUEST_MSG_OPEN_BANK then
+						nc.pending_bank_open = 1
+					end
+				end
+			elseif hdr.opcode == proto.S2C_LOC_CHANGE then
+				if hdr.length == 12 then
+					local slot_i: usize = (nc.loc_change_seq & 7) as usize
+					local lc: *proto.PktLocChange = &nc.loc_changes[slot_i]
+					lc.obj_id  = (pt[poff + 0] as u32) | ((pt[poff + 1] as u32) << 8) | ((pt[poff + 2] as u32) << 16) | ((pt[poff + 3] as u32) << 24)
+					lc.orig_x  = pt[poff + 4]
+					lc.orig_y  = pt[poff + 5]
+					lc.cur_x   = pt[poff + 6]
+					lc.cur_y   = pt[poff + 7]
+					lc.plane   = pt[poff + 8]
+					lc.cur_rot = pt[poff + 9]
+					lc.toggled = pt[poff + 10]
+					lc._pad    = 0
+					nc.loc_change_seq += 1
 				end
 			end
 

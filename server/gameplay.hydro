@@ -981,32 +981,8 @@ region text
 		s.players[pid].target_npc = npc_idx + 1
 
 		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-			local px: i32 = w.players[pid].x as i32
-			local py: i32 = w.players[pid].y as i32
-			local nx: i32 = w.npcs[nidx].x as i32
-			local ny: i32 = w.npcs[nidx].y as i32
-			local dx: i32 = px - nx
-			if dx < 0 then dx = -dx end
-			local dy: i32 = py - ny
-			if dy < 0 then dy = -dy end
-			local dist: i32 = dx
-			if dy > dist then dist = dy end
-
-			if dist > 1 then
-				local dest_x: i32 = nx
-				local dest_y: i32 = ny
-				if px < nx then
-					dest_x = nx - 1
-				elseif px > nx then
-					dest_x = nx + 1
-				elseif py < ny then
-					dest_y = ny - 1
-				elseif py > ny then
-					dest_y = ny + 1
-				end
-				if dest_x >= 0 and dest_y >= 0 then
-					world.world_queue_walk(w, pid, dest_x as u16, dest_y as u16, w.players[pid].run_enabled)
-				end
+			if not world.world_can_interact_npc(w, pid, nidx) then
+				world.world_queue_walk_to_npc(w, pid, nidx)
 			end
 		end
 
@@ -1630,6 +1606,9 @@ region text
 		if dx > 10 or dy > 10 then
 			return false
 		end
+		if not world.world_has_los_npc(w, pid, nidx) then
+			return false
+		end
 
 		if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, spell_id, now_tick, s.npc_freeze_until[nidx], 0, &cres) or cres.ok == 0 then
 			return false
@@ -1733,15 +1712,7 @@ region text
 					elseif p.attack_cd == 0 then
 						local in_range: bool = true
 						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-							local dx: i32 = (w.players[pid].x as i32) - (w.npcs[nidx].x as i32)
-							if dx < 0 then dx = -dx end
-							local dy: i32 = (w.players[pid].y as i32) - (w.npcs[nidx].y as i32)
-							if dy < 0 then dy = -dy end
-							local dist: i32 = dx
-							if dy > dist then dist = dy end
-							if dist > 1 then
-								in_range = false
-							end
+							in_range = world.world_can_interact_npc(w, pid, nidx)
 						end
 
 						if in_range then

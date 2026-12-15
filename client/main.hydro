@@ -28,10 +28,12 @@ import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
+import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/client/ui_views.hydro.asm" as uiviews
@@ -655,6 +657,37 @@ region text
         hud_text(sfb, bank, x, y, &buf[0] as *const u8, col)
     end
 
+    function resolve_loc_target(vsc: *const vpak_scene.VpakScene, target_id: u32, target_sub: u8, out_idx: *usize): u32
+        if out_idx ~= (0 as *usize) then
+            out_idx[0] = 0xFFFFFFFF
+        end
+        if target_sub == 1 and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.locs ~= (0 as *vpak.VpakLocPlacement) and target_id >= 1 and ((target_id - 1) as usize) < vsc.loc_count then
+            local li: usize = (target_id - 1) as usize
+            if out_idx ~= (0 as *usize) then
+                out_idx[0] = li
+            end
+            return vsc.locs[li].obj_id
+        end
+        return target_id
+    end
+
+    function action_eq_open(s: *const u8): bool
+        local b0: u8 = s[0]; if b0 >= 65 and b0 <= 90 then b0 += 32 end
+        local b1: u8 = s[1]; if b1 >= 65 and b1 <= 90 then b1 += 32 end
+        local b2: u8 = s[2]; if b2 >= 65 and b2 <= 90 then b2 += 32 end
+        local b3: u8 = s[3]; if b3 >= 65 and b3 <= 90 then b3 += 32 end
+        return b0 == 111 and b1 == 112 and b2 == 101 and b3 == 110 and s[4] == 0
+    end
+
+    function action_eq_close(s: *const u8): bool
+        local b0: u8 = s[0]; if b0 >= 65 and b0 <= 90 then b0 += 32 end
+        local b1: u8 = s[1]; if b1 >= 65 and b1 <= 90 then b1 += 32 end
+        local b2: u8 = s[2]; if b2 >= 65 and b2 <= 90 then b2 += 32 end
+        local b3: u8 = s[3]; if b3 >= 65 and b3 <= 90 then b3 += 32 end
+        local b4: u8 = s[4]; if b4 >= 65 and b4 <= 90 then b4 += 32 end
+        return b0 == 99 and b1 == 108 and b2 == 111 and b3 == 115 and b4 == 101 and s[5] == 0
+    end
+
     function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene)
         if rt == (0 as *rast.RenderTarget3D) or router == (0 as *const inp.InputRouter) then
             return
@@ -763,14 +796,24 @@ region text
                     hud_text(&sfb, bank, mx + 16, ry + 3, "Attack", 0xFFFFE040)
                 elseif act == inp.ACT_INTERACT then
                     if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
+                        local li_m: usize = 0xFFFFFFFF
+                        local oid_m: u32 = resolve_loc_target(vsc, router.menu[i].target_id, router.menu[i].target_sub, &li_m)
+                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_m)
                         if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
                             local lbl: [64]u8
                             local pos: usize = 0
-                            if def.action0[0] ~= 0 then
+                            local act_ptr: *const u8 = &def.action0[0] as *const u8
+                            if li_m < vsc.loc_count and vpak_scene.vpak_scene_loc_is_toggled(vsc, li_m) then
+                                if action_eq_open(act_ptr) then
+                                    act_ptr = "Close"
+                                elseif action_eq_close(act_ptr) then
+                                    act_ptr = "Open"
+                                end
+                            end
+                            if act_ptr[0] ~= 0 then
                                 local ai: usize = 0
-                                while ai < 20 and def.action0[ai] ~= 0 and pos < 60 do
-                                    lbl[pos] = def.action0[ai]
+                                while ai < 20 and act_ptr[ai] ~= 0 and pos < 60 do
+                                    lbl[pos] = act_ptr[ai]
                                     pos += 1
                                     ai += 1
                                 end
@@ -795,7 +838,9 @@ region text
                     hud_text(&sfb, bank, mx + 16, ry + 3, "Walk here", 0xFFFFFFFF)
                 elseif act == inp.ACT_EXAMINE then
                     if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, router.menu[i].target_id)
+                        local li_e: usize = 0xFFFFFFFF
+                        local oid_e: u32 = resolve_loc_target(vsc, router.menu[i].target_id, router.menu[i].target_sub, &li_e)
+                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_e)
                         if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
                             local elbl: [48]u8
                             elbl[0] = 69; elbl[1] = 120; elbl[2] = 97; elbl[3] = 109; elbl[4] = 105; elbl[5] = 110; elbl[6] = 101; elbl[7] = 32
@@ -3216,22 +3261,82 @@ region text
         end
     end
 
-    function handle_examine_action(ex_kind: u8, ex_id: u32, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, chat_log: *examine_mod.ChatLog)
+    function handle_examine_action(ent: *const inp.ContextMenuEntry, px_py_plane: u32, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, chat_log: *examine_mod.ChatLog)
+        if ent == (0 as *const inp.ContextMenuEntry) then
+            return
+        end
+        local ex_kind: u8 = ent.target_kind
+        local ex_id: u32  = ent.target_id
+        local ex_sub: u8  = ent.target_sub
+        local px: u32     = px_py_plane & 63
+        local py: u32     = (px_py_plane >> 8) & 63
+        local ppl: u8     = ((px_py_plane >> 16) & 3) as u8
+
         local ex_buf: [96]u8
         local ex_len: usize = 0
         if ex_kind == inp.TARGET_LOC then
-            local nm_ptr: *const u8 = 0 as *const u8
+            local li: usize = 0xFFFFFFFF
+            local oid: u32 = resolve_loc_target(vsc, ex_id, ex_sub, &li)
+            local def: *const vpak.VpakLocDef = 0 as *const vpak.VpakLocDef
             if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, ex_id)
-                if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
-                    nm_ptr = &def.name[0] as *const u8
+                def = vpak_scene.vpak_scene_find_def(vsc, oid)
+            end
+            // Enforce geometric Line-of-Sight on player's plane before revealing hidden objects behind walls/closed doors
+            if li ~= 0xFFFFFFFF and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
+                local loc: *const vpak.VpakLocPlacement = &vsc.locs[li]
+                local lpl: u8 = loc.plane & 3
+                local eff_lpl: i32 = lpl as i32
+                if vsc.flags_raw ~= (0 as *u8) then
+                    local midx: usize = (((loc.y as usize) & 63) << 6) | ((loc.x as usize) & 63)
+                    if (vsc.flags_raw[4096 + midx] & 2) ~= 0 then
+                        eff_lpl -= 1
+                    end
+                end
+                if eff_lpl < 0 or (eff_lpl as u8) ~= ppl then
+                    if chat_log ~= (0 as *examine_mod.ChatLog) then
+                        examine_mod.chat_log_push(chat_log, "You can't see that from here.", 0xFF000000)
+                    end
+                    return
+                end
+                local cg: *const col.CollisionPlane = vpak_scene.vpak_scene_coll_plane(vsc, ppl)
+                if cg ~= (0 as *const col.CollisionPlane) then
+                    local sx: u32 = 1
+                    local sy: u32 = 1
+                    if def ~= (0 as *const vpak.VpakLocDef) then
+                        if def.size_x > 0 then sx = def.size_x as u32 end
+                        if def.size_y > 0 then sy = def.size_y as u32 end
+                    end
+                    local rot: u8   = loc.flags & 3
+                    local ltype: u8 = (loc.flags >> 2) & 31
+                    local lpk: u64  = col.clip_pack_loc_los(loc.x as u32, loc.y as u32, sx, sy, (ltype as u16) | ((rot as u16) << 8))
+                    if not col.clip_can_see_placement(cg, px, py, lpk) then
+                        if chat_log ~= (0 as *examine_mod.ChatLog) then
+                            examine_mod.chat_log_push(chat_log, "You can't see that from here.", 0xFF000000)
+                        end
+                        return
+                    end
                 end
             end
-            ex_len = examine_mod.examine_loc(ex_id, nm_ptr, &ex_buf[0], 96)
+            local nm_ptr: *const u8 = 0 as *const u8
+            if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                nm_ptr = &def.name[0] as *const u8
+            end
+            ex_len = examine_mod.examine_loc(oid, nm_ptr, &ex_buf[0], 96)
         elseif ex_kind == inp.TARGET_NPC then
             local ntype: u16 = NPC_TYPE_GOBLIN
             if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                 ntype = find_online_npc_type(nc, ex_id)
+                local nx: u32 = 0
+                local nz: u32 = 0
+                if resolve_online_entity_tile(nc, terr_mod.PICK_NPC, ex_id, &nx, &nz) and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+                    local cg: *const col.CollisionPlane = vpak_scene.vpak_scene_coll_plane(vsc, ppl)
+                    if cg ~= (0 as *const col.CollisionPlane) and not col.clip_has_los(cg, px, py, nx, nz) then
+                        if chat_log ~= (0 as *examine_mod.ChatLog) then
+                            examine_mod.chat_log_push(chat_log, "You can't see that from here.", 0xFF000000)
+                        end
+                        return
+                    end
+                end
             end
             ex_len = examine_mod.examine_npc(ntype, &ex_buf[0], 96)
         elseif ex_kind == inp.TARGET_ITEM then
@@ -3826,6 +3931,8 @@ region text
         local last_net_rx: u16 = 0
         local last_net_ry: u16 = 0
         local last_ping_ns: u64 = 0
+        local last_chat_seq: u32 = 0
+        local last_loc_seq: u32 = 0
 
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
@@ -3837,6 +3944,45 @@ region text
                 end
                 if nc.connected ~= 0 and netc.net_client_poll(nc, now_ns) < 0 then
                     write_stderr("[WARN] disconnected from server; continuing in offline mode\n")
+                end
+                if nc.chat_msg_seq ~= last_chat_seq then
+                    last_chat_seq = nc.chat_msg_seq
+                    if chat_log ~= (0 as *examine_mod.ChatLog) and nc.chat_msg_buf[0] ~= 0 then
+                        examine_mod.chat_log_push(chat_log, &nc.chat_msg_buf[0] as *const u8, 0xFF000000)
+                    end
+                end
+                if nc.pending_dialogue_open ~= 0 then
+                    nc.pending_dialogue_open = 0
+                    inp.ctx_menu_clear(&router)
+                    inp.drag_abort(&router)
+                    ui_st.modal_kind = uiviews.MODAL_DIALOGUE
+                    ui_st.dialogue_npc_id = nc.pending_dialogue_npc
+                    ui_st.dialogue_step = 0
+                    if hud_state ~= (0 as *hud_mod.HudState) then
+                        hud_state.world_map.open = 0
+                    end
+                end
+                if nc.pending_bank_open ~= 0 then
+                    nc.pending_bank_open = 0
+                    inp.ctx_menu_clear(&router)
+                    inp.drag_abort(&router)
+                    ui_st.modal_kind = uiviews.MODAL_BANK
+                    ui_st.dialogue_step = 0
+                    if hud_state ~= (0 as *hud_mod.HudState) then
+                        hud_state.world_map.open = 0
+                    end
+                end
+                if nc.loc_change_seq ~= last_loc_seq and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 then
+                    if nc.loc_change_seq - last_loc_seq > 8 then
+                        last_loc_seq = nc.loc_change_seq - 8
+                    end
+                    while last_loc_seq ~= nc.loc_change_seq do
+                        local lc: *const proto.PktLocChange = &nc.loc_changes[(last_loc_seq & 7) as usize]
+                        local opk: u32 = (lc.orig_x as u32) | ((lc.orig_y as u32) << 8) | ((lc.plane as u32) << 16)
+                        local cpk: u32 = (lc.cur_x as u32) | ((lc.cur_y as u32) << 8) | ((lc.cur_rot as u32) << 16) | ((lc.toggled as u32) << 24)
+                        vpak_scene.vpak_scene_apply_door_change(vsc, lc.obj_id, opk, cpk)
+                        last_loc_seq += 1
+                    end
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
@@ -4122,17 +4268,20 @@ region text
                             local npc_id: u32 = 42
                             local picked_loc: bool = false
                             local loc_id: u32 = 0
+                            local loc_sub: u8 = 0
                             local have_walk: bool = false
                             if not picked_item and ui_st.modal_kind == uiviews.MODAL_NONE and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
                                 local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                 local rkind: u32 = rpid >> 29
                                 local reid: u32 = (rpid >> 12) & 0x1FFFF
+                                local rsub: u32 = rpid & 0xFFF
                                 if rkind == terr_mod.PICK_TILE then
                                     walk_tid = reid
                                     have_walk = true
                                 elseif rkind == terr_mod.PICK_LOC then
                                     picked_loc = true
                                     loc_id = reid
+                                    loc_sub = (rsub & 0xFF) as u8
                                 elseif rkind == terr_mod.PICK_NPC then
                                     picked_npc = true
                                     npc_id = reid
@@ -4153,12 +4302,13 @@ region text
                                     end
                                 end
                             end
-                            if picked_loc and loc_has_primary_action(vsc as *const vpak_scene.VpakScene, loc_id) then
+                            local resolved_loc_oid: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, loc_id, loc_sub, 0 as *usize)
+                            if picked_loc and loc_has_primary_action(vsc as *const vpak_scene.VpakScene, resolved_loc_oid) then
                                 local e_loc: inp.ContextMenuEntry
                                 e_loc.action_code = inp.ACT_INTERACT
                                 e_loc.priority = inp.PRIO_INTERACT
                                 e_loc.target_kind = inp.TARGET_LOC
-                                e_loc.target_sub = 0
+                                e_loc.target_sub = loc_sub
                                 e_loc._pad = 0
                                 e_loc.target_id = loc_id
                                 e_loc.label_id = 0
@@ -4196,7 +4346,7 @@ region text
                                 e_exam_loc.action_code = inp.ACT_EXAMINE
                                 e_exam_loc.priority = inp.PRIO_EXAMINE
                                 e_exam_loc.target_kind = inp.TARGET_LOC
-                                e_exam_loc.target_sub = 0
+                                e_exam_loc.target_sub = loc_sub
                                 e_exam_loc._pad = 0
                                 e_exam_loc.target_id = loc_id
                                 e_exam_loc.label_id = 0
@@ -4258,22 +4408,36 @@ region text
                                     end
                                 elseif act == inp.ACT_INTERACT then
                                     local talk_id: u32 = router.menu[ridx].target_id
+                                    local talk_sub: u8 = router.menu[ridx].target_sub
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
-                                            if talk_id == 1276 or talk_id == 1278 or talk_id == 1281 or talk_id == 1309 or talk_id == 5552 then
+                                            local li_act: usize = 0xFFFFFFFF
+                                            local oid_act: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, talk_id, talk_sub, &li_act)
+                                            if oid_act == 1276 or oid_act == 1278 or oid_act == 1281 or oid_act == 1309 or oid_act == 5552 then
                                                 trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
-                                            elseif talk_id == 114 or talk_id == 2728 or talk_id == 36973 then
+                                            elseif oid_act == 114 or oid_act == 2728 or oid_act == 36973 then
                                                 trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
                                             end
-                                            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and talk_id > 0 then
-                                                netc.net_client_send_skill_action(nc, 100, ((talk_id >> 16) & 0x3F) as u8, (talk_id & 0xFFFF) as u16)
-                                            elseif talk_id == 36786 or talk_id == 36788 then
+                                            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and oid_act > 0 then
+                                                if li_act ~= 0xFFFFFFFF then
+                                                    local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
+                                                    netc.net_client_send_interact_loc(nc, oid_act, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
+                                                else
+                                                    netc.net_client_send_skill_action(nc, 100, ((oid_act >> 16) & 0x3F) as u8, (oid_act & 0xFFFF) as u16)
+                                                end
+                                            elseif oid_act == 36786 or oid_act == 36788 then
                                                 ui_st.modal_kind = uiviews.MODAL_BANK
                                             end
                                         end
                                     else
                                         local ntype: u16 = find_online_npc_type(nc, talk_id)
-                                        if ntype == NPC_TYPE_COOK then
+                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                            if ntype == NPC_TYPE_COOK then
+                                                netc.net_client_send_interact_npc(nc, talk_id as u16, 1)
+                                            else
+                                                netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
+                                            end
+                                        elseif ntype == NPC_TYPE_COOK then
                                             inp.ctx_menu_clear(&router)
                                             inp.drag_abort(&router)
                                             ui_st.modal_kind = uiviews.MODAL_DIALOGUE
@@ -4282,12 +4446,15 @@ region text
                                             if hud_state ~= (0 as *hud_mod.HudState) then
                                                 hud_state.world_map.open = 0
                                             end
-                                        elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                            netc.net_client_send_interact_npc(nc, talk_id as u16, 0)
                                         end
                                     end
                                 elseif act == inp.ACT_EXAMINE then
-                                    handle_examine_action(router.menu[ridx].target_kind, router.menu[ridx].target_id, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, chat_log)
+                                    local ex_pl: u32 = 0
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                        ex_pl = (nc.local_player.plane & 3) as u32
+                                    end
+                                    local ex_pos: u32 = ((player_x as u32) & 63) | (((player_z as u32) & 63) << 8) | (ex_pl << 16)
+                                    handle_examine_action(&router.menu[ridx], ex_pos, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, chat_log)
                                 end
                             end
                             inp.ctx_menu_clear(&router)
@@ -4448,12 +4615,20 @@ region text
                                     local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                                     local pkind: u32 = pid >> 29
                                     local peid: u32 = (pid >> 12) & 0x1FFFF
+                                    local psub: u8  = (pid & 0xFF) as u8
                                     local is_online_ready: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
                                     if pkind == terr_mod.PICK_LOC then
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
-                                            if is_online_ready and peid > 0 then
-                                                netc.net_client_send_skill_action(nc, 100, ((peid >> 16) & 0x3F) as u8, (peid & 0xFFFF) as u16)
-                                            elseif peid == 36786 or peid == 36788 then
+                                            local li_l: usize = 0xFFFFFFFF
+                                            local oid_l: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, peid, psub, &li_l)
+                                            if is_online_ready and oid_l > 0 then
+                                                if li_l ~= 0xFFFFFFFF then
+                                                    local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li_l]
+                                                    netc.net_client_send_interact_loc(nc, oid_l, loc_p.x as u16, loc_p.y as u16, loc_p.plane as u16)
+                                                else
+                                                    netc.net_client_send_skill_action(nc, 100, ((oid_l >> 16) & 0x3F) as u8, (oid_l & 0xFFFF) as u16)
+                                                end
+                                            elseif oid_l == 36786 or oid_l == 36788 then
                                                 ui_st.modal_kind = uiviews.MODAL_BANK
                                             end
                                         elseif peid >= 200 and peid <= 203 then
@@ -4504,14 +4679,7 @@ region text
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         local ntype: u16 = find_online_npc_type(nc, peid)
                                         if ntype == NPC_TYPE_COOK then
-                                            inp.ctx_menu_clear(&router)
-                                            inp.drag_abort(&router)
-                                            ui_st.modal_kind = uiviews.MODAL_DIALOGUE
-                                            ui_st.dialogue_npc_id = peid as u16
-                                            ui_st.dialogue_step = 0
-                                            if hud_state ~= (0 as *hud_mod.HudState) then
-                                                hud_state.world_map.open = 0
-                                            end
+                                            netc.net_client_send_interact_npc(nc, peid as u16, 1)
                                         else
                                             netc.net_client_send_attack_npc(nc, peid as u16)
                                         end
