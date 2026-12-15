@@ -22,6 +22,18 @@ export const C2S_CAST_SPELL: u16   = 0x000E
 export const C2S_SET_APPEARANCE: u16 = 0x000F
 export const C2S_ITEM_ACTION: u16  = 0x0010
 export const C2S_TAKE_GROUND_ITEM: u16 = 0x0011
+export const C2S_COMBAT_CMD: u16   = 0x0012
+
+// ---- C2S_COMBAT_CMD Command Kinds ----
+
+export const COMBAT_CMD_STYLE: u8        = 1 // arg0 = style_idx 0..3
+export const COMBAT_CMD_AUTO_RET: u8     = 2 // arg0 = 0/1
+export const COMBAT_CMD_SPEC_TOGGLE: u8  = 3 // arg0 = 0/1 or toggle
+export const COMBAT_CMD_AUTOCAST: u8     = 4 // arg0 = def_flag 0/1, arg1 = spell_id (0 clears)
+export const COMBAT_CMD_QUICK_PRAYER: u8 = 5 // arg0 = 0 toggle / 1 set_bit, arg1 = prayer_idx
+export const COMBAT_CMD_PRAYER_BOOK: u8  = 6 // arg0 = 0 standard / 1 curses
+export const COMBAT_CMD_SPELLBOOK: u8    = 7 // arg0 = 0 modern / 1 ancient / 2 lunar
+export const COMBAT_CMD_HIGH_ALCH: u8    = 8 // arg0 = inv_slot, arg1 = spell_id
 
 // ---- C2S_ITEM_ACTION Action Kinds ----
 
@@ -50,6 +62,19 @@ export const S2C_COMBAT_HIT: u16        = 0x010B
 export const S2C_PLAYER_APPEARANCE: u16 = 0x010C
 export const S2C_LOC_CHANGE: u16        = 0x010D
 export const S2C_GROUND_ITEMS: u16      = 0x010E
+export const S2C_PROJECTILE: u16        = 0x010F
+export const S2C_COMBAT_HIT_EX: u16     = 0x0110
+
+// ---- Canonical Combat Varp IDs (S2C_VARP_UPDATE) ----
+
+export const VARP_COMBAT_STYLE: u16      = 100 // bits 0..2 = style, bit 4 = auto_ret_on, bit 5 = spec_armed, bit 6 = autocast_def
+export const VARP_SPEC_ENERGY: u16       = 101 // 0..100 percent
+export const VARP_PRAYER_MASK: u16       = 102 // 32-bit active prayer bitmask
+export const VARP_AUTOCAST_SPELL: u16    = 103 // spell_id, 0 = none
+export const VARP_COMBAT_LEVEL: u16      = 104 // 3..138
+export const VARP_PRAYER_BOOK: u16       = 105 // 0 = Standard, 1 = Ancient Curses
+export const VARP_SPELLBOOK: u16         = 106 // 0 = Modern, 1 = Ancient, 2 = Lunar
+export const VARP_QUICK_PRAYER_MASK: u16 = 107 // 32-bit quick prayer selection mask
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -393,6 +418,61 @@ const assert(offsetof(PktItemAction, action_kind) == 2)
 const assert(offsetof(PktItemAction, _pad) == 3)
 const assert(offsetof(PktItemAction, item_id) == 4)
 
+export struct PktCombatCmd, packed
+	cmd_kind: u8
+	arg0:     u8
+	arg1:     u16
+end
+const assert(sizeof(PktCombatCmd) == 4)
+const assert(alignof(PktCombatCmd) == 1)
+const assert(offsetof(PktCombatCmd, cmd_kind) == 0)
+const assert(offsetof(PktCombatCmd, arg0) == 1)
+const assert(offsetof(PktCombatCmd, arg1) == 2)
+
+export struct PktProjectile, packed
+	proj_kind: u16 // 1..30 = spells, 100+ = arrows/bolts, 200+ = spotanims
+	src_kind:  u8  // 0 = player, 1 = npc
+	src_idx:   u8
+	dst_kind:  u8
+	dst_idx:   u8
+	src_x:     u16
+	src_y:     u16
+	dst_x:     u16
+	dst_y:     u16
+	flags:     u16
+end
+const assert(sizeof(PktProjectile) == 16)
+const assert(alignof(PktProjectile) == 1)
+const assert(offsetof(PktProjectile, proj_kind) == 0)
+const assert(offsetof(PktProjectile, src_kind) == 2)
+const assert(offsetof(PktProjectile, src_idx) == 3)
+const assert(offsetof(PktProjectile, dst_kind) == 4)
+const assert(offsetof(PktProjectile, dst_idx) == 5)
+const assert(offsetof(PktProjectile, src_x) == 6)
+const assert(offsetof(PktProjectile, src_y) == 8)
+const assert(offsetof(PktProjectile, dst_x) == 10)
+const assert(offsetof(PktProjectile, dst_y) == 12)
+const assert(offsetof(PktProjectile, flags) == 14)
+
+export struct PktCombatHitEx, packed
+	target_kind: u8
+	hit_type:    u8
+	target_idx:  u16
+	dmg:         u16
+	target_hp:   u16
+	hp_max:      u16
+	attacker_pk: u16 // bit 15 = attacker is NPC, bit 14 = no attacker (env/poison/recoil), bits 0..13 = attacker id
+end
+const assert(sizeof(PktCombatHitEx) == 12)
+const assert(alignof(PktCombatHitEx) == 1)
+const assert(offsetof(PktCombatHitEx, target_kind) == 0)
+const assert(offsetof(PktCombatHitEx, hit_type) == 1)
+const assert(offsetof(PktCombatHitEx, target_idx) == 2)
+const assert(offsetof(PktCombatHitEx, dmg) == 4)
+const assert(offsetof(PktCombatHitEx, target_hp) == 6)
+const assert(offsetof(PktCombatHitEx, hp_max) == 8)
+const assert(offsetof(PktCombatHitEx, attacker_pk) == 10)
+
 // ---- Wire Framing & Noise AEAD Record Codec ----
 
 region text
@@ -538,6 +618,108 @@ region text
 			return -1
 		end
 		return pt_len as isize
+	end
+
+	// ---- Combat Protocol Payload Codecs (Little-Endian) ----
+
+	// Encodes PktCombatCmd (4 bytes) into out[0..4). Returns 4 on success, 0 on error.
+	export function encode_combat_cmd(out: *u8, cap: usize, cmd_kind: u8, arg0: u8, arg1: u16): usize
+		if out == (0 as *u8) or cap < 4 then
+			return 0
+		end
+		out[0] = cmd_kind
+		out[1] = arg0
+		out[2] = (arg1 & 0xFF) as u8
+		out[3] = ((arg1 >> 8) & 0xFF) as u8
+		return 4
+	end
+
+	// Decodes PktCombatCmd (4 bytes) from buf[0..len). Returns true on success.
+	export function decode_combat_cmd(buf: *const u8, len: usize, out: *PktCombatCmd): bool
+		if buf == (0 as *const u8) or out == (0 as *PktCombatCmd) or len < 4 then
+			return false
+		end
+		out.cmd_kind = buf[0]
+		out.arg0 = buf[1]
+		out.arg1 = (buf[2] as u16) | ((buf[3] as u16) << 8)
+		return true
+	end
+
+	// Encodes PktProjectile (16 bytes) into out[0..16). Returns 16 on success, 0 on error.
+	export function encode_projectile(out: *u8, cap: usize, pkt: *const PktProjectile): usize
+		if out == (0 as *u8) or pkt == (0 as *const PktProjectile) or cap < 16 then
+			return 0
+		end
+		out[0]  = (pkt.proj_kind & 0xFF) as u8
+		out[1]  = ((pkt.proj_kind >> 8) & 0xFF) as u8
+		out[2]  = pkt.src_kind
+		out[3]  = pkt.src_idx
+		out[4]  = pkt.dst_kind
+		out[5]  = pkt.dst_idx
+		out[6]  = (pkt.src_x & 0xFF) as u8
+		out[7]  = ((pkt.src_x >> 8) & 0xFF) as u8
+		out[8]  = (pkt.src_y & 0xFF) as u8
+		out[9]  = ((pkt.src_y >> 8) & 0xFF) as u8
+		out[10] = (pkt.dst_x & 0xFF) as u8
+		out[11] = ((pkt.dst_x >> 8) & 0xFF) as u8
+		out[12] = (pkt.dst_y & 0xFF) as u8
+		out[13] = ((pkt.dst_y >> 8) & 0xFF) as u8
+		out[14] = (pkt.flags & 0xFF) as u8
+		out[15] = ((pkt.flags >> 8) & 0xFF) as u8
+		return 16
+	end
+
+	// Decodes PktProjectile (16 bytes) from buf[0..len). Returns true on success.
+	export function decode_projectile(buf: *const u8, len: usize, out: *PktProjectile): bool
+		if buf == (0 as *const u8) or out == (0 as *PktProjectile) or len < 16 then
+			return false
+		end
+		out.proj_kind = (buf[0] as u16) | ((buf[1] as u16) << 8)
+		out.src_kind  = buf[2]
+		out.src_idx   = buf[3]
+		out.dst_kind  = buf[4]
+		out.dst_idx   = buf[5]
+		out.src_x     = (buf[6] as u16) | ((buf[7] as u16) << 8)
+		out.src_y     = (buf[8] as u16) | ((buf[9] as u16) << 8)
+		out.dst_x     = (buf[10] as u16) | ((buf[11] as u16) << 8)
+		out.dst_y     = (buf[12] as u16) | ((buf[13] as u16) << 8)
+		out.flags     = (buf[14] as u16) | ((buf[15] as u16) << 8)
+		return true
+	end
+
+	// Encodes PktCombatHitEx (12 bytes) into out[0..12). Returns 12 on success, 0 on error.
+	export function encode_combat_hit_ex(out: *u8, cap: usize, pkt: *const PktCombatHitEx): usize
+		if out == (0 as *u8) or pkt == (0 as *const PktCombatHitEx) or cap < 12 then
+			return 0
+		end
+		out[0]  = pkt.target_kind
+		out[1]  = pkt.hit_type
+		out[2]  = (pkt.target_idx & 0xFF) as u8
+		out[3]  = ((pkt.target_idx >> 8) & 0xFF) as u8
+		out[4]  = (pkt.dmg & 0xFF) as u8
+		out[5]  = ((pkt.dmg >> 8) & 0xFF) as u8
+		out[6]  = (pkt.target_hp & 0xFF) as u8
+		out[7]  = ((pkt.target_hp >> 8) & 0xFF) as u8
+		out[8]  = (pkt.hp_max & 0xFF) as u8
+		out[9]  = ((pkt.hp_max >> 8) & 0xFF) as u8
+		out[10] = (pkt.attacker_pk & 0xFF) as u8
+		out[11] = ((pkt.attacker_pk >> 8) & 0xFF) as u8
+		return 12
+	end
+
+	// Decodes PktCombatHitEx (12 bytes) from buf[0..len). Returns true on success.
+	export function decode_combat_hit_ex(buf: *const u8, len: usize, out: *PktCombatHitEx): bool
+		if buf == (0 as *const u8) or out == (0 as *PktCombatHitEx) or len < 12 then
+			return false
+		end
+		out.target_kind = buf[0]
+		out.hit_type    = buf[1]
+		out.target_idx  = (buf[2] as u16) | ((buf[3] as u16) << 8)
+		out.dmg         = (buf[4] as u16) | ((buf[5] as u16) << 8)
+		out.target_hp   = (buf[6] as u16) | ((buf[7] as u16) << 8)
+		out.hp_max      = (buf[8] as u16) | ((buf[9] as u16) << 8)
+		out.attacker_pk = (buf[10] as u16) | ((buf[11] as u16) << 8)
+		return true
 	end
 
 end

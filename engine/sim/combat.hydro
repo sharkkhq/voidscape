@@ -8,6 +8,44 @@ export const SALVE_ENCHANTED: u8 = 2
 
 export const RECOIL_MAX_CHARGES: u32 = 40
 
+// Weapon category constants (RS2 Dec 2009 fighting style tables).
+export const WCAT_UNARMED: u32 = 0
+export const WCAT_SCIMITAR: u32 = 1
+export const WCAT_DAGGER: u32 = 2
+export const WCAT_WHIP: u32 = 3
+export const WCAT_TWO_HAND: u32 = 4
+export const WCAT_MACE: u32 = 5
+export const WCAT_STAFF: u32 = 6
+export const WCAT_BOW: u32 = 7
+export const WCAT_CROSSBOW: u32 = 8
+export const WCAT_THROWN: u32 = 9
+
+// Attack type constants.
+export const ATK_TYPE_STAB: u32 = 0
+export const ATK_TYPE_SLASH: u32 = 1
+export const ATK_TYPE_CRUSH: u32 = 2
+export const ATK_TYPE_RANGED: u32 = 3
+export const ATK_TYPE_MAGIC: u32 = 4
+
+// Fighting stance constants.
+export const STANCE_ACCURATE: u32 = 0
+export const STANCE_AGGRESSIVE: u32 = 1
+export const STANCE_CONTROLLED: u32 = 2
+export const STANCE_DEFENSIVE: u32 = 3
+export const STANCE_RAPID: u32 = 4
+export const STANCE_LONGRANGE: u32 = 5
+
+// Canonical hit splat types shared between server and client.
+export const HIT_TYPE_MISS: u32 = 0
+export const HIT_TYPE_NORMAL: u32 = 1
+export const HIT_TYPE_POISON: u32 = 2
+export const HIT_TYPE_DISEASE: u32 = 3
+export const HIT_TYPE_RECOIL: u32 = 4
+export const HIT_TYPE_SPEC: u32 = 5
+export const HIT_TYPE_MAGIC: u32 = 6
+export const HIT_TYPE_RANGED: u32 = 7
+export const HIT_TYPE_SPLASH: u32 = 8
+
 // Melee combat calculation inputs (Spec §2.3.2).
 // For Turmoil, set pray_atk_pct = 115, pray_str_pct = 123, and pass the dynamic
 // enemy-steal bonuses (0..14 Atk, 0..9 Str) in turmoil_atk_bonus / turmoil_str_bonus.
@@ -346,6 +384,196 @@ region text
 	// Restores drained stats & Prayer by floor(25 * base_lvl / 100) + 8 (+32 at 99).
 	export function super_restore_amount(base_lvl: u32): u32
 		return (((base_lvl as u64) * 25) / 100 + 8) as u32
+	end
+
+	// =========================================================================
+	// Fighting Style & Weapon Category Tables (RS2 Dec 2009)
+	// =========================================================================
+
+	// Number of combat styles for a weapon category:
+	// 4 for Scimitar/Dagger/Two-Hand/Mace; 3 for Unarmed/Whip/Staff/Bow/Crossbow/Thrown.
+	export function weapon_style_count(cat: u32): u32
+		if cat == WCAT_SCIMITAR or cat == WCAT_DAGGER or cat == WCAT_TWO_HAND or cat == WCAT_MACE then
+			return 4
+		end
+		return 3
+	end
+
+	// Returns STANCE_* for a weapon category and style index (clamped to count - 1).
+	export function weapon_style_stance(cat: u32, style_idx: u32): u32
+		local count: u32 = weapon_style_count(cat)
+		local idx: u32 = style_idx
+		if idx >= count then
+			idx = count - 1
+		end
+
+		if cat == WCAT_BOW or cat == WCAT_CROSSBOW or cat == WCAT_THROWN then
+			if idx == 0 then
+				return STANCE_ACCURATE
+			elseif idx == 1 then
+				return STANCE_RAPID
+			end
+			return STANCE_LONGRANGE
+		end
+
+		if cat == WCAT_WHIP then
+			if idx == 0 then
+				return STANCE_ACCURATE
+			elseif idx == 1 then
+				return STANCE_CONTROLLED
+			end
+			return STANCE_DEFENSIVE
+		end
+
+		if cat == WCAT_SCIMITAR or cat == WCAT_MACE then
+			if idx == 0 then
+				return STANCE_ACCURATE
+			elseif idx == 1 then
+				return STANCE_AGGRESSIVE
+			elseif idx == 2 then
+				return STANCE_CONTROLLED
+			end
+			return STANCE_DEFENSIVE
+		end
+
+		if cat == WCAT_DAGGER or cat == WCAT_TWO_HAND then
+			if idx == 0 then
+				return STANCE_ACCURATE
+			elseif idx == 1 or idx == 2 then
+				return STANCE_AGGRESSIVE
+			end
+			return STANCE_DEFENSIVE
+		end
+
+		// WCAT_UNARMED, WCAT_STAFF, and fallback: Accurate / Aggressive / Defensive
+		if idx == 0 then
+			return STANCE_ACCURATE
+		elseif idx == 1 then
+			return STANCE_AGGRESSIVE
+		end
+		return STANCE_DEFENSIVE
+	end
+
+	// Returns ATK_TYPE_* for a weapon category and style index (clamped to count - 1).
+	export function weapon_style_atk_type(cat: u32, style_idx: u32): u32
+		local count: u32 = weapon_style_count(cat)
+		local idx: u32 = style_idx
+		if idx >= count then
+			idx = count - 1
+		end
+
+		if cat == WCAT_BOW or cat == WCAT_CROSSBOW or cat == WCAT_THROWN then
+			return ATK_TYPE_RANGED
+		elseif cat == WCAT_WHIP then
+			return ATK_TYPE_SLASH
+		elseif cat == WCAT_SCIMITAR then
+			if idx == 2 then
+				return ATK_TYPE_STAB
+			end
+			return ATK_TYPE_SLASH
+		elseif cat == WCAT_DAGGER then
+			if idx == 2 then
+				return ATK_TYPE_SLASH
+			end
+			return ATK_TYPE_STAB
+		elseif cat == WCAT_TWO_HAND then
+			if idx == 2 then
+				return ATK_TYPE_CRUSH
+			end
+			return ATK_TYPE_SLASH
+		elseif cat == WCAT_MACE then
+			if idx == 2 then
+				return ATK_TYPE_STAB
+			end
+			return ATK_TYPE_CRUSH
+		end
+
+		// WCAT_UNARMED, WCAT_STAFF, and fallback
+		return ATK_TYPE_CRUSH
+	end
+
+	// Packs hidden stance bonuses (atk_b, str_b, def_b) into a single u32:
+	// (atk_b & 0xFF) | ((str_b & 0xFF) << 8) | ((def_b & 0xFF) << 16).
+	export function stance_bonuses(stance: u32): u32
+		local atk_b: u32 = 0
+		local str_b: u32 = 0
+		local def_b: u32 = 0
+
+		if stance == STANCE_ACCURATE then
+			atk_b = 3
+		elseif stance == STANCE_AGGRESSIVE then
+			str_b = 3
+		elseif stance == STANCE_CONTROLLED then
+			atk_b = 1
+			str_b = 1
+			def_b = 1
+		elseif stance == STANCE_DEFENSIVE or stance == STANCE_LONGRANGE then
+			def_b = 3
+		end
+
+		return (atk_b & 0xFF) | ((str_b & 0xFF) << 8) | ((def_b & 0xFF) << 16)
+	end
+
+	// =========================================================================
+	// Additional Combat Roll & Boost Kernels (RS2 Dec 2009)
+	// =========================================================================
+
+	// Ranged Attack Roll (Spec §2.3.3).
+	export function ranged_attack_roll(
+		rng_lvl: u32,
+		pray_pct: u32,
+		stance_atk: u32,
+		equip_rng_atk: i32,
+		void_rng: u32
+	): u64
+		local p: u64 = pray_pct as u64
+		if p == 0 then
+			p = 100
+		end
+		local eff: u64 = ((rng_lvl as u64) * p) / 100 + (stance_atk as u64) + 8
+		if void_rng ~= 0 then
+			eff = (eff * 11) / 10
+		end
+		local bonus: i64 = (equip_rng_atk as i64) + 64
+		if bonus < 1 then
+			bonus = 1
+		end
+		return eff * (bonus as u64)
+	end
+
+	// Player Melee / Ranged Defence Roll (Spec §2.3.2 & §2.3.3).
+	export function player_def_roll(
+		def_lvl: u32,
+		pray_def_pct: u32,
+		turmoil_def_bonus: u32,
+		stance_def: u32,
+		equip_def: i32
+	): u64
+		local p: u64 = pray_def_pct as u64
+		if p == 0 then
+			p = 100
+		end
+		local eff: u64 = ((def_lvl as u64) * p) / 100 + (turmoil_def_bonus as u64) + (stance_def as u64) + 8
+		local bonus: i64 = (equip_def as i64) + 64
+		if bonus < 1 then
+			bonus = 1
+		end
+		return eff * (bonus as u64)
+	end
+
+	// NPC Defence Roll (Spec §2.3.2).
+	export function npc_def_roll(npc_def_lvl: u32, npc_def_bonus: i32): u64
+		local eff: u64 = (npc_def_lvl as u64) + 9
+		local bonus: i64 = (npc_def_bonus as i64) + 64
+		if bonus < 1 then
+			bonus = 1
+		end
+		return eff * (bonus as u64)
+	end
+
+	// Magic Max Hit with % Magic Damage equipment bonus (e.g. Staff of Light +15%, Arcane Stream +15%).
+	export function magic_max_hit_boosted(base_max_hit: u32, magic_dmg_pct: u32): u32
+		return (((base_max_hit as u64) * (100 + (magic_dmg_pct as u64))) / 100) as u32
 	end
 
 end
