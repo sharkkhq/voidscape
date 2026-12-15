@@ -35,6 +35,7 @@ import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
 import "build/gen/common/rpak.hydro.asm" as rpak
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
@@ -91,6 +92,7 @@ _client_entry:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit col.text
+	emit pathfind.text
 	emit rpak.text
 	emit vpak.text
 	emit rs578.text
@@ -213,6 +215,7 @@ _start:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit col.text
+	emit pathfind.text
 	emit rpak.text
 	emit vpak.text
 	emit rs578.text
@@ -317,6 +320,7 @@ _start:
 	emit cam_mod.text
 	emit terr_mod.text
 	emit col.text
+	emit pathfind.text
 	emit rpak.text
 	emit vpak.text
 	emit rs578.text

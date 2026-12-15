@@ -254,7 +254,7 @@ region text
 		if not tx_enqueue(slot, &wire[0], wlen) then
 			return false
 		end
-		return tx_flush(r, slot, slot_idx) > 0
+		return true
 	end
 
 	function send_player_orbs(r: *Reactor, slot: *ConnSlot, slot_idx: u32, w: *const world.WorldState, pid: u32): bool
@@ -490,6 +490,7 @@ region text
 				break
 			end
 			osnet.set_nonblock(cfd, 1)
+			osnet.set_sockopt(cfd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
 
 			// Find a free connection slot
 			local free_idx: u32 = MAX_CONNS
@@ -611,7 +612,8 @@ region text
 		local ci: u32 = 0
 		while ci < MAX_CONNS do
 			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
-				if not send_loc_change_door(r, &r.conns[ci as usize], ci, d) then
+				local cslot: *ConnSlot = &r.conns[ci as usize]
+				if not send_loc_change_door(r, cslot, ci, d) or tx_flush(r, cslot, ci) < 0 then
 					conn_close(r, ci)
 				end
 			end
@@ -810,7 +812,7 @@ region text
 			while ci < MAX_CONNS do
 				if ci ~= slot_idx and r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
 					local cslot: *ConnSlot = &r.conns[ci as usize]
-					if not send_player_appearance(r, cslot, ci, pid as u16, &r.sim.players[pid as usize].appearance[0]) then
+					if not send_player_appearance(r, cslot, ci, pid as u16, &r.sim.players[pid as usize].appearance[0]) or tx_flush(r, cslot, ci) < 0 then
 						conn_close(r, ci)
 					end
 				end
@@ -1305,7 +1307,7 @@ region text
 		while ci < MAX_CONNS do
 			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
 				local cslot: *ConnSlot = &r.conns[ci as usize]
-				if not send_player_appearance(r, cslot, ci, pid_u16, sanitized) then
+				if not send_player_appearance(r, cslot, ci, pid_u16, sanitized) or tx_flush(r, cslot, ci) < 0 then
 					if ci == slot_idx then
 						return -1
 					else
@@ -1859,7 +1861,12 @@ region text
 			end
 			if eff_wait > 0 then
 				local evs: [32]poll.PollEvent
+				local t0: u64 = ostime.clock_monotonic_ns()
 				local nready: i64 = poll.wait(poller_ptr(r), &evs[0], 32, eff_wait)
+				local t1: u64 = ostime.clock_monotonic_ns()
+				if t1 > t0 then
+					now_ns += (t1 - t0)
+				end
 				if nready > 0 then
 					local k: i64 = 0
 					while k < nready do
@@ -2022,6 +2029,12 @@ region text
 
 					if ok then
 						if not send_player_orbs(r, slot, i, r.world, slot.pid) then
+							ok = false
+						end
+					end
+
+					if ok and slot.tx_len > 0 then
+						if tx_flush(r, slot, i) < 0 then
 							ok = false
 						end
 					end
