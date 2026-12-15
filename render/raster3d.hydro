@@ -329,11 +329,12 @@ region text
 		local sx2: f32 = s9[6]; local sy2: f32 = s9[7]; local sz2: f32 = s9[8]
 		local area: f32 = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
 		if area > 0.0001 then
-			if two_sided == 0 then return end
 			local tx: f32 = sx1; sx1 = sx2; sx2 = tx
 			local ty: f32 = sy1; sy1 = sy2; sy2 = ty
 			local tz: f32 = sz1; sz1 = sz2; sz2 = tz
 			area = -area
+		elseif two_sided == 0 then
+			return
 		end
 		local neg_area: f32 = -area
 		if not (neg_area >= 0.0001 and 1.0e15 >= neg_area) then
@@ -2040,7 +2041,7 @@ region text
 									if abs_a < 0.0 then abs_a = -abs_a end
 									visible = abs_a >= 0.0001 and 1.0e15 >= abs_a
 								else
-									visible = (-area) >= 0.0001 and 1.0e15 >= (-area)
+									visible = area >= 0.0001 and 1.0e15 >= area
 								end
 								if visible then
 									local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
@@ -2144,7 +2145,7 @@ region text
 								if abs_a < 0.0 then abs_a = -abs_a end
 								visible = abs_a >= 0.25 and 1.0e15 >= abs_a
 							else
-								visible = (-area) >= 0.25 and 1.0e15 >= (-area)
+								visible = area >= 0.25 and 1.0e15 >= area
 							end
 							if visible then
 								local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)

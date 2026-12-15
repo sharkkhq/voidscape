@@ -1297,8 +1297,8 @@ region text
                 if dy2 <= r2 then
                     local dy_f: f32 = dy_i as f32
                     local row_dst: usize = (py as usize) * stride
-                    local wx: f32 = px_pl + dx0_f * cos_s + dy_f * sin_s
-                    local wz: f32 = pz_pl - dx0_f * sin_s + dy_f * cos_s
+                    local wx: f32 = px_pl + dx0_f * cos_s - dy_f * sin_s
+                    local wz: f32 = pz_pl - dx0_f * sin_s - dy_f * cos_s
                     local px: i64 = px0
                     while px < px1 do
                         local dx_i: i64 = px - cx64
@@ -1362,7 +1362,7 @@ region text
                         local dwx: f32 = nx - px_pl
                         local dwz: f32 = nz - pz_pl
                         local mdx_f: f32 = (dwx * cos_y - dwz * sin_y) * inv_scale
-                        local mdy_f: f32 = (dwx * sin_y + dwz * cos_y) * inv_scale
+                        local mdy_f: f32 = -(dwx * sin_y + dwz * cos_y) * inv_scale
                         if mdx_f >= -512.0 and mdx_f <= 512.0 and mdy_f >= -512.0 and mdy_f <= 512.0 then
                             if mdx_f * mdx_f + mdy_f * mdy_f <= max_dot_r2 then
                                 vpak_scene.vpak_blit_big(sfb, mm_cx + (mdx_f as i32) - dw_half, mm_cy + (mdy_f as i32) - dh_half, &vsc.sp_mapdots[1])
@@ -1382,7 +1382,7 @@ region text
                 local dwx: f32 = ((ws.flag_x as f32) + 0.5) - px_pl
                 local dwz: f32 = ((ws.flag_z as f32) + 0.5) - pz_pl
                 local fdx_f: f32 = (dwx * cos_y - dwz * sin_y) * inv_scale
-                local fdy_f: f32 = (dwx * sin_y + dwz * cos_y) * inv_scale
+                local fdy_f: f32 = -(dwx * sin_y + dwz * cos_y) * inv_scale
                 if fdx_f >= -512.0 and fdx_f <= 512.0 and fdy_f >= -512.0 and fdy_f <= 512.0 then
                     if fdx_f * fdx_f + fdy_f * fdy_f <= max_fr * max_fr then
                         local fx: i32 = mm_cx + (fdx_f as i32)
@@ -1491,7 +1491,7 @@ region text
                 end
                 local comp_cx: i32 = (hud.minimap_x as i32) + comp_r
                 local comp_cy: i32 = (hud.minimap_y as i32) + comp_r
-                vpak_scene.vpak_blit_compass_rot(&sfb, comp_cx, comp_cy, &bank.sp_compass, cam.yaw_rad, comp_r + 2)
+                vpak_scene.vpak_blit_compass_rot(&sfb, comp_cx, comp_cy, &bank.sp_compass, -cam.yaw_rad, comp_r + 2)
                 vpak_scene.vpak_blit_big(&sfb, comp_cx - 21, comp_cy - 21, &vsc.sp_compass_bezel)
 
                 if has_hud_sprites then
@@ -3399,8 +3399,8 @@ region text
         end
 
         // Verify R32_UINT picking hits open Lumbridge terrain tile (PICK_TILE)
-        local ht: f32 = rast.terrain_surface_height(chunk, 31.5, 33.5)
-        if not cam_mod.camera_project(cam, 31.5, ht, 33.5, &ndc[0]) then
+        local ht: f32 = rast.terrain_surface_height(chunk, 33.5, 31.5)
+        if not cam_mod.camera_project(cam, 33.5, ht, 31.5, &ndc[0]) then
             return false
         end
         local tx: u32, ty: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
@@ -5436,7 +5436,7 @@ region text
                     if mmb_drag then
                         local ddx: f32 = (ev.a - drag_x) as f32
                         local ddy: f32 = (ev.b - drag_y) as f32
-                        cam_mod.camera_orbit(&cam, -ddx * 0.006, ddy * 0.006)
+                        cam_mod.camera_orbit(&cam, ddx * 0.006, ddy * 0.006)
                         drag_x = ev.a
                         drag_y = ev.b
                     end
@@ -5637,7 +5637,7 @@ region text
                                 if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_chrome ~= 0 then
                                     px_per_tile = 1.0 / 0.28
                                 end
-                                local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, -(ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
+                                local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, (ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
                                 if mtx < 1 then
                                     mtx = 1
                                 elseif mtx > 62 then

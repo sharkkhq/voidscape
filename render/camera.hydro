@@ -113,13 +113,14 @@ region text
 		if not (dist >= -1.0e15 and 1.0e15 >= dist) then dist = 14.0 end
 
 		local horiz: f32 = dist * cp
-		local ex: f32 = tx0 + horiz * sy
+		local ex: f32 = tx0 - horiz * sy
 		local ey: f32 = ty0 + dist * sp
-		local ez: f32 = tz0 + horiz * cy
+		local ez: f32 = tz0 - horiz * cy
 		cam.eye_x = ex
 		cam.eye_y = ey
 		cam.eye_z = ez
 
+		// Left-handed RS2 Y-up basis (+X = East, +Y = Up, +Z = North)
 		// Forward vector f = normalize(target - eye)
 		local fx: f32 = tx0 - ex
 		local fy: f32 = ty0 - ey
@@ -133,13 +134,13 @@ region text
 		else
 			fx = 0.0
 			fy = 0.0
-			fz = -1.0
+			fz = 1.0
 		end
 
-		// Right vector r = normalize(cross(f, (0, 1, 0))) = normalize((-fz, 0, fx))
-		local rx: f32 = -fz
+		// Right vector r = normalize(cross((0, 1, 0), f)) = normalize((fz, 0, -fx))
+		local rx: f32 = fz
 		local ry: f32 = 0.0
-		local rz: f32 = fx
+		local rz: f32 = -fx
 		local rlen: f32 = sqrt_f32(rx * rx + rz * rz)
 		if rlen > 0.00001 then
 			local inv_r: f32 = 1.0 / rlen
@@ -150,17 +151,17 @@ region text
 			rz = 0.0
 		end
 
-		// Up vector u = cross(r, f)
-		local ux: f32 = ry * fz - rz * fy
-		local uy: f32 = rz * fx - rx * fz
-		local uz: f32 = rx * fy - ry * fx
+		// Up vector u = cross(f, r)
+		local ux: f32 = fy * rz - fz * ry
+		local uy: f32 = fz * rx - fx * rz
+		local uz: f32 = fx * ry - fy * rx
 
-		// View matrix translation components
+		// View matrix translation components (LH: z_view = +dot(f, P - eye))
 		local tx: f32 = -(rx * ex + ry * ey + rz * ez)
 		local ty: f32 = -(ux * ex + uy * ey + uz * ez)
-		local tz: f32 = fx * ex + fy * ey + fz * ez
+		local tz: f32 = -(fx * ex + fy * ey + fz * ez)
 
-		// Perspective projection (Hor+ vertical FOV, RH, [0, 1] depth)
+		// Perspective projection (Hor+ vertical FOV, LH, [0, 1] depth)
 		local fov: f32 = cam.fov_y_rad
 		if not (fov > 0.01 and fov < 3.13) then
 			fov = 0.785398
@@ -179,31 +180,31 @@ region text
 			near_z = 0.1
 			far_z = 200.0
 		end
-		local inv_nf: f32 = 1.0 / (near_z - far_z)
-		local p22: f32 = far_z * inv_nf
-		local p23: f32 = far_z * near_z * inv_nf
+		local inv_fn: f32 = 1.0 / (far_z - near_z)
+		local p22: f32 = far_z * inv_fn
+		local p23: f32 = -(far_z * near_z) * inv_fn
 
 		// Column-major view_proj = P * V
 		// Column 0
 		cam.view_proj[0] = p00 * rx
 		cam.view_proj[1] = p11 * ux
-		cam.view_proj[2] = p22 * (-fx)
+		cam.view_proj[2] = p22 * fx
 		cam.view_proj[3] = fx
 		// Column 1
 		cam.view_proj[4] = p00 * ry
 		cam.view_proj[5] = p11 * uy
-		cam.view_proj[6] = p22 * (-fy)
+		cam.view_proj[6] = p22 * fy
 		cam.view_proj[7] = fy
 		// Column 2
 		cam.view_proj[8] = p00 * rz
 		cam.view_proj[9] = p11 * uz
-		cam.view_proj[10] = p22 * (-fz)
+		cam.view_proj[10] = p22 * fz
 		cam.view_proj[11] = fz
 		// Column 3
 		cam.view_proj[12] = p00 * tx
 		cam.view_proj[13] = p11 * ty
 		cam.view_proj[14] = p22 * tz + p23
-		cam.view_proj[15] = -tz
+		cam.view_proj[15] = tz
 	end
 
 	export function camera_init(cam: *OrbitCamera, tx: f32, ty: f32, tz: f32)

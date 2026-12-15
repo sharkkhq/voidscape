@@ -896,13 +896,11 @@ raster_tri_fast:
 				mulss xmm2, xmm3
 				subss xmm0, xmm2
 
-				// if two_sided != 0 and area > 0.0 -> swap v1, v2 and negate area
-				mov eax, dword [rbx + 24]
-				test eax, eax
-				jz .tf_chk_area
+				// Left-handed RS2: area > 0.0 is front-facing (swap v1, v2 & negate area for scanline core);
+				// area <= 0.0 is back-facing (cull unless two_sided != 0).
 				pxor xmm1, xmm1
 				ucomiss xmm0, xmm1
-				jbe .tf_chk_area
+				jbe .tf_backface
 				mov eax, dword [rsp + frame.buf + 108]
 				mov edx, dword [rsp + frame.buf + 120]
 				mov dword [rsp + frame.buf + 108], edx
@@ -918,6 +916,12 @@ raster_tri_fast:
 				mov ecx, 0x80000000
 				movd xmm1, ecx
 				xorps xmm0, xmm1
+				jmp .tf_chk_area
+
+			.tf_backface:
+				mov eax, dword [rbx + 24]
+				test eax, eax
+				jz .tf_ret
 
 			.tf_chk_area:
 				// neg_area = -area; require 0.0001 <= neg_area <= 1.0e15
@@ -1297,19 +1301,23 @@ raster_tri_fast:
 				mulss xmm6, xmm4
 				subss xmm5, xmm6
 
-				// if two_sided != 0 and area > 0.0 -> swap v1, v2 and negate area
-				mov eax, dword [rdi + 24]
-				test eax, eax
-				jz .tfs_area_chk
+				// Left-handed RS2: area > 0.0 is front-facing (swap v1, v2 & negate area for scanline core);
+				// area <= 0.0 is back-facing (cull unless two_sided != 0).
 				pxor xmm7, xmm7
 				ucomiss xmm5, xmm7
-				jbe .tfs_area_chk
+				jbe .tfs_backface
 				movaps xmm6, xmm1
 				movaps xmm1, xmm2
 				movaps xmm2, xmm6
 				mov ecx, 0x80000000
 				movd xmm6, ecx
 				xorps xmm5, xmm6
+				jmp .tfs_area_chk
+
+			.tfs_backface:
+				mov eax, dword [rdi + 24]
+				test eax, eax
+				jz .tfs_ret
 
 			.tfs_area_chk:
 				// neg_area = -area; require 0.0001 <= neg_area <= 1.0e15
@@ -1828,10 +1836,8 @@ raster_tri_fast:
 		fsub s5, s5, s3
 		fmsub s0, s4, s5, s0
 
-		ldr w2, [x19, #24]
-		cbz w2, .a64_tf_area
 		fcmp s0, #0.0
-		b.le .a64_tf_area
+		b.le .a64_tf_backface
 		ldr w2, [sp, #124]
 		ldr w3, [sp, #136]
 		str w3, [sp, #124]
@@ -1845,6 +1851,11 @@ raster_tri_fast:
 		str w3, [sp, #132]
 		str w2, [sp, #144]
 		fneg s0, s0
+		b .a64_tf_area
+
+	.a64_tf_backface:
+		ldr w2, [x19, #24]
+		cbz w2, .a64_tf_ret
 
 	.a64_tf_area:
 		fneg s1, s0
@@ -2306,11 +2317,7 @@ raster_model_faces_fast:
 			subss xmm2, xmm4
 
 			cmp dword [rbx + 92], 0
-			jnz .mf_area_abs
-			mov ecx, 0x80000000
-			movd xmm0, ecx
-			xorps xmm2, xmm0
-			jmp .mf_area_chk
+			jz .mf_area_chk
 		.mf_area_abs:
 			mov ecx, 0x7FFFFFFF
 			movd xmm0, ecx
@@ -2558,9 +2565,7 @@ raster_model_faces_fast:
 		fmsub s6, s7, s3, s6
 
 		ldr w4, [x19, #92]
-		cbnz w4, .a64_mf_abs
-		fneg s6, s6
-		b .a64_mf_achk
+		cbz w4, .a64_mf_achk
 	.a64_mf_abs:
 		fabs s6, s6
 	.a64_mf_achk:

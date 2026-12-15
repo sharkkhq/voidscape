@@ -85,8 +85,6 @@ emit qvm_mod.rodata
 emit region_vm.rodata
 emit reactor.rodata
 emit rs578.rodata
-emit netc.rodata
-emit tmain.rodata
 
 emit osfs.text
 emit ostime.text
@@ -154,7 +152,9 @@ emit rast.text
 emit assets.text
 emit inp.text
 emit netc.text
+emit netc.rodata
 emit tmain.text
+emit tmain.rodata
 
 align host.PAGE_SIZE
 text_end:

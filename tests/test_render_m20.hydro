@@ -91,12 +91,12 @@ region text
 		local synth: *rs578.Rs578Model = (model_mem as u64) as *rs578.Rs578Model
 		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
 
-		// 1a. Construct synthetic 3-vertex / 1-triangle Rs578Model facing +Z
+		// 1a. Construct synthetic 3-vertex / 1-triangle Rs578Model facing -Z (toward LH camera at -Z)
 		// Winding in render_rs578_model is (A, C, B) with -vy reflection:
 		//   v0 = (-128,    0, 0) -> (-1.0, 0.0, 0.0)
 		//   v1 = ( 128,    0, 0) -> ( 1.0, 0.0, 0.0)
 		//   v2 = (   0, -256, 0) -> ( 0.0, 2.0, 0.0)
-		// With fa=0, fb=2, fc=1 => (A, C, B) = (v0, v1, v2) which is CCW facing +Z.
+		// With fa=0, fb=1, fc=2 => (A, C, B) = (v0, v2, v1) which is CW on screen (front-facing in LH).
 		synth.vert_count = 3
 		synth.face_count = 1
 		synth.model_id = 1
@@ -110,8 +110,8 @@ region text
 		synth.vy[2] = -256
 		synth.vz[2] = 0
 		synth.fa[0] = 0
-		synth.fb[0] = 2
-		synth.fc[0] = 1
+		synth.fb[0] = 1
+		synth.fc[0] = 2
 		synth.face_rgb[0] = 0xFFE05030
 
 		local rt: rast.RenderTarget3D
