@@ -79,8 +79,9 @@ export struct NetClient
 	run_energy:       u8
 	summ_cur:         u8
 	orbs_flags:       u8
-	_pad1:            u8
-	_pad2:            u16
+	ack_walk_seq:     u8
+	next_walk_seq:    u8
+	last_walk_seq:    u8
 	rx_len:           u32
 	gpi_count:        u32
 	gni_count:        u32
@@ -775,17 +776,30 @@ region text
 		return true
 	end
 
+	function alloc_walk_seq(nc: *NetClient): u8
+		local s: u8 = nc.next_walk_seq
+		if s == 0 or s == 255 then
+			s = 1
+		else
+			s = (s + 1) as u8
+		end
+		nc.next_walk_seq = s
+		nc.last_walk_seq = s
+		return s
+	end
+
 	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
+		local seq: u8 = alloc_walk_seq(nc)
 		local payload: [6]u8
 		payload[0] = (dest_x & 0xFF) as u8
 		payload[1] = ((dest_x >> 8) & 0xFF) as u8
 		payload[2] = (dest_y & 0xFF) as u8
 		payload[3] = ((dest_y >> 8) & 0xFF) as u8
-		payload[4] = run_ctrl
-		payload[5] = 0
+		payload[4] = run_ctrl & 1
+		payload[5] = seq
 		if not send_noise_pkt(nc, proto.C2S_WALK, &payload[0], 6) then
 			disconnect_internal(nc, false)
 			return false
@@ -793,15 +807,16 @@ region text
 		return true
 	end
 
-	export function net_client_send_interact_npc(nc: *NetClient, npc_idx: u16, op: u8): bool
+	export function net_client_send_interact_npc_run(nc: *NetClient, npc_idx: u16, op: u8, run_ov: u8): bool
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
+		local seq: u8 = alloc_walk_seq(nc)
 		local payload: [4]u8
 		payload[0] = (npc_idx & 0xFF) as u8
 		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
-		payload[2] = op
-		payload[3] = 0
+		payload[2] = (op & 0x3F) | ((run_ov & 3) << 6)
+		payload[3] = seq
 		if not send_noise_pkt(nc, proto.C2S_INTERACT_NPC, &payload[0], 4) then
 			disconnect_internal(nc, false)
 			return false
@@ -809,10 +824,19 @@ region text
 		return true
 	end
 
+	export function net_client_send_interact_npc(nc: *NetClient, npc_idx: u16, op: u8): bool
+		return net_client_send_interact_npc_run(nc, npc_idx, op, proto.RUN_OVERRIDE_NONE)
+	end
+
+	// plane_opt_run = (plane & 3) | ((run_ov & 3) << 2) | ((opt & 3) << 8)
 	export function net_client_send_interact_loc(nc: *NetClient, obj_id: u32, x: u16, y: u16, plane_opt: u16): bool
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
+		local seq: u8 = alloc_walk_seq(nc)
+		local pl: u8     = (plane_opt & 3) as u8
+		local run_ov: u8 = ((plane_opt >> 2) & 3) as u8
+		local opt: u8    = ((plane_opt >> 8) & 3) as u8
 		local payload: [10]u8
 		payload[0] = (obj_id & 0xFF) as u8
 		payload[1] = ((obj_id >> 8) & 0xFF) as u8
@@ -822,8 +846,8 @@ region text
 		payload[5] = ((x >> 8) & 0xFF) as u8
 		payload[6] = (y & 0xFF) as u8
 		payload[7] = ((y >> 8) & 0xFF) as u8
-		payload[8] = (plane_opt & 0xFF) as u8
-		payload[9] = ((plane_opt >> 8) & 0xFF) as u8
+		payload[8] = pl | (run_ov << 2) | ((seq & 0x0F) << 4)
+		payload[9] = opt | (seq & 0xF0)
 		if not send_noise_pkt(nc, proto.C2S_INTERACT_LOC, &payload[0], 10) then
 			disconnect_internal(nc, false)
 			return false
@@ -831,20 +855,25 @@ region text
 		return true
 	end
 
-	export function net_client_send_attack_npc(nc: *NetClient, npc_idx: u16): bool
+	export function net_client_send_attack_npc_run(nc: *NetClient, npc_idx: u16, run_ov: u8): bool
 		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
 			return false
 		end
+		local seq: u8 = alloc_walk_seq(nc)
 		local payload: [4]u8
 		payload[0] = (npc_idx & 0xFF) as u8
 		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
-		payload[2] = 0
-		payload[3] = 0
+		payload[2] = run_ov & 3
+		payload[3] = seq
 		if not send_noise_pkt(nc, proto.C2S_ATTACK_NPC, &payload[0], 4) then
 			disconnect_internal(nc, false)
 			return false
 		end
 		return true
+	end
+
+	export function net_client_send_attack_npc(nc: *NetClient, npc_idx: u16): bool
+		return net_client_send_attack_npc_run(nc, npc_idx, proto.RUN_OVERRIDE_NONE)
 	end
 
 	export function net_client_send_toggle_prayer(nc: *NetClient, book: u8, prayer_idx: u8): bool
@@ -1142,6 +1171,7 @@ region text
 					nc.run_energy = nc.rx_pt[poff + 4]
 					nc.summ_cur   = nc.rx_pt[poff + 5]
 					nc.orbs_flags = nc.rx_pt[poff + 6]
+					nc.ack_walk_seq = nc.rx_pt[poff + 7]
 					if nc.pray_cur == 0 then
 						nc.pray_active_mask = 0
 					end

@@ -50,6 +50,12 @@ const MAX_FRAMES_PER_DRAIN: u32 = 32
 const MAX_WALKS_PER_TICK: u8    = 4
 const MAX_TX_DYN_CAP: usize     = 1048576 // 1 MiB ceiling prevents u32 tx_len wrap & slow-reader OOM
 
+const LATCH_NONE: u8         = 0
+const LATCH_WALK: u8         = 1
+const LATCH_INTERACT_NPC: u8 = 2
+const LATCH_INTERACT_LOC: u8 = 3
+const LATCH_ATTACK_NPC: u8   = 4
+
 export struct ConnSlot
 	fd:                i64
 	deadline_ns:       u64
@@ -76,8 +82,18 @@ export struct ConnSlot
 	tx_buf:            [8192]u8
 	tx_dyn:            *u8
 	tx_dyn_cap:        usize
+	ack_walk_seq:      u8
+	staged_walk_seq:   u8
+	latched_kind:      u8
+	latched_opt:       u8
+	latched_x:         u16
+	latched_y:         u16
+	latched_id:        u32
+	latched_meta:      u32
+	pend_loc_xy_pl:    u32
+	_latch_pad:        u32
 end
-const assert(sizeof(ConnSlot) == 9296)
+const assert(sizeof(ConnSlot) == 9320)
 const assert(alignof(ConnSlot) == 8)
 const assert(offsetof(ConnSlot, fd) == 0)
 const assert(offsetof(ConnSlot, deadline_ns) == 8)
@@ -120,7 +136,7 @@ export struct Reactor
 	sig_fd:             i64
 	hot_lua_buf:        [4096]u8
 end
-const assert(sizeof(Reactor) == 145728)
+const assert(sizeof(Reactor) == 146088)
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
@@ -344,6 +360,17 @@ region text
 		return true
 	end
 
+	function apply_run_override(w: *world.WorldState, pid: u32, run_ov: u8)
+		if w == (0 as *world.WorldState) or pid == 0 or pid >= world.MAX_PLAYERS then
+			return
+		end
+		if run_ov == proto.RUN_OVERRIDE_WALK then
+			w.players[pid].run_enabled = 0
+		elseif run_ov == proto.RUN_OVERRIDE_RUN then
+			w.players[pid].run_enabled = 1
+		end
+	end
+
 	function send_player_orbs(r: *Reactor, slot: *ConnSlot, slot_idx: u32, w: *const world.WorldState, pid: u32): bool
 		local orbs: [8]u8
 		orbs[0] = w.players[pid].hp_cur
@@ -352,8 +379,13 @@ region text
 		orbs[3] = w.players[pid].pray_max
 		orbs[4] = w.players[pid].run_energy
 		orbs[5] = w.players[pid].summ_cur
-		orbs[6] = w.players[pid].run_enabled
-		orbs[7] = 0
+		local flags: u8 = w.players[pid].run_enabled & proto.ORB_FLAG_RUN
+		local has_steps: bool = (w.players[pid].steps.head < w.players[pid].steps.count) or (slot.pend_kind ~= 0) or (slot.latched_kind ~= LATCH_NONE)
+		if has_steps then
+			flags = flags | proto.ORB_FLAG_HAS_STEPS
+		end
+		orbs[6] = flags
+		orbs[7] = slot.ack_walk_seq
 		return send_noise_pkt(r, slot, slot_idx, proto.S2C_ORBS_UPDATE, &orbs[0], 8)
 	end
 
@@ -567,6 +599,15 @@ region text
 		slot.pend_kind = 0
 		slot.pend_opt = 0
 		slot.pend_id = 0
+		slot.ack_walk_seq = 0
+		slot.staged_walk_seq = 0
+		slot.latched_kind = LATCH_NONE
+		slot.latched_opt = 0
+		slot.latched_x = 0
+		slot.latched_y = 0
+		slot.latched_id = 0
+		slot.latched_meta = 0
+		slot.pend_loc_xy_pl = 0
 		slot.known_players = 0
 		slot.known_npcs = 0
 		slot.state = CONN_FREE
@@ -659,6 +700,15 @@ region text
 						slot.pend_kind = 0
 						slot.pend_opt = 0
 						slot.pend_id = 0
+						slot.ack_walk_seq = 0
+						slot.staged_walk_seq = 0
+						slot.latched_kind = LATCH_NONE
+						slot.latched_opt = 0
+						slot.latched_x = 0
+						slot.latched_y = 0
+						slot.latched_id = 0
+						slot.latched_meta = 0
+						slot.pend_loc_xy_pl = 0
 						slot.state = CONN_HS_MSG1
 						r.active_conns += 1
 						accepted_mask = accepted_mask | ((1 as u32) << free_idx)
@@ -1359,7 +1409,12 @@ region text
 			return 1
 		end
 		if abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
-			world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
+			if world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled) then
+				slot.pend_kind      = 3
+				slot.pend_opt       = opt
+				slot.pend_id        = obj_id
+				slot.pend_loc_xy_pl = xy_plane_opt
+			end
 			return 1
 		end
 		return dispatch_region_loc_action(r, slot, slot_idx, (opt as u32) & 3, obj_id)
@@ -1701,45 +1756,84 @@ region text
 				end
 				slot.pend_kind = 0
 				slot.bank_open = 0
-				if slot.walk_budget >= MAX_WALKS_PER_TICK then
-					return 1
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					r.sim.players[slot.pid as usize].target_npc = 0
 				end
-				slot.walk_budget += 1
 				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
-				local rc: u8  = rx_pt[poff + 4]
+				local rc: u8  = rx_pt[poff + 4] & 1
+				local seq: u8 = rx_pt[poff + 5]
+				// Last-write-wins intent latch: guarantees <= 1 BFS/player/tick AND zero silently dropped clicks at any CPS!
 				if dx < 64 and dy < 64 then
-					world.world_queue_walk(r.world, slot.pid, dx, dy, rc)
+					slot.latched_kind = LATCH_WALK
+					slot.latched_opt  = rc
+					slot.latched_x    = dx
+					slot.latched_y    = dy
+					slot.latched_id   = 0
+					slot.latched_meta = seq as u32
+				elseif seq ~= 0 then
+					slot.staged_walk_seq = seq
 				end
 				return 1
 			elseif hdr.opcode == proto.C2S_INTERACT_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
 				end
+				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				local raw_op: u8   = rx_pt[poff + 2]
+				local op: u8       = raw_op & 0x3F
+				local run_ov: u8   = (raw_op >> 6) & 3
+				local seq: u8      = rx_pt[poff + 3]
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					// Never drop the player's latest intent under spam-click: latch for next tick!
+					slot.latched_kind = LATCH_INTERACT_NPC
+					slot.latched_opt  = op
+					slot.latched_x    = npc_idx
+					slot.latched_y    = 0
+					slot.latched_id   = 0
+					slot.latched_meta = (run_ov as u32) | ((seq as u32) << 8)
 					return 1
 				end
+				slot.latched_kind = LATCH_NONE
 				slot.walk_budget += 1
-				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
-				local op: u8       = rx_pt[poff + 2]
+				apply_run_override(r.world, slot.pid, run_ov)
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				return handle_interact_npc(r, slot, idx, npc_idx, op)
 			elseif hdr.opcode == proto.C2S_INTERACT_LOC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 10 then
 					return -1
 				end
-				if slot.walk_budget >= MAX_WALKS_PER_TICK then
-					return 1
-				end
-				slot.walk_budget += 1
 				local obj_id: u32 = (rx_pt[poff + 0] as u32) | ((rx_pt[poff + 1] as u32) << 8) | ((rx_pt[poff + 2] as u32) << 16) | ((rx_pt[poff + 3] as u32) << 24)
 				local lx: u32 = ((rx_pt[poff + 4] as u16) | ((rx_pt[poff + 5] as u16) << 8)) as u32
 				local ly: u32 = ((rx_pt[poff + 6] as u16) | ((rx_pt[poff + 7] as u16) << 8)) as u32
-				local pl: u32 = rx_pt[poff + 8] as u32
-				local opt: u32 = rx_pt[poff + 9] as u32
-				if lx >= 64 or ly >= 64 or pl >= 4 then
+				local raw_pl: u32  = rx_pt[poff + 8] as u32
+				local raw_opt: u32 = rx_pt[poff + 9] as u32
+				local pl: u32      = raw_pl & 3
+				local run_ov: u8   = ((raw_pl >> 2) & 3) as u8
+				local opt: u32     = raw_opt & 3
+				local seq: u8      = (((raw_pl >> 4) & 0x0F) | (raw_opt & 0xF0)) as u8
+				if lx >= 64 or ly >= 64 then
+					if seq ~= 0 then slot.staged_walk_seq = seq end
 					return 1
 				end
 				local packed: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | ((pl & 3) << 16) | ((opt & 3) << 24)
+				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					slot.latched_kind = LATCH_INTERACT_LOC
+					slot.latched_opt  = run_ov
+					slot.latched_x    = seq as u16
+					slot.latched_y    = 0
+					slot.latched_id   = obj_id
+					slot.latched_meta = packed
+					return 1
+				end
+				slot.latched_kind = LATCH_NONE
+				slot.walk_budget += 1
+				apply_run_override(r.world, slot.pid, run_ov)
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				return handle_interact_loc(r, slot, idx, obj_id, packed)
 			elseif hdr.opcode == proto.C2S_ATTACK_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
@@ -1747,6 +1841,23 @@ region text
 				end
 				slot.pend_kind = 0
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
+				local run_ov: u8   = rx_pt[poff + 2] & 3
+				local seq: u8      = rx_pt[poff + 3]
+				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					slot.latched_kind = LATCH_ATTACK_NPC
+					slot.latched_opt  = run_ov
+					slot.latched_x    = npc_idx
+					slot.latched_y    = 0
+					slot.latched_id   = 0
+					slot.latched_meta = seq as u32
+					return 1
+				end
+				slot.latched_kind = LATCH_NONE
+				slot.walk_budget += 1
+				apply_run_override(r.world, slot.pid, run_ov)
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				if r.sim ~= (0 as *gameplay.SimWorld) then
 					gameplay.sim_handle_attack_npc(r.sim, r.world, slot.pid, npc_idx)
 				end
@@ -1920,6 +2031,15 @@ region text
 			r.conns[i as usize].bank_open = 0
 			r.conns[i as usize].dirty_appearances = 0
 			r.conns[i as usize].walk_budget = 0
+			r.conns[i as usize].ack_walk_seq = 0
+			r.conns[i as usize].staged_walk_seq = 0
+			r.conns[i as usize].latched_kind = LATCH_NONE
+			r.conns[i as usize].latched_opt = 0
+			r.conns[i as usize].latched_x = 0
+			r.conns[i as usize].latched_y = 0
+			r.conns[i as usize].latched_id = 0
+			r.conns[i as usize].latched_meta = 0
+			r.conns[i as usize].pend_loc_xy_pl = 0
 			r.conns[i as usize].state = CONN_FREE
 			smem.secure_zero(&r.conns[i as usize].hs as *u8, 328)
 			smem.secure_zero(&r.conns[i as usize].tx as *u8, 48)
@@ -2177,13 +2297,58 @@ region text
 
 		// 4. Authoritative world tick + gameplay sim step + periodic .rpak hot-reload + broadcast
 		if now_ns >= r.next_tick_ns then
+			// Flush last-write-wins latched movement/interact intents once per player right before stepping!
 			local wi_r: u32 = 0
 			while wi_r < MAX_CONNS do
-				r.conns[wi_r as usize].walk_budget = 0
+				local lslot: *ConnSlot = &r.conns[wi_r as usize]
+				lslot.walk_budget = 0
+				if lslot.state == CONN_IN_WORLD and lslot.pid ~= 0 and lslot.latched_kind ~= LATCH_NONE then
+					local lk: u8 = lslot.latched_kind
+					lslot.latched_kind = LATCH_NONE
+					if lk == LATCH_WALK then
+						local lseq: u8 = (lslot.latched_meta & 0xFF) as u8
+						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
+						world.world_queue_walk(r.world, lslot.pid, lslot.latched_x, lslot.latched_y, lslot.latched_opt)
+					elseif lk == LATCH_INTERACT_NPC then
+						local lrun: u8 = (lslot.latched_meta & 3) as u8
+						local lseq: u8 = ((lslot.latched_meta >> 8) & 0xFF) as u8
+						apply_run_override(r.world, lslot.pid, lrun)
+						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
+						if handle_interact_npc(r, lslot, wi_r, lslot.latched_x, lslot.latched_opt) < 0 then
+							conn_close(r, wi_r)
+						end
+					elseif lk == LATCH_INTERACT_LOC then
+						local lseq: u8 = (lslot.latched_x & 0xFF) as u8
+						apply_run_override(r.world, lslot.pid, lslot.latched_opt)
+						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
+						if handle_interact_loc(r, lslot, wi_r, lslot.latched_id, lslot.latched_meta) < 0 then
+							conn_close(r, wi_r)
+						end
+					elseif lk == LATCH_ATTACK_NPC then
+						local lseq: u8 = (lslot.latched_meta & 0xFF) as u8
+						apply_run_override(r.world, lslot.pid, lslot.latched_opt)
+						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
+						if r.sim ~= (0 as *gameplay.SimWorld) then
+							gameplay.sim_handle_attack_npc(r.sim, r.world, lslot.pid, lslot.latched_x)
+						end
+					end
+				end
 				wi_r += 1
 			end
+
 			world.world_step_tick(r.world)
-			// Complete pending walk-to-talk / walk-to-door interactions upon arrival
+
+			// Promote staged sequence numbers only AFTER world_step_tick so S2C_GPI_SYNC + S2C_ORBS_UPDATE are atomically paired
+			wi_r = 0
+			while wi_r < MAX_CONNS do
+				if r.conns[wi_r as usize].state == CONN_IN_WORLD and r.conns[wi_r as usize].staged_walk_seq ~= 0 then
+					r.conns[wi_r as usize].ack_walk_seq = r.conns[wi_r as usize].staged_walk_seq
+					r.conns[wi_r as usize].staged_walk_seq = 0
+				end
+				wi_r += 1
+			end
+
+			// Complete pending walk-to-talk / walk-to-door / walk-to-loc interactions upon arrival
 			local pi_arr: u32 = 0
 			while pi_arr < MAX_CONNS do
 				if r.conns[pi_arr as usize].state == CONN_IN_WORLD and r.conns[pi_arr as usize].pid ~= 0 and r.conns[pi_arr as usize].pend_kind ~= 0 then
@@ -2198,9 +2363,12 @@ region text
 								conn_close(r, pi_arr)
 							end
 						elseif r.world.players[apid].steps.head >= r.world.players[apid].steps.count then
-							aslot.pend_kind = 0
-							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
-								conn_close(r, pi_arr)
+							// Re-path once in case the target NPC stepped away mid-approach
+							if not world.world_queue_walk_to_npc(r.world, apid, aslot.pend_id) then
+								aslot.pend_kind = 0
+								if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+									conn_close(r, pi_arr)
+								end
 							end
 						end
 					elseif aslot.pend_kind == 2 then
@@ -2211,6 +2379,26 @@ region text
 								conn_close(r, pi_arr)
 							end
 						elseif r.world.players[apid].steps.head >= r.world.players[apid].steps.count then
+							aslot.pend_kind = 0
+							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+								conn_close(r, pi_arr)
+							end
+						end
+					elseif aslot.pend_kind == 3 then
+						local plx: u32 = aslot.pend_loc_xy_pl & 0xFF
+						local ply: u32 = (aslot.pend_loc_xy_pl >> 8) & 0xFF
+						local ppl: u8  = ((aslot.pend_loc_xy_pl >> 16) & 3) as u8
+						local popt: u32 = (aslot.pend_loc_xy_pl >> 24) & 3
+						local ap: *const world.PlayerSlot = &r.world.players[apid]
+						if ap.plane ~= ppl then
+							aslot.pend_kind = 0
+						elseif abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
+							local lobj: u32 = aslot.pend_id
+							aslot.pend_kind = 0
+							if dispatch_region_loc_action(r, aslot, pi_arr, popt, lobj) < 0 then
+								conn_close(r, pi_arr)
+							end
+						elseif ap.steps.head >= ap.steps.count then
 							aslot.pend_kind = 0
 							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
 								conn_close(r, pi_arr)

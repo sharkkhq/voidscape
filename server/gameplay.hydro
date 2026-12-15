@@ -2027,18 +2027,21 @@ region text
 					p.attack_cd -= 1
 				end
 
-				// Melee combat resolution
+				// Melee combat resolution (and continuous chase if target NPC wandered out of reach)
 				if p.target_npc > 0 then
 					local nidx: u32 = (p.target_npc - 1) as u32
 					if nidx >= SIM_MAX_NPCS or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
 						p.target_npc = 0
-					elseif p.attack_cd == 0 then
+					else
 						local in_range: bool = true
 						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
 							in_range = world.world_can_interact_npc(w, pid, nidx)
+							if not in_range and w.players[pid].steps.head >= w.players[pid].steps.count then
+								world.world_queue_walk_to_npc(w, pid, nidx)
+							end
 						end
 
-						if in_range then
+						if in_range and p.attack_cd == 0 then
 							local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
 							local eq_atk, eq_str = weapon_bonuses(s.content, p.equip_slots[EQUIP_WEAPON].item_id)
 
