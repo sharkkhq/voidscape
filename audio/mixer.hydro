@@ -227,7 +227,7 @@ region text
 			while v < MIXER_MAX_VOICES do
 				if m.voices[v].active ~= 0 then
 					local cnt: u32 = m.voices[v].sample_count
-					if cnt == 0 or (m.voices[v].pcm_i16 as u64) == 0 then
+					if cnt == 0 or (m.voices[v].pcm_i16 as u64) == 0 or (m.voices[v].step_q16 == 0 and m.voices[v].looping == 0) then
 						m.voices[v].active = 0
 					else
 						local cnt64: u64 = cnt as u64

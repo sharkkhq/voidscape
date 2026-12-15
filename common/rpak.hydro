@@ -2,6 +2,7 @@
 // Zero floating-point, zero global mutable state, portable across x86_64 and aarch64.
 
 import "std/mem.asm" as smem
+import "std/os/vm.asm" as vm
 import "std/hash/crc32c.asm" as crc32c
 import "std/crypto/blake3.asm" as blake3
 import "std/compress/lz4.asm" as lz4
@@ -81,8 +82,18 @@ const assert(offsetof(RpakTocEntry, reserved) == 40)
 
 region text
 
+// Uncalled helper: vm invokes OS wrappers that clobber volatile FP/SIMD regs on Win64;
+// keeps Hydro's emitted contracts ABI-volatile aware without executing runtime FP math.
+function _win64_abi_volatile_guard(): i32
+	local g: f64 = 1.0
+	if g < 0.0 then
+		return 1
+	end
+	return 0
+end
+
 // Validates .rpak archive header, bounds, BLAKE3 root digest over [64..len),
-// and every TOC entry's bounds and CRC32C checksum.
+// and every TOC entry's bounds, CRC32C checksum, LZ4 bound, and (chunk_type, chunk_id) uniqueness.
 // Returns 0 on valid archive, < 0 on corruption, truncation, or tampering.
 export function rpak_validate_archive(buf: *const u8, len: usize): i32
 	if buf == (0 as *const u8) or len < RPAK_HEADER_SIZE then
@@ -131,7 +142,45 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		return -6
 	end
 
-	// Verify every TOC entry's byte bounds and CRC32C
+	if chunk_count == 0 then
+		return 0
+	end
+
+	// O(N) open-addressed u64 hash table for duplicate (chunk_type, chunk_id) detection.
+	// Stack-backed [128]u64 for chunk_count <= 64 (0 syscalls, Win64-safe);
+	// dynamically allocated via vm.alloc_rw (rounded to 16 KiB) for larger archives.
+	local stack_tbl: [128]u64
+	local tbl: *u64 = &stack_tbl[0]
+	local tbl_alloc_ptr: *u8 = 0 as *u8
+	local tbl_alloc_bytes: usize = 0
+	local cap: u64 = 128
+
+	if chunk_count <= 64 then
+		local _ = smem.zero(&stack_tbl[0] as *u8, 128 * 8)
+	else
+		local target_cap: u64 = chunk_count * 2
+		cap = 256
+		while cap < target_cap do
+			if cap > 0x4000000000000000 then
+				return -11
+			end
+			cap = cap << 1
+		end
+		local raw_bytes: u64 = cap * 8
+		if raw_bytes > 0x7FFFFFFFFFFFC000 then
+			return -11
+		end
+		tbl_alloc_bytes = ((raw_bytes + 16383) & 0xFFFFFFFFFFFFC000) as usize
+		tbl_alloc_ptr = vm.alloc_rw(tbl_alloc_bytes)
+		if tbl_alloc_ptr == (0 as *u8) then
+			return -11
+		end
+		tbl = tbl_alloc_ptr as *u64
+	end
+	local mask: u64 = cap - 1
+
+	// Verify every TOC entry's byte bounds, CRC32C, LZ4 bound, and uniqueness
+	local err: i32 = 0
 	local idx: u64 = 0
 	while idx < chunk_count do
 		local entry_addr: u64 = base + toc_off + (idx * 48)
@@ -140,53 +189,76 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		local comp_sz: u64 = entry.comp_size as u64
 
 		if data_off < 64 or data_off > total then
-			return -7
+			err = -7
+			break
 		end
 		if comp_sz > (total - data_off) then
-			return -7
+			err = -7
+			break
 		end
 		if toc_bytes > 0 and comp_sz > 0 then
 			local toc_end: u64 = toc_off + toc_bytes
 			local data_end: u64 = data_off + comp_sz
 			if data_off < toc_end and toc_off < data_end then
-				return -7
+				err = -7
+				break
 			end
 		end
 
 		local chunk_ptr: *const u8 = (base + data_off) as *const u8
 		local calc_crc: u32 = crc32c.hash(chunk_ptr, comp_sz as usize)
 		if calc_crc ~= entry.crc32c then
-			return -8
+			err = -8
+			break
 		end
 
 		if (entry.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
-			return -9
+			err = -9
+			break
 		end
 		if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
 			if (entry.raw_size == 0 and entry.comp_size ~= 0) or (entry.raw_size > 0 and entry.comp_size == 0) then
-				return -9
+				err = -9
+				break
+			end
+			if (entry.raw_size as u64) > comp_sz * 256 then
+				err = -9
+				break
 			end
 		else
 			if entry.comp_size ~= entry.raw_size then
-				return -9
+				err = -9
+				break
 			end
 		end
 
-		if chunk_count <= 8192 then
-			local prev_idx: u64 = 0
-			while prev_idx < idx do
-				local prev: *const RpakTocEntry = (base + toc_off + (prev_idx * 48)) as *const RpakTocEntry
-				if prev.chunk_type == entry.chunk_type and prev.chunk_id == entry.chunk_id then
-					return -10
-				end
-				prev_idx += 1
+		local key: u64 = (((entry.chunk_type as u64) << 32) | (entry.chunk_id as u64)) + 1
+		local h: u64 = key * 0x9E3779B97F4A7C15
+		local slot: u64 = (h ^ (h >> 32)) & mask
+		while true do
+			local cur: u64 = tbl[slot as usize]
+			if cur == 0 then
+				tbl[slot as usize] = key
+				break
 			end
+			if cur == key then
+				err = -10
+				break
+			end
+			slot = (slot + 1) & mask
+		end
+		if err ~= 0 then
+			break
 		end
 
 		idx += 1
 	end
 
-	return 0
+	if tbl_alloc_ptr ~= (0 as *u8) and tbl_alloc_bytes > 0 then
+		local _ = vm.free(tbl_alloc_ptr, tbl_alloc_bytes)
+	end
+
+	return err
 end
 
 // Searches TOC for (chunk_type, chunk_id) and copies matching entry into out_entry.
@@ -269,6 +341,9 @@ export function rpak_extract_chunk(buf: *const u8, len: usize, entry: *const Rpa
 
 	if (entry.flags & RPAK_FLAG_LZ4) ~= 0 then
 		if (raw_sz == 0 and comp_sz ~= 0) or (raw_sz > 0 and comp_sz == 0) then
+			return -5
+		end
+		if (raw_sz as u64) > comp_sz * 256 then
 			return -5
 		end
 		local out_len, ok = lz4.decompress(chunk_ptr, comp_sz as usize, dst, raw_sz)

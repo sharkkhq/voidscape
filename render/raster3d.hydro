@@ -1272,6 +1272,12 @@ region text
 		end
 		local vc: usize = model.vert_count as usize
 		local fc: usize = model.face_count as usize
+		if vc > (rs578.RS578_MAX_VERTS as usize) then
+			vc = rs578.RS578_MAX_VERTS as usize
+		end
+		if fc > (rs578.RS578_MAX_FACES as usize) then
+			fc = rs578.RS578_MAX_FACES as usize
+		end
 		local max_r2: f32 = 0.25
 		local vi: usize = 0
 		while vi < vc do

@@ -97,7 +97,7 @@ region text
 		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8 = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
 		local s_mem: *u8 = vm.alloc_rw(SIM_ALLOC_BYTES)
-		local c_mem: *u8 = vm.alloc_rw(8192)
+		local c_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (s_mem as u64) == 0 or (c_mem as u64) == 0 then
 			return 30
 		end
@@ -130,7 +130,7 @@ region text
 
 		local dspec: u64 = world.world_pack_door_spec(32, 35, 3, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
 		if not world.world_add_door(w, 12348, dspec) then
-			world.world_free_doors(w); vm.free(c_mem, 8192); vm.free(s_mem, SIM_ALLOC_BYTES); vm.free(r_mem, reactor.REACTOR_ARENA_BYTES); vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+			world.world_free_doors(w); vm.free(c_mem, netc.NET_CLIENT_ALLOC_BYTES); vm.free(s_mem, SIM_ALLOC_BYTES); vm.free(r_mem, reactor.REACTOR_ARENA_BYTES); vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 			return 31
 		end
 
@@ -236,7 +236,7 @@ region text
 		reactor.reactor_close(r)
 		osnet.close(lfd as i32)
 		world.world_free_doors(w)
-		vm.free(c_mem, 8192)
+		vm.free(c_mem, netc.NET_CLIENT_ALLOC_BYTES)
 		vm.free(s_mem, SIM_ALLOC_BYTES)
 		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
 		vm.free(w_mem, world.WORLD_ALLOC_BYTES)

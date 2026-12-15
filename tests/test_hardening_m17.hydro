@@ -169,8 +169,8 @@ region text
 		// Start live loopback TCP Reactor
 		local w_mem: *u8  = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local r_mem: *u8  = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
-		local c1_mem: *u8 = vm.alloc_rw(8192)
-		local c2_mem: *u8 = vm.alloc_rw(8192)
+		local c1_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local c2_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (c1_mem as u64) == 0 or (c2_mem as u64) == 0 then
 			return 31
 		end
@@ -256,8 +256,8 @@ region text
 
 		reactor.reactor_close(r)
 		osnet.close(lfd as i32)
-		vm.free(c2_mem, 8192)
-		vm.free(c1_mem, 8192)
+		vm.free(c2_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(c1_mem, netc.NET_CLIENT_ALLOC_BYTES)
 		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
 		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 		return 0

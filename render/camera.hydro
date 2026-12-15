@@ -61,20 +61,29 @@ region text
 	end
 
 	export function sqrt_f32(val: f32): f32
-		if val <= 0.0 then
+		if not (val > 0.0) then
 			return 0.0
 		end
-		local g: f32 = val
-		if g < 1.0 then
-			g = 1.0
+		if val > 3.4e38 then
+			return val
 		end
-		const for i in 0..<12 do
+		local x: f32 = val
+		local xp: *const u32 = (&x) as *const u32
+		local bits: u32 = xp[0]
+		local guess_bits: u32 = (bits >> 1) + 0x1FBD1DF5
+		local g: f32 = 1.0
+		local gp: *u32 = (&g) as *u32
+		gp[0] = guess_bits
+		const for i in 0..<5 do
 			g = 0.5 * (g + val / g)
 		end
 		return g
 	end
 
 	export function camera_update(cam: *OrbitCamera, vp_w: u32, vp_h: u32)
+		if (cam as u64) == 0 then
+			return
+		end
 		local w: f32 = 640.0
 		local h: f32 = 480.0
 		if vp_w > 0 then
@@ -84,6 +93,9 @@ region text
 			h = vp_h as f32
 		end
 		local aspect: f32 = w / h
+		if not (aspect > 0.0001 and 10000.0 > aspect) then
+			aspect = 1.3333334
+		end
 		cam.aspect = aspect
 
 		local cp: f32 = cos_f32(cam.pitch_rad)
@@ -91,18 +103,27 @@ region text
 		local cy: f32 = cos_f32(cam.yaw_rad)
 		local sy: f32 = sin_f32(cam.yaw_rad)
 
-		local horiz: f32 = cam.dist * cp
-		local ex: f32 = cam.target_x + horiz * sy
-		local ey: f32 = cam.target_y + cam.dist * sp
-		local ez: f32 = cam.target_z + horiz * cy
+		local tx0: f32 = cam.target_x
+		local ty0: f32 = cam.target_y
+		local tz0: f32 = cam.target_z
+		if not (tx0 >= -1.0e15 and 1.0e15 >= tx0) then tx0 = 0.0 end
+		if not (ty0 >= -1.0e15 and 1.0e15 >= ty0) then ty0 = 0.0 end
+		if not (tz0 >= -1.0e15 and 1.0e15 >= tz0) then tz0 = 0.0 end
+		local dist: f32 = cam.dist
+		if not (dist >= -1.0e15 and 1.0e15 >= dist) then dist = 14.0 end
+
+		local horiz: f32 = dist * cp
+		local ex: f32 = tx0 + horiz * sy
+		local ey: f32 = ty0 + dist * sp
+		local ez: f32 = tz0 + horiz * cy
 		cam.eye_x = ex
 		cam.eye_y = ey
 		cam.eye_z = ez
 
 		// Forward vector f = normalize(target - eye)
-		local fx: f32 = cam.target_x - ex
-		local fy: f32 = cam.target_y - ey
-		local fz: f32 = cam.target_z - ez
+		local fx: f32 = tx0 - ex
+		local fy: f32 = ty0 - ey
+		local fz: f32 = tz0 - ez
 		local flen: f32 = sqrt_f32(fx * fx + fy * fy + fz * fz)
 		if flen > 0.00001 then
 			local inv_f: f32 = 1.0 / flen
@@ -140,13 +161,27 @@ region text
 		local tz: f32 = fx * ex + fy * ey + fz * ez
 
 		// Perspective projection (Hor+ vertical FOV, RH, [0, 1] depth)
-		local half_fov: f32 = cam.fov_y_rad * 0.5
-		local f_scale: f32 = cos_f32(half_fov) / sin_f32(half_fov)
+		local fov: f32 = cam.fov_y_rad
+		if not (fov > 0.01 and fov < 3.13) then
+			fov = 0.785398
+		end
+		local half_fov: f32 = fov * 0.5
+		local sin_hf: f32 = sin_f32(half_fov)
+		local f_scale: f32 = 2.4142136
+		if sin_hf > 0.0001 then
+			f_scale = cos_f32(half_fov) / sin_hf
+		end
 		local p00: f32 = f_scale / aspect
 		local p11: f32 = f_scale
-		local inv_nf: f32 = 1.0 / (cam.near_z - cam.far_z)
-		local p22: f32 = cam.far_z * inv_nf
-		local p23: f32 = cam.far_z * cam.near_z * inv_nf
+		local near_z: f32 = cam.near_z
+		local far_z: f32 = cam.far_z
+		if not (near_z > 0.001 and far_z > near_z + 0.001 and 1.0e15 > far_z) then
+			near_z = 0.1
+			far_z = 200.0
+		end
+		local inv_nf: f32 = 1.0 / (near_z - far_z)
+		local p22: f32 = far_z * inv_nf
+		local p23: f32 = far_z * near_z * inv_nf
 
 		// Column-major view_proj = P * V
 		// Column 0

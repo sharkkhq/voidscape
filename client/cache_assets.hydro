@@ -841,11 +841,12 @@ region text
 		local x: i32 = (xy & 0xFFFFFFFF) as i32
 		local y: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
 		if font == nil or font.loaded == 0 then
-			local cx: i32 = x
+			local cx: i64 = x as i64
+			local max_x64: i64 = max_x as i64
 			local i: usize = 0
-			while s[i] ~= 0 and cx + 5 <= max_x do
-				swfb.draw_char_5x7(fb, cx + 1, y + 1, s[i], 0xFF000000)
-				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+			while s[i] ~= 0 and cx + 5 <= max_x64 do
+				swfb.draw_char_5x7(fb, (cx + 1) as i32, y + 1, s[i], 0xFF000000)
+				swfb.draw_char_5x7(fb, cx as i32, y, s[i], rgba)
 				cx += 6
 				i += 1
 			end
@@ -886,10 +887,11 @@ region text
 		local x: i32 = (xy & 0xFFFFFFFF) as i32
 		local y: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
 		if font == nil or font.loaded == 0 then
-			local cx: i32 = x
+			local cx: i64 = x as i64
+			local max_x64: i64 = max_x as i64
 			local i: usize = 0
-			while s[i] ~= 0 and cx + 5 <= max_x do
-				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+			while s[i] ~= 0 and cx + 5 <= max_x64 do
+				swfb.draw_char_5x7(fb, cx as i32, y, s[i], rgba)
 				cx += 6
 				i += 1
 			end

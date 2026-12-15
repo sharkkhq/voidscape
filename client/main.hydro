@@ -46,7 +46,7 @@ import "build/gen/client/vfx.hydro.asm" as vfx
 const INITIAL_BUF_BYTES:      usize = 8388608 // 8 MiB per buffer (color, depth, pick)
 const BACKEND_BYTES:          usize = 65536   // 64 KiB (>= WIN_BACKEND_BYTES on all 6 ABIs)
 const CHUNK_ALLOC_BYTES:      usize = 65536   // 64 KiB (>= sizeof(TerrainChunk) == 32776)
-const NET_CLIENT_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(NetClient) == 3760)
+const NET_CLIENT_ALLOC_BYTES: usize = netc.NET_CLIENT_ALLOC_BYTES
 const AUDIO_HOST_ALLOC_BYTES: usize = 8192    // 8 KiB (>= sizeof(AudioHost) == 2184)
 const HUD_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(HudState) == 3328)
 const CHAT_LOG_ALLOC_BYTES:   usize = 4096    // 4 KiB (>= sizeof(ChatLog) == 1672)
@@ -5229,6 +5229,10 @@ region text
                         inp.drag_abort(&router)
                         inp.ctx_menu_clear(&router)
                         mmb_drag = false
+                        key_left = false
+                        key_right = false
+                        key_up = false
+                        key_down = false
                     end
                 elseif ev.kind == wabi.EV_RESIZE then
                     inp.drag_abort(&router)
@@ -5384,11 +5388,7 @@ region text
                 local spent_ns: u64 = frame_end_ns - now_ns
                 if spent_ns < 16666667 then
                     ostime.sleep_ns(16666667 - spent_ns)
-                else
-                    ostime.sleep_ns(1000000)
                 end
-            else
-                ostime.sleep_ns(16000000)
             end
         end
 

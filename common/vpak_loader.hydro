@@ -188,6 +188,9 @@ region text
 			if (raw_sz == 0 and comp_sz ~= 0) or (raw_sz > 0 and comp_sz == 0) then
 				return -6
 			end
+			if (raw_sz as u64) > comp_sz * 256 then
+				return -6
+			end
 			if raw_sz == 0 then
 				return 0
 			end
@@ -224,6 +227,24 @@ region text
 		local entry: rpak.RpakTocEntry
 		if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, &entry) ~= 0 then
 			return 0 as *u8
+		end
+
+		if (entry.flags & (rpak.RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+			return 0 as *u8
+		end
+		local raw_sz64: u64 = entry.raw_size as u64
+		local comp_sz64: u64 = entry.comp_size as u64
+		if (entry.flags & rpak.RPAK_FLAG_LZ4) ~= 0 then
+			if (raw_sz64 == 0 and comp_sz64 ~= 0) or (raw_sz64 > 0 and comp_sz64 == 0) then
+				return 0 as *u8
+			end
+			if raw_sz64 > comp_sz64 * 256 then
+				return 0 as *u8
+			end
+		else
+			if comp_sz64 ~= raw_sz64 then
+				return 0 as *u8
+			end
 		end
 
 		local raw_sz: usize = entry.raw_size as usize

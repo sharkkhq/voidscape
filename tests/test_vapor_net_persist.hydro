@@ -1260,7 +1260,7 @@ region text
 		local w_mem: *u8     = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
 		local sim_mem: *u8   = vm.alloc_rw(SIM_WORLD_ALLOC)
 		local r_mem: *u8     = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
-		local cli_mem: *u8   = vm.alloc_rw(8192)
+		local cli_mem: *u8   = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
 		local ps_mem: *u8    = vm.alloc_rw(4096)
 		local doors_mem: *u8 = vm.alloc_rw(DOORS_ALLOC)
 
@@ -1323,7 +1323,7 @@ region text
 
 		vm.free(doors_mem, DOORS_ALLOC)
 		vm.free(ps_mem, 4096)
-		vm.free(cli_mem, 8192)
+		vm.free(cli_mem, netc.NET_CLIENT_ALLOC_BYTES)
 		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
 		vm.free(sim_mem, SIM_WORLD_ALLOC)
 		vm.free(w_mem, world.WORLD_ALLOC_BYTES)

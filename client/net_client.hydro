@@ -16,8 +16,8 @@ export const NOISE_PROLOGUE_LEN: usize = 12
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
 const NOISE_XX_MSG2_MIN: usize  = 48
-const RX_BUF_CAP: usize         = 2048
-const MAX_OPEN_CT: usize        = 1040 // 1024B max plaintext + 16B Poly1305 tag
+const RX_BUF_CAP: usize         = 18432
+const MAX_OPEN_CT: usize        = proto.NOISE_MAX_FRAME_CT
 
 // Canonical RS2 3-bit movement direction codes (matching server/world.hydro)
 const DIR_NW: u8 = 0
@@ -58,9 +58,9 @@ const assert(offsetof(NetEntity, curr_x) == 12)
 const assert(offsetof(NetEntity, curr_y) == 14)
 const assert(offsetof(NetEntity, step_tick_ns) == 16)
 
-// ---- NetClient (3784 bytes, C-aligned; caller allocates via vm.alloc_rw(8192)) ----
+// ---- NetClient (37808 bytes, C-aligned; caller allocates via vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)) ----
 
-export const NET_CLIENT_ALLOC_BYTES: usize = 8192
+export const NET_CLIENT_ALLOC_BYTES: usize = 49152
 export const NET_CHAT_RING_CAP: u32        = 4
 export const NET_LOC_RING_CAP: u32         = 64
 
@@ -88,7 +88,7 @@ export struct NetClient
 	_pad3:            u32
 	tx:               noise.NoiseCipher
 	rx:               noise.NoiseCipher
-	rx_buf:           [2048]u8
+	rx_buf:           [18432]u8
 	local_player:     NetEntity
 	remote_players:   [16]NetEntity
 	npcs:             [16]NetEntity
@@ -142,8 +142,9 @@ export struct NetClient
 	chat_msg_buf:          [96]u8
 	chat_msgs:             [384]u8
 	loc_changes:           [64]proto.PktLocChange
+	rx_pt:                 [16384]u8
 end
-const assert(sizeof(NetClient) == 5040)
+const assert(sizeof(NetClient) == 37808)
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
@@ -161,30 +162,31 @@ const assert(offsetof(NetClient, pong_count) == 40)
 const assert(offsetof(NetClient, tx) == 48)
 const assert(offsetof(NetClient, rx) == 96)
 const assert(offsetof(NetClient, rx_buf) == 144)
-const assert(offsetof(NetClient, local_player) == 2192)
-const assert(offsetof(NetClient, remote_players) == 2216)
-const assert(offsetof(NetClient, npcs) == 2600)
-const assert(offsetof(NetClient, pray_active_mask) == 3028)
-const assert(offsetof(NetClient, account_id) == 3032)
-const assert(offsetof(NetClient, skill_lvl) == 3040)
-const assert(offsetof(NetClient, skill_xp) == 3064)
-const assert(offsetof(NetClient, inv_id) == 3160)
-const assert(offsetof(NetClient, inv_amt) == 3272)
-const assert(offsetof(NetClient, equip_id) == 3384)
-const assert(offsetof(NetClient, equip_amt) == 3428)
-const assert(offsetof(NetClient, bank_id) == 3472)
-const assert(offsetof(NetClient, bank_amt) == 3600)
-const assert(offsetof(NetClient, cook_stage) == 3728)
-const assert(offsetof(NetClient, hitsplat_dmg) == 3732)
-const assert(offsetof(NetClient, hitsplat_until_ns) == 3744)
-const assert(offsetof(NetClient, local_appearance) == 3760)
-const assert(offsetof(NetClient, appearance_dirty) == 3776)
-const assert(offsetof(NetClient, pending_dialogue_open) == 3777)
-const assert(offsetof(NetClient, chat_msg_seq) == 3784)
-const assert(offsetof(NetClient, loc_change_seq) == 3788)
-const assert(offsetof(NetClient, chat_msg_buf) == 3792)
-const assert(offsetof(NetClient, chat_msgs) == 3888)
-const assert(offsetof(NetClient, loc_changes) == 4272)
+const assert(offsetof(NetClient, local_player) == 18576)
+const assert(offsetof(NetClient, remote_players) == 18600)
+const assert(offsetof(NetClient, npcs) == 18984)
+const assert(offsetof(NetClient, pray_active_mask) == 19412)
+const assert(offsetof(NetClient, account_id) == 19416)
+const assert(offsetof(NetClient, skill_lvl) == 19424)
+const assert(offsetof(NetClient, skill_xp) == 19448)
+const assert(offsetof(NetClient, inv_id) == 19544)
+const assert(offsetof(NetClient, inv_amt) == 19656)
+const assert(offsetof(NetClient, equip_id) == 19768)
+const assert(offsetof(NetClient, equip_amt) == 19812)
+const assert(offsetof(NetClient, bank_id) == 19856)
+const assert(offsetof(NetClient, bank_amt) == 19984)
+const assert(offsetof(NetClient, cook_stage) == 20112)
+const assert(offsetof(NetClient, hitsplat_dmg) == 20116)
+const assert(offsetof(NetClient, hitsplat_until_ns) == 20128)
+const assert(offsetof(NetClient, local_appearance) == 20144)
+const assert(offsetof(NetClient, appearance_dirty) == 20160)
+const assert(offsetof(NetClient, pending_dialogue_open) == 20161)
+const assert(offsetof(NetClient, chat_msg_seq) == 20168)
+const assert(offsetof(NetClient, loc_change_seq) == 20172)
+const assert(offsetof(NetClient, chat_msg_buf) == 20176)
+const assert(offsetof(NetClient, chat_msgs) == 20272)
+const assert(offsetof(NetClient, loc_changes) == 20656)
+const assert(offsetof(NetClient, rx_pt) == 21424)
 
 region text
 
@@ -486,14 +488,18 @@ region text
 		return true
 	end
 
-	// Disconnects from server, sends C2S_LOGOUT best-effort, scrubs Noise ciphers, and closes socket.
-	export function net_client_disconnect(nc: *NetClient)
+	function disconnect_internal(nc: *NetClient, send_logout: bool)
 		if nc == (0 as *NetClient) then
 			return
 		end
 		if nc.connected ~= 0 and nc.fd >= 0 then
-			send_noise_pkt(nc, proto.C2S_LOGOUT, 0 as *const u8, 0)
-			osnet.close(nc.fd as i32)
+			local fd: i64 = nc.fd
+			if send_logout then
+				send_noise_pkt(nc, proto.C2S_LOGOUT, 0 as *const u8, 0)
+			end
+			nc.connected = 0
+			nc.fd = -1
+			osnet.close(fd as i32)
 		end
 		smem.secure_zero(&nc.tx as *u8, 48)
 		smem.secure_zero(&nc.rx as *u8, 48)
@@ -527,6 +533,20 @@ region text
 		smem.zero(&nc.bank_amt[0] as *u8, 32 * 4)
 		smem.zero(&nc.local_appearance[0] as *u8, 16)
 		nc.appearance_dirty = 0
+		nc.pending_dialogue_open = 0
+		nc.pending_dialogue_npc = 0
+		nc.pending_bank_open = 0
+		nc.chat_msg_seq = 0
+		nc.loc_change_seq = 0
+		smem.zero(&nc.chat_msg_buf[0], 96)
+		smem.zero(&nc.chat_msgs[0], 384)
+		smem.zero(&nc.loc_changes[0] as *u8, sizeof(proto.PktLocChange) * (NET_LOC_RING_CAP as usize))
+		smem.zero(&nc.rx_pt[0], proto.NOISE_MAX_FRAME_CT)
+	end
+
+	// Disconnects from server, sends C2S_LOGOUT best-effort, scrubs Noise ciphers, and closes socket.
+	export function net_client_disconnect(nc: *NetClient)
+		disconnect_internal(nc, true)
 	end
 
 	// Phase 1 of Noise_XX connection: opens TCP, initializes Noise_XX initiator state in `st`,
@@ -677,7 +697,7 @@ region text
 
 		if account_id == 0 then
 			if not send_noise_pkt(nc, proto.C2S_LOGIN, 0 as *const u8, 0) then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return false
 			end
 		else
@@ -691,7 +711,7 @@ region text
 			login_pl[6] = ((account_id >> 48) & 0xFF) as u8
 			login_pl[7] = ((account_id >> 56) & 0xFF) as u8
 			if not send_noise_pkt(nc, proto.C2S_LOGIN, &login_pl[0], 8) then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return false
 			end
 		end
@@ -709,7 +729,7 @@ region text
 			return false
 		end
 		if not send_noise_pkt(nc, proto.C2S_LOGIN, token88, 88) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -749,7 +769,7 @@ region text
 
 	export function net_client_send_ping(nc: *NetClient): bool
 		if not send_noise_pkt(nc, proto.C2S_PING, 0 as *const u8, 0) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -767,7 +787,7 @@ region text
 		payload[4] = run_ctrl
 		payload[5] = 0
 		if not send_noise_pkt(nc, proto.C2S_WALK, &payload[0], 6) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -783,7 +803,7 @@ region text
 		payload[2] = op
 		payload[3] = 0
 		if not send_noise_pkt(nc, proto.C2S_INTERACT_NPC, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -805,7 +825,7 @@ region text
 		payload[8] = (plane_opt & 0xFF) as u8
 		payload[9] = ((plane_opt >> 8) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_INTERACT_LOC, &payload[0], 10) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -821,7 +841,7 @@ region text
 		payload[2] = 0
 		payload[3] = 0
 		if not send_noise_pkt(nc, proto.C2S_ATTACK_NPC, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -845,7 +865,7 @@ region text
 		payload[2] = 0
 		payload[3] = 0
 		if not send_noise_pkt(nc, proto.C2S_TOGGLE_PRAYER, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		if book ~= 0 then
@@ -873,7 +893,7 @@ region text
 		payload[2] = (equip_slot & 0xFF) as u8
 		payload[3] = ((equip_slot >> 8) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_EQUIP_ITEM, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -897,7 +917,7 @@ region text
 		payload[10] = ((amount >> 16) & 0xFF) as u8
 		payload[11] = ((amount >> 24) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_BANK_OP, &payload[0], 12) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -925,7 +945,7 @@ region text
 		payload[14] = ((qty >> 16) & 0xFF) as u8
 		payload[15] = ((qty >> 24) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_GE_OFFER, &payload[0], 16) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -941,7 +961,7 @@ region text
 		payload[2] = (aux_flag & 0xFF) as u8
 		payload[3] = ((aux_flag >> 8) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_SKILL_ACTION, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -957,7 +977,7 @@ region text
 		payload[2] = (target_idx & 0xFF) as u8
 		payload[3] = ((target_idx >> 8) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_CAST_SPELL, &payload[0], 4) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -968,7 +988,7 @@ region text
 			return false
 		end
 		if not send_noise_pkt(nc, proto.C2S_SET_APPEARANCE, app_16, 16) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -988,7 +1008,7 @@ region text
 		payload[6] = ((item_id >> 16) & 0xFF) as u8
 		payload[7] = ((item_id >> 24) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_ITEM_ACTION, &payload[0], 8) then
-			net_client_disconnect(nc)
+			disconnect_internal(nc, false)
 			return false
 		end
 		return true
@@ -1008,18 +1028,17 @@ region text
 			if n > 0 then
 				nc.rx_len += n as u32
 			elseif n == 0 then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return -1
 			elseif is_wouldblock(nc.fd, n) then
 				break
 			else
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return -1
 			end
 		end
 
-		// 2. Decode all complete Noise AEAD records in rx_buf
-		local pt: [1024]u8
+		// 2. Decode all complete Noise AEAD records in rx_buf (using nc.rx_pt to keep stack < 4 KiB)
 		local total: usize = nc.rx_len as usize
 		local off: usize = 0
 		local processed: i32 = 0
@@ -1027,7 +1046,7 @@ region text
 		while total - off >= proto.NOISE_PREFIX_SIZE do
 			local ct_len: usize = ((nc.rx_buf[off] as u16) | ((nc.rx_buf[off + 1] as u16) << 8)) as usize
 			if ct_len < proto.NOISE_TAG_SIZE + proto.PKT_HEADER_SIZE or ct_len > MAX_OPEN_CT then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return -1
 			end
 			local frame_bytes: usize = proto.NOISE_PREFIX_SIZE + ct_len
@@ -1035,35 +1054,35 @@ region text
 				break
 			end
 
-			local pt_len: isize = proto.noise_open_frame(&nc.rx, &nc.rx_buf[off], frame_bytes, &pt[0], 1024)
+			local pt_len: isize = proto.noise_open_frame(&nc.rx, &nc.rx_buf[off], frame_bytes, &nc.rx_pt[0], proto.NOISE_MAX_FRAME_CT)
 			if pt_len < 0 then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return -1
 			end
 			off += frame_bytes
 
 			local hdr: proto.PktHeader
 			local poff: usize = 0
-			if not proto.frame_read(&pt[0], pt_len as usize, &hdr, &poff) then
-				net_client_disconnect(nc)
+			if not proto.frame_read(&nc.rx_pt[0], pt_len as usize, &hdr, &poff) then
+				disconnect_internal(nc, false)
 				return -1
 			end
 			if poff + (hdr.length as usize) ~= (pt_len as usize) then
-				net_client_disconnect(nc)
+				disconnect_internal(nc, false)
 				return -1
 			end
 
 			if hdr.opcode == proto.S2C_PONG then
 				nc.pong_count += 1
 			elseif hdr.opcode == proto.S2C_LOGIN_OK then
-				if hdr.length ~= 8 then
-					net_client_disconnect(nc)
+				if nc.logged_in ~= 0 or hdr.length ~= 8 then
+					disconnect_internal(nc, false)
 					return -1
 				end
-				local pid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-				local sx: u16  = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
-				local sy: u16  = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
-				local pl: u8   = pt[poff + 6]
+				local pid: u16 = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+				local sx: u16  = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
+				local sy: u16  = (nc.rx_pt[poff + 4] as u16) | ((nc.rx_pt[poff + 5] as u16) << 8)
+				local pl: u8   = nc.rx_pt[poff + 6]
 				nc.logged_in = 1
 				nc.local_pid = pid
 				nc.pray_active_mask = 0
@@ -1086,339 +1105,343 @@ region text
 				nc.local_player.curr_x = sx
 				nc.local_player.curr_y = sy
 				nc.local_player.step_tick_ns = now_ns
-			elseif hdr.opcode == proto.S2C_REBUILD_NORMAL then
-				if hdr.length ~= 10 then
-					net_client_disconnect(nc)
+			else
+				if nc.logged_in == 0 then
+					disconnect_internal(nc, false)
 					return -1
 				end
-				nc.region_x = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-				nc.region_y = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
-				local px: u16 = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
-				local py: u16 = (pt[poff + 6] as u16) | ((pt[poff + 7] as u16) << 8)
-				local pl: u8  = pt[poff + 8]
-				nc.local_player.plane = pl
-				// Only snap coordinates if local_player has not yet been initialized (never clobber active interpolation)
-				if nc.local_player.active == 0 then
+				if hdr.opcode == proto.S2C_REBUILD_NORMAL then
+					if hdr.length ~= 10 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					nc.region_x = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+					nc.region_y = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
+					local px: u16 = (nc.rx_pt[poff + 4] as u16) | ((nc.rx_pt[poff + 5] as u16) << 8)
+					local py: u16 = (nc.rx_pt[poff + 6] as u16) | ((nc.rx_pt[poff + 7] as u16) << 8)
+					local pl: u8  = nc.rx_pt[poff + 8]
+					nc.local_player.plane = pl
+					// Only snap coordinates if local_player has not yet been initialized (never clobber active interpolation)
+					if nc.local_player.active == 0 then
+						nc.local_player.active = 1
+						nc.local_player.prev_x = px
+						nc.local_player.prev_y = py
+						nc.local_player.curr_x = px
+						nc.local_player.curr_y = py
+						nc.local_player.step_tick_ns = now_ns
+					end
+				elseif hdr.opcode == proto.S2C_ORBS_UPDATE then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					nc.hp_cur     = nc.rx_pt[poff + 0]
+					nc.hp_max     = nc.rx_pt[poff + 1]
+					nc.pray_cur   = nc.rx_pt[poff + 2]
+					nc.pray_max   = nc.rx_pt[poff + 3]
+					nc.run_energy = nc.rx_pt[poff + 4]
+					nc.summ_cur   = nc.rx_pt[poff + 5]
+					nc.orbs_flags = nc.rx_pt[poff + 6]
+					if nc.pray_cur == 0 then
+						nc.pray_active_mask = 0
+					end
+				elseif hdr.opcode == proto.S2C_GPI_SYNC then
+					local self_d: sync.PlayerSyncDelta
+					local others: [16]sync.PlayerSyncDelta
+					local cnt: i32 = sync.gpi_decode_local(&nc.rx_pt[poff], hdr.length as usize, &self_d, &others[0], MAX_NET_PLAYERS)
+					if cnt < 0 then
+						disconnect_internal(nc, false)
+						return -1
+					end
 					nc.local_player.active = 1
-					nc.local_player.prev_x = px
-					nc.local_player.prev_y = py
-					nc.local_player.curr_x = px
-					nc.local_player.curr_y = py
-					nc.local_player.step_tick_ns = now_ns
-				end
-			elseif hdr.opcode == proto.S2C_ORBS_UPDATE then
-				if hdr.length ~= 8 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				nc.hp_cur     = pt[poff + 0]
-				nc.hp_max     = pt[poff + 1]
-				nc.pray_cur   = pt[poff + 2]
-				nc.pray_max   = pt[poff + 3]
-				nc.run_energy = pt[poff + 4]
-				nc.summ_cur   = pt[poff + 5]
-				nc.orbs_flags = pt[poff + 6]
-				if nc.pray_cur == 0 then
-					nc.pray_active_mask = 0
-				end
-			elseif hdr.opcode == proto.S2C_GPI_SYNC then
-				local self_d: sync.PlayerSyncDelta
-				local others: [16]sync.PlayerSyncDelta
-				local cnt: i32 = sync.gpi_decode_local(&pt[poff], hdr.length as usize, &self_d, &others[0], MAX_NET_PLAYERS)
-				if cnt < 0 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				nc.local_player.active = 1
-				nc.local_player.entity_id = self_d.player_idx
-				apply_player_move(&nc.local_player, &self_d, now_ns)
+					nc.local_player.entity_id = self_d.player_idx
+					apply_player_move(&nc.local_player, &self_d, now_ns)
 
-				local seen: [16]u8
-				local si: u32 = 0
-				while si < MAX_NET_PLAYERS do
-					seen[si as usize] = 0
-					si += 1
-				end
-
-				local oi: i32 = 0
-				while oi < cnt do
-					local od: *const sync.PlayerSyncDelta = &others[oi as usize]
-					// Find existing remote slot with matching entity_id, else allocate first free slot
-					local slot: i32 = -1
-					local fi: u32 = 0
-					while fi < MAX_NET_PLAYERS do
-						if nc.remote_players[fi as usize].active ~= 0 and nc.remote_players[fi as usize].entity_id == od.player_idx then
-							slot = fi as i32
-							break
-						end
-						fi += 1
+					local seen: [16]u8
+					local si: u32 = 0
+					while si < MAX_NET_PLAYERS do
+						seen[si as usize] = 0
+						si += 1
 					end
-					if slot < 0 and od.move_kind == sync.MOVE_TELE then
-						fi = 0
+
+					local oi: i32 = 0
+					while oi < cnt do
+						local od: *const sync.PlayerSyncDelta = &others[oi as usize]
+						// Find existing remote slot with matching entity_id, else allocate first free slot
+						local slot: i32 = -1
+						local fi: u32 = 0
 						while fi < MAX_NET_PLAYERS do
-							if nc.remote_players[fi as usize].active == 0 then
+							if nc.remote_players[fi as usize].active ~= 0 and nc.remote_players[fi as usize].entity_id == od.player_idx then
 								slot = fi as i32
-								nc.remote_players[fi as usize].active = 1
-								nc.remote_players[fi as usize].entity_id = od.player_idx
-								nc.remote_players[fi as usize].npc_type = 0
-								nc.remote_players[fi as usize].plane = od.plane
-								nc.remote_players[fi as usize].prev_x = od.x
-								nc.remote_players[fi as usize].prev_y = od.y
-								nc.remote_players[fi as usize].curr_x = od.x
-								nc.remote_players[fi as usize].curr_y = od.y
 								break
 							end
 							fi += 1
 						end
-					end
-					if slot >= 0 then
-						apply_player_move(&nc.remote_players[slot as usize], od, now_ns)
-						seen[slot as usize] = 1
-					end
-					oi += 1
-				end
-
-				si = 0
-				while si < MAX_NET_PLAYERS do
-					if seen[si as usize] == 0 then
-						nc.remote_players[si as usize].active = 0
-					end
-					si += 1
-				end
-				nc.gpi_count += 1
-			elseif hdr.opcode == proto.S2C_GNI_SYNC then
-				local npcs_in: [16]sync.NpcSyncDelta
-				local cnt: i32 = sync.gni_decode_local(&pt[poff], hdr.length as usize, &npcs_in[0], MAX_NET_NPCS)
-				if cnt < 0 then
-					net_client_disconnect(nc)
-					return -1
-				end
-
-				local seen: [16]u8
-				local si: u32 = 0
-				while si < MAX_NET_NPCS do
-					seen[si as usize] = 0
-					si += 1
-				end
-
-				local ni: i32 = 0
-				while ni < cnt do
-					local nd: *const sync.NpcSyncDelta = &npcs_in[ni as usize]
-					local slot: i32 = -1
-					local fi: u32 = 0
-					while fi < MAX_NET_NPCS do
-						if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == nd.npc_idx then
-							slot = fi as i32
-							break
+						if slot < 0 and od.move_kind == sync.MOVE_TELE then
+							fi = 0
+							while fi < MAX_NET_PLAYERS do
+								if nc.remote_players[fi as usize].active == 0 then
+									slot = fi as i32
+									nc.remote_players[fi as usize].active = 1
+									nc.remote_players[fi as usize].entity_id = od.player_idx
+									nc.remote_players[fi as usize].npc_type = 0
+									nc.remote_players[fi as usize].plane = od.plane
+									nc.remote_players[fi as usize].prev_x = od.x
+									nc.remote_players[fi as usize].prev_y = od.y
+									nc.remote_players[fi as usize].curr_x = od.x
+									nc.remote_players[fi as usize].curr_y = od.y
+									break
+								end
+								fi += 1
+							end
 						end
-						fi += 1
+						if slot >= 0 then
+							if seen[slot as usize] ~= 0 then
+								disconnect_internal(nc, false)
+								return -1
+							end
+							apply_player_move(&nc.remote_players[slot as usize], od, now_ns)
+							seen[slot as usize] = 1
+						end
+						oi += 1
 					end
-					if slot < 0 and nd.move_kind == sync.MOVE_TELE then
-						fi = 0
+
+					si = 0
+					while si < MAX_NET_PLAYERS do
+						if seen[si as usize] == 0 then
+							nc.remote_players[si as usize].active = 0
+						end
+						si += 1
+					end
+					nc.gpi_count += 1
+				elseif hdr.opcode == proto.S2C_GNI_SYNC then
+					local npcs_in: [16]sync.NpcSyncDelta
+					local cnt: i32 = sync.gni_decode_local(&nc.rx_pt[poff], hdr.length as usize, &npcs_in[0], MAX_NET_NPCS)
+					if cnt < 0 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+
+					local seen: [16]u8
+					local si: u32 = 0
+					while si < MAX_NET_NPCS do
+						seen[si as usize] = 0
+						si += 1
+					end
+
+					local ni: i32 = 0
+					while ni < cnt do
+						local nd: *const sync.NpcSyncDelta = &npcs_in[ni as usize]
+						local slot: i32 = -1
+						local fi: u32 = 0
 						while fi < MAX_NET_NPCS do
-							if nc.npcs[fi as usize].active == 0 then
+							if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == nd.npc_idx then
 								slot = fi as i32
-								nc.npcs[fi as usize].active = 1
-								nc.npcs[fi as usize].entity_id = nd.npc_idx
-								nc.npcs[fi as usize].npc_type = nd.npc_type
-								nc.npcs[fi as usize].plane = nd.plane
-								nc.npcs[fi as usize].prev_x = nd.x
-								nc.npcs[fi as usize].prev_y = nd.y
-								nc.npcs[fi as usize].curr_x = nd.x
-								nc.npcs[fi as usize].curr_y = nd.y
 								break
 							end
 							fi += 1
 						end
-					end
-					if slot >= 0 then
-						nc.npcs[slot as usize].npc_type = nd.npc_type
-						apply_npc_move(&nc.npcs[slot as usize], nd, now_ns)
-						seen[slot as usize] = 1
-					end
-					ni += 1
-				end
-
-				si = 0
-				while si < MAX_NET_NPCS do
-					if seen[si as usize] == 0 then
-						nc.npcs[si as usize].active = 0
-					end
-					si += 1
-				end
-				nc.gni_count += 1
-			elseif hdr.opcode == proto.S2C_VARP_UPDATE then
-				if hdr.length ~= 8 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				local vid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-				local vval: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
-				nc.last_varp_id = vid
-				nc.last_varp_val = vval
-				if vid == 29 then
-					nc.cook_stage = vval
-				end
-				nc.varp_count += 1
-			elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
-				if hdr.length ~= 8 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				local sid: u8 = pt[poff + 0]
-				local slvl: u8 = pt[poff + 1]
-				local sxp: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
-				nc.last_skill_id = sid
-				nc.last_skill_lvl = slvl
-				nc.last_skill_xp = sxp
-				if sid < 24 then
-					nc.skill_lvl[sid as usize] = slvl
-					nc.skill_xp[sid as usize] = sxp
-				end
-				nc.skill_count += 1
-			elseif hdr.opcode == proto.S2C_CONTAINER_SLOT then
-				if hdr.length ~= 12 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				local cid: u8 = pt[poff + 0]
-				local cslot: u8 = pt[poff + 1]
-				local citem: u32 = (pt[poff + 4] as u32) | ((pt[poff + 5] as u32) << 8) | ((pt[poff + 6] as u32) << 16) | ((pt[poff + 7] as u32) << 24)
-				local camt: u32 = (pt[poff + 8] as u32) | ((pt[poff + 9] as u32) << 8) | ((pt[poff + 10] as u32) << 16) | ((pt[poff + 11] as u32) << 24)
-				nc.last_cont_id = cid
-				nc.last_cont_slot = cslot
-				nc.last_cont_item = citem
-				nc.last_cont_amt = camt
-				if cid == 0 and cslot < 28 then
-					nc.inv_id[cslot as usize] = citem
-					nc.inv_amt[cslot as usize] = camt
-				elseif cid == 1 and cslot < 11 then
-					nc.equip_id[cslot as usize] = citem
-					nc.equip_amt[cslot as usize] = camt
-				elseif cid == 2 and cslot < 32 then
-					nc.bank_id[cslot as usize] = citem
-					nc.bank_amt[cslot as usize] = camt
-				end
-				nc.container_count += 1
-			elseif hdr.opcode == proto.S2C_COMBAT_HIT then
-				if hdr.length ~= 8 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				local tkind: u8 = pt[poff + 0]
-				local tidx: u8 = pt[poff + 1]
-				local hit_dmg: u16 = (pt[poff + 2] as u16) | ((pt[poff + 3] as u16) << 8)
-				local hit_hp: u16 = (pt[poff + 4] as u16) | ((pt[poff + 5] as u16) << 8)
-				nc.last_hit_dmg = hit_dmg
-				nc.last_hit_hp = hit_hp
-				nc.hitsplat_dmg = hit_dmg
-				nc.hitsplat_hp = hit_hp
-				nc.hitsplat_npc = tidx
-				nc.hitsplat_kind = tkind
-				nc.hitsplat_active = 1
-				nc.hitsplat_until_ns = now_ns + 1_800_000_000
-				nc.hitsplat_x = -1.0
-				nc.hitsplat_z = -1.0
-				nc.hitsplat_hp_max = 10
-				if tkind == 1 then
-					local found_slot: i32 = -1
-					local ni: u32 = 0
-					while ni < MAX_NET_NPCS do
-						if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == tidx then
-							found_slot = ni as i32
-							break
+						if slot < 0 and nd.move_kind == sync.MOVE_TELE then
+							fi = 0
+							while fi < MAX_NET_NPCS do
+								if nc.npcs[fi as usize].active == 0 then
+									slot = fi as i32
+									nc.npcs[fi as usize].active = 1
+									nc.npcs[fi as usize].entity_id = nd.npc_idx
+									nc.npcs[fi as usize].npc_type = nd.npc_type
+									nc.npcs[fi as usize].plane = nd.plane
+									nc.npcs[fi as usize].prev_x = nd.x
+									nc.npcs[fi as usize].prev_y = nd.y
+									nc.npcs[fi as usize].curr_x = nd.x
+									nc.npcs[fi as usize].curr_y = nd.y
+									break
+								end
+								fi += 1
+							end
+						end
+						if slot >= 0 then
+							if seen[slot as usize] ~= 0 then
+								disconnect_internal(nc, false)
+								return -1
+							end
+							nc.npcs[slot as usize].npc_type = nd.npc_type
+							apply_npc_move(&nc.npcs[slot as usize], nd, now_ns)
+							seen[slot as usize] = 1
 						end
 						ni += 1
 					end
-					if found_slot < 0 then
-						ni = 0
+
+					si = 0
+					while si < MAX_NET_NPCS do
+						if seen[si as usize] == 0 then
+							nc.npcs[si as usize].active = 0
+						end
+						si += 1
+					end
+					nc.gni_count += 1
+				elseif hdr.opcode == proto.S2C_VARP_UPDATE then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local vid: u16 = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+					local vval: u32 = (nc.rx_pt[poff + 4] as u32) | ((nc.rx_pt[poff + 5] as u32) << 8) | ((nc.rx_pt[poff + 6] as u32) << 16) | ((nc.rx_pt[poff + 7] as u32) << 24)
+					nc.last_varp_id = vid
+					nc.last_varp_val = vval
+					if vid == 29 then
+						nc.cook_stage = vval
+					end
+					nc.varp_count += 1
+				elseif hdr.opcode == proto.S2C_SKILL_UPDATE then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local sid: u8 = nc.rx_pt[poff + 0]
+					local slvl: u8 = nc.rx_pt[poff + 1]
+					local sxp: u32 = (nc.rx_pt[poff + 4] as u32) | ((nc.rx_pt[poff + 5] as u32) << 8) | ((nc.rx_pt[poff + 6] as u32) << 16) | ((nc.rx_pt[poff + 7] as u32) << 24)
+					nc.last_skill_id = sid
+					nc.last_skill_lvl = slvl
+					nc.last_skill_xp = sxp
+					if sid < 24 then
+						nc.skill_lvl[sid as usize] = slvl
+						nc.skill_xp[sid as usize] = sxp
+					end
+					nc.skill_count += 1
+				elseif hdr.opcode == proto.S2C_CONTAINER_SLOT then
+					if hdr.length ~= 12 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local cid: u8 = nc.rx_pt[poff + 0]
+					local cslot: u8 = nc.rx_pt[poff + 1]
+					local citem: u32 = (nc.rx_pt[poff + 4] as u32) | ((nc.rx_pt[poff + 5] as u32) << 8) | ((nc.rx_pt[poff + 6] as u32) << 16) | ((nc.rx_pt[poff + 7] as u32) << 24)
+					local camt: u32 = (nc.rx_pt[poff + 8] as u32) | ((nc.rx_pt[poff + 9] as u32) << 8) | ((nc.rx_pt[poff + 10] as u32) << 16) | ((nc.rx_pt[poff + 11] as u32) << 24)
+					nc.last_cont_id = cid
+					nc.last_cont_slot = cslot
+					nc.last_cont_item = citem
+					nc.last_cont_amt = camt
+					if cid == 0 and cslot < 28 then
+						nc.inv_id[cslot as usize] = citem
+						nc.inv_amt[cslot as usize] = camt
+					elseif cid == 1 and cslot < 11 then
+						nc.equip_id[cslot as usize] = citem
+						nc.equip_amt[cslot as usize] = camt
+					elseif cid == 2 and cslot < 32 then
+						nc.bank_id[cslot as usize] = citem
+						nc.bank_amt[cslot as usize] = camt
+					end
+					nc.container_count += 1
+				elseif hdr.opcode == proto.S2C_COMBAT_HIT then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local tkind: u8 = nc.rx_pt[poff + 0]
+					local tidx: u8 = nc.rx_pt[poff + 1]
+					local hit_dmg: u16 = (nc.rx_pt[poff + 2] as u16) | ((nc.rx_pt[poff + 3] as u16) << 8)
+					local hit_hp: u16 = (nc.rx_pt[poff + 4] as u16) | ((nc.rx_pt[poff + 5] as u16) << 8)
+					nc.last_hit_dmg = hit_dmg
+					nc.last_hit_hp = hit_hp
+					nc.hitsplat_dmg = hit_dmg
+					nc.hitsplat_hp = hit_hp
+					nc.hitsplat_npc = tidx
+					nc.hitsplat_kind = tkind
+					nc.hitsplat_active = 1
+					nc.hitsplat_until_ns = now_ns + 1_800_000_000
+					nc.hitsplat_x = -1.0
+					nc.hitsplat_z = -1.0
+					nc.hitsplat_hp_max = 10
+					if tkind == 1 then
+						local found_slot: i32 = -1
+						local ni: u32 = 0
 						while ni < MAX_NET_NPCS do
-							if nc.npcs[ni as usize].entity_id ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == tidx then
+							if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].entity_id == (tidx as u16) then
 								found_slot = ni as i32
 								break
 							end
 							ni += 1
 						end
-					end
-					if found_slot >= 0 then
-						nc.hitsplat_x = (nc.npcs[found_slot as usize].curr_x as f32) + 0.5
-						nc.hitsplat_z = (nc.npcs[found_slot as usize].curr_y as f32) + 0.5
-						if nc.npcs[found_slot as usize].npc_type == 100 then
-							nc.hitsplat_hp_max = 5
+						if found_slot >= 0 then
+							nc.hitsplat_x = (nc.npcs[found_slot as usize].curr_x as f32) + 0.5
+							nc.hitsplat_z = (nc.npcs[found_slot as usize].curr_y as f32) + 0.5
+							if nc.npcs[found_slot as usize].npc_type == 100 then
+								nc.hitsplat_hp_max = 5
+							else
+								nc.hitsplat_hp_max = 10
+							end
+						end
+					elseif tkind == 0 then
+						nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
+						nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
+						if nc.hp_max > 0 then
+							nc.hitsplat_hp_max = nc.hp_max as u16
 						else
 							nc.hitsplat_hp_max = 10
 						end
 					end
-				elseif tkind == 0 then
-					nc.hitsplat_x = (nc.local_player.curr_x as f32) + 0.5
-					nc.hitsplat_z = (nc.local_player.curr_y as f32) + 0.5
-					if nc.hp_max > 0 then
-						nc.hitsplat_hp_max = nc.hp_max as u16
-					else
-						nc.hitsplat_hp_max = 10
+					nc.hit_count += 1
+				elseif hdr.opcode == proto.S2C_PLAYER_APPEARANCE then
+					if hdr.length ~= 20 then
+						disconnect_internal(nc, false)
+						return -1
 					end
-				end
-				nc.hit_count += 1
-			elseif hdr.opcode == proto.S2C_PLAYER_APPEARANCE then
-				if hdr.length ~= 20 then
-					net_client_disconnect(nc)
-					return -1
-				end
-				local pid: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-				if nc.logged_in ~= 0 and pid == nc.local_pid then
-					local ai: usize = 0
-					while ai < 16 do
-						nc.local_appearance[ai] = pt[poff + 4 + ai]
-						ai += 1
+					local pid: u16 = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+					if pid == nc.local_pid then
+						local ai: usize = 0
+						while ai < 16 do
+							nc.local_appearance[ai] = nc.rx_pt[poff + 4 + ai]
+							ai += 1
+						end
+						nc.appearance_dirty = 1
 					end
-					nc.appearance_dirty = 1
-				end
-			elseif hdr.opcode == proto.S2C_CHAT_MSG then
-				if hdr.length >= 1 then
-					local mlen: usize = pt[poff + 0] as usize
-					if mlen > (hdr.length as usize) - 1 then
-						mlen = (hdr.length as usize) - 1
+				elseif hdr.opcode == proto.S2C_CHAT_MSG then
+					if hdr.length >= 1 then
+						local mlen: usize = nc.rx_pt[poff + 0] as usize
+						if mlen > (hdr.length as usize) - 1 then
+							mlen = (hdr.length as usize) - 1
+						end
+						if mlen > 95 then
+							mlen = 95
+						end
+						local cbase: usize = ((nc.chat_msg_seq & 3) as usize) * 96
+						local ci: usize = 0
+						while ci < mlen do
+							local b: u8 = nc.rx_pt[poff + 1 + ci]
+							nc.chat_msg_buf[ci] = b
+							nc.chat_msgs[cbase + ci] = b
+							ci += 1
+						end
+						nc.chat_msg_buf[mlen] = 0
+						nc.chat_msgs[cbase + mlen] = 0
+						nc.chat_msg_seq += 1
 					end
-					if mlen > 95 then
-						mlen = 95
+				elseif hdr.opcode == proto.S2C_QUEST_MSG then
+					if hdr.length == 4 then
+						local qnpc: u16 = (nc.rx_pt[poff + 0] as u16) | ((nc.rx_pt[poff + 1] as u16) << 8)
+						local qkind: u8 = nc.rx_pt[poff + 2]
+						if qkind == proto.QUEST_MSG_OPEN_DIALOGUE then
+							nc.pending_dialogue_npc = qnpc
+							nc.pending_dialogue_open = 1
+						elseif qkind == proto.QUEST_MSG_OPEN_BANK then
+							nc.pending_bank_open = 1
+						end
 					end
-					local cbase: usize = ((nc.chat_msg_seq & 3) as usize) * 96
-					local ci: usize = 0
-					while ci < mlen do
-						local b: u8 = pt[poff + 1 + ci]
-						nc.chat_msg_buf[ci] = b
-						nc.chat_msgs[cbase + ci] = b
-						ci += 1
+				elseif hdr.opcode == proto.S2C_LOC_CHANGE then
+					if hdr.length == 12 then
+						local slot_i: usize = (nc.loc_change_seq & 63) as usize
+						local lc: *proto.PktLocChange = &nc.loc_changes[slot_i]
+						lc.obj_id  = (nc.rx_pt[poff + 0] as u32) | ((nc.rx_pt[poff + 1] as u32) << 8) | ((nc.rx_pt[poff + 2] as u32) << 16) | ((nc.rx_pt[poff + 3] as u32) << 24)
+						lc.orig_x  = nc.rx_pt[poff + 4]
+						lc.orig_y  = nc.rx_pt[poff + 5]
+						lc.cur_x   = nc.rx_pt[poff + 6]
+						lc.cur_y   = nc.rx_pt[poff + 7]
+						lc.plane   = nc.rx_pt[poff + 8]
+						lc.cur_rot = nc.rx_pt[poff + 9]
+						lc.toggled = nc.rx_pt[poff + 10]
+						lc._pad    = 0
+						nc.loc_change_seq += 1
 					end
-					nc.chat_msg_buf[mlen] = 0
-					nc.chat_msgs[cbase + mlen] = 0
-					nc.chat_msg_seq += 1
-				end
-			elseif hdr.opcode == proto.S2C_QUEST_MSG then
-				if hdr.length == 4 then
-					local qnpc: u16 = (pt[poff + 0] as u16) | ((pt[poff + 1] as u16) << 8)
-					local qkind: u8 = pt[poff + 2]
-					if qkind == proto.QUEST_MSG_OPEN_DIALOGUE then
-						nc.pending_dialogue_npc = qnpc
-						nc.pending_dialogue_open = 1
-					elseif qkind == proto.QUEST_MSG_OPEN_BANK then
-						nc.pending_bank_open = 1
-					end
-				end
-			elseif hdr.opcode == proto.S2C_LOC_CHANGE then
-				if hdr.length == 12 then
-					local slot_i: usize = (nc.loc_change_seq & 63) as usize
-					local lc: *proto.PktLocChange = &nc.loc_changes[slot_i]
-					lc.obj_id  = (pt[poff + 0] as u32) | ((pt[poff + 1] as u32) << 8) | ((pt[poff + 2] as u32) << 16) | ((pt[poff + 3] as u32) << 24)
-					lc.orig_x  = pt[poff + 4]
-					lc.orig_y  = pt[poff + 5]
-					lc.cur_x   = pt[poff + 6]
-					lc.cur_y   = pt[poff + 7]
-					lc.plane   = pt[poff + 8]
-					lc.cur_rot = pt[poff + 9]
-					lc.toggled = pt[poff + 10]
-					lc._pad    = 0
-					nc.loc_change_seq += 1
 				end
 			end
 
