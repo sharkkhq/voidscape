@@ -1040,6 +1040,9 @@ def _parse_overlay_def(buf: bytes) -> int:
     if rgb != 0 and rgb != 0xFFFF00FF:
         return rgb
     if sec_rgb != 0 and sec_rgb != 0xFFFF00FF:
+        # Magenta primaryRgb (0xFF00FF) means invisible in 3D; keep sec_rgb with alpha=0 for minimap only
+        if rgb == 0xFFFF00FF:
+            return sec_rgb & 0x00FFFFFF
         return sec_rgb
     return 0
 

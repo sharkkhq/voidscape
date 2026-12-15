@@ -734,6 +734,9 @@ region text
 			return rgb
 		end
 		if sec_rgb ~= 0 and sec_rgb ~= 0xFFFF00FF then
+			if rgb == 0xFFFF00FF then
+				return sec_rgb & 0x00FFFFFF
+			end
 			return sec_rgb
 		end
 		return 0

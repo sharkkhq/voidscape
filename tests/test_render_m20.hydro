@@ -524,6 +524,122 @@ region text
 		return rc
 	end
 
+	function test_upper_floors_unit(): i64
+		local h_mem: *u8  = vm.alloc_rw(32768)
+		local u_mem: *u8  = vm.alloc_rw(24576)
+		local rt_mem: *u8 = vm.alloc_rw(UNIT_RT_ALLOC_BYTES)
+		local pal_mem: *u8 = vm.alloc_rw(4096)
+		if (h_mem as u64) == 0 or (u_mem as u64) == 0 or (rt_mem as u64) == 0 or (pal_mem as u64) == 0 then
+			if (h_mem as u64) ~= 0 then vm.free(h_mem, 32768) end
+			if (u_mem as u64) ~= 0 then vm.free(u_mem, 24576) end
+			if (rt_mem as u64) ~= 0 then vm.free(rt_mem, UNIT_RT_ALLOC_BYTES) end
+			if (pal_mem as u64) ~= 0 then vm.free(pal_mem, 4096) end
+			return 60
+		end
+		smem.zero(h_mem, 32768)
+		smem.zero(u_mem, 24576)
+		smem.zero(pal_mem, 4096)
+
+		local heights: *i16 = (h_mem as u64) as *i16
+		local utiles: *u16  = (u_mem as u64) as *u16
+		local pal: *rs578.Rs578Palette = (pal_mem as u64) as *rs578.Rs578Palette
+		pal.loaded = 1
+		pal.overlay_rgb[171] = 0xFF787060
+		pal.overlay_rgb[42]  = 0x00000000
+		pal.overlay_rgb[161] = 0x00654D0B
+
+		// Flat Plane 1 stone floor at y = 4.75 (Q8 = 1216) covering (14..16, 17..19)
+		local tz: usize = 16
+		while tz <= 20 do
+			local tx: usize = 13
+			while tx <= 18 do
+				heights[4096 + ((tz << 6) | tx)] = 1216
+				tx += 1
+			end
+			tz += 1
+		end
+		// Solid stone square at (15,18), diagonal tower corner at (14,18), transparent magenta overlays at (16,18) & (15,19)
+		utiles[(18 << 6) | 15] = 171
+		utiles[(18 << 6) | 14] = 171 | (1 << 8)
+		utiles[(18 << 6) | 16] = 42
+		utiles[(19 << 6) | 15] = 161
+
+		local rt: rast.RenderTarget3D
+		init_rt(&rt, rt_mem, UNIT_RT_W, UNIT_RT_H, UNIT_RT_PLANE_STRIDE)
+		local desc: rast.UpperFloorsDesc
+		desc.heights_raw  = heights as *const i16
+		desc.upper_tiles  = utiles as *const u16
+		desc.pal          = pal as *const rs578.Rs578Palette
+		desc.active_plane = 0
+		desc.max_plane    = 1
+
+		local rc: i64 = 0
+		local cam: cam_mod.OrbitCamera
+		local sky: u32 = 0xFF87CEEB
+		local mid_idx: usize = ((UNIT_RT_H / 2) as usize) * (UNIT_RT_W as usize) + ((UNIT_RT_W / 2) as usize)
+
+		// A. View from above (eye_y > 4.75): must rasterize lit top stone floor
+		cam_mod.camera_init(&cam, 15.5, 4.75, 18.5)
+		cam.dist = 4.0
+		cam.pitch_rad = 0.9
+		cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+		rast.rt3d_clear(&rt, sky)
+		rast.render_upper_floors(&rt, &cam, &desc)
+		local top_px: u32 = rt.color[mid_idx]
+		local top_r: u32 = (top_px >> 16) & 0xFF
+		if top_px == sky or rt.depth[mid_idx] >= 1.0 then
+			rc = 61
+		end
+
+		// B. View from underneath (eye_y < 4.75): must rasterize solid darkened ceiling (no see-through!)
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 15.5, 4.75, 18.5)
+			cam.dist = 3.0
+			cam.pitch_rad = -0.6
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors(&rt, &cam, &desc)
+			local bot_px: u32 = rt.color[mid_idx]
+			local bot_r: u32 = (bot_px >> 16) & 0xFF
+			if bot_px == sky or rt.depth[mid_idx] >= 1.0 or bot_r >= top_r then
+				rc = 62
+			end
+		end
+
+		// C. Transparent alpha=0 overlays (ov=42 and ov=161) must NOT draw any 3D floor pixels
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 16.5, 4.75, 18.5)
+			cam.dist = 2.0
+			cam.pitch_rad = 1.15
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors(&rt, &cam, &desc)
+			if rt.depth[mid_idx] < 1.0 then
+				rc = 63
+			end
+		end
+
+		// D. max_plane == 0 (under_roof on Plane 0) must render nothing
+		if rc == 0 then
+			desc.max_plane = 0
+			cam_mod.camera_init(&cam, 15.5, 4.75, 18.5)
+			cam.dist = 4.0
+			cam.pitch_rad = 0.9
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors(&rt, &cam, &desc)
+			if rt.depth[mid_idx] < 1.0 then
+				rc = 64
+			end
+		end
+
+		vm.free(pal_mem, 4096)
+		vm.free(rt_mem, UNIT_RT_ALLOC_BYTES)
+		vm.free(u_mem, 24576)
+		vm.free(h_mem, 32768)
+		return rc
+	end
+
 	export function run_test(): i64
 		local fp_guard: f64 = 1.0
 		if fp_guard < 0.0 then
@@ -531,6 +647,10 @@ region text
 		end
 
 		local rc: i64 = test_standalone_unit()
+		if rc ~= 0 then
+			return rc
+		end
+		rc = test_upper_floors_unit()
 		if rc ~= 0 then
 			return rc
 		end

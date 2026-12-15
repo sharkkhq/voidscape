@@ -23,6 +23,7 @@ const VPAK_TMP_MODEL_BYTES: usize   = 32768
 const VPAK_REGION_MAP_BYTES: usize  = 114688
 const VPAK_HEIGHTS_BYTES: usize     = 32768
 const VPAK_FLAGS_BYTES: usize       = 16384
+const VPAK_UPPER_TILES_BYTES: usize = 24576
 const VPAK_BLENDED_UNDERLAY_BYTES: usize = 16384
 const VPAK_INVALID_MODEL_IDX: u32   = 0xFFFFFFFF
 
@@ -202,6 +203,8 @@ export struct VpakScene
 	item_icon_count:       u32
 	_item_icon_pad:        u32
 	player_equip_hash:     u64
+	upper_tiles:           *u16
+	upper_tiles_alloc:     usize
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -945,6 +948,9 @@ region text
 		if sc.flags_raw ~= (0 as *u8) and sc.flags_alloc > 0 then
 			vm.free(sc.flags_raw, sc.flags_alloc)
 		end
+		if sc.upper_tiles ~= (0 as *u16) and sc.upper_tiles_alloc > 0 then
+			vm.free(sc.upper_tiles as *u8, sc.upper_tiles_alloc)
+		end
 		if sc.model_bound_r ~= (0 as *u8) and sc.model_bound_alloc > 0 then
 			vm.free(sc.model_bound_r, sc.model_bound_alloc)
 		end
@@ -981,6 +987,8 @@ region text
 		sc.heights_alloc = 0
 		sc.flags_raw = 0 as *u8
 		sc.flags_alloc = 0
+		sc.upper_tiles = 0 as *u16
+		sc.upper_tiles_alloc = 0
 		sc.model_bound_r = 0 as *u8
 		sc.model_bound_alloc = 0
 		sc.model_ndotl_off = 0 as *u32
@@ -1504,6 +1512,35 @@ region text
 			smem.copy(flags_mem, ptr_add_const(scratch as *const u8, 98304), VPAK_FLAGS_BYTES)
 			sc.flags_raw = flags_mem
 			sc.flags_alloc = VPAK_FLAGS_BYTES
+		end
+		local upper_mem: *u8 = vm.alloc_rw(VPAK_UPPER_TILES_BYTES)
+		if upper_mem ~= (0 as *u8) then
+			local ut: *u16 = (upper_mem as u64) as *u16
+			local usrc: *const u8 = scratch as *const u8
+			local up: usize = 1
+			while up < 4 do
+				local pbase: usize = up << 12
+				local dst_base: usize = (up - 1) << 12
+				local uidx: usize = 0
+				while uidx < 4096 do
+					if up == 1 and (usrc[102400 + uidx] & 2) ~= 0 then
+						ut[dst_base | uidx] = 0
+					else
+						local uov: u16 = usrc[49152 + pbase + uidx] as u16
+						if uov ~= 0 then
+							local ush: u16 = (usrc[65536 + pbase + uidx] & 15) as u16
+							local urt: u16 = (usrc[81920 + pbase + uidx] & 3) as u16
+							ut[dst_base | uidx] = uov | (ush << 8) | (urt << 12)
+						else
+							ut[dst_base | uidx] = 0
+						end
+					end
+					uidx += 1
+				end
+				up += 1
+			end
+			sc.upper_tiles = ut
+			sc.upper_tiles_alloc = VPAK_UPPER_TILES_BYTES
 		end
 
 		// Populate TerrainChunk identically to rs578_decode_map_buf (including RS2 plane-1 bridge rule)
@@ -2187,6 +2224,84 @@ region text
 		return ((h00 + h10 + h01 + h11) as f32) * 0.0009765625
 	end
 
+	function tile_cam_under_roof(sc: *const VpakScene, px: f32, py: f32, pz: f32, active_plane: u32): bool
+		if px >= 0.0 and 63.99 >= px and pz >= 0.0 and 63.99 >= pz then
+			local ctx: i32 = px as i32
+			local ctz: i32 = pz as i32
+			local cfidx: usize = ((active_plane as usize) << 12) | (((ctz as usize) << 6) | (ctx as usize))
+			if (sc.flags_raw[cfidx] & 4) ~= 0 then
+				local cam_ground_y: f32 = (sc.heights_raw[cfidx] as f32) * 0.00390625
+				if py - cam_ground_y < 6.25 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	// Authentic RS2 roof visibility check: hides upper floors & roofs whenever the player stands
+	// under a roofed tile (flags & 4) OR the camera eye / camera-to-player ray enters a roofed
+	// building below its roofline.
+	function scene_is_under_roof(sc: *const VpakScene, cam: *const cam_mod.OrbitCamera, cx: f32, cz: f32, active_plane: u32): bool
+		if sc == (0 as *const VpakScene) or sc.flags_raw == (0 as *u8) or active_plane >= 4 then
+			return false
+		end
+		local ptx: i32 = cx as i32
+		local ptz: i32 = cz as i32
+		if ptx < 0 then ptx = 0 elseif ptx > 63 then ptx = 63 end
+		if ptz < 0 then ptz = 0 elseif ptz > 63 then ptz = 63 end
+		local fidx: usize = ((active_plane as usize) << 12) | (((ptz as usize) << 6) | (ptx as usize))
+		if (sc.flags_raw[fidx] & 4) ~= 0 then
+			return true
+		end
+		if cam ~= (0 as *const cam_mod.OrbitCamera) and sc.heights_raw ~= (0 as *i16) then
+			if tile_cam_under_roof(sc, cam.eye_x, cam.eye_y, cam.eye_z, active_plane) then
+				return true
+			end
+			local mx: f32 = cam.target_x + (cam.eye_x - cam.target_x) * 0.5
+			local my: f32 = cam.target_y + (cam.eye_y - cam.target_y) * 0.5
+			local mz: f32 = cam.target_z + (cam.eye_z - cam.target_z) * 0.5
+			if tile_cam_under_roof(sc, mx, my, mz, active_plane) then
+				return true
+			end
+			local qx: f32 = cam.target_x + (cam.eye_x - cam.target_x) * 0.25
+			local qy: f32 = cam.target_y + (cam.eye_y - cam.target_y) * 0.25
+			local qz: f32 = cam.target_z + (cam.eye_z - cam.target_z) * 0.25
+			if tile_cam_under_roof(sc, qx, qy, qz, active_plane) then
+				return true
+			end
+		end
+		return false
+	end
+
+	// Renders RS2 upper-story floor slabs (planes 1..3) respecting active_plane & roof visibility.
+	export function vpak_scene_render_upper_floors(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, pal: *const rs578.Rs578Palette, center_packed: u64, active_plane: u32)
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.has_region == 0 then
+			return
+		end
+		if sc.heights_raw == (0 as *i16) or sc.upper_tiles == (0 as *u16) then
+			return
+		end
+		local ap: u32 = active_plane & 3
+		local cx: f32 = (((center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local cz: f32 = ((((center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local under_roof: bool = scene_is_under_roof(sc, cam, cx, cz, ap)
+		local max_p: u32 = 3
+		if under_roof then
+			max_p = ap
+		end
+		if max_p == 0 then
+			return
+		end
+		local desc: rast.UpperFloorsDesc
+		desc.heights_raw  = sc.heights_raw as *const i16
+		desc.upper_tiles  = sc.upper_tiles as *const u16
+		desc.pal          = pal
+		desc.active_plane = ap
+		desc.max_plane    = max_p
+		rast.render_upper_floors(rt, cam, &desc)
+	end
+
 	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32)
 	// with real Build 578 animated scenery + wind-swaying foliage at anim_ms (hi32 of plane_and_ms).
 	export function vpak_scene_render_anim(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr.TerrainChunk, center_packed: u64, plane_and_ms: u64)
@@ -2237,15 +2352,7 @@ region text
 		local has_hoisted: bool = sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32)
 		local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
 
-		local under_roof: bool = false
-		if sc.flags_raw ~= (0 as *u8) and active_plane < 4 then
-			local ptx: i32 = cx as i32
-			local ptz: i32 = cz as i32
-			if ptx < 0 then ptx = 0 elseif ptx > 63 then ptx = 63 end
-			if ptz < 0 then ptz = 0 elseif ptz > 63 then ptz = 63 end
-			local fidx: usize = ((active_plane as usize) << 12) | (((ptz as usize) << 6) | (ptx as usize))
-			under_roof = (sc.flags_raw[fidx] & 4) ~= 0
-		end
+		local under_roof: bool = scene_is_under_roof(sc, cam, cx, cz, active_plane)
 
 		local xf: rast.RsModelXform
 		xf.scale = 1.0

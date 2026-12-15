@@ -177,6 +177,20 @@ const assert(offsetof(RsModelWindCtx, vscratch) == 0)
 const assert(offsetof(RsModelWindCtx, face_ndotl) == 8)
 const assert(offsetof(RsModelWindCtx, wind_packed) == 16)
 
+export struct UpperFloorsDesc
+	heights_raw:  *const i16
+	upper_tiles:  *const u16
+	pal:          *const rs578.Rs578Palette
+	active_plane: u32
+	max_plane:    u32
+end
+const assert(sizeof(UpperFloorsDesc) == 32)
+const assert(offsetof(UpperFloorsDesc, heights_raw) == 0)
+const assert(offsetof(UpperFloorsDesc, upper_tiles) == 8)
+const assert(offsetof(UpperFloorsDesc, pal) == 16)
+const assert(offsetof(UpperFloorsDesc, active_plane) == 24)
+const assert(offsetof(UpperFloorsDesc, max_plane) == 28)
+
 const FOG_HORIZON_RGBA: u32 = 0xFFB8CFE0
 const TERRAIN_VIEW_RADIUS: i32 = 64
 
@@ -479,7 +493,7 @@ region text
 		end
 	end
 
-	function project_clip_raster_tri(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, final_col: u32, pick_id: u32)
+	function project_clip_raster_tri_ex(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, final_col: u32, pick_id: u32, two_sided: u8)
 		local in_c: [12]f32
 		local ok0: bool = false
 		local ok1: bool = false
@@ -538,7 +552,7 @@ region text
 			s9[6] = (in_c[8] * iw2 * 0.5 + 0.5) * wf
 			s9[7] = (0.5 - in_c[9] * iw2 * 0.5) * hf
 			s9[8] = in_c[10] * iw2
-			raster_screen_tri_ex(rt, &s9[0], final_col, pick_id, 0)
+			raster_screen_tri_ex(rt, &s9[0], final_col, pick_id, two_sided)
 			return
 		end
 
@@ -547,7 +561,11 @@ region text
 			return
 		end
 
-		clip_raster_homog_tri(rt, &in_c[0], final_col, pick_id, 0)
+		clip_raster_homog_tri(rt, &in_c[0], final_col, pick_id, two_sided)
+	end
+
+	function project_clip_raster_tri(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, final_col: u32, pick_id: u32)
+		project_clip_raster_tri_ex(rt, cam, verts_xyz, final_col, pick_id, 0)
 	end
 
 	export function draw_tri_3d(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, verts_xyz: *const f32, rgba: u32, pick_id: u32)
@@ -1451,7 +1469,7 @@ region text
 						local ov: u8 = chunk.tiles[tile_idx].overlay_id
 						local shape: u8 = chunk.tiles[tile_idx].shape
 						local rot: u8 = chunk.tiles[tile_idx].rot & 3
-						local has_ov: bool = ov > 0 and pal.overlay_rgb[ov as usize] ~= 0
+						local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
 						local is_water: bool = is_tile_water(chunk, pal, utx, utz)
 						local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
 
@@ -1590,6 +1608,190 @@ region text
 			return
 		end
 		render_terrain_visible_pal_anim(rt, cam, chunk, pal, tick * 600, 0 as *const u32)
+	end
+
+	// Renders RS2 upper-story floor slabs (planes 1..desc.max_plane) two-sided:
+	// sun-lit top surface when viewed from above, shaded interior ceiling when viewed from below.
+	export function render_upper_floors(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, desc: *const UpperFloorsDesc)
+		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
+			return
+		end
+		if (cam as u64) == 0 or (desc as u64) == 0 then
+			return
+		end
+		if rt.width == 0 or rt.height == 0 or rt.width > 32768 or rt.height > 32768 or rt.stride_px < rt.width then
+			return
+		end
+		if (desc.heights_raw as u64) == 0 or (desc.upper_tiles as u64) == 0 or (desc.pal as u64) == 0 or desc.pal.loaded == 0 then
+			return
+		end
+		local max_p: u32 = desc.max_plane
+		if max_p == 0 then
+			return
+		end
+		if max_p > 3 then
+			max_p = 3
+		end
+
+		local half_wf: f32 = (rt.width as f32) * 0.5
+		local half_hf: f32 = (rt.height as f32) * 0.5
+		local eye_x: f32 = cam.eye_x
+		local eye_y: f32 = cam.eye_y
+		local eye_z: f32 = cam.eye_z
+		local top_light: u32 = sun_light_q8(0.0, 1.0, 0.0)
+		local heights: *const i16 = desc.heights_raw
+		local utiles: *const u16 = desc.upper_tiles
+		local pal: *const rs578.Rs578Palette = desc.pal
+		local act_p: u32 = desc.active_plane
+
+		local wx4: [4]f32
+		local wy4: [4]f32
+		local wz4: [4]f32
+		local sx4: [4]f32
+		local sy4: [4]f32
+		local sz4: [4]f32
+		local ok4: [4]u8
+		local tri: [9]f32
+		local targs: TriFastArgs
+		targs.rt        = rt
+		targs.s9        = &tri[0]
+		targs.two_sided = 1
+		targs._pad      = 0
+
+		local pl: u32 = 1
+		while pl <= max_p do
+			local hbase: usize = (pl as usize) << 12
+			local ubase: usize = ((pl - 1) as usize) << 12
+			local tz: u32 = 0
+			while tz < 63 do
+				local z_row: usize = (tz as usize) << 6
+				local zp_row: usize = ((tz + 1) as usize) << 6
+				local fz0: f32 = tz as f32
+				local fz1: f32 = (tz + 1) as f32
+				local tx: u32 = 0
+				while tx < 63 do
+					local idx: usize = z_row | (tx as usize)
+					local packed: u16 = utiles[ubase | idx]
+					if packed ~= 0 then
+						local ov: usize = (packed & 0xFF) as usize
+						local base_col: u32 = pal.overlay_rgb[ov]
+						if (base_col >> 24) ~= 0 then
+							local shape: u32 = ((packed >> 8) & 15) as u32
+							local rot: u32 = ((packed >> 12) & 3) as u32
+							local h00: f32 = (heights[hbase | idx] as f32) * 0.00390625
+							local h10: f32 = (heights[hbase | (z_row | ((tx + 1) as usize))] as f32) * 0.00390625
+							local h01: f32 = (heights[hbase | (zp_row | (tx as usize))] as f32) * 0.00390625
+							local h11: f32 = (heights[hbase | (zp_row | ((tx + 1) as usize))] as f32) * 0.00390625
+							local fx0: f32 = tx as f32
+							local fx1: f32 = (tx + 1) as f32
+
+							// Cyclic corner order [0=SW, 1=NW, 2=NE, 3=SE] matching raster_shaped_tile
+							wx4[0] = fx0; wy4[0] = h00; wz4[0] = fz0
+							wx4[1] = fx0; wy4[1] = h01; wz4[1] = fz1
+							wx4[2] = fx1; wy4[2] = h11; wz4[2] = fz1
+							wx4[3] = fx1; wy4[3] = h10; wz4[3] = fz0
+
+							local ci: usize = 0
+							while ci < 4 do
+								local vx: f32 = wx4[ci]
+								local vy: f32 = wy4[ci]
+								local vz: f32 = wz4[ci]
+								local ccx: f32 = cam.view_proj[0] * vx + cam.view_proj[4] * vy + cam.view_proj[8] * vz + cam.view_proj[12]
+								local ccy: f32 = cam.view_proj[1] * vx + cam.view_proj[5] * vy + cam.view_proj[9] * vz + cam.view_proj[13]
+								local ccz: f32 = cam.view_proj[2] * vx + cam.view_proj[6] * vy + cam.view_proj[10] * vz + cam.view_proj[14]
+								local ccw: f32 = cam.view_proj[3] * vx + cam.view_proj[7] * vy + cam.view_proj[11] * vz + cam.view_proj[15]
+								local oc: u8 = 0
+								if not (ccw > 0.0001 and ccz >= 0.0 and 1.0e15 >= ccw and clip_finite(ccx) and clip_finite(ccy) and clip_finite(ccz)) then
+									oc = 16
+									sx4[ci] = 0.0; sy4[ci] = 0.0; sz4[ci] = 1.0
+								else
+									if ccx < -ccw then oc = oc | 1 end
+									if ccx > ccw then oc = oc | 2 end
+									if ccy < -ccw then oc = oc | 4 end
+									if ccy > ccw then oc = oc | 8 end
+									local iw: f32 = 1.0 / ccw
+									sx4[ci] = (ccx * iw + 1.0) * half_wf
+									sy4[ci] = (1.0 - ccy * iw) * half_hf
+									sz4[ci] = ccz * iw
+								end
+								ok4[ci] = oc
+								ci += 1
+							end
+
+							if (ok4[0] & ok4[1] & ok4[2] & ok4[3]) == 0 then
+								// Lit top floor from above; shaded dark stone/timber ceiling from underneath
+								local final_col: u32 = shade_rgba(base_col, top_light)
+								if eye_y < h00 then
+									final_col = shade_rgba(base_col, 96)
+								end
+								local fdx: f32 = (fx0 + 0.5) - eye_x
+								local fdy: f32 = h00 - eye_y
+								local fdz: f32 = (fz0 + 0.5) - eye_z
+								local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
+								if fdist_sq > 1296.0 and 1.0e15 >= fdist_sq then
+									local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
+									local fog_f: f32 = (fdist - 36.0) * 0.03846154
+									if fog_f > 1.0 then fog_f = 1.0 end
+									if fog_f > 0.0 then
+										final_col = lerp_rgba(final_col, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
+									end
+								end
+
+								local pid: u32 = 0
+								if pl == act_p then
+									pid = pick_pack(terr_mod.PICK_TILE, (tx << 6) | tz, 0)
+								end
+								local all_front: bool = ((ok4[0] | ok4[1] | ok4[2] | ok4[3]) & 16) == 0
+
+								if shape == 1 then
+									local r0: usize = rot as usize
+									local r1: usize = (r0 + 1) & 3
+									local r3: usize = (r0 + 3) & 3
+									if all_front then
+										targs.final_col = final_col
+										targs.pick_id   = pid
+										tri[0] = sx4[r3]; tri[1] = sy4[r3]; tri[2] = sz4[r3]
+										tri[3] = sx4[r0]; tri[4] = sy4[r0]; tri[5] = sz4[r0]
+										tri[6] = sx4[r1]; tri[7] = sy4[r1]; tri[8] = sz4[r1]
+										rfast.raster_tri_fast(&targs as *const u8)
+									else
+										tri[0] = wx4[r3]; tri[1] = wy4[r3]; tri[2] = wz4[r3]
+										tri[3] = wx4[r0]; tri[4] = wy4[r0]; tri[5] = wz4[r0]
+										tri[6] = wx4[r1]; tri[7] = wy4[r1]; tri[8] = wz4[r1]
+										project_clip_raster_tri_ex(rt, cam, &tri[0], final_col, pid, 1)
+									end
+								else
+									if all_front then
+										targs.final_col = final_col
+										targs.pick_id   = pid
+										tri[0] = sx4[0]; tri[1] = sy4[0]; tri[2] = sz4[0]
+										tri[3] = sx4[1]; tri[4] = sy4[1]; tri[5] = sz4[1]
+										tri[6] = sx4[3]; tri[7] = sy4[3]; tri[8] = sz4[3]
+										rfast.raster_tri_fast(&targs as *const u8)
+
+										tri[0] = sx4[3]; tri[1] = sy4[3]; tri[2] = sz4[3]
+										tri[6] = sx4[2]; tri[7] = sy4[2]; tri[8] = sz4[2]
+										rfast.raster_tri_fast(&targs as *const u8)
+									else
+										tri[0] = wx4[0]; tri[1] = wy4[0]; tri[2] = wz4[0]
+										tri[3] = wx4[1]; tri[4] = wy4[1]; tri[5] = wz4[1]
+										tri[6] = wx4[3]; tri[7] = wy4[3]; tri[8] = wz4[3]
+										project_clip_raster_tri_ex(rt, cam, &tri[0], final_col, pid, 1)
+
+										tri[0] = wx4[3]; tri[1] = wy4[3]; tri[2] = wz4[3]
+										tri[6] = wx4[2]; tri[7] = wy4[2]; tri[8] = wz4[2]
+										project_clip_raster_tri_ex(rt, cam, &tri[0], final_col, pid, 1)
+									end
+								end
+							end
+						end
+					end
+					tx += 1
+				end
+				tz += 1
+			end
+			pl += 1
+		end
 	end
 
 	function model_face_color(model: *const rs578.Rs578Model, fi: u32, lsun: *const f32, xf: *const RsModelXform, fog_q8: u32): u32
