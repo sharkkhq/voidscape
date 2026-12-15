@@ -355,6 +355,9 @@ region text
 		if not ok_si then
 			return -2
 		end
+		if self_idx == 0 then
+			return -12
+		end
 		out_self.player_idx = self_idx as u16
 
 		local self_has_mask: u8 = 0
@@ -383,6 +386,19 @@ region text
 			if not ok_pi then
 				return -7
 			end
+			if pidx == 0 then
+				return -13
+			end
+			if (pidx as u16) == out_self.player_idx then
+				return -14
+			end
+			local j: u32 = 0
+			while j < i do
+				if out_others[j as usize].player_idx == (pidx as u16) then
+					return -14
+				end
+				j += 1
+			end
 			dst_p.player_idx = pidx as u16
 			local hm: u8 = 0
 			if not read_player_move_bits(br, dst_p, &hm) then
@@ -392,7 +408,14 @@ region text
 			i += 1
 		end
 
-		// Byte-align into Phase B
+		// Verify sub-byte alignment padding bits are zero, then byte-align into Phase B
+		local pad_bits: u32 = (bs.bits_remaining(br) & 7) as u32
+		if pad_bits ~= 0 then
+			local pad_val, ok_pad = bs.read_msb(br, pad_bits)
+			if not ok_pad or pad_val ~= 0 then
+				return -15
+			end
+		end
 		bs.align_byte(br)
 		local rem_bits: u64 = bs.bits_remaining(br)
 		local rem_bytes: usize = (rem_bits >> 3) as usize
@@ -416,6 +439,10 @@ region text
 				end
 			end
 			i += 1
+		end
+
+		if pos ~= len then
+			return -16
 		end
 
 		return count_u32 as i32
@@ -574,6 +601,13 @@ region text
 			if not ok0 then
 				return -5
 			end
+			local j: u32 = 0
+			while j < i do
+				if out_npcs[j as usize].npc_idx == (nidx as u16) then
+					return -22
+				end
+				j += 1
+			end
 			local ntype, ok1 = bs.read_msb(br, 14)
 			if not ok1 then
 				return -6
@@ -649,6 +683,13 @@ region text
 			i += 1
 		end
 
+		local pad_bits: u32 = (bs.bits_remaining(br) & 7) as u32
+		if pad_bits ~= 0 then
+			local pad_val, ok_pad = bs.read_msb(br, pad_bits)
+			if not ok_pad or pad_val ~= 0 then
+				return -23
+			end
+		end
 		bs.align_byte(br)
 		local rem_bits: u64 = bs.bits_remaining(br)
 		local rem_bytes: usize = (rem_bits >> 3) as usize
@@ -674,6 +715,10 @@ region text
 				pos += 3
 			end
 			i += 1
+		end
+
+		if pos ~= len then
+			return -24
 		end
 
 		return count_u32 as i32

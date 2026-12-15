@@ -164,6 +164,7 @@ rdata_start:
 	emit ostime.rdata
 	emit vm.rdata
 	emit osnet.rdata
+	emit nbsend.rdata
 	emit poll.rdata
 	emit rng.rdata
 	align 8
@@ -172,6 +173,7 @@ iat_start:
 	emit ostime.iat
 	emit vm.iat
 	emit osnet.iat
+	emit nbsend.iat
 	emit poll.iat
 	emit rng.iat
 iat_end:
@@ -181,6 +183,7 @@ idt_start:
 	emit ostime.idt
 	emit vm.idt
 	emit osnet.idt
+	emit nbsend.idt
 	emit poll.idt
 	emit rng.idt
 	fill 20, 0

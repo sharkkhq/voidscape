@@ -291,9 +291,10 @@ def main():
         # Attacker connects directly and spams C2S_SET_APPEARANCE (each broadcasts 40B to victim's 8192B tx_buf + small SO_RCVBUF)
         spam_res = run_driver("appearance-spam", port, arg=3000, timeout=10.0)
         time.sleep(0.25)
+        closed_during_spam = proxy.server_closed_s2c.is_set()
         proxy.pause_s2c.clear()
         v_out, _ = victim_p.communicate(timeout=5.0)
-        server_kicked = proxy.server_closed_s2c.is_set() or ("DISCONNECTED_BY_SERVER" in v_out)
+        server_kicked = closed_during_spam or ("DISCONNECTED_BY_SERVER" in v_out)
         proxy.close()
         if server_kicked:
             print(f"[CAUGHT] live_slow_reader_victim_kick: attacker spamming C2S_SET_APPEARANCE ({spam_res.stdout.strip()}) caused server to kick innocent slow-reading victim!")
@@ -338,20 +339,25 @@ def main():
         srv2.stop()
 
     # 8. Live Expired Ed25519 SessionToken Resurrection on Server Restart
+    db_tok = os.path.join(TMP_DIR, "live_tok.kkv")
+    if os.path.exists(db_tok):
+        os.remove(db_tok)
     gen = run_driver("token-gen")
     pubkey = gen.stdout.strip().split("=", 1)[1]
-    srv = ManagedServer(auth_pubkey=pubkey)
+    srv = ManagedServer(save_db=db_tok, auth_pubkey=pubkey)
     port = srv.start()
     r_fresh = run_driver("token-login", port)
     time.sleep(2.1)  # advance > 3 ticks (expires_tick = 2)
     r_exp = run_driver("token-login", port)
     srv.stop()
-    # Restart server (world.tick_count resets to 0!)
-    srv2 = ManagedServer(auth_pubkey=pubkey)
+    # Restart server with same save-db (world.tick_count must resume monotonically!)
+    srv2 = ManagedServer(save_db=db_tok, auth_pubkey=pubkey)
     port2 = srv2.start()
     r_resurrect = run_driver("token-login", port2)
     srv2.stop()
-    if r_fresh.returncode == 0 and r_exp.returncode != 0 and r_resurrect.returncode == 0:
+    if r_fresh.returncode == 0 and r_exp.returncode != 0 and r_resurrect.returncode != 0:
+        print("[HOLD] live_token_resurrect: expired Ed25519 SessionToken stayed rejected after server restart (monotonic persisted tick_count)")
+    elif r_fresh.returncode == 0 and r_exp.returncode != 0 and r_resurrect.returncode == 0:
         print("[CAUGHT] live_token_resurrect: expired Ed25519 SessionToken (expires_tick=2) was rejected at tick>=3, then ACCEPTED again after server restart reset tick_count=0!")
     else:
         print(f"[INFO] live_token_resurrect: fresh={r_fresh.returncode} exp={r_exp.returncode} restart={r_resurrect.returncode}")

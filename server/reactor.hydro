@@ -43,33 +43,39 @@ export const POLLER_MEM_QWORDS: usize  = 256
 export const POLLER_MEM_BYTES: usize   = 2048
 
 const LISTEN_USER_DATA: u64 = 0xFFFF
+const STOP_USER_DATA: u64   = 0xFFFE
+const MAX_ACCEPTS_PER_STEP: u32 = 16
+const MAX_FRAMES_PER_DRAIN: u32 = 32
+const MAX_WALKS_PER_TICK: u8    = 4
 
 export struct ConnSlot
-	fd:            i64
-	deadline_ns:   u64
-	account_id:    u64
-	pid:           u32
-	rx_len:        u32
-	state:         u8
-	_pad0:         u8
-	known_players: u16
-	known_npcs:    u16
-	_pad1:         u16
-	hs:            noise.NoiseState
-	tx:            noise.NoiseCipher
-	rx:            noise.NoiseCipher
-	rx_buf:        [600]u8
-	last_rx_ns:    u64
-	tx_head:       u32
-	tx_len:        u32
-	want_write:    u8
-	pend_kind:     u8
-	pend_opt:      u8
-	_pend_pad:     u8
-	pend_id:       u32
-	tx_buf:        [8192]u8
+	fd:                i64
+	deadline_ns:       u64
+	account_id:        u64
+	pid:               u32
+	rx_len:            u32
+	state:             u8
+	bank_open:         u8
+	known_players:     u16
+	known_npcs:        u16
+	dirty_appearances: u16
+	hs:                noise.NoiseState
+	tx:                noise.NoiseCipher
+	rx:                noise.NoiseCipher
+	rx_buf:            [600]u8
+	last_rx_ns:        u64
+	tx_head:           u32
+	tx_len:            u32
+	want_write:        u8
+	pend_kind:         u8
+	pend_opt:          u8
+	walk_budget:       u8
+	pend_id:           u32
+	tx_buf:            [8192]u8
+	tx_dyn:            *u8
+	tx_dyn_cap:        usize
 end
-const assert(sizeof(ConnSlot) == 9280)
+const assert(sizeof(ConnSlot) == 9296)
 const assert(alignof(ConnSlot) == 8)
 const assert(offsetof(ConnSlot, fd) == 0)
 const assert(offsetof(ConnSlot, deadline_ns) == 8)
@@ -105,11 +111,14 @@ export struct Reactor
 	idle_timeout_ns:    u64
 	auth_pub32:         [32]u8
 	require_auth_token: u8
-	_auth_pad:          [7]u8
+	stop_requested:     u8
+	_auth_pad:          [6]u8
 	poller_mem:         [256]u64
 	conns:              [15]ConnSlot
+	sig_fd:             i64
+	hot_lua_buf:        [4096]u8
 end
-const assert(sizeof(Reactor) == 141384)
+const assert(sizeof(Reactor) == 145728)
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
@@ -156,23 +165,86 @@ region text
 		return false
 	end
 
+	function tx_buf_ptr(slot: *ConnSlot): *u8
+		if slot.tx_dyn ~= (0 as *u8) and slot.tx_dyn_cap >= REACTOR_TX_BUF_CAP then
+			return slot.tx_dyn
+		end
+		return &slot.tx_buf[0]
+	end
+
+	function tx_buf_cap(slot: *ConnSlot): usize
+		if slot.tx_dyn ~= (0 as *u8) and slot.tx_dyn_cap >= REACTOR_TX_BUF_CAP then
+			return slot.tx_dyn_cap
+		end
+		return REACTOR_TX_BUF_CAP
+	end
+
+	function tx_free_dyn(slot: *ConnSlot)
+		if slot.tx_dyn ~= (0 as *u8) and slot.tx_dyn_cap > 0 then
+			vm.free(slot.tx_dyn, slot.tx_dyn_cap)
+			slot.tx_dyn = 0 as *u8
+			slot.tx_dyn_cap = 0
+		end
+	end
+
+	function tx_grow(slot: *ConnSlot, need_total: usize): bool
+		local cur_cap: usize = tx_buf_cap(slot)
+		local new_cap: usize = cur_cap * 2
+		if new_cap < 16384 then new_cap = 16384 end
+		while new_cap < need_total do
+			local next_c: usize = new_cap * 2
+			if next_c <= new_cap then
+				return false
+			end
+			new_cap = next_c
+		end
+		local nmem: *u8 = vm.alloc_rw(new_cap)
+		if nmem == (0 as *u8) then
+			return false
+		end
+		local cur_len: usize = slot.tx_len as usize
+		if cur_len > 0 then
+			local cur_ptr: *const u8 = tx_buf_ptr(slot) as *const u8
+			local head: usize = slot.tx_head as usize
+			local first: usize = cur_cap - head
+			if cur_len <= first then
+				smem.copy(nmem, ((cur_ptr as u64) + (head as u64)) as *const u8, cur_len)
+			else
+				smem.copy(nmem, ((cur_ptr as u64) + (head as u64)) as *const u8, first)
+				smem.copy(((nmem as u64) + (first as u64)) as *u8, cur_ptr, cur_len - first)
+			end
+		end
+		tx_free_dyn(slot)
+		slot.tx_dyn = nmem
+		slot.tx_dyn_cap = new_cap
+		slot.tx_head = 0
+		return true
+	end
+
 	function tx_enqueue(slot: *ConnSlot, data: *const u8, len: usize): bool
 		if len == 0 then
 			return true
 		end
-		if data == (0 as *const u8) or len > REACTOR_TX_BUF_CAP then
+		if data == (0 as *const u8) then
 			return false
 		end
-		if (slot.tx_len as usize) + len > REACTOR_TX_BUF_CAP then
-			return false
+		local need: usize = (slot.tx_len as usize) + len
+		local cap: usize = tx_buf_cap(slot)
+		if need > cap then
+			if not tx_grow(slot, need) then
+				return false
+			end
+			cap = tx_buf_cap(slot)
 		end
-		local tail: usize = ((slot.tx_head + slot.tx_len) & 8191) as usize
-		local first: usize = REACTOR_TX_BUF_CAP - tail
+		local buf: *u8 = tx_buf_ptr(slot)
+		local mask: usize = cap - 1
+		local tail: usize = (((slot.tx_head as usize) + (slot.tx_len as usize)) & mask)
+		local first: usize = cap - tail
 		if len <= first then
-			smem.copy(&slot.tx_buf[tail], data, len)
+			smem.copy(((buf as u64) + (tail as u64)) as *u8, data, len)
 		else
-			smem.copy(&slot.tx_buf[tail], data, first)
-			smem.copy(&slot.tx_buf[0], ((data as u64) + (first as u64)) as *const u8, len - first)
+			smem.copy(((buf as u64) + (tail as u64)) as *u8, data, first)
+			smem.copy(buf, ((data as u64) + (first as u64)) as *const u8, len - first)
 		end
 		slot.tx_len += len as u32
 		return true
@@ -180,18 +252,22 @@ region text
 
 	function tx_flush(r: *Reactor, slot: *ConnSlot, slot_idx: u32): i32
 		while slot.tx_len > 0 do
+			local buf: *u8 = tx_buf_ptr(slot)
+			local cap: usize = tx_buf_cap(slot)
+			local mask: usize = cap - 1
 			local head: usize = slot.tx_head as usize
 			local chunk: usize = slot.tx_len as usize
-			local contig: usize = REACTOR_TX_BUF_CAP - head
+			local contig: usize = cap - head
 			if chunk > contig then
 				chunk = contig
 			end
-			local n: isize = nbsend.send_some(slot.fd as i32, &slot.tx_buf[head], chunk)
+			local n: isize = nbsend.send_some(slot.fd as i32, ((buf as u64) + (head as u64)) as *const u8, chunk)
 			if n > 0 then
-				slot.tx_head = ((head + (n as usize)) & 8191) as u32
+				slot.tx_head = ((head + (n as usize)) & mask) as u32
 				slot.tx_len -= n as u32
 				if slot.tx_len == 0 then
 					slot.tx_head = 0
+					tx_free_dyn(slot)
 				end
 			elseif is_wouldblock(slot.fd, n) then
 				break
@@ -222,9 +298,6 @@ region text
 		if len > 0 and buf == (0 as *const u8) then
 			return false
 		end
-		if (slot.tx_len as usize) + 2 + len > REACTOR_TX_BUF_CAP then
-			return false
-		end
 		local hdr: [2]u8
 		local len16: u16 = len as u16
 		hdr[0] = (len16 & 0xFF) as u8
@@ -246,6 +319,11 @@ region text
 		local flen: usize = proto.frame_write(&pt[0], 512, opcode, payload, plen)
 		if flen == 0 then
 			return false
+		end
+		if (slot.tx_len as usize) + flen + 18 > tx_buf_cap(slot) then
+			if tx_flush(r, slot, slot_idx) < 0 then
+				return false
+			end
 		end
 		local wlen: usize = proto.noise_seal_frame(&slot.tx, &pt[0], flen, &wire[0], 544)
 		if wlen == 0 then
@@ -446,8 +524,8 @@ region text
 				if slot.account_id ~= 0 and r.persist ~= (0 as *persist.PersistStore) then
 					gameplay.sim_player_cancel_ge(r.sim, slot.pid)
 					local blob: persist.PlayerSaveBlob
-					if gameplay.sim_player_export_blob(r.sim, r.world, slot.pid, &blob) then
-						persist.persist_save_blob(r.persist, slot.account_id, &blob)
+					if gameplay.sim_player_export_blob_crashsafe(r.sim, r.world, slot.pid, &blob) then
+						persist.persist_save_blob_nosync(r.persist, slot.account_id, &blob)
 					end
 				end
 				gameplay.sim_player_clear(r.sim, slot.pid)
@@ -457,11 +535,13 @@ region text
 			local j: u32 = 0
 			while j < MAX_CONNS do
 				r.conns[j as usize].known_players = r.conns[j as usize].known_players & clear_mask
+				r.conns[j as usize].dirty_appearances = r.conns[j as usize].dirty_appearances & clear_mask
 				j += 1
 			end
 			world.world_remove_player(r.world, slot.pid)
 			slot.pid = 0
 		end
+		tx_free_dyn(slot)
 		smem.secure_zero(&slot.hs as *u8, 328)
 		smem.secure_zero(&slot.tx as *u8, 48)
 		smem.secure_zero(&slot.rx as *u8, 48)
@@ -472,6 +552,9 @@ region text
 		slot.tx_head = 0
 		slot.tx_len = 0
 		slot.want_write = 0
+		slot.bank_open = 0
+		slot.dirty_appearances = 0
+		slot.walk_budget = 0
 		slot.pend_kind = 0
 		slot.pend_opt = 0
 		slot.pend_id = 0
@@ -483,24 +566,40 @@ region text
 		end
 	end
 
-	function accept_pending(r: *Reactor, now_ns: u64)
-		while true do
+	function accept_pending(r: *Reactor, now_ns: u64): u32
+		local accepted_mask: u32 = 0
+		local n_acc: u32 = 0
+		while n_acc < MAX_ACCEPTS_PER_STEP do
 			local cfd: i64 = osnet.tcp_accept(r.listen_fd, 1)
 			if cfd < 0 then
 				break
 			end
+			n_acc += 1
 			osnet.set_nonblock(cfd, 1)
 			osnet.set_sockopt(cfd, osnet.IPPROTO_TCP, osnet.TCP_NODELAY, 1)
 
-			// Find a free connection slot
+			// Find a free connection slot; if all full, evict oldest idle pre-handshake (CONN_HS_MSG1) slot
+			// so unauthenticated raw TCP socket floods cannot lock out legitimate players.
 			local free_idx: u32 = MAX_CONNS
+			local oldest_pre: u32 = MAX_CONNS
+			local oldest_dl: u64 = 0xFFFFFFFFFFFFFFFF
 			local i: u32 = 0
 			while i < MAX_CONNS do
-				if r.conns[i as usize].state == CONN_FREE then
+				local st_i: u8 = r.conns[i as usize].state
+				if st_i == CONN_FREE then
 					free_idx = i
 					break
+				elseif st_i == CONN_HS_MSG1 and r.conns[i as usize].rx_len == 0 then
+					if r.conns[i as usize].deadline_ns < oldest_dl then
+						oldest_dl = r.conns[i as usize].deadline_ns
+						oldest_pre = i
+					end
 				end
 				i += 1
+			end
+			if free_idx >= MAX_CONNS and oldest_pre < MAX_CONNS then
+				conn_close(r, oldest_pre)
+				free_idx = oldest_pre
 			end
 
 			if free_idx >= MAX_CONNS then
@@ -538,7 +637,12 @@ region text
 						slot.rx_len = 0
 						slot.tx_head = 0
 						slot.tx_len = 0
+						slot.tx_dyn = 0 as *u8
+						slot.tx_dyn_cap = 0
 						slot.want_write = 0
+						slot.bank_open = 0
+						slot.dirty_appearances = 0
+						slot.walk_budget = 0
 						slot.known_players = 0
 						slot.known_npcs = 0
 						slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
@@ -548,6 +652,7 @@ region text
 						slot.pend_id = 0
 						slot.state = CONN_HS_MSG1
 						r.active_conns += 1
+						accepted_mask = accepted_mask | ((1 as u32) << free_idx)
 						if r.poller_open ~= 0 then
 							if poll.add(poller_ptr(r), cfd, poll.POLL_READ, free_idx as u64) < 0 then
 								conn_close(r, free_idx)
@@ -557,6 +662,7 @@ region text
 				end
 			end
 		end
+		return accepted_mask
 	end
 
 	function send_chat_msg(r: *Reactor, slot: *ConnSlot, slot_idx: u32, text: *const u8): bool
@@ -938,6 +1044,9 @@ region text
 	end
 
 	function handle_bank_op(r: *Reactor, slot: *ConnSlot, slot_idx: u32, is_wd: u8, iid: u32, amt: u32): i32
+		if slot.bank_open == 0 then
+			return 1
+		end
 		if r.sim ~= (0 as *gameplay.SimWorld) then
 			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 			local prev_inv_id: [28]u32
@@ -1001,6 +1110,25 @@ region text
 			end
 			local oid: i32 = gameplay.sim_handle_ge_offer(r.sim, slot.pid, is_sell, iid, price, qty)
 			if oid >= 0 then
+				// Atomically persist caller & any modified counterparties with crash-safe escrow folding
+				// BEFORE emitting S2C replies so SIGTERM/SIGKILL mid-GE can never duplicate or lose items.
+				if r.persist ~= (0 as *persist.PersistStore) then
+					local pi_sv: u32 = 0
+					while pi_sv < MAX_CONNS do
+						local sslot: *ConnSlot = &r.conns[pi_sv as usize]
+						if sslot.state == CONN_IN_WORLD and sslot.pid ~= 0 and sslot.pid < gameplay.SIM_MAX_PLAYERS and sslot.account_id ~= 0 then
+							local spid: u32 = sslot.pid
+							if pi_sv == idx or r.sim.players[spid as usize].inv.revision ~= prev_inv_rev[spid as usize] or r.sim.players[spid as usize].bank.revision ~= prev_bank_rev[spid as usize] then
+								local gblob: persist.PlayerSaveBlob
+								if gameplay.sim_player_export_blob_crashsafe(r.sim, r.world, spid, &gblob) then
+									persist.persist_save_blob_nosync(r.persist, sslot.account_id, &gblob)
+								end
+							end
+						end
+						pi_sv += 1
+					end
+					persist.persist_sync_if_dirty(r.persist)
+				end
 				local ci: u32 = 0
 				while ci < MAX_CONNS do
 					if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
@@ -1046,101 +1174,101 @@ region text
 		return b - a
 	end
 
-	function handle_skill_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, skill_kind: u8, node_tier: u8, aux_flag: u16): i32
-		if skill_kind == 100 then
-			local act_slot: u32 = ((node_tier >> 6) & 3) as u32
-			local obj_id: u32 = (((node_tier & 0x3F) as u32) << 16) | (aux_flag as u32)
-			if r.rvm == (0 as *region_vm.RegionVm) or r.rvm.loaded == 0 or r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
-				return 1
+	function dispatch_region_loc_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, act_slot: u32, obj_id: u32): i32
+		if r.rvm == (0 as *region_vm.RegionVm) or r.rvm.loaded == 0 or r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+			return 1
+		end
+		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+		local wx: u32 = (p.x as u32) + 3200
+		local wy: u32 = (p.y as u32) + 3200
+		local ares: region_vm.RegionActionResult
+		if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) or ares.ok == 0 then
+			return 1
+		end
+		if ares.effect == region_vm.REGION_EFFECT_TELEPORT then
+			local nx: u32 = ares.new_x as u32
+			if nx >= 3200 then
+				nx -= 3200
 			end
-			local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
-			local wx: u32 = (p.x as u32) + 3200
-			local wy: u32 = (p.y as u32) + 3200
-			local ares: region_vm.RegionActionResult
-			if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) or ares.ok == 0 then
-				return 1
+			local ny: u32 = ares.new_y as u32
+			if ny >= 3200 then
+				ny -= 3200
 			end
-			if ares.effect == region_vm.REGION_EFFECT_TELEPORT then
-				local nx: u32 = ares.new_x as u32
-				if nx >= 3200 then
-					nx -= 3200
-				end
-				local ny: u32 = ares.new_y as u32
-				if ny >= 3200 then
-					ny -= 3200
-				end
-				if nx < 64 and ny < 64 and (ares.new_plane as u32) < 4 then
-					p.x = nx as u16
-					p.y = ny as u16
-					p.plane = ares.new_plane
-					p.steps.count = 0
-					p.steps.head = 0
-					p.move_kind = 3
-					local clear_mask: u16 = (((1 as u32) << (slot.pid & 15)) as u16) ^ 0xFFFF
-					local ci: u32 = 0
-					while ci < MAX_CONNS do
-						if r.conns[ci as usize].state == CONN_IN_WORLD then
-							r.conns[ci as usize].known_players = r.conns[ci as usize].known_players & clear_mask
-						end
-						ci += 1
+			if nx < 64 and ny < 64 and (ares.new_plane as u32) < 4 then
+				slot.bank_open = 0
+				p.x = nx as u16
+				p.y = ny as u16
+				p.plane = ares.new_plane
+				p.steps.count = 0
+				p.steps.head = 0
+				p.move_kind = 3
+				local clear_mask: u16 = (((1 as u32) << (slot.pid & 15)) as u16) ^ 0xFFFF
+				local ci: u32 = 0
+				while ci < MAX_CONNS do
+					if r.conns[ci as usize].state == CONN_IN_WORLD then
+						r.conns[ci as usize].known_players = r.conns[ci as usize].known_players & clear_mask
 					end
-					// Immediate MOVE_TELE GPI flush so climbing stairs/ladders feels instant (< 1ms)
-					local tbuf: [256]u8
-					local new_pm: u16 = 0
-					local tlen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pm, &tbuf[0], 256)
-					if tlen > 0 then
-						if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GPI_SYNC, &tbuf[0], tlen) then
-							return -1
-						end
-						slot.known_players = new_pm
-					end
-					if ares.msg[0] ~= 0 then
-						if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
-							return -1
-						end
-					end
+					ci += 1
 				end
-				return 1
-			elseif ares.effect == region_vm.REGION_EFFECT_RECHARGE_PRAYER then
-				// Verify proximity to Lumbridge Church Altar (43, 6, p0)
-				if p.plane == 0 and abs_diff_u32(p.x as u32, 43) <= 4 and abs_diff_u32(p.y as u32, 6) <= 4 then
-					p.pray_cur = p.pray_max
-					if ares.msg[0] ~= 0 then
-						if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
-							return -1
-						end
+				// Immediate MOVE_TELE GPI flush so climbing stairs/ladders feels instant (< 1ms)
+				local tbuf: [256]u8
+				local new_pm: u16 = 0
+				local tlen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pm, &tbuf[0], 256)
+				if tlen > 0 then
+					if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GPI_SYNC, &tbuf[0], tlen) then
+						return -1
 					end
+					slot.known_players = new_pm
 				end
-				return 1
-			elseif ares.effect == region_vm.REGION_EFFECT_OPEN_BANK then
-				if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
-					return -1
-				end
-				return 1
-			elseif ares.effect == region_vm.REGION_EFFECT_MESSAGE then
 				if ares.msg[0] ~= 0 then
 					if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
 						return -1
 					end
 				end
-				return 1
-			elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
-				local didx_s: i32 = world.world_find_door_near_obj(r.world, obj_id, p.x as u32, p.y as u32, p.plane)
-				if didx_s >= 0 and world.world_can_reach_door(r.world, slot.pid, didx_s as u32) then
-					return execute_door_toggle(r, slot, slot_idx, didx_s as u32)
-				end
-				return 1
-			elseif ares.effect == region_vm.REGION_EFFECT_CHOP_TREE then
-				skill_kind = skilling.SKILL_ACT_WOODCUT
-				node_tier = 0
-				aux_flag = 0
-			elseif ares.effect == region_vm.REGION_EFFECT_COOK_RANGE then
-				skill_kind = skilling.SKILL_ACT_COOK
-				node_tier = 0
-				aux_flag = 0
-			else
-				return 1
 			end
+			return 1
+		elseif ares.effect == region_vm.REGION_EFFECT_RECHARGE_PRAYER then
+			// Verify proximity to Lumbridge Church Altar (43, 6, p0)
+			if p.plane == 0 and abs_diff_u32(p.x as u32, 43) <= 4 and abs_diff_u32(p.y as u32, 6) <= 4 then
+				p.pray_cur = p.pray_max
+				if ares.msg[0] ~= 0 then
+					if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
+						return -1
+					end
+				end
+			end
+			return 1
+		elseif ares.effect == region_vm.REGION_EFFECT_OPEN_BANK then
+			slot.bank_open = 1
+			if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
+				return -1
+			end
+			return 1
+		elseif ares.effect == region_vm.REGION_EFFECT_MESSAGE then
+			if ares.msg[0] ~= 0 then
+				if not send_chat_msg(r, slot, slot_idx, &ares.msg[0]) then
+					return -1
+				end
+			end
+			return 1
+		elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
+			local didx_s: i32 = world.world_find_door_near_obj(r.world, obj_id, p.x as u32, p.y as u32, p.plane)
+			if didx_s >= 0 and world.world_can_reach_door(r.world, slot.pid, didx_s as u32) then
+				return execute_door_toggle(r, slot, slot_idx, didx_s as u32)
+			end
+			return 1
+		elseif ares.effect == region_vm.REGION_EFFECT_CHOP_TREE then
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_WOODCUT, 0, 0)
+		elseif ares.effect == region_vm.REGION_EFFECT_COOK_RANGE then
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_COOK, 0, 0)
+		end
+		return 1
+	end
+
+	function handle_skill_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, skill_kind: u8, node_tier: u8, aux_flag: u16): i32
+		// Reject raw wire skill_kind == 100 (region loc actions MUST go through handle_interact_loc proximity check).
+		if skill_kind == 100 then
+			return 1
 		end
 		if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
 			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
@@ -1202,9 +1330,7 @@ region text
 			world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
 			return 1
 		end
-		local nt: u8 = (((opt as u32) & 3) << 6) as u8 | (((obj_id >> 16) & 0x3F) as u8)
-		local af: u16 = (obj_id & 0xFFFF) as u16
-		return handle_skill_action(r, slot, slot_idx, 100, nt, af)
+		return dispatch_region_loc_action(r, slot, slot_idx, (opt as u32) & 3, obj_id)
 	end
 
 	function handle_cast_spell(r: *Reactor, slot: *ConnSlot, slot_idx: u32, spell_id: u16, target_idx: u16): i32
@@ -1275,20 +1401,18 @@ region text
 		if not gameplay.sim_player_set_appearance(r.sim, slot.pid, app_ptr) then
 			return 1
 		end
-		// Appearance persists atomically alongside GE escrow refund in conn_close/shutdown (avoids per-packet fsync DoS)
+		// Send immediately to self; coalesce into dirty_appearances bitmask for all other peers
+		// so one peer spamming C2S_SET_APPEARANCE can never overflow or kick a slow-reading victim.
 		local pid_u16: u16 = slot.pid as u16
 		local sanitized: *const u8 = &r.sim.players[slot.pid as usize].appearance[0]
+		if not send_player_appearance(r, slot, slot_idx, pid_u16, sanitized) or tx_flush(r, slot, slot_idx) < 0 then
+			return -1
+		end
+		local pbit: u16 = ((1 as u32) << (slot.pid & 15)) as u16
 		local ci: u32 = 0
 		while ci < MAX_CONNS do
-			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
-				local cslot: *ConnSlot = &r.conns[ci as usize]
-				if not send_player_appearance(r, cslot, ci, pid_u16, sanitized) or tx_flush(r, cslot, ci) < 0 then
-					if ci == slot_idx then
-						return -1
-					else
-						conn_close(r, ci)
-					end
-				end
+			if ci ~= slot_idx and r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+				r.conns[ci as usize].dirty_appearances = r.conns[ci as usize].dirty_appearances | pbit
 			end
 			ci += 1
 		end
@@ -1491,7 +1615,7 @@ region text
 			end
 
 			if hdr.opcode == proto.C2S_PING then
-				if hdr.length ~= 0 then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 0 then
 					return -1
 				end
 				if not send_noise_pkt(r, slot, idx, proto.S2C_PONG, 0 as *const u8, 0) then
@@ -1500,20 +1624,63 @@ region text
 				return 1
 			elseif hdr.opcode == proto.C2S_LOGIN then
 				return handle_login(r, slot, idx, &rx_pt[0], poff, hdr.length)
+			elseif hdr.opcode == proto.C2S_CHAT then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length < 1 or hdr.length > 96 then
+					return -1
+				end
+				local mlen: usize = rx_pt[poff + 0] as usize
+				if mlen == 0 or 1 + mlen > (hdr.length as usize) or mlen > 95 then
+					return 1
+				end
+				local cbuf: [96]u8
+				local ci_c: usize = 0
+				while ci_c < mlen do
+					local ch: u8 = rx_pt[poff + 1 + ci_c]
+					if ch < 32 or ch > 126 then ch = 32 end
+					cbuf[ci_c] = ch
+					ci_c += 1
+				end
+				cbuf[mlen] = 0
+				local peer_i: u32 = 0
+				while peer_i < MAX_CONNS do
+					if r.conns[peer_i as usize].state == CONN_IN_WORLD and r.conns[peer_i as usize].pid ~= 0 then
+						local pslot: *ConnSlot = &r.conns[peer_i as usize]
+						if peer_i == idx then
+							if not send_chat_msg(r, pslot, peer_i, &cbuf[0]) then
+								return -1
+							end
+						elseif (pslot.tx_len as usize) < 4096 then
+							local _ = send_chat_msg(r, pslot, peer_i, &cbuf[0])
+						end
+					end
+					peer_i += 1
+				end
+				return 1
 			elseif hdr.opcode == proto.C2S_WALK then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 6 then
 					return -1
 				end
 				slot.pend_kind = 0
+				slot.bank_open = 0
+				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					return 1
+				end
+				slot.walk_budget += 1
 				local dx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
 				local rc: u8  = rx_pt[poff + 4]
-				world.world_queue_walk(r.world, slot.pid, dx, dy, rc)
+				if dx < 64 and dy < 64 then
+					world.world_queue_walk(r.world, slot.pid, dx, dy, rc)
+				end
 				return 1
 			elseif hdr.opcode == proto.C2S_INTERACT_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
 					return -1
 				end
+				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					return 1
+				end
+				slot.walk_budget += 1
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local op: u8       = rx_pt[poff + 2]
 				return handle_interact_npc(r, slot, idx, npc_idx, op)
@@ -1521,6 +1688,10 @@ region text
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 10 then
 					return -1
 				end
+				if slot.walk_budget >= MAX_WALKS_PER_TICK then
+					return 1
+				end
+				slot.walk_budget += 1
 				local obj_id: u32 = (rx_pt[poff + 0] as u32) | ((rx_pt[poff + 1] as u32) << 8) | ((rx_pt[poff + 2] as u32) << 16) | ((rx_pt[poff + 3] as u32) << 24)
 				local lx: u32 = ((rx_pt[poff + 4] as u16) | ((rx_pt[poff + 5] as u16) << 8)) as u32
 				local ly: u32 = ((rx_pt[poff + 6] as u16) | ((rx_pt[poff + 7] as u16) << 8)) as u32
@@ -1625,7 +1796,8 @@ region text
 
 	function drain_conn(r: *Reactor, idx: u32, now_ns: u64)
 		local slot: *ConnSlot = &r.conns[idx as usize]
-		while slot.state ~= CONN_FREE do
+		local frames_done: u32 = 0
+		while slot.state ~= CONN_FREE and frames_done < MAX_FRAMES_PER_DRAIN do
 			local got_eagain: bool = false
 			if (slot.rx_len as usize) < RX_BUF_CAP then
 				local space: usize = RX_BUF_CAP - (slot.rx_len as usize)
@@ -1645,10 +1817,11 @@ region text
 			end
 
 			local consumed_any: bool = false
-			while slot.state ~= CONN_FREE do
+			while slot.state ~= CONN_FREE and frames_done < MAX_FRAMES_PER_DRAIN do
 				local rc: i32 = process_one_frame(r, idx, now_ns)
 				if rc == 1 then
 					consumed_any = true
+					frames_done += 1
 				elseif rc == 0 then
 					break
 				else
@@ -1688,6 +1861,8 @@ region text
 		r.idle_timeout_ns = DEFAULT_IDLE_TIMEOUT_NS
 		smem.zero(&r.auth_pub32[0], 32)
 		r.require_auth_token = 0
+		r.stop_requested = 0
+		r.sig_fd = -1
 		smem.zero(&r.poller_mem[0] as *u8, POLLER_MEM_BYTES)
 
 		local i: u32 = 0
@@ -1700,7 +1875,12 @@ region text
 			r.conns[i as usize].rx_len = 0
 			r.conns[i as usize].tx_head = 0
 			r.conns[i as usize].tx_len = 0
+			r.conns[i as usize].tx_dyn = 0 as *u8
+			r.conns[i as usize].tx_dyn_cap = 0
 			r.conns[i as usize].want_write = 0
+			r.conns[i as usize].bank_open = 0
+			r.conns[i as usize].dirty_appearances = 0
+			r.conns[i as usize].walk_budget = 0
 			r.conns[i as usize].state = CONN_FREE
 			smem.secure_zero(&r.conns[i as usize].hs as *u8, 328)
 			smem.secure_zero(&r.conns[i as usize].tx as *u8, 48)
@@ -1718,6 +1898,14 @@ region text
 			poll.close(p)
 			r.poller_open = 0
 			return false
+		end
+
+		// Register SIGPIPE=SIG_IGN + SIGINT/SIGTERM wake on poller (Linux signalfd4, Darwin EVFILT_SIGNAL, Win64 no-op)
+		local p_handle: i64 = r.poller_mem[0] as i64
+		local sfd: i64 = nbsend.setup_shutdown_signals(p_handle, STOP_USER_DATA)
+		if sfd >= 0 then
+			r.sig_fd = sfd
+			local _ = poll.add(p, sfd, poll.POLL_READ, STOP_USER_DATA)
 		end
 
 		return true
@@ -1745,6 +1933,12 @@ region text
 		r.persist = ps
 		r.cs = cs
 		r.rpak_path = rpak_path
+		if ps ~= (0 as *persist.PersistStore) and r.world ~= (0 as *world.WorldState) then
+			local saved_tick: u64 = persist.persist_load_world_tick(ps)
+			if saved_tick > r.world.tick_count then
+				r.world.tick_count = saved_tick
+			end
+		end
 	end
 
 	export function reactor_configure_auth(r: *Reactor, pub32: *const u8, require_token: u8): bool
@@ -1753,7 +1947,7 @@ region text
 		end
 		if require_token ~= 0 then
 			if pub32 == (0 as *const u8) or not auth.auth_is_valid_pubkey(pub32) then
-				r.require_auth_token = 0
+				// Fail closed without mutating existing require_auth_token state!
 				return false
 			end
 		end
@@ -1783,6 +1977,19 @@ region text
 			conn_close(r, i)
 			i += 1
 		end
+		if r.persist ~= (0 as *persist.PersistStore) then
+			if r.world ~= (0 as *world.WorldState) then
+				persist.persist_save_world_tick(r.persist, r.world.tick_count, false)
+			end
+			persist.persist_sync_if_dirty(r.persist)
+		end
+		if r.sig_fd >= 0 then
+			if r.poller_open ~= 0 then
+				poll.remove(poller_ptr(r), r.sig_fd)
+			end
+			osnet.close(r.sig_fd as i32)
+			r.sig_fd = -1
+		end
 		if r.poller_open ~= 0 then
 			poll.close(poller_ptr(r))
 			r.poller_open = 0
@@ -1797,19 +2004,14 @@ region text
 		if prev_len > content.CONTENT_LUA_CAP then
 			prev_len = 0
 		end
-		local prev_lua: *u8 = 0 as *u8
 		if prev_len > 0 then
-			prev_lua = vm.alloc_rw(16384)
-			if prev_lua == (0 as *u8) then
-				return
-			end
-			smem.copy(prev_lua, &r.cs.cook_lua[0], prev_len)
+			smem.copy(&r.hot_lua_buf[0], &r.cs.cook_lua[0], prev_len)
 		end
 		if content.content_check_hot_reload(r.cs, r.rpak_path) == 1 then
 			if r.qvm ~= (0 as *qvm_mod.QuestVm) then
 				if r.cs.cook_lua_len == 0 or not qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], r.cs.cook_lua_len) then
-					if prev_len > 0 and prev_lua ~= (0 as *u8) then
-						smem.copy(&r.cs.cook_lua[0], prev_lua, prev_len)
+					if prev_len > 0 then
+						smem.copy(&r.cs.cook_lua[0], &r.hot_lua_buf[0], prev_len)
 						r.cs.cook_lua_len = prev_len
 						qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], prev_len)
 					end
@@ -1819,8 +2021,26 @@ region text
 				region_vm.region_vm_load_buf(r.rvm, r.cs.lumbridge_lua as *const u8, r.cs.lumbridge_lua_len)
 			end
 		end
-		if prev_lua ~= (0 as *u8) then
-			local _ = vm.free(prev_lua, 16384)
+	end
+
+	function flush_dirty_appearances(r: *Reactor, slot: *ConnSlot, slot_idx: u32)
+		if slot.dirty_appearances == 0 or r.sim == (0 as *gameplay.SimWorld) then
+			return
+		end
+		local p_i: u32 = 1
+		while p_i < gameplay.SIM_MAX_PLAYERS and slot.dirty_appearances ~= 0 do
+			local bit: u16 = ((1 as u32) << (p_i & 15)) as u16
+			if (slot.dirty_appearances & bit) ~= 0 then
+				// Respect backpressure: defer cosmetic broadcast if victim's tx_buf is backed up
+				if (slot.tx_len as usize) >= 4096 then
+					break
+				end
+				slot.dirty_appearances = slot.dirty_appearances & (~bit)
+				if r.sim.players[p_i as usize].active ~= 0 then
+					local _ = send_player_appearance(r, slot, slot_idx, p_i as u16, &r.sim.players[p_i as usize].appearance[0])
+				end
+			end
+			p_i += 1
 		end
 	end
 
@@ -1829,14 +2049,19 @@ region text
 			return 0
 		end
 
-		// 1. Wait briefly for socket readiness if caller requested blocking wait and tick isn't due yet
+		local did_poll: bool = false
+		local listen_ready: bool = false
+		local read_mask: u32 = 0
+
+		// 1. Wait for socket readiness or shutdown signal using ceiling ms (eliminates final-1ms busy-spin)
 		if wait_ms > 0 and r.poller_open ~= 0 and now_ns < r.next_tick_ns then
-			local rem_ms_u64: u64 = (r.next_tick_ns - now_ns) / 1_000_000
+			local rem_ms_u64: u64 = (r.next_tick_ns - now_ns + 999_999) / 1_000_000
 			local eff_wait: i32 = wait_ms
 			if rem_ms_u64 < (eff_wait as u64) then
 				eff_wait = rem_ms_u64 as i32
 			end
 			if eff_wait > 0 then
+				did_poll = true
 				local evs: [32]poll.PollEvent
 				local t0: u64 = ostime.clock_monotonic_ns()
 				local nready: i64 = poll.wait(poller_ptr(r), &evs[0], 32, eff_wait)
@@ -1849,14 +2074,23 @@ region text
 					while k < nready do
 						local ud: u64 = evs[k as usize].user_data
 						local ev: u32 = evs[k as usize].events
-						if ud < (MAX_CONNS as u64) then
+						if ud == STOP_USER_DATA then
+							r.stop_requested = 1
+						elseif ud == LISTEN_USER_DATA then
+							listen_ready = true
+						elseif ud < (MAX_CONNS as u64) then
 							if (ev & poll.POLL_ERR) ~= 0 then
 								conn_close(r, ud as u32)
-							elseif (ev & poll.POLL_WRITE) ~= 0 then
-								local wslot: *ConnSlot = &r.conns[ud as usize]
-								if wslot.state ~= CONN_FREE and (wslot.tx_len > 0 or wslot.want_write ~= 0) then
-									if tx_flush(r, wslot, ud as u32) < 0 then
-										conn_close(r, ud as u32)
+							else
+								if (ev & (poll.POLL_READ | poll.POLL_HUP)) ~= 0 then
+									read_mask = read_mask | ((1 as u32) << (ud as u32))
+								end
+								if (ev & poll.POLL_WRITE) ~= 0 then
+									local wslot: *ConnSlot = &r.conns[ud as usize]
+									if wslot.state ~= CONN_FREE and (wslot.tx_len > 0 or wslot.want_write ~= 0) then
+										if tx_flush(r, wslot, ud as u32) < 0 then
+											conn_close(r, ud as u32)
+										end
 									end
 								end
 							end
@@ -1867,10 +2101,16 @@ region text
 			end
 		end
 
-		// 2. Accept all pending non-blocking TCP connections
-		accept_pending(r, now_ns)
+		if r.stop_requested ~= 0 then
+			return r.active_conns
+		end
 
-		// 3. Drain incoming bytes, flush queued TX, & expire stalled handshakes / idle in-world peers
+		// 2. Accept pending non-blocking TCP connections (gated on listen_ready when poll.wait ran)
+		if not did_poll or listen_ready then
+			read_mask = read_mask | accept_pending(r, now_ns)
+		end
+
+		// 3. Drain incoming bytes, flush coalesced appearances & queued TX, & expire stalled/idle peers
 		local i: u32 = 0
 		while i < MAX_CONNS do
 			if r.conns[i as usize].state ~= CONN_FREE then
@@ -1879,7 +2119,13 @@ region text
 				elseif r.conns[i as usize].state == CONN_IN_WORLD and r.idle_timeout_ns > 0 and now_ns > r.conns[i as usize].last_rx_ns and (now_ns - r.conns[i as usize].last_rx_ns) > r.idle_timeout_ns then
 					conn_close(r, i)
 				else
-					drain_conn(r, i, now_ns)
+					local bit_i: u32 = (1 as u32) << i
+					if not did_poll or (read_mask & bit_i) ~= 0 or r.conns[i as usize].rx_len > 0 then
+						drain_conn(r, i, now_ns)
+					end
+					if r.conns[i as usize].state == CONN_IN_WORLD and r.conns[i as usize].dirty_appearances ~= 0 then
+						flush_dirty_appearances(r, &r.conns[i as usize], i)
+					end
 					if r.conns[i as usize].state ~= CONN_FREE and r.conns[i as usize].tx_len > 0 then
 						if tx_flush(r, &r.conns[i as usize], i) < 0 then
 							conn_close(r, i)
@@ -1892,6 +2138,11 @@ region text
 
 		// 4. Authoritative world tick + gameplay sim step + periodic .rpak hot-reload + broadcast
 		if now_ns >= r.next_tick_ns then
+			local wi_r: u32 = 0
+			while wi_r < MAX_CONNS do
+				r.conns[wi_r as usize].walk_budget = 0
+				wi_r += 1
+			end
 			world.world_step_tick(r.world)
 			// Complete pending walk-to-talk / walk-to-door interactions upon arrival
 			local pi_arr: u32 = 0
@@ -2024,6 +2275,11 @@ region text
 			end
 		end
 
+		// Batch-sync any pending WAL writes (e.g. simultaneous conn_close logouts) with a single fsync per step
+		if r.persist ~= (0 as *persist.PersistStore) then
+			persist.persist_sync_if_dirty(r.persist)
+		end
+
 		return r.active_conns
 	end
 
@@ -2031,8 +2287,8 @@ region text
 		if r == (0 as *Reactor) then
 			return
 		end
-		while true do
-			reactor_step(r, ostime.clock_monotonic_ns(), 5)
+		while r.stop_requested == 0 do
+			reactor_step(r, ostime.clock_monotonic_ns(), 600)
 		end
 	end
 

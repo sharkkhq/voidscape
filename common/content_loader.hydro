@@ -698,32 +698,40 @@ region text
 			return -1
 		end
 
-		local stage: *u8 = vm.alloc_rw(cs.rpak_cap)
-		if stage == (0 as *u8) then
+		local mapped_i64, mapped_len = osfs.mmap_file_ro(path, cs.rpak_cap)
+		if mapped_i64 <= 0 or (mapped_len as usize) < rpak.RPAK_HEADER_SIZE then
+			if mapped_i64 > 0 and mapped_len > 0 then
+				local _ = osfs.unmap_file_ro(mapped_i64 as u64, mapped_len as usize)
+			end
 			return -1
 		end
 
-		local nread: isize = read_file_exact(path, stage, cs.rpak_cap)
-		if nread < (rpak.RPAK_HEADER_SIZE as isize) then
-			local _ = vm.free(stage, cs.rpak_cap)
-			return -1
-		end
+		local stage: *const u8 = (mapped_i64 as u64) as *const u8
+		local rlen: usize = mapped_len as usize
 
-		local rlen: usize = nread as usize
-		if rpak.rpak_validate_archive(stage as *const u8, rlen) ~= 0 then
-			local _ = vm.free(stage, cs.rpak_cap)
-			return -1
-		end
-
+		// Fast path: if mapped bytes are bit-for-bit identical to already-validated cs.rpak_buf,
+		// skip BLAKE3/CRC32C entirely (still catches any single-byte corruption like last-byte flips).
 		if cs.loaded ~= 0 and cs.rpak_buf ~= (0 as *u8) and cs.rpak_len == rlen then
-			if smem.eq(stage as *const u8, cs.rpak_buf as *const u8, rpak.RPAK_HEADER_SIZE) then
-				local _ = vm.free(stage, cs.rpak_cap)
+			if smem.eq(stage, cs.rpak_buf as *const u8, rlen) then
+				local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
 				return 0
 			end
 		end
 
-		local ok: bool = content_load_rpak_buf(cs, stage as *const u8, rlen)
-		local _ = vm.free(stage, cs.rpak_cap)
+		if rpak.rpak_validate_archive(stage, rlen) ~= 0 then
+			local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
+			return -1
+		end
+
+		if cs.loaded ~= 0 and cs.rpak_buf ~= (0 as *u8) and cs.rpak_len == rlen then
+			if smem.eq(stage, cs.rpak_buf as *const u8, rpak.RPAK_HEADER_SIZE) then
+				local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
+				return 0
+			end
+		end
+
+		local ok: bool = content_load_rpak_buf(cs, stage, rlen)
+		local _ = osfs.unmap_file_ro(mapped_i64 as u64, rlen)
 		if not ok then
 			return -1
 		end

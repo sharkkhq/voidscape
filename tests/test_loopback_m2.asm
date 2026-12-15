@@ -25,7 +25,7 @@ import "build/gen/net/sync.hydro.asm" as sync
 import "build/gen/server/world.hydro.asm" as world
 
 // Compile-time invariants
-assert world.WorldState.SIZE == 91400
+assert world.WorldState.SIZE == 91528
 assert world.PlayerSlot.SIZE == 284
 assert sync.PlayerSyncDelta.SIZE == 16
 assert proto.PktHeader.SIZE == 4

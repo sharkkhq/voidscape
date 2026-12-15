@@ -173,7 +173,17 @@ region text
 			return 20
 		end
 
-		// Deposit 250 Coins into bank, then withdraw 100 Coins -> bank has 150, inv has 850
+		// Negative bank test: C2S_BANK_OP without an open bank session must be rejected
+		if not netc.net_client_send_bank_op(c1, 0, gameplay.ITEM_COINS, 250) then
+			return 21
+		end
+		pump_pair(c1, c2, r, now_ns + 22_000_000)
+		if cont.container_count(&p1.bank, gameplay.ITEM_COINS) ~= 0 then
+			return 23
+		end
+
+		// Open authorized bank session for c1, deposit 250 Coins, then withdraw 100 Coins -> bank 150, inv 850
+		r.conns[0].bank_open = 1
 		if not netc.net_client_send_bank_op(c1, 0, gameplay.ITEM_COINS, 250) then
 			return 21
 		end
