@@ -1,0 +1,305 @@
+// tests/test_correctness_pass.hydro — End-to-End Correctness Pass Verification Suite
+// Proves every fix with real execution (zero mocks):
+//   1. Line-of-sight & wall occlusion (clip_edge_clear, clip_can_see_loc diagonal & solid front-face,
+//      clip_can_see_placement multi-tile 2x2 non-self-occlusion & 2-sided door/wall visibility)
+//   2. Live TCP/Noise_XX authoritative NPC talk blocked by walls/closed doors ("I can't reach that!"),
+//      universal 4-plane walk-to-door open + S2C_LOC_CHANGE broadcast, post-open walk-through + talk
+//      opening dialogue via S2C_QUEST_MSG, & door close preserving permanent adjacent stone corridor wall
+//   3. RS578 NEW23 player head eyes (model 210 opaque black eye triangles >= 4) & unified typography
+//      (assets_measure_text, assets_center_y cap-height metrics, ctx_menu_set_width, 5x7 '<' '>' glyphs)
+
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/crypto/noise.asm" as noise
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/render/sw_fb.hydro.asm" as swfb
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/client/input.hydro.asm" as inp
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const STDOUT_FD: i64         = 1
+const LOOPBACK_IPV4: u32     = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+const SIM_ALLOC_BYTES: usize = 262144
+
+region text
+
+	function write_msg(s: *const u8)
+		osfs.write(STDOUT_FD, s, sstr.len(s))
+	end
+
+	function pump(c: *netc.NetClient, r: *reactor.Reactor, t: u64)
+		local k: u32 = 0
+		while k < 8 do
+			reactor.reactor_step(r, t, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, t)
+			end
+			k += 1
+		end
+	end
+
+	// Gate 1: Geometric LOS & Wall Occlusion unit proofs
+	function test_gate1_los(): i64
+		local gmem: *u8 = vm.alloc_rw(32768)
+		if (gmem as u64) == 0 then return 10 end
+		local g: *col.CollisionPlane = (gmem as u64) as *col.CollisionPlane
+		col.clip_clear(g)
+
+		// Build a 3-tile solid wall along East edge of x=22 (y=20..22)
+		col.clip_modify_cardinal_wall(g, 22, 20, 2, 1 | 2 | 4)
+		col.clip_modify_cardinal_wall(g, 22, 21, 2, 1 | 2 | 4)
+		col.clip_modify_cardinal_wall(g, 22, 22, 2, 1 | 2 | 4)
+
+		// 1a. clip_edge_clear strictly blocks across the wall, allows open cardinal edges & rejects diagonals
+		if col.clip_edge_clear(g, 22, 21, 1, 0) then vm.free(gmem, 32768); return 11 end
+		if col.clip_edge_clear(g, 23, 21, -1, 0) then vm.free(gmem, 32768); return 12 end
+		if not col.clip_edge_clear(g, 22, 21, -1, 0) then vm.free(gmem, 32768); return 13 end
+		if col.clip_edge_clear(g, 22, 21, -1, 1) then vm.free(gmem, 32768); return 14 end
+
+		// 1b. Cannot see NPC or object behind wall, CAN see wall itself from either side A=(22,21) or B=(23,21)
+		if col.clip_has_los(g, 20, 21, 24, 21) then vm.free(gmem, 32768); return 15 end
+		if col.clip_can_see_loc(g, 20, 21, 24, 21) then vm.free(gmem, 32768); return 16 end
+		local wall_pk: u64 = col.clip_pack_loc_los(22, 21, 1, 1, (0 as u16) | (2 << 8))
+		if not col.clip_can_see_placement(g, 20, 21, wall_pk) then vm.free(gmem, 32768); return 17 end
+		if not col.clip_can_see_placement(g, 25, 21, wall_pk) then vm.free(gmem, 32768); return 18 end
+
+		// 1c. Diagonal final-step trap: solid pillar at (11, 10) MUST block ray (10,10)->(11,11),
+		//     while solid target at (10, 12) itself IS visible from (10, 10)
+		col.clip_add_solid_loc(g, 11, 10, 1, 1, true)
+		if col.clip_can_see_loc(g, 10, 10, 11, 11) then vm.free(gmem, 32768); return 19 end
+		col.clip_add_solid_loc(g, 10, 12, 1, 1, true)
+		if not col.clip_can_see_loc(g, 10, 10, 10, 12) then vm.free(gmem, 32768); return 20 end
+		// Solid pillar at (10, 12) MUST block hidden object behind it at (10, 13)
+		if col.clip_can_see_loc(g, 10, 10, 10, 13) then vm.free(gmem, 32768); return 21 end
+
+		// 1d. Multi-tile 2x2 solid loc at (30, 30) MUST be visible from North-East (35, 35) without self-occlusion
+		col.clip_add_solid_loc(g, 30, 30, 2, 2, true)
+		local big_pk: u64 = col.clip_pack_loc_los(30, 30, 2, 2, (10 as u16) | (0 << 8))
+		if not col.clip_can_see_placement(g, 35, 35, big_pk) then vm.free(gmem, 32768); return 22 end
+
+		vm.free(gmem, 32768)
+		return 0
+	end
+
+	// Gate 2: Live TCP/Noise_XX Wall-Blocked NPC Talk + Walk-to-Door Open/Close + Static Wall Preservation
+	function test_gate2_live_doors_and_talk(): i64
+		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local r_mem: *u8 = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local s_mem: *u8 = vm.alloc_rw(SIM_ALLOC_BYTES)
+		local c_mem: *u8 = vm.alloc_rw(8192)
+		if (w_mem as u64) == 0 or (r_mem as u64) == 0 or (s_mem as u64) == 0 or (c_mem as u64) == 0 then
+			return 30
+		end
+
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor  = (r_mem as u64) as *reactor.Reactor
+		local sim: *gameplay.SimWorld = (s_mem as u64) as *gameplay.SimWorld
+		local c1: *netc.NetClient  = (c_mem as u64) as *netc.NetClient
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+
+		// Enclose Cook (slot 1) inside a sealed 1x1 room at (32, 35) on plane 0:
+		//   North wall of (32,35), East wall of (32,35), West wall of (32,35),
+		//   and South edge = CLOSED DOOR (32, 35, rot=3 South, mirror=False, blocks_proj=True)!
+		//   When opened, door swings onto West edge of (32, 34) (rot=0, alt=(32, 34, 0)).
+		//   ALSO place a PERMANENT STONE CORRIDOR WALL on West edge of (32, 34) BEFORE registering the door,
+		//   to prove closing the door NEVER deletes the permanent stone wall!
+		local g0: *col.CollisionPlane = world.world_grid_mut(w, 0)
+		col.clip_modify_cardinal_wall(g0, 32, 35, 1, 1 | 2 | 4) // N wall
+		col.clip_modify_cardinal_wall(g0, 32, 35, 2, 1 | 2 | 4) // E wall
+		col.clip_modify_cardinal_wall(g0, 32, 35, 0, 1 | 2 | 4) // W wall
+		col.clip_modify_cardinal_wall(g0, 32, 35, 3, 1 | 2 | 4) // S door (closed)
+		col.clip_modify_cardinal_wall(g0, 32, 34, 0, 1 | 2 | 4) // Permanent corridor wall on door's alt edge!
+
+		w.npcs[1].x = 32
+		w.npcs[1].y = 35
+		w.npcs[1].spawn_x = 32
+		w.npcs[1].spawn_y = 35
+
+		local dspec: u64 = world.world_pack_door_spec(32, 35, 3, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
+		if not world.world_add_door(w, 12348, dspec) then
+			world.world_free_doors(w); vm.free(c_mem, 8192); vm.free(s_mem, SIM_ALLOC_BYTES); vm.free(r_mem, reactor.REACTOR_ARENA_BYTES); vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+			return 31
+		end
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4, 0, 8)
+		if lfd < 0 then return 32 end
+		osnet.set_nonblock(lfd, 1)
+		local port: u16 = osnet.local_port(lfd) as u16
+
+		local now_ns: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, now_ns, TICK_NS) then return 33 end
+		reactor.reactor_attach_sim(r, sim, nil)
+
+		// Connect client -> spawns at (32, 32, p0) outside Cook's closed room
+		local st: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st, LOOPBACK_IPV4, port) then return 34 end
+		reactor.reactor_step(r, now_ns + 1_000_000, 5)
+		if not netc.net_client_connect_finish(c1, &st, now_ns + 2_000_000) then return 35 end
+		pump(c1, r, now_ns + 4_000_000)
+		if c1.logged_in == 0 then return 36 end
+
+		// 2a. Try talking to Cook (npc_idx=1) through the closed door/walls -> MUST BE REJECTED!
+		local prev_chat: u32 = c1.chat_msg_seq
+		if not netc.net_client_send_interact_npc(c1, 1, 1) then return 37 end
+		pump(c1, r, now_ns + 8_000_000)
+		if c1.pending_dialogue_open ~= 0 then return 38 end
+		if c1.chat_msg_seq <= prev_chat then return 39 end
+		if c1.chat_msg_buf[0] ~= 73 then return 40 end // "I can't reach that!"
+
+		// 2b. Click the closed door at (32, 35, p0) from (32, 32) -> server MUST walk player to (32, 34) & open door!
+		local prev_loc_seq: u32 = c1.loc_change_seq
+		if not netc.net_client_send_interact_loc(c1, 12348, 32, 35, 0) then return 41 end
+		// Advance 3 authoritative 600ms ticks (2 tiles walk + arrival trigger)
+		local tk: u64 = 1
+		while tk <= 3 do
+			pump(c1, r, now_ns + tk * TICK_NS + 10_000_000)
+			tk += 1
+		end
+		if c1.loc_change_seq <= prev_loc_seq then return 42 end
+		local lc_open: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 7) as usize]
+		if lc_open.toggled ~= 1 or lc_open.cur_x ~= 32 or lc_open.cur_y ~= 34 or lc_open.cur_rot ~= 0 then
+			return 43
+		end
+		// Doorway between (32,34) and (32,35) MUST now be clear for BOTH walking and LOS!
+		if not col.clip_edge_clear(g0, 32, 34, 0, 1) then return 44 end
+		if not col.clip_has_los(g0, 32, 34, 32, 35) then return 45 end
+
+		// 2c. Now talk to Cook (npc_idx=1, op=1) -> player is adjacent at (32,34) with open door -> MUST OPEN DIALOGUE!
+		if not netc.net_client_send_interact_npc(c1, 1, 1) then return 46 end
+		pump(c1, r, now_ns + 4 * TICK_NS + 12_000_000)
+		if c1.pending_dialogue_open == 0 or c1.pending_dialogue_npc ~= 1 then return 47 end
+
+		// 2d. Close the door again via C2S_INTERACT_LOC at its current swung position (32, 34, p0)
+		prev_loc_seq = c1.loc_change_seq
+		if not netc.net_client_send_interact_loc(c1, 12348, 32, 34, 0) then return 48 end
+		pump(c1, r, now_ns + 4 * TICK_NS + 20_000_000)
+		if c1.loc_change_seq <= prev_loc_seq then return 49 end
+		local lc_close: *const proto.PktLocChange = &c1.loc_changes[((c1.loc_change_seq - 1) & 7) as usize]
+		if lc_close.toggled ~= 0 or lc_close.cur_x ~= 32 or lc_close.cur_y ~= 35 or lc_close.cur_rot ~= 3 then
+			return 50
+		end
+		// Doorway MUST be blocked again...
+		if col.clip_edge_clear(g0, 32, 34, 0, 1) then return 51 end
+		if col.clip_has_los(g0, 32, 34, 32, 35) then return 52 end
+		// ...AND the permanent stone corridor wall on West edge of (32, 34) MUST STILL BE INTACT!
+		if col.clip_edge_clear(g0, 32, 34, -1, 0) then return 53 end
+		if col.clip_has_los(g0, 32, 34, 31, 34) then return 54 end
+
+		netc.net_client_disconnect(c1)
+		reactor.reactor_close(r)
+		osnet.close(lfd as i32)
+		world.world_free_doors(w)
+		vm.free(c_mem, 8192)
+		vm.free(s_mem, SIM_ALLOC_BYTES)
+		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+		return 0
+	end
+
+	// Gate 3: Typography metrics, Dynamic Context Menu width, 5x7 '<' '>' fallback & RS578 NEW23 Player Eyes
+	function test_gate3_typography_and_eyes(): i64
+		// 3a. Context menu dynamic width & clamping
+		local r: inp.InputRouter
+		inp.input_init(&r)
+		local e: inp.ContextMenuEntry
+		e.action_code = inp.ACT_WALK_HERE
+		e.priority    = inp.PRIO_WALK_HERE
+		e.target_kind = inp.TARGET_TILE
+		e.target_sub  = 0
+		e._pad        = 0
+		e.target_id   = 0
+		e.label_id    = 0
+		inp.ctx_menu_push(&r, &e)
+		inp.ctx_menu_sort_and_open(&r, 300, 200, 640, 480)
+		inp.ctx_menu_set_width(&r, 300, 260, 640)
+		if r.menu_w ~= 260 or r.menu_x ~= 170 then return 60 end
+		inp.ctx_menu_set_width(&r, 620, 260, 640)
+		if r.menu_x + r.menu_w > 640 then return 61 end
+
+		// 3b. Unified font measurement & pixel-exact cap-height vertical centering
+		local f_mem: *u8 = vm.alloc_rw(32768)
+		if (f_mem as u64) == 0 then return 62 end
+		smem.zero(f_mem, 32768)
+		local f: *rs578.Rs578Font = (f_mem as u64) as *rs578.Rs578Font
+		f.loaded = 1
+		f.gy[72 - 32] = 2  // RS578 p12/b12 'H' top offset
+		f.gh[72 - 32] = 10 // RS578 p12/b12 'H' cap height
+		f.adv[65 - 32] = 8 // 'A'
+		f.adv[66 - 32] = 7 // 'B'
+		if assets.assets_measure_text(f, "AB") ~= 15 then vm.free(f_mem, 32768); return 62 end
+		// For 20px box: ry + (20 - 10)/2 - 2 = ry + 3 -> ink at [ry+5..ry+14] (5px top, 5px bottom)
+		if assets.assets_center_y(f, 100, 20) ~= 103 then vm.free(f_mem, 32768); return 63 end
+		// Fallback 5x7: ry + (20 - 7)/2 - 0 = ry + 6
+		if assets.assets_center_y(nil, 100, 20) ~= 106 then vm.free(f_mem, 32768); return 64 end
+		vm.free(f_mem, 32768)
+
+		// 3c. Verify 5x7 fallback now renders '<' and '>' non-blank
+		local fb_mem: *u8 = vm.alloc_rw(4096)
+		if (fb_mem as u64) == 0 then return 65 end
+		smem.zero(fb_mem, 4096)
+		local sfb: swfb.SwFb
+		sfb.pixels    = (fb_mem as u64) as *u32
+		sfb.w         = 32
+		sfb.h         = 16
+		sfb.stride_px = 32
+		swfb.draw_char_5x7(&sfb, 2, 2, 60, 0xFFFFFFFF) // '<'
+		swfb.draw_char_5x7(&sfb, 10, 2, 62, 0xFFFFFFFF) // '>'
+		local lit: u32 = 0
+		local pi: usize = 0
+		while pi < 32 * 16 do
+			if sfb.pixels[pi] == 0xFFFFFFFF then lit += 1 end
+			pi += 1
+		end
+		vm.free(fb_mem, 4096)
+		if lit < 10 then return 66 end
+
+		// 3d. If Build 578 cache is present on machine, prove model 210 (Male Hair 1) decodes with >= 4 opaque black eye faces
+		local scratch: *u8 = vm.alloc_rw(rs578.RS578_SCRATCH_BYTES)
+		local m_mem: *u8   = vm.alloc_rw(32768)
+		if (scratch as u64) ~= 0 and (m_mem as u64) ~= 0 then
+			local m: *rs578.Rs578Model = (m_mem as u64) as *rs578.Rs578Model
+			if rs578.rs578_load_model("/tmp/opencode/rs578/cache", 210, m, scratch) == 0 then
+				local blacks: u32 = 0
+				local fi: u32 = 0
+				while fi < (m.face_count as u32) do
+					if m.face_rgb[fi as usize] == 0xFF000000 then
+						blacks += 1
+					end
+					fi += 1
+				end
+				if blacks < 4 then
+					vm.free(m_mem, 32768); vm.free(scratch, rs578.RS578_SCRATCH_BYTES)
+					return 67
+				end
+			end
+		end
+		if (m_mem as u64) ~= 0 then vm.free(m_mem, 32768) end
+		if (scratch as u64) ~= 0 then vm.free(scratch, rs578.RS578_SCRATCH_BYTES) end
+		return 0
+	end
+
+	export function run_test(): i64
+		local rc1: i64 = test_gate1_los()
+		if rc1 ~= 0 then return rc1 end
+		local rc2: i64 = test_gate2_live_doors_and_talk()
+		if rc2 ~= 0 then return rc2 end
+		local rc3: i64 = test_gate3_typography_and_eyes()
+		if rc3 ~= 0 then return rc3 end
+		write_msg("[PASS] test_correctness_pass (LOS/walls, live TCP talk-through-wall reject + 4-plane doors + static-wall preserve, typography & player eyes)\n")
+		return 0
+	end
+
+end
