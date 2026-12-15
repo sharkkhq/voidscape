@@ -1,0 +1,1276 @@
+// tests/test_vapor_econ_world.hydro — VAPOR Deterministic Chaos Suite #1 (Economy, Combat, Prayer, Doors, Pathfinding)
+// Wires vendor/vapor (CAP_KIND_CUSTOM + CAP_CLOCK) directly against Voidscape's real server/gameplay,
+// server/world, engine/econ/ge, engine/world/collision, engine/world/pathfind, and engine/sim/* modules.
+// Zero libc, zero float/SIMD, 100% deterministic across sysv_x64, aapcs64, darwin_a64.
+
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+
+import "vapor/types.asm" as vt
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/common/content_loader.hydro.asm" as content
+import "build/gen/engine/sim/xp.hydro.asm" as xp
+import "build/gen/engine/sim/container.hydro.asm" as cont
+import "build/gen/engine/sim/prayer.hydro.asm" as prayer
+import "build/gen/engine/sim/era2009.hydro.asm" as era
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
+import "build/gen/engine/econ/ge.hydro.asm" as ge
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+
+// ---- Capability & Probe Constants ----
+
+const CAP_ID_CLOCK:     u32 = 1
+const CAP_ID_VOIDSCAPE: u32 = 2
+
+const PROBE_GE_OVERFLOW:    u32 = 1
+const PROBE_GE_FULL_VAPOR:  u32 = 2
+const PROBE_PRAYER_TOGGLE:  u32 = 3
+const PROBE_PRAYER_LVL:     u32 = 31
+const PROBE_MAGIC_VENG:     u32 = 41
+const PROBE_MAGIC_FREEZE:   u32 = 42
+const PROBE_MAGIC_DEAD:     u32 = 43
+const PROBE_DOOR_OVERLAP:   u32 = 5
+const PROBE_NPC_SIZE2_WALK: u32 = 6
+const PROBE_IMPORT_DUP:     u32 = 71
+const PROBE_IMPORT_HP_DROP: u32 = 72
+
+// Invariant violation codes
+const INV_GE_OVERFLOW_GP_LOSS:   i32 = 1001
+const INV_GE_FULL_VAPORIZE:      i32 = 1002
+const INV_PRAYER_ZERO_DRAIN:     i32 = 1003
+const INV_PRAYER_MISSING_LVL:    i32 = 1004
+const INV_VENG_SOFT_LOCK:        i32 = 1005
+const INV_ICE_BARRAGE_IGNORED:   i32 = 1006
+const INV_DEAD_SPELL_CAST:       i32 = 1007
+const INV_DOOR_COLLISION_CORRUPT: i32 = 1008
+const INV_NPC_FOOTPRINT_WALK:    i32 = 1009
+const INV_IMPORT_DUP_STACK:      i32 = 1010
+const INV_IMPORT_HP_MAX_DROP:    i32 = 1011
+
+// Action tags encoded in VaporMove.param_u32 for CAP_ID_VOIDSCAPE
+const ACT_NOOP:              u32 = 0
+const ACT_GE_BUY_P1:         u32 = 101
+const ACT_GE_BUY_P2:         u32 = 102
+const ACT_GE_SELL_P3:        u32 = 103
+const ACT_GE_P1_SELL_EGG:    u32 = 201
+const ACT_GE_P1_FILL_BAGS:   u32 = 202
+const ACT_GE_P2_BUY_EGG:     u32 = 203
+const ACT_GE_P1_CANCEL:      u32 = 204
+const ACT_PRAY_STD_PIETY:    u32 = 301
+const ACT_PRAY_CURSE_TURM:   u32 = 302
+const ACT_PRAY_LVL1_PIETY:   u32 = 303
+const ACT_CAST_VENG_1:       u32 = 401
+const ACT_CAST_VENG_2:       u32 = 402
+const ACT_CAST_ICE_BARRAGE:  u32 = 403
+const ACT_KILL_PLAYER:       u32 = 404
+const ACT_CAST_WHILE_DEAD:   u32 = 405
+const ACT_DOOR_TOGGLE_0:     u32 = 501
+const ACT_DOOR_TOGGLE_1:     u32 = 502
+const ACT_NPC_WALK_NE:       u32 = 601
+const ACT_IMPORT_DUP_COINS:  u32 = 701
+const ACT_IMPORT_LVL1_HP:    u32 = 702
+const ACT_GAIN_HP_XP:        u32 = 703
+
+const SKILL_HITPOINTS: u32 = 3
+const SKILL_PRAYER:    u32 = 5
+const SKILL_MAGIC:     u32 = 6
+
+const SIM_WORLD_ALLOC:   usize = 262144
+const CONTENT_ALLOC:     usize = 16384
+const MOVES_CAP:         usize = 64
+const MOVES_ALLOC:       usize = 4096   // 64 * 64B = 4096
+const TOML_BUF_ALLOC:    usize = 16384
+const HARNESS_ALLOC:     usize = 16384
+
+// PC-relative callback table populated by test_vapor_econ_world.asm (zero relocations)
+export struct CbTable
+	apply_move_fn: u64
+	step_fn:       u64
+	check_inv_fn:  u64
+	snap_hash_fn:  u64
+	reset_fn:      u64
+end
+const assert(sizeof(CbTable) == 40)
+
+// Heap-allocated (vm.alloc_rw) Voidscape VAPOR capability context
+struct EconWorldCtx
+	probe_id:             u32
+	initialized:          u32
+	step_count:           u32
+	inv_error:            i32
+	w:                    *world.WorldState
+	s:                    *gameplay.SimWorld
+	cs:                   *content.ContentStore
+	clk:                  *vclk.VaporClock
+	expected_total_gp:    u64
+	expected_total_items: u64
+	econ_item_id:         u32
+	pray_start_pts:       u8
+	veng_second_failed:   u8
+	goblin_was_frozen:    u8
+	dead_cast_succeeded:  u8
+	pray_active_ticks:    u32
+	goblin_frozen_x:      u16
+	goblin_frozen_y:      u16
+	npc_walk_inside:      u8
+	door0_open:           u8
+	door1_open:           u8
+	_pad0:                u8
+	state_accum:          u64
+end
+
+// Heap-allocated (vm.alloc_rw) VAPOR engine & workspace
+struct VaporWorkspace
+	eng:            veng.VaporEngine
+	clk:            vclk.VaporClock
+	clk_nodes:      [8]vclk.VaporClockNode
+	caps:           [4]vt.VaporCapability
+	events:         [64]vt.VaporEvent
+	cov:            vcov.VaporCoverage
+	cov_state_bits: [32]u64
+	cov_trans_bits: [32]u64
+	in_moves:       *vt.VaporMove
+	out_moves:      *vt.VaporMove
+	scr_moves:      *vt.VaporMove
+	toml_buf:       *u8
+	ctx:            EconWorldCtx
+end
+
+struct ProbeSpec
+	probe_id:   u32
+	steps:      u32
+	in_count:   u32
+	_pad:       u32
+	seed:       u64
+	label:      *const u8
+	short_name: *const u8
+	repro_path: *const u8
+end
+
+region text
+
+	// ---- Output & Formatting Helpers (zero libc, zero float) ----
+
+	function out_bytes(p: *const u8, len: usize)
+		osfs.write(1, p, len)
+	end
+
+	function out_u64(v: u64)
+		local tmp: [24]u8
+		local rev: [24]u8
+		local n: usize = 0
+		local x: u64 = v
+		if x == 0 then
+			tmp[0] = '0' as u8
+			n = 1
+		else
+			while x > 0 do
+				tmp[n] = (('0' as u64) + (x % 10)) as u8
+				n += 1
+				x = x / 10
+			end
+		end
+		local i: usize = 0
+		while i < n do
+			rev[i] = tmp[n - 1 - i]
+			i += 1
+		end
+		out_bytes(&rev[0] as *const u8, n)
+	end
+
+	function out_i32(v: i32)
+		if v < 0 then
+			out_bytes("-", 1)
+			local mag: u64 = (0 as u64) - (v as i64 as u64)
+			out_u64(mag)
+		else
+			out_u64(v as u64)
+		end
+	end
+
+	function out_hex64(v: u64)
+		local buf: [18]u8
+		buf[0] = '0' as u8
+		buf[1] = 'x' as u8
+		local x: u64 = v
+		local i: usize = 0
+		while i < 16 do
+			local nib: u8 = ((x >> 60) & 15) as u8
+			if nib < 10 then
+				buf[2 + i] = ('0' as u8) + nib
+			else
+				buf[2 + i] = ('A' as u8) + (nib - 10)
+			end
+			x = x << 4
+			i += 1
+		end
+		out_bytes(&buf[0] as *const u8, 18)
+	end
+
+	function cstr_len(s: *const u8): usize
+		local n: usize = 0
+		while s[n] ~= 0 do
+			n += 1
+		end
+		return n
+	end
+
+	function out_cstr(s: *const u8)
+		out_bytes(s, cstr_len(s))
+	end
+
+	// ---- Economy Accounting Helpers ----
+
+	function add_item_to_inv(p: *gameplay.PlayerSim, item_id: u32, amount: u32, stackable: bool): bool
+		local tx: cont.ContainerTx
+		cont.tx_begin(&tx)
+		cont.tx_stage_add(&tx, &p.inv, item_id, amount, stackable)
+		return cont.tx_commit(&tx)
+	end
+
+	function add_item_to_bank(p: *gameplay.PlayerSim, item_id: u32, amount: u32): bool
+		local tx: cont.ContainerTx
+		cont.tx_begin(&tx)
+		cont.tx_stage_add(&tx, &p.bank, item_id, amount, true)
+		return cont.tx_commit(&tx)
+	end
+
+	function compute_total_gp(s: *const gameplay.SimWorld): u64
+		local total: u64 = 0
+		local pid: u32 = 1
+		while pid < gameplay.SIM_MAX_PLAYERS do
+			if s.players[pid].active ~= 0 then
+				total += cont.container_count(&s.players[pid].inv, gameplay.ITEM_COINS)
+				total += cont.container_count(&s.players[pid].bank, gameplay.ITEM_COINS)
+			end
+			pid += 1
+		end
+		local i: u32 = 0
+		while i < ge.GE_MAX_OFFERS do
+			local st: u8 = s.ge_book.offers[i].state
+			if (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) and s.ge_book.offers[i].is_sell == 0 then
+				if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
+					local rem: u64 = (s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled) as u64
+					total += rem * (s.ge_book.offers[i].unit_price as u64)
+				end
+			end
+			i += 1
+		end
+		return total
+	end
+
+	function compute_total_item(s: *const gameplay.SimWorld, item_id: u32): u64
+		local total: u64 = 0
+		local pid: u32 = 1
+		while pid < gameplay.SIM_MAX_PLAYERS do
+			if s.players[pid].active ~= 0 then
+				total += cont.container_count(&s.players[pid].inv, item_id)
+				total += cont.container_count(&s.players[pid].bank, item_id)
+			end
+			pid += 1
+		end
+		local i: u32 = 0
+		while i < ge.GE_MAX_OFFERS do
+			local st: u8 = s.ge_book.offers[i].state
+			if (st == ge.GE_ACTIVE or st == ge.GE_PARTIAL) and s.ge_book.offers[i].is_sell ~= 0 and s.ge_book.offers[i].item_id == item_id then
+				if s.ge_book.offers[i].qty_total > s.ge_book.offers[i].qty_filled then
+					total += (s.ge_book.offers[i].qty_total - s.ge_book.offers[i].qty_filled) as u64
+				end
+			end
+			i += 1
+		end
+		return total
+	end
+
+	// ---- ContentStore Setup for High-Value Stackable GE Probe ----
+
+	function setup_content_store(cs: *content.ContentStore)
+		smem.zero(cs as *u8, sizeof(content.ContentStore))
+		cs.loaded = 1
+		cs.item_count = 3
+		// Item 0: Coins (995) stackable
+		cs.items[0].id = gameplay.ITEM_COINS
+		cs.items[0].value = 1
+		cs.items[0].equip_slot = content.EQUIP_SLOT_NONE
+		cs.items[0].stackable = 1
+		cs.items[0].tradeable = 0
+		// Item 1: Abyssal Whip (4151) guide=100,000,000 stackable=1 tradeable=1 (for >INT32_MAX GE settlement test)
+		cs.items[1].id = gameplay.ITEM_ABYSSAL_WHIP
+		cs.items[1].value = 100000000
+		cs.items[1].equip_slot = content.EQUIP_SLOT_WEAPON
+		cs.items[1].stackable = 1
+		cs.items[1].tradeable = 1
+		// Item 2: Egg (1944) guide=50 stackable=0 tradeable=1
+		cs.items[2].id = gameplay.ITEM_EGG
+		cs.items[2].value = 50
+		cs.items[2].equip_slot = content.EQUIP_SLOT_NONE
+		cs.items[2].stackable = 0
+		cs.items[2].tradeable = 1
+	end
+
+	// ---- Door Symmetry & Expected-Edge Checker ----
+
+	function check_door_collision_invariants(ctx: *EconWorldCtx): i32
+		local pg: *const col.CollisionPlane = world.world_grid(ctx.w, 0)
+		// 1. Verify reciprocal wall symmetry across region around doors (17..22, 19..22)
+		local x: u32 = 17
+		while x <= 22 do
+			local y: u32 = 19
+			while y <= 22 do
+				local f: u32 = col.clip_get(pg, x, y)
+				if y + 1 < 64 then
+					local fn: u32 = col.clip_get(pg, x, y + 1)
+					local has_n: bool = (f & types.CLIP_WALL_NORTH) ~= 0
+					local has_s: bool = (fn & types.CLIP_WALL_SOUTH) ~= 0
+					if has_n ~= has_s then
+						return INV_DOOR_COLLISION_CORRUPT
+					end
+				end
+				if x + 1 < 64 then
+					local fe: u32 = col.clip_get(pg, x + 1, y)
+					local has_e: bool = (f & types.CLIP_WALL_EAST) ~= 0
+					local has_w: bool = (fe & types.CLIP_WALL_WEST) ~= 0
+					if has_e ~= has_w then
+						return INV_DOOR_COLLISION_CORRUPT
+					end
+				end
+				y += 1
+			end
+			x += 1
+		end
+
+		// 2. Verify ground-truth active edges of Door 0 and Door 1:
+		//    Door 0: orig=(20,20,rot=0 W), alt=(19,20,rot=1 N)
+		//    Door 1: orig=(18,20,rot=2 E), alt=(19,20,rot=1 N)
+		local want_d0_orig: u8 = 0
+		if ctx.door0_open == 0 then want_d0_orig = 1 end
+		local want_d1_orig: u8 = 0
+		if ctx.door1_open == 0 then want_d1_orig = 1 end
+		local want_shared_alt: u8 = 0
+		if ctx.door0_open ~= 0 or ctx.door1_open ~= 0 then want_shared_alt = 1 end
+
+		local got_d0_orig: u8 = col.clip_get_cardinal_wall_bits(pg, 20, 20, 0) & 1
+		local got_d1_orig: u8 = col.clip_get_cardinal_wall_bits(pg, 18, 20, 2) & 1
+		local got_shared_alt: u8 = col.clip_get_cardinal_wall_bits(pg, 19, 20, 1) & 1
+
+		if got_d0_orig ~= want_d0_orig or got_d1_orig ~= want_d1_orig or got_shared_alt ~= want_shared_alt then
+			return INV_DOOR_COLLISION_CORRUPT
+		end
+		return 0
+	end
+
+	// ---- VAPOR Capability Callbacks (CAP_KIND_CUSTOM) ----
+
+	export function cap_reset(eng_raw: *u8, cap_raw: *u8): i32
+		local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+		local ctx: *EconWorldCtx = cap.user_ctx as *EconWorldCtx
+		local w: *world.WorldState = ctx.w
+		local s: *gameplay.SimWorld = ctx.s
+
+		if ctx.initialized ~= 0 then
+			world.world_free_doors(w)
+		end
+		smem.zero(w as *u8, sizeof(world.WorldState))
+		smem.zero(s as *u8, sizeof(gameplay.SimWorld))
+		world.world_init(w)
+		gameplay.sim_init(s)
+		setup_content_store(ctx.cs)
+		gameplay.sim_attach_content(s, ctx.cs as *const content.ContentStore)
+		ctx.initialized = 1
+
+		ctx.step_count = 0
+		ctx.inv_error = 0
+		ctx.expected_total_gp = 0
+		ctx.expected_total_items = 0
+		ctx.econ_item_id = 0
+		ctx.pray_start_pts = 0
+		ctx.veng_second_failed = 0
+		ctx.goblin_was_frozen = 0
+		ctx.dead_cast_succeeded = 0
+		ctx.pray_active_ticks = 0
+		ctx.goblin_frozen_x = 0
+		ctx.goblin_frozen_y = 0
+		ctx.npc_walk_inside = 0
+		ctx.door0_open = 0
+		ctx.door1_open = 0
+		ctx.state_accum = 0x564F494453434150 ^ (ctx.probe_id as u64)
+
+		// Per-probe initial deterministic world setup
+		if ctx.probe_id == PROBE_GE_OVERFLOW then
+			world.world_add_player(w, 32, 32)
+			world.world_add_player(w, 33, 32)
+			world.world_add_player(w, 34, 32)
+			gameplay.sim_player_init(s, w, 1)
+			gameplay.sim_player_init(s, w, 2)
+			gameplay.sim_player_init(s, w, 3)
+			// Fund P1 & P2 with 1.5B gp each; P3 with 22 stackable Abyssal Whips
+			add_item_to_inv(&s.players[1], gameplay.ITEM_COINS, 1500000000, true)
+			add_item_to_inv(&s.players[2], gameplay.ITEM_COINS, 1500000000, true)
+			add_item_to_inv(&s.players[3], gameplay.ITEM_ABYSSAL_WHIP, 22, true)
+			ctx.econ_item_id = gameplay.ITEM_ABYSSAL_WHIP
+			ctx.expected_total_gp = compute_total_gp(s)
+			ctx.expected_total_items = compute_total_item(s, ctx.econ_item_id)
+
+		elseif ctx.probe_id == PROBE_GE_FULL_VAPOR then
+			world.world_add_player(w, 32, 32)
+			world.world_add_player(w, 33, 32)
+			gameplay.sim_player_init(s, w, 1)
+			gameplay.sim_player_init(s, w, 2)
+			// P1 has 5 Eggs; P2 has 10,000 gp
+			add_item_to_inv(&s.players[1], gameplay.ITEM_EGG, 5, false)
+			add_item_to_inv(&s.players[2], gameplay.ITEM_COINS, 10000, true)
+			ctx.econ_item_id = gameplay.ITEM_EGG
+			ctx.expected_total_gp = compute_total_gp(s)
+			ctx.expected_total_items = compute_total_item(s, ctx.econ_item_id)
+
+		elseif ctx.probe_id == PROBE_PRAYER_TOGGLE then
+			world.world_add_player(w, 32, 32)
+			gameplay.sim_player_init(s, w, 1)
+			// Give P1 99 Prayer so drain is solely tested (no level-req ambiguity)
+			s.players[1].base_lvl[SKILL_PRAYER] = 99
+			s.players[1].cur_lvl[SKILL_PRAYER] = 99
+			prayer.prayer_init(&s.players[1].pray, prayer.BOOK_STANDARD, 99, 0)
+			w.players[1].pray_max = 99
+			w.players[1].pray_cur = 99
+			ctx.pray_start_pts = 99
+
+		elseif ctx.probe_id == PROBE_PRAYER_LVL then
+			world.world_add_player(w, 32, 32)
+			gameplay.sim_player_init(s, w, 1)
+			// P1 stays at level 1 Prayer (sim_player_init default)
+
+		elseif ctx.probe_id == PROBE_MAGIC_VENG or ctx.probe_id == PROBE_MAGIC_FREEZE or ctx.probe_id == PROBE_MAGIC_DEAD then
+			world.world_add_player(w, 32, 32)
+			gameplay.sim_player_init(s, w, 1)
+			// Give P1 99 Magic
+			s.players[1].base_lvl[SKILL_MAGIC] = 99
+			s.players[1].cur_lvl[SKILL_MAGIC] = 99
+			// Ensure Goblin (slot 0) is active, alive, 6 tiles East at (38, 32), targeting player 1
+			w.npcs[0].active = 1
+			w.npcs[0].x = 38
+			w.npcs[0].y = 32
+			w.npcs[0].target_player = 1
+			s.npcs[0].active = 1
+			s.npcs[0].alive = 1
+			s.npcs[0].hp_max = 200
+			s.npcs[0].hp_cur = 200
+
+		elseif ctx.probe_id == PROBE_DOOR_OVERLAP then
+			world.world_add_player(w, 25, 25)
+			gameplay.sim_player_init(s, w, 1)
+			local pg: *col.CollisionPlane = world.world_grid_mut(w, 0)
+			// Door 0: orig=(20,20,rot=0 W), mirror=0 -> alt=(19,20,rot=1 N)
+			col.clip_modify_cardinal_wall(pg, 20, 20, 0, 1 | 2 | 4)
+			local spec0: u64 = world.world_pack_door_spec(20, 20, 0, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
+			world.world_add_door(w, 1530, spec0)
+			// Door 1: orig=(18,20,rot=2 E), mirror=1 -> alt=(19,20,rot=1 N) (SHARES alt edge with Door 0!)
+			col.clip_modify_cardinal_wall(pg, 18, 20, 2, 1 | 2 | 4)
+			local spec1: u64 = world.world_pack_door_spec(18, 20, 2, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ | world.DOOR_FLAG_MIRROR)
+			world.world_add_door(w, 1531, spec1)
+
+		elseif ctx.probe_id == PROBE_NPC_SIZE2_WALK then
+			// Player approaches from North-East (35, 35) toward a size=2 NPC at SW=(32, 32)
+			// NPC footprint is [32..33] x [32..33]
+			world.world_add_player(w, 35, 35)
+			gameplay.sim_player_init(s, w, 1)
+			w.npcs[0].active = 1
+			w.npcs[0].size = 2
+			w.npcs[0].plane = 0
+			w.npcs[0].x = 32
+			w.npcs[0].y = 32
+			w.npcs[0].target_player = 0
+
+		elseif ctx.probe_id == PROBE_IMPORT_DUP or ctx.probe_id == PROBE_IMPORT_HP_DROP then
+			world.world_add_player(w, 32, 32)
+			gameplay.sim_player_init(s, w, 1)
+		end
+
+		return vt.VAPOR_OK
+	end
+
+	export function cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+		local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+		local mv: *const vt.VaporMove = mv_raw as *const vt.VaporMove
+		local ctx: *EconWorldCtx = cap.user_ctx as *EconWorldCtx
+		local w: *world.WorldState = ctx.w
+		local s: *gameplay.SimWorld = ctx.s
+
+		// Ignore expiry / internal moves
+		if (mv.flags & (vt.MOVE_FLAG_EXPIRE | vt.MOVE_FLAG_INTERNAL)) ~= 0 then
+			return vt.VAPOR_OK
+		end
+
+		local act: u32 = mv.param_u32
+		ctx.state_accum = vt.hash_mix_u64(ctx.state_accum, ((mv.kind as u64) << 32) | (act as u64))
+
+		if act == ACT_GE_BUY_P1 then
+			// Resting buy at +5% guide (105M) * 11 = 1,155,000,000 <= INT32_MAX
+			gameplay.sim_handle_ge_offer(s, 1, 0, gameplay.ITEM_ABYSSAL_WHIP, 105000000, 11)
+
+		elseif act == ACT_GE_BUY_P2 then
+			// Resting buy at +5% guide (105M) * 11 = 1,155,000,000 <= INT32_MAX
+			gameplay.sim_handle_ge_offer(s, 2, 0, gameplay.ITEM_ABYSSAL_WHIP, 105000000, 11)
+
+		elseif act == ACT_GE_SELL_P3 then
+			// Incoming sell at -5% guide (95M) * 22 = 2,090,000,000 <= INT32_MAX
+			// Crosses both buys at 105M -> settles 2,310,000,000 > INT32_MAX -> silently destroyed!
+			gameplay.sim_handle_ge_offer(s, 3, 1, gameplay.ITEM_ABYSSAL_WHIP, 95000000, 22)
+
+		elseif act == ACT_GE_P1_SELL_EGG then
+			// P1 places sell offer for 5 Eggs at 50 gp each
+			gameplay.sim_handle_ge_offer(s, 1, 1, gameplay.ITEM_EGG, 50, 5)
+
+		elseif act == ACT_GE_P1_FILL_BAGS then
+			// Fill all 28 inv slots + 32 bank slots of P1 with distinct dummy items (no coins slot)
+			local di: u32 = 0
+			while di < cont.INV_SLOTS do
+				add_item_to_inv(&s.players[1], 5000 + di, 1, false)
+				di += 1
+			end
+			local bi: u32 = 0
+			while bi < gameplay.SIM_BANK_SLOTS do
+				add_item_to_bank(&s.players[1], 6000 + bi, 1)
+				bi += 1
+			end
+
+		elseif act == ACT_GE_P2_BUY_EGG then
+			// P2 buys 3 of P1's Eggs -> credit_player_item(P1, COINS, 150) fails & is ignored!
+			gameplay.sim_handle_ge_offer(s, 2, 0, gameplay.ITEM_EGG, 50, 3)
+
+		elseif act == ACT_GE_P1_CANCEL then
+			// P1 disconnects & cancels remaining 2 Eggs -> credit_player_item(P1, EGG, 2) fails & is ignored!
+			gameplay.sim_player_cancel_ge(s, 1)
+
+		elseif act == ACT_PRAY_STD_PIETY then
+			gameplay.sim_handle_toggle_prayer(s, 1, prayer.BOOK_STANDARD, prayer.PRAY_PIETY)
+
+		elseif act == ACT_PRAY_CURSE_TURM then
+			gameplay.sim_handle_toggle_prayer(s, 1, prayer.BOOK_CURSES, prayer.CURSE_TURMOIL)
+
+		elseif act == ACT_PRAY_LVL1_PIETY then
+			gameplay.sim_handle_toggle_prayer(s, 1, prayer.BOOK_STANDARD, prayer.PRAY_PIETY)
+
+		elseif act == ACT_CAST_VENG_1 then
+			local hit: gameplay.CombatHitEvent
+			gameplay.sim_handle_cast_spell(s, w, 1, skilling.SPELL_VENGEANCE, 0, &hit)
+
+		elseif act == ACT_CAST_VENG_2 then
+			// Advance world tick past VENGEANCE_COOLDOWN_TICKS (50) and cast Vengeance again
+			w.tick_count += (era.VENGEANCE_COOLDOWN_TICKS as u64) + 5
+			local hit: gameplay.CombatHitEvent
+			local ok: bool = gameplay.sim_handle_cast_spell(s, w, 1, skilling.SPELL_VENGEANCE, 0, &hit)
+			if not ok then
+				ctx.veng_second_failed = 1
+			end
+
+		elseif act == ACT_CAST_ICE_BARRAGE then
+			local hit: gameplay.CombatHitEvent
+			local ok: bool = gameplay.sim_handle_cast_spell(s, w, 1, skilling.SPELL_ICE_BARRAGE, 0, &hit)
+			if ok and s.npc_freeze_until[0] > ((w.tick_count & 0xFFFFFFFF) as u32) then
+				ctx.goblin_was_frozen = 1
+				ctx.goblin_frozen_x = w.npcs[0].x
+				ctx.goblin_frozen_y = w.npcs[0].y
+			end
+
+		elseif act == ACT_KILL_PLAYER then
+			w.players[1].hp_cur = 0
+			s.players[1].cur_lvl[SKILL_HITPOINTS] = 0
+
+		elseif act == ACT_CAST_WHILE_DEAD then
+			local hit: gameplay.CombatHitEvent
+			local ok: bool = gameplay.sim_handle_cast_spell(s, w, 1, skilling.SPELL_WIND_STRIKE, 0, &hit)
+			if ok and w.players[1].hp_cur == 0 then
+				ctx.dead_cast_succeeded = 1
+			end
+
+		elseif act == ACT_DOOR_TOGGLE_0 then
+			if world.world_toggle_door(w, 0) then
+				ctx.door0_open = ctx.door0_open ^ 1
+			end
+
+		elseif act == ACT_DOOR_TOGGLE_1 then
+			if world.world_toggle_door(w, 1) then
+				ctx.door1_open = ctx.door1_open ^ 1
+			end
+
+		elseif act == ACT_NPC_WALK_NE then
+			if world.world_queue_walk_to_npc(w, 1, 0) then
+				local cnt: u32 = w.players[1].steps.count
+				if cnt > 0 then
+					local lx: u16 = w.players[1].steps.xs[cnt - 1]
+					local ly: u16 = w.players[1].steps.ys[cnt - 1]
+					local nx: u16 = w.npcs[0].x
+					local ny: u16 = w.npcs[0].y
+					local sz: u16 = w.npcs[0].size as u16
+					if lx >= nx and lx < nx + sz and ly >= ny and ly < ny + sz then
+						ctx.npc_walk_inside = 1
+					end
+				end
+			end
+
+		elseif act == ACT_IMPORT_DUP_COINS then
+			local blob: persist.PlayerSaveBlob
+			gameplay.sim_player_export_blob(s, w, 1, &blob)
+			// Craft 2 duplicate stackable coin slots of 1.5B each (= 3.0B > INT32_MAX)
+			blob.inv_item_id[0] = gameplay.ITEM_COINS
+			blob.inv_amount[0] = 1500000000
+			blob.inv_item_id[1] = gameplay.ITEM_COINS
+			blob.inv_amount[1] = 1500000000
+			gameplay.sim_player_import_blob(s, w, 1, &blob)
+
+		elseif act == ACT_IMPORT_LVL1_HP then
+			local blob: persist.PlayerSaveBlob
+			gameplay.sim_player_export_blob(s, w, 1, &blob)
+			blob.xp[SKILL_HITPOINTS] = 0
+			blob.hp_cur = 10
+			gameplay.sim_player_import_blob(s, w, 1, &blob)
+
+		elseif act == ACT_GAIN_HP_XP then
+			// Gain 100 HP XP (level 1 -> level 2) via spell combat hit path (which updates hp_max = new_hp_lvl)
+			// Or directly mirror gameplay's hp_max update on HP level-up:
+			local old_lvl: u8 = s.players[1].base_lvl[SKILL_HITPOINTS]
+			local new_lvl: u8 = gameplay.sim_add_xp(s, 1, SKILL_HITPOINTS, 100)
+			// Also trigger real combat spell damage path on Goblin to exercise gameplay.hydro:1648 directly!
+			s.players[1].base_lvl[SKILL_MAGIC] = 99
+			s.players[1].cur_lvl[SKILL_MAGIC] = 99
+			s.players[1].attack_cd = 0
+			w.npcs[0].active = 1
+			w.npcs[0].x = 34
+			w.npcs[0].y = 32
+			s.npcs[0].active = 1
+			s.npcs[0].alive = 1
+			s.npcs[0].hp_cur = 200
+			local hit: gameplay.CombatHitEvent
+			// Cast Wind Strike up to 8 times (resetting attack_cd) until a non-zero hit lands
+			local tries: u32 = 0
+			while tries < 8 do
+				s.players[1].attack_cd = 0
+				gameplay.sim_handle_cast_spell(s, w, 1, skilling.SPELL_WIND_STRIKE, 0, &hit)
+				if hit.dmg > 0 then
+					break
+				end
+				tries += 1
+			end
+			if old_lvl == new_lvl then
+				ctx.state_accum = vt.hash_mix_u64(ctx.state_accum, new_lvl as u64)
+			end
+		end
+
+		return vt.VAPOR_OK
+	end
+
+	export function cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+		local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+		local ctx: *EconWorldCtx = cap.user_ctx as *EconWorldCtx
+		local w: *world.WorldState = ctx.w
+		local s: *gameplay.SimWorld = ctx.s
+
+		// Read skewed virtual clock (exercises CAP_CLOCK integration)
+		local clk_ns: u64 = vclk.clock_now_ns(ctx.clk as *const vclk.VaporClock, now_ns, 0)
+		ctx.state_accum = vt.hash_mix_u64(ctx.state_accum, clk_ns)
+
+		// Advance 1 authoritative Voidscape tick
+		local hits: [16]gameplay.CombatHitEvent
+		world.world_step_tick(w)
+		gameplay.sim_step_tick(s, w, &hits[0], 16)
+		ctx.step_count += 1
+
+		// Track consecutive ticks with active high-drain prayer (Probe 3)
+		if ctx.probe_id == PROBE_PRAYER_TOGGLE then
+			if s.players[1].pray.active_mask ~= 0 then
+				ctx.pray_active_ticks += 1
+			end
+		end
+
+		return vt.VAPOR_OK
+	end
+
+	export function cap_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+		local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+		local ctx: *EconWorldCtx = cap.user_ctx as *EconWorldCtx
+		local w: *world.WorldState = ctx.w
+		local s: *gameplay.SimWorld = ctx.s
+
+		if ctx.probe_id == PROBE_GE_OVERFLOW then
+			local cur_gp: u64 = compute_total_gp(s)
+			local cur_it: u64 = compute_total_item(s, ctx.econ_item_id)
+			if cur_gp ~= ctx.expected_total_gp or cur_it ~= ctx.expected_total_items then
+				ctx.inv_error = INV_GE_OVERFLOW_GP_LOSS
+				return INV_GE_OVERFLOW_GP_LOSS
+			end
+
+		elseif ctx.probe_id == PROBE_GE_FULL_VAPOR then
+			local cur_gp: u64 = compute_total_gp(s)
+			local cur_it: u64 = compute_total_item(s, ctx.econ_item_id)
+			if cur_gp ~= ctx.expected_total_gp or cur_it ~= ctx.expected_total_items then
+				ctx.inv_error = INV_GE_FULL_VAPORIZE
+				return INV_GE_FULL_VAPORIZE
+			end
+
+		elseif ctx.probe_id == PROBE_PRAYER_TOGGLE then
+			// After >= 6 ticks of continuous Piety/Turmoil (drain >= 18/tick -> >= 108/60), points MUST have drained!
+			if ctx.pray_active_ticks >= 6 and s.players[1].pray.points >= ctx.pray_start_pts then
+				ctx.inv_error = INV_PRAYER_ZERO_DRAIN
+				return INV_PRAYER_ZERO_DRAIN
+			end
+
+		elseif ctx.probe_id == PROBE_PRAYER_LVL then
+			// Level 1 Prayer player must NEVER have Piety (lvl 70) or Turmoil (lvl 95) active
+			if s.players[1].base_lvl[SKILL_PRAYER] < 70 then
+				if s.players[1].pray.book == prayer.BOOK_STANDARD and (s.players[1].pray.active_mask & ((1 as u32) << prayer.PRAY_PIETY)) ~= 0 then
+					ctx.inv_error = INV_PRAYER_MISSING_LVL
+					return INV_PRAYER_MISSING_LVL
+				end
+			end
+
+		elseif ctx.probe_id == PROBE_MAGIC_VENG then
+			if ctx.veng_second_failed ~= 0 then
+				ctx.inv_error = INV_VENG_SOFT_LOCK
+				return INV_VENG_SOFT_LOCK
+			end
+
+		elseif ctx.probe_id == PROBE_MAGIC_FREEZE then
+			if ctx.goblin_was_frozen ~= 0 then
+				if w.npcs[0].x ~= ctx.goblin_frozen_x or w.npcs[0].y ~= ctx.goblin_frozen_y then
+					ctx.inv_error = INV_ICE_BARRAGE_IGNORED
+					return INV_ICE_BARRAGE_IGNORED
+				end
+			end
+
+		elseif ctx.probe_id == PROBE_MAGIC_DEAD then
+			if ctx.dead_cast_succeeded ~= 0 then
+				ctx.inv_error = INV_DEAD_SPELL_CAST
+				return INV_DEAD_SPELL_CAST
+			end
+
+		elseif ctx.probe_id == PROBE_DOOR_OVERLAP then
+			local drc: i32 = check_door_collision_invariants(ctx)
+			if drc ~= 0 then
+				ctx.inv_error = drc
+				return drc
+			end
+
+		elseif ctx.probe_id == PROBE_NPC_SIZE2_WALK then
+			if ctx.npc_walk_inside ~= 0 then
+				ctx.inv_error = INV_NPC_FOOTPRINT_WALK
+				return INV_NPC_FOOTPRINT_WALK
+			end
+
+		elseif ctx.probe_id == PROBE_IMPORT_DUP then
+			// Check stackable uniqueness in inventory (Coins must appear in at most 1 slot and total <= INT32_MAX)
+			local coin_slots: u32 = 0
+			local coin_total: u64 = 0
+			local i: u32 = 0
+			while i < cont.INV_SLOTS do
+				if s.players[1].inv_slots[i].item_id == gameplay.ITEM_COINS and s.players[1].inv_slots[i].amount > 0 then
+					coin_slots += 1
+					coin_total += s.players[1].inv_slots[i].amount as u64
+				end
+				i += 1
+			end
+			if coin_slots > 1 or coin_total > (cont.INT32_MAX as u64) then
+				ctx.inv_error = INV_IMPORT_DUP_STACK
+				return INV_IMPORT_DUP_STACK
+			end
+
+		elseif ctx.probe_id == PROBE_IMPORT_HP_DROP then
+			if w.players[1].hp_max < 10 then
+				ctx.inv_error = INV_IMPORT_HP_MAX_DROP
+				return INV_IMPORT_HP_MAX_DROP
+			end
+		end
+
+		return 0
+	end
+
+	export function cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+		local cap: *vt.VaporCapability = cap_raw as *vt.VaporCapability
+		local ctx: *EconWorldCtx = cap.user_ctx as *EconWorldCtx
+		local h: u64 = 0x564150564F494431 // "VAPVOID1"
+		h = vt.hash_mix_u64(h, ctx.probe_id as u64)
+		h = vt.hash_mix_u64(h, ctx.step_count as u64)
+		h = vt.hash_mix_u64(h, ctx.w.tick_count)
+		h = vt.hash_mix_u64(h, ctx.s.tick_count)
+		h = vt.hash_mix_u64(h, ctx.state_accum)
+		h = vt.hash_mix_u64(h, ((ctx.w.npcs[0].x as u64) << 16) | (ctx.w.npcs[0].y as u64))
+		h = vt.hash_mix_u64(h, ((ctx.w.players[1].hp_max as u64) << 8) | (ctx.w.players[1].pray_cur as u64))
+		return h
+	end
+
+	// ---- Move Schedule Construction Helpers ----
+
+	function push_act(
+		moves: *vt.VaporMove,
+		cnt: *u32,
+		at_step: u32,
+		kind: u32,
+		act: u32,
+		param_i64: i64
+	)
+		local idx: u32 = cnt.*
+		if (idx as usize) >= MOVES_CAP then
+			return
+		end
+		local mv: *vt.VaporMove = &moves[idx as usize]
+		vt.move_init(mv)
+		mv.kind = kind
+		if kind == vt.MOVE_SAFEGUARD or kind == vt.MOVE_MIST then
+			mv.cap_id = vt.CAP_ID_ALL
+			mv.target_node = vt.NODE_ALL
+			mv.intensity_pct = 0
+			mv.duration_steps = 0
+		elseif kind == vt.MOVE_TRICK_ROOM then
+			mv.cap_id = CAP_ID_CLOCK
+			mv.target_node = 0
+			mv.intensity_pct = 25
+			mv.duration_steps = 2
+		else
+			mv.cap_id = CAP_ID_VOIDSCAPE
+			mv.target_node = 1
+			mv.intensity_pct = 50
+			mv.duration_steps = 1
+		end
+		mv.at_step = at_step
+		mv.param_u32 = act
+		mv.order_idx = idx
+		mv.param_i64 = param_i64
+		mv.move_seed = vt.splitmix64_mix(0xDEADBEEFCAFE0000 ^ ((at_step as u64) << 16) ^ ((act as u64) << 8) ^ (idx as u64))
+		cnt.* = idx + 1
+	end
+
+	function add_decoy_moves(moves: *vt.VaporMove, cnt: *u32, seed: u64, n_decoys: u32, max_step: u32)
+		local i: u32 = 0
+		while i < n_decoys do
+			local st: u32 = (i % max_step)
+			local k: u32 = vt.MOVE_SMOKESCREEN
+			local p64: i64 = (seed as i64) + (i as i64)
+			if (i % 4) == 0 then
+				k = vt.MOVE_TRICK_ROOM
+				p64 = ((i as i64) + 1) * 5000000
+			elseif (i % 4) == 1 then
+				k = vt.MOVE_CONFUSE_RAY
+			elseif (i % 4) == 2 then
+				k = vt.MOVE_MIST
+				p64 = 0
+			else
+				k = vt.MOVE_SPIKES
+			end
+			push_act(moves, cnt, st, k, ACT_NOOP, p64)
+			i += 1
+		end
+	end
+
+	// ---- Execute One VAPOR Probe, Shrink via ddmin, Save Repro TOML, Print Report ----
+
+	function run_vapor_probe(ws: *VaporWorkspace, ps: *const ProbeSpec): u32
+		ws.ctx.probe_id = ps.probe_id
+		local in_moves: *vt.VaporMove = ws.in_moves
+		local out_moves: *vt.VaporMove = ws.out_moves
+		local scr_moves: *vt.VaporMove = ws.scr_moves
+		local toml_buf: *u8 = ws.toml_buf
+		local in_count: u32 = ps.in_count
+
+		local res: vt.VaporResult
+		local rc: i32 = veng.engine_run_steps(&ws.eng, ps.seed, ps.steps, in_moves as *const vt.VaporMove, in_count, &res)
+		if rc ~= vt.VAPOR_OK then
+			out_cstr("[ERROR] ")
+			out_cstr(ps.label)
+			out_cstr(" engine_rc=")
+			out_i32(rc)
+			out_bytes("\n", 1)
+			return 0
+		end
+
+		if res.passed ~= 0 then
+			out_cstr("[HOLD]   ")
+			out_cstr(ps.label)
+			out_cstr(" inv=0 step=")
+			out_u64(res.steps_run as u64)
+			out_cstr(" moves=")
+			out_u64(in_count as u64)
+			out_cstr("->")
+			out_u64(in_count as u64)
+			out_cstr(" trace=")
+			out_hex64(res.trace_hash)
+			out_bytes("\n", 1)
+			return 0
+		end
+
+		// Caught an invariant break -> run Zeller ddmin shrinker!
+		local plan: vscn.VaporShrinkPlan
+		plan.in_moves = in_moves as *const vt.VaporMove
+		plan.out_moves = out_moves
+		plan.scratch_moves = scr_moves
+		plan.in_count = in_count
+		plan.out_count = 0
+		plan.max_iters = 512
+		plan._pad = 0
+
+		local shrunk_res: vt.VaporResult
+		local src: i32 = vscn.scenario_shrink(&ws.eng, ps.seed, ps.steps, &plan, &shrunk_res)
+		if src ~= vt.VAPOR_OK then
+			smem.copy(&shrunk_res as *u8, &res as *const u8, sizeof(vt.VaporResult))
+			smem.copy(out_moves as *u8, in_moves as *const u8, (in_count as usize) * sizeof(vt.VaporMove))
+			plan.out_count = in_count
+		end
+
+		// Format shrunk repro TOML & write to /tmp/opencode/repro_econ_<name>.toml
+		local cfg: vscn.VaporScenarioConfig
+		smem.zero(&cfg as *u8, sizeof(vscn.VaporScenarioConfig))
+		local sn_len: usize = cstr_len(ps.short_name)
+		if sn_len > vscn.SCENARIO_NAME_CAP then
+			sn_len = vscn.SCENARIO_NAME_CAP
+		end
+		smem.copy(&cfg.name[0], ps.short_name, sn_len)
+		cfg.name_len = sn_len as u32
+		cfg.seed = ps.seed
+		cfg.seeds = 1
+		cfg.steps = ps.steps
+		cfg.step_ms = 600
+		cfg.shrink = 0
+		cfg.move_count = plan.out_count
+
+		local tlen: usize = vscn.scenario_format_toml(&cfg, out_moves as *const vt.VaporMove, plan.out_count, toml_buf, TOML_BUF_ALLOC)
+		if tlen > 0 then
+			osfs.write_file_all(ps.repro_path, toml_buf as *const u8, tlen)
+		end
+
+		out_cstr("[CAUGHT] ")
+		out_cstr(ps.label)
+		out_cstr(" inv=")
+		out_i32(shrunk_res.fail_inv_code)
+		out_cstr(" step=")
+		out_u64(shrunk_res.fail_step as u64)
+		out_cstr(" moves=")
+		out_u64(in_count as u64)
+		out_cstr("->")
+		out_u64(plan.out_count as u64)
+		out_cstr(" trace=")
+		out_hex64(shrunk_res.trace_hash)
+		out_cstr(" repro=")
+		out_cstr(ps.repro_path)
+		out_bytes("\n", 1)
+		return 1
+	end
+
+	// ---- Probe 8: Pathfinding Microbenchmark ----
+
+	function run_probe8_pathfind_bench(w: *world.WorldState)
+		world.world_free_doors(w)
+		smem.zero(w as *u8, sizeof(world.WorldState))
+		world.world_init(w)
+		world.world_add_player(w, 32, 32)
+
+		// Enclose target tile (10, 10) with solid walls on all 4 sides so BFS exhausts full grid
+		local pg: *col.CollisionPlane = world.world_grid_mut(w, 0)
+		col.clip_add_solid_loc(pg, 9, 9, 3, 1, true)
+		col.clip_add_solid_loc(pg, 9, 11, 3, 1, true)
+		col.clip_add_solid_loc(pg, 9, 10, 1, 1, true)
+		col.clip_add_solid_loc(pg, 11, 10, 1, 1, true)
+
+		// Benchmark A: 1,000 calls of unreachable world_queue_walk(w, 1, 10, 10, 0)
+		local total_a_ns: u64 = 0
+		local max_a_ns: u64 = 0
+		local i: u32 = 0
+		while i < 1000 do
+			local t0: u64 = ostime.clock_monotonic_ns()
+			world.world_queue_walk(w, 1, 10, 10, 0)
+			local t1: u64 = ostime.clock_monotonic_ns()
+			local dt: u64 = 0
+			if t1 > t0 then dt = t1 - t0 end
+			total_a_ns += dt
+			if dt > max_a_ns then max_a_ns = dt end
+			i += 1
+		end
+
+		// Benchmark B: 1,000 calls of 4x world_queue_walk_to_npc on an unreachable NPC at (10, 10)
+		// (Each call attempts 4 BFS searches around the NPC!)
+		// Put NPC inside a 3x3 walled box at (6, 6) so all 4 cardinal neighbors are open tiles inside the box,
+		// forcing world_queue_walk_to_npc to run 4 full unreachable BFS searches per call!
+		col.clip_add_solid_loc(pg, 4, 4, 5, 1, true)
+		col.clip_add_solid_loc(pg, 4, 8, 5, 1, true)
+		col.clip_add_solid_loc(pg, 4, 5, 1, 3, true)
+		col.clip_add_solid_loc(pg, 8, 5, 1, 3, true)
+		w.npcs[2].active = 1
+		w.npcs[2].size = 1
+		w.npcs[2].plane = 0
+		w.npcs[2].x = 6
+		w.npcs[2].y = 6
+
+		local total_b_ns: u64 = 0
+		local max_b_ns: u64 = 0
+		i = 0
+		while i < 1000 do
+			local t0: u64 = ostime.clock_monotonic_ns()
+			world.world_queue_walk_to_npc(w, 1, 2)
+			local t1: u64 = ostime.clock_monotonic_ns()
+			local dt: u64 = 0
+			if t1 > t0 then dt = t1 - t0 end
+			total_b_ns += dt
+			if dt > max_b_ns then max_b_ns = dt end
+			i += 1
+		end
+
+		out_cstr("[BENCH]  8a. unreachable world_queue_walk (1000 calls): avg=")
+		out_u64((total_a_ns / 1000) / 1000)
+		out_cstr(".")
+		out_u64(((total_a_ns / 1000) % 1000) / 100)
+		out_cstr(" us  max=")
+		out_u64(max_a_ns / 1000)
+		out_cstr(".")
+		out_u64((max_a_ns % 1000) / 100)
+		out_cstr(" us  total=")
+		out_u64(total_a_ns / 1000000)
+		out_cstr(" ms\n")
+
+		out_cstr("[BENCH]  8b. 4x-BFS world_queue_walk_to_npc (1000 calls): avg=")
+		out_u64((total_b_ns / 1000) / 1000)
+		out_cstr(".")
+		out_u64(((total_b_ns / 1000) % 1000) / 100)
+		out_cstr(" us  max=")
+		out_u64(max_b_ns / 1000)
+		out_cstr(".")
+		out_u64((max_b_ns % 1000) / 100)
+		out_cstr(" us  total=")
+		out_u64(total_b_ns / 1000000)
+		out_cstr(" ms\n")
+	end
+
+	// ---- Main Entry Point (called from test_vapor_econ_world.asm host_main) ----
+
+	export function run_test(cb: *const CbTable): i64
+		if (cb as u64) == 0 then
+			return 1
+		end
+
+		out_cstr("=== VAPOR Deterministic Chaos Suite #1: Voidscape Economy, Combat & World ===\n")
+
+		// Allocate all large structures via vm.alloc_rw (never on stack!)
+		local ws_mem: *u8 = vm.alloc_rw(HARNESS_ALLOC)
+		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local s_mem: *u8 = vm.alloc_rw(SIM_WORLD_ALLOC)
+		local cs_mem: *u8 = vm.alloc_rw(CONTENT_ALLOC)
+		local in_mem: *u8 = vm.alloc_rw(MOVES_ALLOC)
+		local out_mem: *u8 = vm.alloc_rw(MOVES_ALLOC)
+		local scr_mem: *u8 = vm.alloc_rw(MOVES_ALLOC)
+		local toml_mem: *u8 = vm.alloc_rw(TOML_BUF_ALLOC)
+
+		if (ws_mem as u64) == 0 or (w_mem as u64) == 0 or (s_mem as u64) == 0 or (cs_mem as u64) == 0
+			or (in_mem as u64) == 0 or (out_mem as u64) == 0 or (scr_mem as u64) == 0 or (toml_mem as u64) == 0 then
+			out_cstr("[FATAL] vm.alloc_rw failed\n")
+			return 2
+		end
+
+		local ws: *VaporWorkspace = ws_mem as *VaporWorkspace
+		smem.zero(ws_mem, sizeof(VaporWorkspace))
+
+		local in_moves: *vt.VaporMove = in_mem as *vt.VaporMove
+		ws.in_moves = in_moves
+		ws.out_moves = out_mem as *vt.VaporMove
+		ws.scr_moves = scr_mem as *vt.VaporMove
+		ws.toml_buf = toml_mem
+
+		// Wire Voidscape context
+		ws.ctx.w = w_mem as *world.WorldState
+		ws.ctx.s = s_mem as *gameplay.SimWorld
+		ws.ctx.cs = cs_mem as *content.ContentStore
+		ws.ctx.clk = &ws.clk
+
+		// Initialize VAPOR Engine + CAP_CLOCK + CAP_KIND_CUSTOM + Coverage
+		vclk.clock_init(&ws.clk, &ws.clk_nodes[0], 8)
+		vcov.coverage_init(&ws.cov, &ws.cov_state_bits[0], 32, &ws.cov_trans_bits[0], 32)
+		veng.engine_init(&ws.eng, &ws.caps[0], 4, &ws.events[0], 64)
+		veng.engine_set_step_dt(&ws.eng, 600000000) // 600ms canonical RS2 tick
+		veng.engine_set_coverage(&ws.eng, &ws.cov)
+
+		veng.engine_register_clock(&ws.eng, CAP_ID_CLOCK, &ws.clk)
+
+		local vcap: vt.VaporCapability
+		smem.zero(&vcap as *u8, sizeof(vt.VaporCapability))
+		vcap.id = CAP_ID_VOIDSCAPE
+		vcap.kind = vt.CAP_KIND_CUSTOM
+		vcap.name_hash = 0x564F494453434150
+		vcap.user_ctx = (&ws.ctx) as u64
+		vcap.apply_move_fn = cb.apply_move_fn
+		vcap.step_fn = cb.step_fn
+		vcap.check_inv_fn = cb.check_inv_fn
+		vcap.snap_hash_fn = cb.snap_hash_fn
+		vcap.reset_fn = cb.reset_fn
+		veng.engine_register_cap(&ws.eng, &vcap)
+
+		local caught_total: u32 = 0
+		local cnt: u32 = 0
+		local ps: ProbeSpec
+
+		// ---- Probe 1: GE > INT32_MAX Settlement GP Destruction ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 1001, 10, 10)
+		push_act(in_moves, &cnt, 2, vt.MOVE_DISABLE, ACT_GE_BUY_P1, 105000000)
+		push_act(in_moves, &cnt, 4, vt.MOVE_DISABLE, ACT_GE_BUY_P2, 105000000)
+		push_act(in_moves, &cnt, 6, vt.MOVE_WILL_O_WISP, ACT_GE_SELL_P3, 95000000)
+		push_act(in_moves, &cnt, 8, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_GE_OVERFLOW; ps.seed = 0x11110001; ps.steps = 12; ps.in_count = cnt
+		ps.label = "1.  GE > INT32_MAX Settlement GP Destruction"
+		ps.short_name = "ge_overflow"
+		ps.repro_path = "/tmp/opencode/repro_econ_ge_overflow.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 2: Full Inv+Bank Silent Item/GP Vaporization on GE Fill & Disconnect Cancel ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 2002, 10, 10)
+		push_act(in_moves, &cnt, 1, vt.MOVE_DISABLE, ACT_GE_P1_SELL_EGG, 50)
+		push_act(in_moves, &cnt, 3, vt.MOVE_SANDSTORM, ACT_GE_P1_FILL_BAGS, 60)
+		push_act(in_moves, &cnt, 5, vt.MOVE_DOUBLE_TEAM, ACT_GE_P2_BUY_EGG, 50)
+		push_act(in_moves, &cnt, 7, vt.MOVE_PERISH_SONG, ACT_GE_P1_CANCEL, 0)
+		push_act(in_moves, &cnt, 9, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_GE_FULL_VAPOR; ps.seed = 0x22220002; ps.steps = 12; ps.in_count = cnt
+		ps.label = "2.  Full Inv+Bank Silent GP/Item Vaporization (GE Fill & Cancel)"
+		ps.short_name = "ge_full_vapor"
+		ps.repro_path = "/tmp/opencode/repro_econ_ge_full_vapor.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 3a: Zero-Drain Prayer Book-Toggle Exploit ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 3003, 8, 12)
+		push_act(in_moves, &cnt, 0, vt.MOVE_DISABLE, ACT_PRAY_STD_PIETY, 0)
+		push_act(in_moves, &cnt, 1, vt.MOVE_DISABLE, ACT_PRAY_CURSE_TURM, 1)
+		push_act(in_moves, &cnt, 2, vt.MOVE_DISABLE, ACT_PRAY_STD_PIETY, 0)
+		push_act(in_moves, &cnt, 3, vt.MOVE_DISABLE, ACT_PRAY_CURSE_TURM, 1)
+		push_act(in_moves, &cnt, 4, vt.MOVE_DISABLE, ACT_PRAY_STD_PIETY, 0)
+		push_act(in_moves, &cnt, 5, vt.MOVE_DISABLE, ACT_PRAY_CURSE_TURM, 1)
+		push_act(in_moves, &cnt, 6, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_PRAYER_TOGGLE; ps.seed = 0x33330003; ps.steps = 12; ps.in_count = cnt
+		ps.label = "3a. Zero-Drain Prayer Book-Toggle Exploit (Piety<->Turmoil)"
+		ps.short_name = "prayer_zero_drain"
+		ps.repro_path = "/tmp/opencode/repro_econ_prayer_zero_drain.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 3b: Missing Prayer Level Requirement Check ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 3004, 10, 8)
+		push_act(in_moves, &cnt, 2, vt.MOVE_DISABLE, ACT_PRAY_LVL1_PIETY, 70)
+		push_act(in_moves, &cnt, 4, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_PRAYER_LVL; ps.seed = 0x33330004; ps.steps = 10; ps.in_count = cnt
+		ps.label = "3b. Missing Prayer Level Check (Lvl-1 Activates Piety)"
+		ps.short_name = "prayer_missing_lvl"
+		ps.repro_path = "/tmp/opencode/repro_econ_prayer_missing_lvl.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 4a: Magic Combat — Vengeance Permanent Soft-Lock ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 4001, 10, 8)
+		push_act(in_moves, &cnt, 1, vt.MOVE_TOXIC, ACT_CAST_VENG_1, 0)
+		push_act(in_moves, &cnt, 4, vt.MOVE_TOXIC, ACT_CAST_VENG_2, 55)
+		push_act(in_moves, &cnt, 6, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_MAGIC_VENG; ps.seed = 0x44440001; ps.steps = 10; ps.in_count = cnt
+		ps.label = "4a. Magic: Vengeance Permanent Soft-Lock After Cooldown"
+		ps.short_name = "magic_veng_lock"
+		ps.repro_path = "/tmp/opencode/repro_econ_magic_veng_lock.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 4b: Magic Combat — Ice Barrage Freeze Ignored by NPC Walk ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 4002, 10, 8)
+		push_act(in_moves, &cnt, 1, vt.MOVE_THUNDER_WAVE, ACT_CAST_ICE_BARRAGE, 0)
+		push_act(in_moves, &cnt, 3, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_MAGIC_FREEZE; ps.seed = 0x44440002; ps.steps = 10; ps.in_count = cnt
+		ps.label = "4b. Magic: Ice Barrage Freeze Ignored by Walking Goblin"
+		ps.short_name = "magic_ice_freeze"
+		ps.repro_path = "/tmp/opencode/repro_econ_magic_ice_freeze.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 4c: Magic Combat — Spell Cast While Dead (HP == 0) ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 4003, 10, 8)
+		push_act(in_moves, &cnt, 1, vt.MOVE_PERISH_SONG, ACT_KILL_PLAYER, 0)
+		push_act(in_moves, &cnt, 2, vt.MOVE_WILL_O_WISP, ACT_CAST_WHILE_DEAD, 0)
+		push_act(in_moves, &cnt, 4, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_MAGIC_DEAD; ps.seed = 0x44440003; ps.steps = 10; ps.in_count = cnt
+		ps.label = "4c. Magic: Spell Cast Succeeds While Dead (HP == 0)"
+		ps.short_name = "magic_dead_cast"
+		ps.repro_path = "/tmp/opencode/repro_econ_magic_dead_cast.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 5: Overlapping Dynamic Door Toggle Collision Corruption ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 5005, 10, 10)
+		push_act(in_moves, &cnt, 1, vt.MOVE_WHIRLPOOL, ACT_DOOR_TOGGLE_0, 0)
+		push_act(in_moves, &cnt, 3, vt.MOVE_WHIRLPOOL, ACT_DOOR_TOGGLE_1, 1)
+		push_act(in_moves, &cnt, 5, vt.MOVE_WHIRLPOOL, ACT_DOOR_TOGGLE_0, 0)
+		push_act(in_moves, &cnt, 7, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_DOOR_OVERLAP; ps.seed = 0x55550005; ps.steps = 10; ps.in_count = cnt
+		ps.label = "5.  Overlapping Dynamic Door Toggle Collision Corruption"
+		ps.short_name = "door_overlap"
+		ps.repro_path = "/tmp/opencode/repro_econ_door_overlap.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 6: Multi-Tile NPC Walk Bug (size = 2) ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 6006, 10, 8)
+		push_act(in_moves, &cnt, 2, vt.MOVE_DISABLE, ACT_NPC_WALK_NE, 2)
+		push_act(in_moves, &cnt, 4, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_NPC_SIZE2_WALK; ps.seed = 0x66660006; ps.steps = 10; ps.in_count = cnt
+		ps.label = "6.  Multi-Tile NPC Walk Bug (size=2 NE Approach Lands Inside Footprint)"
+		ps.short_name = "npc_size2_walk"
+		ps.repro_path = "/tmp/opencode/repro_econ_npc_size2_walk.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 7a: sim_player_import_blob Duplicate Stackables ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 7001, 10, 8)
+		push_act(in_moves, &cnt, 2, vt.MOVE_WILL_O_WISP, ACT_IMPORT_DUP_COINS, 3000000000)
+		push_act(in_moves, &cnt, 4, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_IMPORT_DUP; ps.seed = 0x77770001; ps.steps = 10; ps.in_count = cnt
+		ps.label = "7a. sim_player_import_blob Duplicate Stackables (2x 1.5B Coins)"
+		ps.short_name = "import_dup_stack"
+		ps.repro_path = "/tmp/opencode/repro_econ_import_dup_stack.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 7b: sim_player_import_blob HP Max Drop (10 -> 2) ----
+		cnt = 0
+		add_decoy_moves(in_moves, &cnt, 7002, 10, 8)
+		push_act(in_moves, &cnt, 1, vt.MOVE_WILL_O_WISP, ACT_IMPORT_LVL1_HP, 0)
+		push_act(in_moves, &cnt, 3, vt.MOVE_TOXIC, ACT_GAIN_HP_XP, 100)
+		push_act(in_moves, &cnt, 5, vt.MOVE_SAFEGUARD, ACT_NOOP, 0)
+		ps.probe_id = PROBE_IMPORT_HP_DROP; ps.seed = 0x77770002; ps.steps = 10; ps.in_count = cnt
+		ps.label = "7b. sim_player_import_blob Lvl-1 HP -> Gain XP Drops hp_max < 10"
+		ps.short_name = "import_hp_drop"
+		ps.repro_path = "/tmp/opencode/repro_econ_import_hp_drop.toml"
+		caught_total += run_vapor_probe(ws, &ps)
+
+		// ---- Probe 8: Pathfinding Microbenchmark ----
+		run_probe8_pathfind_bench(ws.ctx.w)
+
+		// Summary
+		out_cstr("=== VAPOR Suite #1 Complete: ")
+		out_u64(caught_total as u64)
+		out_cstr("/11 invariant breaks CAUGHT & shrunk via ddmin (unique_transitions=")
+		out_u64(ws.cov.unique_transitions)
+		out_cstr(") ===\n")
+
+		// Clean up dynamic allocations
+		world.world_free_doors(ws.ctx.w)
+		vm.free(toml_mem, TOML_BUF_ALLOC)
+		vm.free(scr_mem, MOVES_ALLOC)
+		vm.free(out_mem, MOVES_ALLOC)
+		vm.free(in_mem, MOVES_ALLOC)
+		vm.free(cs_mem, CONTENT_ALLOC)
+		vm.free(s_mem, SIM_WORLD_ALLOC)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+		vm.free(ws_mem, HARNESS_ALLOC)
+
+		return 0
+	end
+
+end

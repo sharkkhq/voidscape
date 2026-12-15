@@ -1,4 +1,4 @@
-.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15 test-m16 test-m17 test-m18 test-m19 test-m20 test-m21 test-m22 test-b1-sprites test-lumbridge-p2 test-correctness test-live-chaos test-vapor-client-render verify-cross-arch audit-release
+.PHONY: all clean check test server client toolkit test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15 test-m16 test-m17 test-m18 test-m19 test-m20 test-m21 test-m22 test-b1-sprites test-lumbridge-p2 test-correctness test-live-chaos test-vapor-econ-world test-vapor-client-render verify-cross-arch audit-release
 
 ifeq ($(origin SAPPHIRE_ROOT), undefined)
   ifneq ($(wildcard $(HOME)/Projects/sapphire/sapphire),)
@@ -90,6 +90,7 @@ $(GEN_DIR)/tests/test_lumbridge_p2.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $
 $(GEN_DIR)/tests/test_correctness_pass.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/client/input.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/tests/test_live_chaos_driver.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/server/auth.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/tests/test_vapor_client_render.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
+$(GEN_DIR)/tests/test_vapor_econ_world.hydro.asm: $(SERVER_GEN)
 
 # ---- Executables & Modules ----
 SERVER_HYDRO  := common/types.hydro common/rpak.hydro common/vpak_loader.hydro common/content_loader.hydro engine/sim/xp.hydro engine/sim/container.hydro engine/sim/varp.hydro engine/sim/combat.hydro engine/sim/prayer.hydro engine/sim/farming.hydro engine/sim/pvp.hydro engine/sim/replay.hydro engine/sim/era2009.hydro engine/sim/skilling.hydro engine/econ/ge.hydro engine/npc/drops.hydro engine/npc/bosses.hydro engine/world/collision.hydro engine/world/pathfind.hydro net/proto.hydro net/sync.hydro server/world.hydro server/gameplay.hydro server/quest_vm.hydro server/region_vm.hydro server/persist.hydro server/auth.hydro server/spatial.hydro server/reactor.hydro server/main.hydro
@@ -291,6 +292,10 @@ $(BUILD_DIR)/test_vapor_client_render: tests/test_vapor_client_render.asm $(GEN_
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_vapor_client_render.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_vapor_econ_world: tests/test_vapor_econ_world.asm $(GEN_DIR)/tests/test_vapor_econ_world.hydro.asm $(SERVER_GEN) | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_vapor_econ_world.asm -o $@
+	@chmod +x $@
+
 test-m0: all $(BUILD_DIR)/test_common_m0 $(BUILD_DIR)/test_kahlua_m0
 	$(BUILD_DIR)/test_common_m0
 	$(BUILD_DIR)/test_kahlua_m0
@@ -386,6 +391,9 @@ test-live-chaos: server client $(BUILD_DIR)/test_live_chaos_driver
 
 test-vapor-client-render: $(BUILD_DIR)/test_vapor_client_render
 	$(BUILD_DIR)/test_vapor_client_render
+
+test-vapor-econ-world: $(BUILD_DIR)/test_vapor_econ_world
+	$(BUILD_DIR)/test_vapor_econ_world
 
 verify-cross-arch: $(BUILD_DIR)/test_hardening_m17 $(BUILD_DIR)/test_soak_m9
 	chmod +x scripts/verify_cross_arch.sh
