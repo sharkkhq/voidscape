@@ -115,8 +115,9 @@ export struct VpakItemDef
 	model_id: u32
 	value:    u32
 	flags:    u8
-	zoom:     u8
-	_pad:     u16
+	xan2d_b:  u8
+	yan2d_b:  u8
+	zan2d_b:  u8
 	name:     [28]u8
 	examine:  [20]u8
 end

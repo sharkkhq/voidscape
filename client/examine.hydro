@@ -354,23 +354,56 @@ region text
 		when 995   then return "Coins"
 		when 1321  then return "Bronze scimitar"
 		when 1333  then return "Rune scimitar"
+		when 1205  then return "Bronze dagger"
+		when 1351  then return "Bronze hatchet"
+		when 1265  then return "Bronze pickaxe"
+		when 1061  then return "Leather boots"
+		when 882   then return "Bronze arrow"
 		when 4151  then return "Abyssal whip"
 		when 14484 then return "Dragon claws"
 		when 2568  then return "Ring of forging"
+		when 315   then return "Shrimps"
+		when 317   then return "Raw shrimps"
+		when 333   then return "Trout"
+		when 335   then return "Raw trout"
+		when 377   then return "Raw lobster"
 		when 379   then return "Lobster"
+		when 383   then return "Raw shark"
+		when 385   then return "Shark"
+		when 15270 then return "Raw rocktail"
 		when 15272 then return "Rocktail"
 		when 2309  then return "Bread"
 		when 1891  then return "Cake"
+		when 1965  then return "Cabbage"
 		when 526   then return "Bones"
 		when 536   then return "Dragon bones"
+		when 554   then return "Fire rune"
+		when 555   then return "Water rune"
+		when 556   then return "Air rune"
+		when 558   then return "Mind rune"
+		when 560   then return "Death rune"
+		when 565   then return "Blood rune"
+		when 9075  then return "Astral rune"
+		when 590   then return "Tinderbox"
+		when 592   then return "Ashes"
+		when 946   then return "Knife"
 		when 1511  then return "Logs"
-		when 1944  then return "Egg"
+		when 1521  then return "Oak logs"
+		when 1519  then return "Willow logs"
+		when 1515  then return "Yew logs"
+		when 1513  then return "Magic logs"
+		when 1735  then return "Shears"
+		when 1925  then return "Bucket"
 		when 1927  then return "Bucket of milk"
+		when 1931  then return "Empty pot"
 		when 1933  then return "Pot of flour"
+		when 1935  then return "Jug"
+		when 1944  then return "Egg"
+		when 2347  then return "Hammer"
 		when 436   then return "Copper ore"
 		when 438   then return "Tin ore"
-		when 317   then return "Raw shrimps"
-		when 315   then return "Shrimps"
+		when 440   then return "Iron ore"
+		when 2351  then return "Iron bar"
 		else return "Item"
 		end
 	end
@@ -379,16 +412,28 @@ region text
 		match item_id
 		when 1321  then return "Wield"
 		when 1333  then return "Wield"
+		when 1205  then return "Wield"
+		when 1351  then return "Wield"
+		when 1265  then return "Wield"
 		when 4151  then return "Wield"
 		when 14484 then return "Wield"
 		when 2568  then return "Wear"
+		when 1061  then return "Wear"
+		when 315   then return "Eat"
+		when 333   then return "Eat"
 		when 379   then return "Eat"
+		when 385   then return "Eat"
 		when 15272 then return "Eat"
 		when 2309  then return "Eat"
 		when 1891  then return "Eat"
+		when 1965  then return "Eat"
 		when 526   then return "Bury"
 		when 536   then return "Bury"
 		when 1511  then return "Light"
+		when 1521  then return "Light"
+		when 1519  then return "Light"
+		when 1515  then return "Light"
+		when 1513  then return "Light"
 		else return "Use"
 		end
 	end
@@ -397,16 +442,28 @@ region text
 		match item_id
 		when 1321  then return true
 		when 1333  then return true
+		when 1205  then return true
+		when 1351  then return true
+		when 1265  then return true
 		when 4151  then return true
 		when 14484 then return true
 		when 2568  then return true
+		when 1061  then return true
+		when 315   then return true
+		when 333   then return true
 		when 379   then return true
+		when 385   then return true
 		when 15272 then return true
 		when 2309  then return true
 		when 1891  then return true
+		when 1965  then return true
 		when 526   then return true
 		when 536   then return true
 		when 1511  then return true
+		when 1521  then return true
+		when 1519  then return true
+		when 1515  then return true
+		when 1513  then return true
 		else return false
 		end
 	end

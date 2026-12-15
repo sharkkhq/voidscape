@@ -446,12 +446,56 @@ region text
 		ui_u32(fb, bank, r.x + 4 + qp_w, foot_y, qp, COL_TEXT_GOLD)
 	end
 
-	function draw_tab_inventory(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		local cell_w: i32 = (r.w - 4) / 4
-		local cell_h: i32 = (r.h - 4) / 7
+	// Authentic RS2 4x7 inventory slot geometry centered cleanly inside the stone sidepanel (no explicit box grid).
+	function inv_grid_metrics(r: *const Rect, out_xy: *u64, out_wh: *u64): bool
+		local pad_x: i32 = clamp_i32(r.w / 18, 4, 14)
+		local pad_y: i32 = clamp_i32(r.h / 32, 3, 10)
+		local cell_w: i32 = (r.w - pad_x * 2) / 4
+		local cell_h: i32 = (r.h - pad_y * 2) / 7
 		if cell_w < 8 or cell_h < 8 then
+			return false
+		end
+		local gx: i32 = r.x + (r.w - cell_w * 4) / 2
+		local gy: i32 = r.y + (r.h - cell_h * 7) / 2
+		out_xy[0] = assets.assets_pack_xy(gx, gy)
+		out_wh[0] = assets.assets_pack_wh(cell_w, cell_h)
+		return true
+	end
+
+	// Authentic RS2 stack count formatting: <100K yellow, 100K..9.99M white with K, >=10M green with M, 1px black shadow.
+	function draw_stack_count(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, amt: u32)
+		local col: u32 = COL_TEXT_YELLOW
+		local val: u32 = amt
+		local suf: *const u8 = 0 as *const u8
+		if amt >= 10_000_000 then
+			col = 0xFF00FF80
+			val = amt / 1_000_000
+			suf = "M"
+		elseif amt >= 100_000 then
+			col = COL_TEXT_WHITE
+			val = amt / 1_000
+			suf = "K"
+		end
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		assets.assets_draw_u32(fb, fp, x + 1, y + 1, val, 0xFF000000)
+		assets.assets_draw_u32(fb, fp, x, y, val, col)
+		if suf ~= (0 as *const u8) then
+			local nw: i32 = assets.assets_measure_u32(fp, val)
+			assets.assets_draw_text(fb, fp, x + nw + 1, y + 1, suf, 0xFF000000)
+			assets.assets_draw_text(fb, fp, x + nw, y, suf, col)
+		end
+	end
+
+	function draw_tab_inventory(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local gxy: u64 = 0
+		local gwh: u64 = 0
+		if not inv_grid_metrics(r, &gxy, &gwh) then
 			return
 		end
+		local gx: i32     = (gxy & 0xFFFFFFFF) as i32
+		local gy: i32     = (gxy >> 32) as i32
+		local cell_w: i32 = (gwh & 0xFFFFFFFF) as i32
+		local cell_h: i32 = (gwh >> 32) as i32
 		local has_sprites: bool = bank ~= nil and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
 		local use_active: bool = ui ~= nil and ui.use_active ~= 0
 		local use_slot: u32 = 0xFF
@@ -462,26 +506,20 @@ region text
 		while slot < 28 do
 			local col: i32 = (slot % 4) as i32
 			local row: i32 = (slot / 4) as i32
-			local sx: i32 = r.x + 2 + col * cell_w + 1
-			local sy: i32 = r.y + 2 + row * cell_h + 1
-			local sw: i32 = cell_w - 2
-			local sh: i32 = cell_h - 2
+			local sx: i32 = gx + col * cell_w
+			local sy: i32 = gy + row * cell_h
 			if not has_sprites then
-				swfb.draw_rect_filled(fb, sx, sy, sw, sh, COL_SLOT_BG)
+				swfb.draw_rect_filled(fb, sx + 1, sy + 1, cell_w - 2, cell_h - 2, COL_SLOT_BG)
 			end
-			swfb.draw_rect_outline(fb, sx, sy, sw, sh, COL_BORDER)
 			if nc ~= nil and nc.inv_amt[slot as usize] > 0 and nc.inv_id[slot as usize] > 0 then
 				local iid: u32 = nc.inv_id[slot as usize]
 				local amt: u32 = nc.inv_amt[slot as usize]
-				draw_item_in_slot(fb, bank, iid, sx, sy, assets.assets_pack_wh(sw, sh))
+				draw_item_in_slot(fb, bank, iid, sx, sy, assets.assets_pack_wh(cell_w, cell_h))
 				if amt > 1 then
-					ui_u32(fb, bank, sx + 2, sy + 2, amt, COL_TEXT_YELLOW)
+					draw_stack_count(fb, bank, sx + 2, sy + 1, amt)
 				end
 				if use_active and slot == use_slot then
-					swfb.draw_rect_outline(fb, sx, sy, sw, sh, COL_TEXT_WHITE)
-					if sw > 4 and sh > 4 then
-						swfb.draw_rect_outline(fb, sx + 1, sy + 1, sw - 2, sh - 2, COL_TEXT_GOLD)
-					end
+					swfb.draw_rect_outline(fb, sx + 1, sy + 1, cell_w - 2, cell_h - 2, COL_TEXT_WHITE)
 				end
 			end
 			slot += 1
@@ -775,13 +813,17 @@ region text
 		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) then
 			return 0
 		end
-		local cell_w: i32 = (r.w - 4) / 4
-		local cell_h: i32 = (r.h - 4) / 7
-		if cell_w < 8 or cell_h < 8 then
+		local gxy: u64 = 0
+		local gwh: u64 = 0
+		if not inv_grid_metrics(&r, &gxy, &gwh) then
 			return 0
 		end
-		local rx: i32 = mx - (r.x + 2)
-		local ry: i32 = my - (r.y + 2)
+		local gx: i32     = (gxy & 0xFFFFFFFF) as i32
+		local gy: i32     = (gxy >> 32) as i32
+		local cell_w: i32 = (gwh & 0xFFFFFFFF) as i32
+		local cell_h: i32 = (gwh >> 32) as i32
+		local rx: i32 = mx - gx
+		local ry: i32 = my - gy
 		if rx < 0 or ry < 0 then
 			return 0
 		end
@@ -950,13 +992,17 @@ region text
 			end
 			return UI_ACT_NONE
 		when 3 then
-			local cell_w: i32 = (r.w - 4) / 4
-			local cell_h: i32 = (r.h - 4) / 7
-			if cell_w < 8 or cell_h < 8 then
+			local gxy: u64 = 0
+			local gwh: u64 = 0
+			if not inv_grid_metrics(&r, &gxy, &gwh) then
 				return UI_ACT_NONE
 			end
-			local rx: i32 = mx - (r.x + 2)
-			local ry: i32 = my - (r.y + 2)
+			local gx: i32     = (gxy & 0xFFFFFFFF) as i32
+			local gy: i32     = (gxy >> 32) as i32
+			local cell_w: i32 = (gwh & 0xFFFFFFFF) as i32
+			local cell_h: i32 = (gwh >> 32) as i32
+			local rx: i32 = mx - gx
+			local ry: i32 = my - gy
 			if rx >= 0 and ry >= 0 then
 				local col: i32 = rx / cell_w
 				local row: i32 = ry / cell_h
@@ -969,7 +1015,7 @@ region text
 							return UI_ACT_NONE
 						end
 						local iid: u32 = nc.inv_id[slot]
-						local has_primary: bool = iid == 1321 or iid == 1333 or iid == 4151 or iid == 14484 or iid == 2568 or iid == 379 or iid == 15272 or iid == 2309 or iid == 1891 or iid == 526 or iid == 536 or iid == 1511
+						local has_primary: bool = iid == 1321 or iid == 1333 or iid == 4151 or iid == 14484 or iid == 2568 or iid == 1205 or iid == 1351 or iid == 1265 or iid == 1061 or iid == 315 or iid == 333 or iid == 379 or iid == 385 or iid == 15272 or iid == 2309 or iid == 1891 or iid == 1965 or iid == 526 or iid == 536 or iid == 1511 or iid == 1521 or iid == 1519 or iid == 1515 or iid == 1513
 						if has_primary then
 							ui.use_active = 0
 							ui.use_slot = 0xFF

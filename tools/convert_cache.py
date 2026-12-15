@@ -76,13 +76,27 @@ WORLD_NPC_IDS: Tuple[int, ...] = (
     5913,  # Banker
 )
 
-# Canonical Dec 2009 Lumbridge ground & starter items packed with Build 578 3D models & defs
+# Canonical Dec 2009 Lumbridge ground, starter, combat & skilling items packed with Build 578 3D models & defs
 WORLD_ITEM_IDS: Tuple[int, ...] = (
-    315,   # Shrimps (cooked)
+    315,   # Shrimps
     317,   # Raw shrimps
+    333,   # Trout
+    335,   # Raw trout
+    377,   # Raw lobster
+    379,   # Lobster
+    383,   # Raw shark
+    385,   # Shark
+    436,   # Copper ore
+    438,   # Tin ore
+    440,   # Iron ore
     526,   # Bones
+    536,   # Dragon bones
+    554,   # Fire rune
     555,   # Water rune
+    556,   # Air rune
     558,   # Mind rune
+    560,   # Death rune
+    565,   # Blood rune
     590,   # Tinderbox
     592,   # Ashes
     882,   # Bronze arrow
@@ -100,6 +114,7 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     1519,  # Willow logs
     1521,  # Oak logs
     1735,  # Shears
+    1891,  # Cake
     1925,  # Bucket
     1927,  # Bucket of milk
     1931,  # Empty pot
@@ -109,6 +124,13 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     1965,  # Cabbage
     2309,  # Bread
     2347,  # Hammer
+    2351,  # Iron bar
+    2568,  # Ring of forging
+    4151,  # Abyssal whip
+    9075,  # Astral rune
+    14484, # Dragon claws
+    15270, # Raw rocktail
+    15272, # Rocktail
 )
 
 # Verified Build 578 per-NPC (stand, walk, attack, death) skeletal sequence map
@@ -2633,6 +2655,10 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
     n = len(buf)
     name = ""
     inv_model = 0
+    zoom2d = 2000
+    xan2d = 0
+    yan2d = 0
+    zan2d = 0
     value = 1
     stackable = False
     members = False
@@ -2656,7 +2682,19 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
             end = buf.index(0, pos)
             name = buf[pos:end].decode("latin1")
             pos = end + 1
-        elif op in (4, 5, 6, 7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 95, 110, 111, 112):
+        elif op == 4:
+            zoom2d = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 5:
+            xan2d = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 6:
+            yan2d = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 95:
+            zan2d = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op in (7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 110, 111, 112):
             pos += 2
         elif op == 97:
             cert_id = struct.unpack_from(">H", buf, pos)[0]
@@ -2732,6 +2770,10 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
         "members": members,
         "tradeable": tradeable,
         "inv_model": inv_model,
+        "zoom2d": zoom2d,
+        "xan2d": xan2d,
+        "yan2d": yan2d,
+        "zan2d": zan2d,
         "cert_id": cert_id,
         "cert_template": cert_template,
         "lent_id": lent_id,
@@ -3546,21 +3588,28 @@ def _pack_regions_and_scenery(
                     continue
                 od = parse_obj_def(iid, ibuf)
                 imid = int(od.get("inv_model", 0))
+                if iid == 995:
+                    # Use authentic RS2 1000-coin stack model (Obj 1004 -> model 2488) so coin stacks look iconic!
+                    imid = 2488
                 if imid <= 0:
                     continue
                 vid_item = ITEM_MODEL_ID_BASE + iid
                 models_to_pack[vid_item] = ((imid,), tuple(od.get("recol", ())), tuple(od.get("retex", ())), False, (128, 128, 128), (0, 0, 0), False)
                 iflags = (1 if od.get("stackable") else 0) | (2 if od.get("members") else 0)
+                xan_b = (int(od.get("xan2d", 0)) >> 3) & 0xFF
+                yan_b = (int(od.get("yan2d", 0)) >> 3) & 0xFF
+                zan_b = (int(od.get("zan2d", 0)) >> 3) & 0xFF
                 name_b = od["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
                 exam_b = f"It's {od['name']}.".encode("latin1", errors="ignore")[:19].ljust(20, b"\x00")
                 item_def_records.append(struct.pack(
-                    "<IIIBBH28s20s",
+                    "<IIIBBBB28s20s",
                     iid & 0xFFFFFFFF,
                     vid_item,
                     max(0, int(od.get("value", 1))) & 0xFFFFFFFF,
                     iflags & 0xFF,
-                    128,
-                    0,
+                    xan_b,
+                    yan_b,
+                    zan_b,
                     name_b,
                     exam_b,
                 ))

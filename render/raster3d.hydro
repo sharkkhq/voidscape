@@ -2254,11 +2254,13 @@ region text
 		render_rs578_model_wind(rt, cam, model, xf, &wctx)
 	end
 
-	export function render_rs578_icon(model: *const rs578.Rs578Model, dst_argb: *u32, icon_w: u32, icon_h: u32, yaw_rad: f32, pitch_rad: f32): bool
+	function render_rs578_icon_impl(model: *const rs578.Rs578Model, dst_argb: *u32, wh_pk: u32, yaw_rad: f32, pitch_rad: f32): bool
 		if (model as u64) == 0 or (dst_argb as u64) == 0 then
 			return false
 		end
-		if icon_w == 0 or icon_h == 0 or icon_w > 32 or icon_h > 32 then
+		local icon_w: u32 = wh_pk & 0xFFFF
+		local icon_h: u32 = (wh_pk >> 16) & 0xFFFF
+		if icon_w == 0 or icon_h == 0 or icon_w > 36 or icon_h > 32 then
 			return false
 		end
 		local vc: u32 = model.vert_count as u32
@@ -2270,7 +2272,7 @@ region text
 			return false
 		end
 
-		local zbuf: [1024]u16
+		local zbuf: [1152]u16
 		local total_px: usize = (icon_w as usize) * (icon_h as usize)
 		local pi: usize = 0
 		while pi < total_px do
@@ -2524,7 +2526,7 @@ region text
 			fi += 1
 		end
 
-		// 1px dark RS2 silhouette outline around rendered model pixels
+		// Authentic RS2 1px dark silhouette outline + 1px bottom-right translucent drop shadow
 		local oy: u32 = 0
 		while oy < icon_h do
 			local row_base: usize = (oy as usize) * (icon_w as usize)
@@ -2543,7 +2545,9 @@ region text
 						adj = true
 					end
 					if adj then
-						dst_argb[idx] = 0xFF101010
+						dst_argb[idx] = 0xFF100E0A
+					elseif ox > 0 and oy > 0 and zbuf[idx - (icon_w as usize) - 1] < 65535 then
+						dst_argb[idx] = 0x80000000
 					end
 				end
 				ox += 1
@@ -2552,6 +2556,28 @@ region text
 		end
 
 		return true
+	end
+
+	export function render_rs578_icon(model: *const rs578.Rs578Model, dst_argb: *u32, icon_w: u32, icon_h: u32, yaw_rad: f32, pitch_rad: f32): bool
+		if icon_w == 0 or icon_h == 0 or icon_w > 32 or icon_h > 32 then
+			return false
+		end
+		return render_rs578_icon_impl(model, dst_argb, (icon_w & 0xFFFF) | ((icon_h & 0xFFFF) << 16), yaw_rad, pitch_rad)
+	end
+
+	// Authentic RS2 Build 578 item icon rasterizer (up to 36x32) using ObjType (xan2d, yan2d, zan2d) packed into angles_pk.
+	// wh_pk     = (icon_w & 0xFFFF) | ((icon_h & 0xFFFF) << 16)
+	// angles_pk = (xan2d_b & 0xFF) | ((yan2d_b & 0xFF) << 8) | ((zan2d_b & 0xFF) << 16)
+	export function render_rs578_icon_rs2(model: *const rs578.Rs578Model, dst_argb: *u32, wh_pk: u32, angles_pk: u32): bool
+		local xan_b: u32  = angles_pk & 0xFF
+		local yan_b: u32  = (angles_pk >> 8) & 0xFF
+		local pitch: f32  = 0.35
+		local yaw: f32    = 0.55
+		if xan_b ~= 0 or yan_b ~= 0 then
+			pitch = (xan_b as f32) * 0.024543693 // 2*PI / 256
+			yaw   = -(yan_b as f32) * 0.024543693
+		end
+		return render_rs578_icon_impl(model, dst_argb, wh_pk, yaw, pitch)
 	end
 
 end

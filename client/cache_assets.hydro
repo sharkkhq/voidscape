@@ -13,6 +13,9 @@ import "build/gen/render/terrain.hydro.asm" as terr
 export const ASSET_ICON_W: u32 = 32
 export const ASSET_ICON_H: u32 = 28
 export const ASSET_ICON_PIXELS: usize = 896
+export const ASSET_VPAK_ICON_W: u32 = 36
+export const ASSET_VPAK_ICON_H: u32 = 32
+export const ASSET_VPAK_ICON_PIXELS: usize = 1152
 export const ASSET_BANK_ALLOC_BYTES: usize = 2097152
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
@@ -74,10 +77,13 @@ export struct Rs578AssetBank
 	sp_tab_active:    rs578.Rs578Sprite
 	sp_tab_icons:     [14]rs578.Rs578Sprite
 	sp_skill_icons:   [24]rs578.Rs578Sprite
+	vpak_icon_ids:    *const u32
+	vpak_icon_px:     *const u32
+	vpak_icon_count:  u32
+	_vpak_icon_pad:   u32
 end
-const assert(sizeof(Rs578AssetBank) == 1805620)
 const assert(sizeof(Rs578AssetBank) <= ASSET_BANK_ALLOC_BYTES)
-const assert(alignof(Rs578AssetBank) == 4)
+const assert(alignof(Rs578AssetBank) == 8)
 
 region text
 
@@ -399,7 +405,16 @@ region text
 		return lo | hi
 	end
 
-	// Blits the pre-rendered 32x28 3D item icon centered inside (dst_x, dst_y, slot_w, slot_h).
+	export function assets_attach_vpak_icons(bank: *Rs578AssetBank, ids: *const u32, pixels: *const u32, count: u32)
+		if bank == nil then
+			return
+		end
+		bank.vpak_icon_ids   = ids
+		bank.vpak_icon_px    = pixels
+		bank.vpak_icon_count = count
+	end
+
+	// Blits the pre-rendered 36x32 (VPAK) or 32x28 (legacy) 3D item icon centered inside (dst_x, dst_y, slot_w, slot_h).
 	// slot_wh packs slot_w (i32) in bits 0..31 and slot_h (i32) in bits 32..63 (via assets_pack_wh).
 	export function assets_blit_item_icon(bank: *const Rs578AssetBank, fb: *swfb.SwFb, item_id: u32, dst_x: i32, dst_y: i32, slot_wh: u64): bool
 		if bank == nil or bank.loaded == 0 or fb == nil or (fb.pixels as u64) == 0 then
@@ -415,18 +430,34 @@ region text
 		end
 
 		local icon: *const u32 = nil
-		if item_id == 995 and (bank.icon_flags & 1) ~= 0 then
-			icon = &bank.icon_coins[0]
-		elseif item_id == 1321 and (bank.icon_flags & 2) ~= 0 then
-			icon = &bank.icon_bronze_scim[0]
-		elseif item_id == 1333 and (bank.icon_flags & 4) ~= 0 then
-			icon = &bank.icon_rune_scim[0]
-		elseif item_id == 1944 and (bank.icon_flags & 8) ~= 0 then
-			icon = &bank.icon_egg[0]
-		elseif item_id == 1927 and (bank.icon_flags & 16) ~= 0 then
-			icon = &bank.icon_milk[0]
-		elseif item_id == 1933 and (bank.icon_flags & 32) ~= 0 then
-			icon = &bank.icon_flour[0]
+		local iw: u32 = ASSET_ICON_W
+		local ih: u32 = ASSET_ICON_H
+		if bank.vpak_icon_count > 0 and bank.vpak_icon_ids ~= nil and bank.vpak_icon_px ~= nil then
+			local vi: u32 = 0
+			while vi < bank.vpak_icon_count do
+				if bank.vpak_icon_ids[vi as usize] == item_id then
+					icon = ((bank.vpak_icon_px as u64) + ((vi as u64) * (ASSET_VPAK_ICON_PIXELS as u64) * 4)) as *const u32
+					iw = ASSET_VPAK_ICON_W
+					ih = ASSET_VPAK_ICON_H
+					break
+				end
+				vi += 1
+			end
+		end
+		if icon == nil then
+			if item_id == 995 and (bank.icon_flags & 1) ~= 0 then
+				icon = &bank.icon_coins[0]
+			elseif item_id == 1321 and (bank.icon_flags & 2) ~= 0 then
+				icon = &bank.icon_bronze_scim[0]
+			elseif item_id == 1333 and (bank.icon_flags & 4) ~= 0 then
+				icon = &bank.icon_rune_scim[0]
+			elseif item_id == 1944 and (bank.icon_flags & 8) ~= 0 then
+				icon = &bank.icon_egg[0]
+			elseif item_id == 1927 and (bank.icon_flags & 16) ~= 0 then
+				icon = &bank.icon_milk[0]
+			elseif item_id == 1933 and (bank.icon_flags & 32) ~= 0 then
+				icon = &bank.icon_flour[0]
+			end
 		end
 		if icon == nil then
 			return false
@@ -454,24 +485,35 @@ region text
 			return true
 		end
 
-		local ox: i64 = (dst_x as i64) + (((slot_w as i64) - (ASSET_ICON_W as i64)) / 2)
-		local oy: i64 = (dst_y as i64) + (((slot_h as i64) - (ASSET_ICON_H as i64)) / 2)
+		local ox: i64 = (dst_x as i64) + (((slot_w as i64) - (iw as i64)) / 2)
+		local oy: i64 = (dst_y as i64) + (((slot_h as i64) - (ih as i64)) / 2)
 		local pixels: *u32 = fb.pixels
 		local stride: usize = fb.stride_px as usize
 
 		local sy: u32 = 0
-		while sy < ASSET_ICON_H do
+		while sy < ih do
 			local py: i64 = oy + (sy as i64)
 			if py >= clip_y0 and py < clip_y1 then
 				local dst_row: usize = (py as usize) * stride
-				local src_row: usize = (sy as usize) * (ASSET_ICON_W as usize)
+				local src_row: usize = (sy as usize) * (iw as usize)
 				local sx: u32 = 0
-				while sx < ASSET_ICON_W do
+				while sx < iw do
 					local px_col: u32 = icon[src_row + (sx as usize)]
-					if (px_col >> 24) ~= 0 then
+					local alpha: u32 = px_col >> 24
+					if alpha ~= 0 then
 						local px: i64 = ox + (sx as i64)
 						if px >= clip_x0 and px < clip_x1 then
-							pixels[dst_row + (px as usize)] = px_col
+							local didx: usize = dst_row + (px as usize)
+							if alpha == 255 then
+								pixels[didx] = px_col
+							else
+								local bg: u32 = pixels[didx]
+								local inv: u32 = 255 - alpha
+								local r: u32 = (((px_col >> 16) & 0xFF) * alpha + ((bg >> 16) & 0xFF) * inv) >> 8
+								local g: u32 = (((px_col >> 8) & 0xFF) * alpha + ((bg >> 8) & 0xFF) * inv) >> 8
+								local b: u32 = ((px_col & 0xFF) * alpha + (bg & 0xFF) * inv) >> 8
+								pixels[didx] = 0xFF000000 | (r << 16) | (g << 8) | b
+							end
 						end
 					end
 					sx += 1

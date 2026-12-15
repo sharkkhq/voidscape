@@ -195,8 +195,13 @@ export struct VpakScene
 	npc_anims_alloc:       usize
 	npc_anim_count:        usize
 	player_death_anim:     skel.SkelAnim
+	item_icons:            *u32
+	item_icons_alloc:      usize
+	item_icon_ids:         *u32
+	item_icon_ids_alloc:   usize
+	item_icon_count:       u32
+	_item_icon_pad:        u32
 end
-const assert(sizeof(VpakScene) == 1840)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -1249,6 +1254,12 @@ region text
 		if sc.npc_defs_raw ~= (0 as *u8) and sc.npc_defs_alloc > 0 then
 			vm.free(sc.npc_defs_raw, sc.npc_defs_alloc)
 		end
+		if sc.item_icons ~= (0 as *u32) and sc.item_icons_alloc > 0 then
+			vm.free(sc.item_icons as *u8, sc.item_icons_alloc)
+		end
+		if sc.item_icon_ids ~= (0 as *u32) and sc.item_icon_ids_alloc > 0 then
+			vm.free(sc.item_icon_ids as *u8, sc.item_icon_ids_alloc)
+		end
 		if sc.item_models ~= (0 as *rs578.Rs578Model) and sc.item_models_alloc > 0 then
 			vm.free(sc.item_models as *u8, sc.item_models_alloc)
 		end
@@ -1430,6 +1441,9 @@ region text
 			flags = flags | 32
 		end
 		bank.icon_flags = flags
+		if sc.item_icon_count > 0 and sc.item_icon_ids ~= (0 as *u32) and sc.item_icons ~= (0 as *u32) then
+			assets.assets_attach_vpak_icons(bank, sc.item_icon_ids as *const u32, sc.item_icons as *const u32, sc.item_icon_count)
+		end
 
 		bank.loaded = 1
 		vm.free(tmp_mem, VPAK_TMP_MODEL_BYTES)
@@ -2514,6 +2528,37 @@ region text
 							local _ok: bool = vpak_unpack_model(&sc.arc, mid, &sc.item_models[ii], scratch, VPAK_SCRATCH_BYTES)
 						end
 						ii += 1
+					end
+					// Pre-render crisp 36x32 RS2 Build 578 icons for ALL catalog items using exact ObjType (xan2d, yan2d, zan2d)
+					local px_bytes: usize = page_round_up(icnt * assets.ASSET_VPAK_ICON_PIXELS * 4)
+					local id_bytes: usize = page_round_up(icnt * 4)
+					local px_mem: *u8 = vm.alloc_rw(px_bytes)
+					local id_mem: *u8 = vm.alloc_rw(id_bytes)
+					if px_mem ~= (0 as *u8) and id_mem ~= (0 as *u8) then
+						smem.zero(px_mem, px_bytes)
+						smem.zero(id_mem, id_bytes)
+						sc.item_icons          = (px_mem as u64) as *u32
+						sc.item_icons_alloc    = px_bytes
+						sc.item_icon_ids       = (id_mem as u64) as *u32
+						sc.item_icon_ids_alloc = id_bytes
+						local wh_pk: u32 = (assets.ASSET_VPAK_ICON_W & 0xFFFF) | ((assets.ASSET_VPAK_ICON_H & 0xFFFF) << 16)
+						local baked: u32 = 0
+						ii = 0
+						while ii < icnt do
+							if sc.item_models[ii].vert_count > 0 then
+								local ang_pk: u32 = (sc.item_defs[ii].xan2d_b as u32) | ((sc.item_defs[ii].yan2d_b as u32) << 8) | ((sc.item_defs[ii].zan2d_b as u32) << 16)
+								local dst_i: *u32 = ((px_mem as u64) + ((baked as u64) * (assets.ASSET_VPAK_ICON_PIXELS as u64) * 4)) as *u32
+								if rast.render_rs578_icon_rs2(&sc.item_models[ii], dst_i, wh_pk, ang_pk) then
+									sc.item_icon_ids[baked as usize] = sc.item_defs[ii].item_id
+									baked += 1
+								end
+							end
+							ii += 1
+						end
+						sc.item_icon_count = baked
+					else
+						if px_mem ~= (0 as *u8) then vm.free(px_mem, px_bytes) end
+						if id_mem ~= (0 as *u8) then vm.free(id_mem, id_bytes) end
 					end
 				end
 			else
