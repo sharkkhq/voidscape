@@ -154,6 +154,18 @@ struct ClientLaunchCfg
     assets_path: *const u8
 end
 
+const TALK_HEAD_SZ:          u32   = 156
+const TALK_HEAD_PIXELS:      usize = 24336
+const TALK_HEAD_PLANE_BYTES: usize = 97344
+const TALK_HEAD_ALLOC_BYTES: usize = 294912 // 72 pages (>= 3 * 97,344 = 292,032 B)
+
+struct TalkHeadBuf
+    mem:   *u8
+    color: *u32
+    depth: *f32
+    pick:  *u32
+end
+
 struct ClickCross
     x:        i32
     y:        i32
@@ -196,6 +208,7 @@ struct WorldState
     chat_log:            *const examine_mod.ChatLog
     char_app:            *const char_mod.CharAppearance
     char_preview:        *const char_mod.CharPreviewBuf
+    talk_head:           *const TalkHeadBuf
     click_cross:         *const ClickCross
     chunk_is_rs578:      u8
     player_plane:        u8
@@ -789,6 +802,116 @@ region text
         local b3: u8 = s[3]; if b3 >= 65 and b3 <= 90 then b3 += 32 end
         local b4: u8 = s[4]; if b4 >= 65 and b4 <= 90 then b4 += 32 end
         return b0 == 99 and b1 == 108 and b2 == 111 and b3 == 115 and b4 == 101 and s[5] == 0
+    end
+
+    function talk_head_init(th: *TalkHeadBuf): bool
+        if th == (0 as *TalkHeadBuf) then return false end
+        local raw: *u8 = vm.alloc_rw(TALK_HEAD_ALLOC_BYTES)
+        if raw == (0 as *u8) then
+            th.mem = 0 as *u8; th.color = 0 as *u32; th.depth = 0 as *f32; th.pick = 0 as *u32
+            return false
+        end
+        th.mem   = raw
+        th.color = (raw as u64) as *u32
+        th.depth = ((raw as u64) + (TALK_HEAD_PLANE_BYTES as u64)) as *f32
+        th.pick  = ((raw as u64) + ((TALK_HEAD_PLANE_BYTES * 2) as u64)) as *u32
+        return true
+    end
+
+    function talk_head_free(th: *TalkHeadBuf)
+        if th ~= (0 as *TalkHeadBuf) and th.mem ~= (0 as *u8) then
+            vm.free(th.mem, TALK_HEAD_ALLOC_BYTES)
+            th.mem = 0 as *u8; th.color = 0 as *u32; th.depth = 0 as *f32; th.pick = 0 as *u32
+        end
+    end
+
+    // Renders a BIG, close-up, animated 3D talking head portrait (Cook / Player / Goblin) with alpha=0 transparent background.
+    function talk_head_render(th: *TalkHeadBuf, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, is_player: bool, now_ns: u64)
+        if th == (0 as *TalkHeadBuf) or th.color == (0 as *u32) then
+            return
+        end
+        local rt: rast.RenderTarget3D
+        rt.color     = th.color
+        rt.depth     = th.depth
+        rt.pick      = th.pick
+        rt.width     = TALK_HEAD_SZ
+        rt.height    = TALK_HEAD_SZ
+        rt.stride_px = TALK_HEAD_SZ
+        rt._pad      = 0
+        rast.rt3d_clear(&rt, 0x00000000)
+
+        local t_ms: u32 = ((now_ns / 1_000_000) & 0xFFFFFFFF) as u32
+        local t_s: f32  = ((t_ms % 6283) as f32) * 0.001
+        local nod: f32  = cam_mod.sin_f32(t_s * 5.0) * 0.045
+        local sway: f32 = cam_mod.sin_f32(t_s * 2.4) * 0.11
+
+        local cam: cam_mod.OrbitCamera
+        local xf: rast.RsModelXform
+        xf.wx        = 0.0
+        xf.wy        = 0.0
+        xf.wz        = 0.0
+        xf.yaw_rad   = 3.14159265 + 0.22 + sway
+        xf.scale     = 1.0
+        xf.pick_id   = 0
+        xf.tint_rgb  = 0
+        xf.two_sided = 1
+        xf._pad[0]   = 0
+        xf._pad[1]   = 0
+        xf._pad[2]   = 0
+
+        if is_player and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 and vsc.player_merged ~= (0 as *rs578.Rs578Model) then
+            cam_mod.camera_init(&cam, 0.0, 1.36, 0.0)
+            cam.dist      = 0.56
+            cam.pitch_rad = 0.08 + nod
+            cam.yaw_rad   = 0.0
+            cam_mod.camera_update(&cam, TALK_HEAD_SZ, TALK_HEAD_SZ)
+            local akey: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_PLAYER_STAND, vpak_scene.VPAK_ACTOR_PLAYER, 0, 0, t_ms)
+            vpak_scene.vpak_render_anim(&rt, &cam, vsc, vsc.player_merged, akey, &xf)
+        elseif bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_cook ~= 0 then
+            cam_mod.camera_init(&cam, 0.0, 1.38, 0.0)
+            cam.dist      = 0.72
+            cam.pitch_rad = 0.07 + nod
+            cam.yaw_rad   = 0.0
+            cam_mod.camera_update(&cam, TALK_HEAD_SZ, TALK_HEAD_SZ)
+            if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 and vsc.anims[vpak_scene.VPAK_ANIM_COOK_STAND as usize].loaded ~= 0 then
+                local ckey: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_COOK_STAND, vpak_scene.VPAK_ACTOR_COOK, 0, 0, t_ms)
+                vpak_scene.vpak_render_anim(&rt, &cam, vsc, &bank.cook_model, ckey, &xf)
+            else
+                rast.render_rs578_model(&rt, &cam, &bank.cook_model, &xf)
+            end
+        end
+    end
+
+    function blit_talk_head(sfb: *fb.SwFb, th: *const TalkHeadBuf, dx: i32, dy: i32, dst_sz: i32)
+        if sfb == (0 as *fb.SwFb) or sfb.pixels == (0 as *u32) or th == (0 as *const TalkHeadBuf) or th.color == (0 as *u32) or dst_sz <= 4 then
+            return
+        end
+        local fw: i32 = sfb.w as i32
+        local fh: i32 = sfb.h as i32
+        local stride: usize = sfb.stride_px as usize
+        local src_sz: i32 = TALK_HEAD_SZ as i32
+        local py: i32 = 0
+        while py < dst_sz do
+            local oy: i32 = dy + py
+            if oy >= 0 and oy < fh then
+                local sy: i32 = (py * src_sz) / dst_sz
+                local srow: usize = (sy as usize) * (TALK_HEAD_SZ as usize)
+                local drow: usize = (oy as usize) * stride
+                local px: i32 = 0
+                while px < dst_sz do
+                    local ox: i32 = dx + px
+                    if ox >= 0 and ox < fw then
+                        local sx: i32 = (px * src_sz) / dst_sz
+                        local c: u32 = th.color[srow + (sx as usize)]
+                        if (c & 0xFF000000) ~= 0 then
+                            sfb.pixels[drow + (ox as usize)] = c
+                        end
+                    end
+                    px += 1
+                end
+            end
+            py += 1
+        end
     end
 
     function draw_context_menu(rt: *rast.RenderTarget3D, router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene)
@@ -2711,6 +2834,16 @@ region text
                 char_mod.char_create_draw(&sfb, &hud, ws.assets, ws.char_preview, ws.char_app)
             else
                 uiviews.ui_draw_modal(&sfb, &hud, nc, ws.assets, ws.ui_state)
+                if ws.ui_state.modal_kind == uiviews.MODAL_DIALOGUE and ws.talk_head ~= (0 as *const TalkHeadBuf) then
+                    local dr: uiviews.Rect
+                    if uiviews.ui_dialogue_rect(&hud, &dr) and dr.w >= 320 then
+                        local port_sz: i32 = dr.h - 12
+                        if port_sz > 156 then port_sz = 156 end
+                        if port_sz < 84 then port_sz = 84 end
+                        local py_p: i32 = dr.y + (dr.h - port_sz) / 2
+                        blit_talk_head(&sfb, ws.talk_head, dr.x + 6, py_p, port_sz)
+                    end
+                end
             end
         end
 
@@ -2771,6 +2904,7 @@ region text
         ws.chat_log          = 0 as *const examine_mod.ChatLog
         ws.char_app          = 0 as *const char_mod.CharAppearance
         ws.char_preview      = 0 as *const char_mod.CharPreviewBuf
+        ws.talk_head         = 0 as *const TalkHeadBuf
         ws.click_cross       = 0 as *const ClickCross
         ws.chunk_is_rs578      = 0
         ws.player_plane        = 0
@@ -2995,6 +3129,7 @@ region text
         ws.chat_log          = 0 as *const examine_mod.ChatLog
         ws.char_app          = 0 as *const char_mod.CharAppearance
         ws.char_preview      = 0 as *const char_mod.CharPreviewBuf
+        ws.talk_head         = 0 as *const TalkHeadBuf
         ws.click_cross       = 0 as *const ClickCross
         ws.chunk_is_rs578      = 1
         ws.player_plane        = 0
@@ -4195,6 +4330,8 @@ region text
         if bfs_mem ~= (0 as *u8) then
             walk_pred.bfs = (bfs_mem as u64) as *pathfind.BfsScratch
         end
+        local talk_head: TalkHeadBuf
+        talk_head_init(&talk_head)
 
         while running do
             local now_ns: u64 = ostime.clock_monotonic_ns()
@@ -5112,6 +5249,8 @@ region text
             sync_net_appearance(nc, vsc, &char_app)
             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
                 char_mod.char_preview_render(&char_preview, vsc as *const vpak_scene.VpakScene, now_ns)
+            elseif ui_st.modal_kind == uiviews.MODAL_DIALOGUE then
+                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, false, now_ns)
             end
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
@@ -5152,6 +5291,7 @@ region text
                 ws.chat_log          = chat_log as *const examine_mod.ChatLog
                 ws.char_app          = &char_app as *const char_mod.CharAppearance
                 ws.char_preview      = &char_preview as *const char_mod.CharPreviewBuf
+                ws.talk_head         = &talk_head as *const TalkHeadBuf
                 ws.click_cross       = &click_cross as *const ClickCross
                 ws.chunk_is_rs578    = chunk_is_rs578
                 ws.flag_active       = walk_pred.flag_active
@@ -5208,6 +5348,7 @@ region text
             end
         end
 
+        talk_head_free(&talk_head)
         if bfs_mem ~= (0 as *u8) then
             vm.free(bfs_mem, 32768)
         end
