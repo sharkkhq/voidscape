@@ -78,10 +78,13 @@ WORLD_NPC_IDS: Tuple[int, ...] = (
 
 # Canonical Dec 2009 Lumbridge ground & starter items packed with Build 578 3D models & defs
 WORLD_ITEM_IDS: Tuple[int, ...] = (
+    315,   # Shrimps (cooked)
+    317,   # Raw shrimps
     526,   # Bones
     555,   # Water rune
     558,   # Mind rune
     590,   # Tinderbox
+    592,   # Ashes
     882,   # Bronze arrow
     946,   # Knife
     995,   # Coins
@@ -92,6 +95,10 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     1333,  # Rune scimitar
     1351,  # Bronze hatchet
     1511,  # Logs
+    1513,  # Magic logs
+    1515,  # Yew logs
+    1519,  # Willow logs
+    1521,  # Oak logs
     1735,  # Shears
     1925,  # Bucket
     1927,  # Bucket of milk
@@ -103,6 +110,33 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     2309,  # Bread
     2347,  # Hammer
 )
+
+# Verified Build 578 per-NPC (stand, walk, attack, death) skeletal sequence map
+NPC_ANIM_PROFILES: Dict[int, Tuple[int, int, int, int]] = {
+    # Humanoid town/castle NPCs (AnimBase 0)
+    0:    (9870, 9869,  422, 7185),  # Hans
+    1:    ( 808,  819,  422, 7185),  # Man
+    2:    ( 808,  819,  422, 7185),  # Man
+    4:    ( 808,  819,  422, 7185),  # Woman
+    278:  (9870, 9869,  422, 7185),  # Cook
+    456:  (9870, 9869,  422, 7185),  # Father Aereck
+    519:  (12290, 12291, 422, 7185), # Bob
+    520:  (12290, 12291, 422, 7185), # Shopkeeper
+    521:  (9870, 9869,  422, 7185),  # Shop assistant
+    705:  (9868, 9869,  422, 7185),  # Melee instructor (Harlan)
+    741:  (9870, 9869,  422, 7185),  # Duke Horacio
+    2238: (4857, 4858,  422, 7185),  # Donie
+    4707: (9119, 9676,  422, 7185),  # Magic instructor (Mikasi)
+    4906: (9870, 9869,  422, 7185),  # Wilfred
+    5913: ( 808,  819,  422, 7185),  # Banker
+    # Non-human Lumbridge NPCs
+    41:   (5386, 5385, 5387, 5389),  # Chicken (AnimBase 1255)
+    43:   (5335, 5334, 5337, 5343),  # Sheep (AnimBase 1247)
+    81:   (5852, 5848, 5849, 5851),  # Cow (AnimBase 1338)
+    86:   (4932, 4931, 4933, 4935),  # Giant rat (AnimBase 1152)
+    100:  (6181, 6180, 6184, 6182),  # Goblin lv2 (AnimBase 1415)
+    101:  (6186, 6187, 6189, 6190),  # Goblin lv5 (AnimBase 1415)
+}
 
 RPAK_ANIM_MAGIC_SKEL = 0x534B454C  # "SKEL" little-endian
 
@@ -168,29 +202,63 @@ IDENTIKIT_MERGED_MODELS: Dict[int, Tuple[int, ...]] = {
 }
 
 # Build 578 AnimBase IDs to pack into RPAK_TYPE_ANIM_BASE (29)
-ANIM_BASE_IDS = (0, 1415)
+ANIM_BASE_IDS = (0, 1152, 1247, 1255, 1338, 1415)
 
-# All 16 Build 578 skeletal sequences: (seq_id, expected_base_id, label)
+# Build 578 skeletal sequences: (seq_id, expected_base_id, label)
 BUILD578_ANIM_SPECS: Tuple[Tuple[int, int, str], ...] = (
-    # Player (base_id = 0)
-    (808, 0, "player_stand"),
-    (819, 0, "player_walk"),
-    (824, 0, "player_run"),
-    (451, 0, "player_slash"),
-    (879, 0, "player_woodcut"),
-    (883, 0, "player_cook"),
-    (711, 0, "player_magic_cast"),
-    (855, 0, "player_yes"),
-    (858, 0, "player_bow"),
-    (862, 0, "player_cheer"),
-    (863, 0, "player_wave"),
-    (866, 0, "player_dance"),
-    # Cook (base_id = 0)
-    (9870, 0, "cook_stand"),
+    # Player & Humanoid (base_id = 0)
+    (808,   0, "player_stand"),
+    (819,   0, "player_walk"),
+    (824,   0, "player_run"),
+    (451,   0, "player_slash"),
+    (879,   0, "player_woodcut"),
+    (883,   0, "player_cook"),
+    (711,   0, "player_magic_cast"),
+    (855,   0, "player_yes"),
+    (858,   0, "player_bow"),
+    (862,   0, "player_cheer"),
+    (863,   0, "player_wave"),
+    (866,   0, "player_dance"),
+    (422,   0, "human_punch"),
+    (7185,  0, "human_death"),
+    (9870,  0, "cook_stand"),
+    (9869,  0, "town_walk"),
+    (9868,  0, "harlan_stand"),
+    (4857,  0, "donie_stand"),
+    (4858,  0, "donie_walk"),
+    (9119,  0, "mikasi_stand"),
+    (9676,  0, "mikasi_walk"),
+    (12290, 0, "bob_stand"),
+    (12291, 0, "bob_walk"),
     # Goblin (base_id = 1415)
     (6181, 1415, "goblin_stand"),
     (6180, 1415, "goblin_walk"),
     (6184, 1415, "goblin_attack"),
+    (6182, 1415, "goblin_death"),
+    (6186, 1415, "goblin5_stand"),
+    (6187, 1415, "goblin5_walk"),
+    (6189, 1415, "goblin5_attack"),
+    (6190, 1415, "goblin5_death"),
+    # Cow (base_id = 1338)
+    (5852, 1338, "cow_stand"),
+    (5848, 1338, "cow_walk"),
+    (5849, 1338, "cow_attack"),
+    (5851, 1338, "cow_death"),
+    # Chicken (base_id = 1255)
+    (5386, 1255, "chicken_stand"),
+    (5385, 1255, "chicken_walk"),
+    (5387, 1255, "chicken_attack"),
+    (5389, 1255, "chicken_death"),
+    # Sheep (base_id = 1247)
+    (5335, 1247, "sheep_stand"),
+    (5334, 1247, "sheep_walk"),
+    (5337, 1247, "sheep_attack"),
+    (5343, 1247, "sheep_death"),
+    # Giant rat (base_id = 1152)
+    (4932, 1152, "rat_stand"),
+    (4931, 1152, "rat_walk"),
+    (4933, 1152, "rat_attack"),
+    (4935, 1152, "rat_death"),
 )
 
 # ---- Collision Bitmasks (common/types.hydro & engine/world/collision.hydro) ----
@@ -3434,9 +3502,12 @@ def _pack_regions_and_scenery(
                 if nd["combat_level"] > 0 and (nflags & 1) == 0 and any(a.lower() == "attack" for a in acts):
                     nflags |= 1
                 name_b = nd["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
-                act0_b = act0.encode("latin1", errors="ignore")[:19].ljust(20, b"\x00")
+                act0_b = act0.encode("latin1", errors="ignore")[:15].ljust(16, b"\x00")
+                sa_id, wa_id, aa_id, da_id = NPC_ANIM_PROFILES.get(nid, (0, 0, 0, 0))
+                anim_pk = (sa_id & 0xFFFF) | ((wa_id & 0xFFFF) << 16)
+                anim_cb = (aa_id & 0xFFFF) | ((da_id & 0xFFFF) << 16)
                 npc_def_records.append(struct.pack(
-                    "<HHBBBBII28s20s",
+                    "<HHBBBBII28s16sI",
                     nid & 0xFFFF,
                     nd["combat_level"] & 0xFFFF,
                     max(1, min(8, int(nd["size"]))),
@@ -3444,9 +3515,10 @@ def _pack_regions_and_scenery(
                     sx & 0xFF,
                     sy & 0xFF,
                     vid_npc,
-                    0,
+                    anim_pk,
                     name_b,
                     act0_b,
+                    anim_cb,
                 ))
             if npc_def_records:
                 npc_blob = struct.pack("<I", len(npc_def_records)) + b"".join(npc_def_records)
@@ -3745,6 +3817,11 @@ def _pack_regions_and_scenery(
                         scenery_anims_needed[anim_id] = anim_res
                         if obj_id not in loc_anims:
                             loc_anims[obj_id] = (anim_id, base_id)
+
+        # Auto-pack RPAK_TYPE_VSKIN (30) for every World NPC model with vc <= 1024 and vertex skins!
+        if NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE and len(vx) <= LOC_ANIM_MAX_VERTS:
+            if sum(1 for g in vgroups if 0 <= g <= 254) > 0:
+                vskin_model_ids.add(vmodel_id)
 
         if vmodel_id in vskin_model_ids:
             vskin_blob = pack_vskin_chunk(vgroups)

@@ -80,7 +80,8 @@ export struct SkelEvalCtx
 	prev_vc:   u16
 	blend_q8:  u16
 	save_prev: u8
-	_pad:      [3]u8
+	clamp_end: u8
+	_pad:      [2]u8
 end
 const assert(sizeof(SkelEvalCtx) == 72)
 const assert(alignof(SkelEvalCtx) == 8)
@@ -625,33 +626,47 @@ region text
 		end
 
 		// Locate enclosing keyframe f0 and fractional Q8 progress t_q8 in [0..255]
-		local rem: u32 = time_ms % total_ms
 		local f0: u32 = 0
-		local dur0: u32 = 0
-		local fi: u32 = 0
-		while fi < fc do
-			local d: u32 = rd_le16(ctx.anim.raw, 16 + ((fi as usize) * 8)) as u32
-			if rem < d or (fi + 1) == fc then
-				f0 = fi
-				dur0 = d
-				break
-			end
-			rem -= d
-			fi += 1
-		end
-
-		local f1: u32 = f0 + 1
-		if f1 >= fc then
-			f1 = 0
-		end
-
+		local f1: u32 = 0
 		local t_q8: u32 = 0
-		if dur0 > 0 then
-			local q: u64 = ((rem as u64) * 256) / (dur0 as u64)
-			if q > 255 then
-				q = 255
+		if ctx.clamp_end ~= 0 and time_ms >= total_ms then
+			f0 = fc - 1
+			f1 = fc - 1
+			t_q8 = 0
+		else
+			local rem: u32 = time_ms
+			if ctx.clamp_end == 0 then
+				rem = time_ms % total_ms
 			end
-			t_q8 = q as u32
+			local dur0: u32 = 0
+			local fi: u32 = 0
+			while fi < fc do
+				local d: u32 = rd_le16(ctx.anim.raw, 16 + ((fi as usize) * 8)) as u32
+				if rem < d or (fi + 1) == fc then
+					f0 = fi
+					dur0 = d
+					break
+				end
+				rem -= d
+				fi += 1
+			end
+
+			f1 = f0 + 1
+			if f1 >= fc then
+				if ctx.clamp_end ~= 0 then
+					f1 = f0
+				else
+					f1 = 0
+				end
+			end
+
+			if dur0 > 0 and f1 ~= f0 then
+				local q: u64 = ((rem as u64) * 256) / (dur0 as u64)
+				if q > 255 then
+					q = 255
+				end
+				t_q8 = q as u32
+			end
 		end
 
 		if not skel_eval_frame(ctx.base, ctx.anim, f0, ctx.rest, ctx.csr, ctx.pose0) then

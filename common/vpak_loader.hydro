@@ -95,7 +95,8 @@ export struct VpakNpcDef
 	model_id:     u32
 	anim_pack:    u32 // (stand_anim & 0xFFFF) | ((walk_anim & 0xFFFF) << 16)
 	name:         [28]u8
-	action0:      [20]u8
+	action0:      [16]u8
+	anim_combat:  u32 // (attack_anim & 0xFFFF) | ((death_anim & 0xFFFF) << 16)
 end
 const assert(sizeof(VpakNpcDef) == 64)
 const assert(alignof(VpakNpcDef) == 4)
@@ -103,6 +104,7 @@ const assert(offsetof(VpakNpcDef, npc_id) == 0)
 const assert(offsetof(VpakNpcDef, model_id) == 8)
 const assert(offsetof(VpakNpcDef, name) == 16)
 const assert(offsetof(VpakNpcDef, action0) == 44)
+const assert(offsetof(VpakNpcDef, anim_combat) == 60)
 
 // Matches tools/convert_cache.py `<IIIBBH28s20s` 64-byte RPAK_TYPE_ITEM_DEFS (33) record.
 export const VPAK_ITEM_FLAG_STACKABLE: u8 = 1
