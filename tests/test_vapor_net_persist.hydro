@@ -1,0 +1,1340 @@
+// tests/test_vapor_net_persist.hydro — VAPOR Deterministic Chaos Suite #2 for Voidscape
+// Wires vendor/vapor (CAP_NET + CAP_STORAGE + CAP_CLOCK + CAP_KIND_CUSTOM + Zeller ddmin shrinker)
+// directly against Voidscape's real net/proto, net/sync, server/auth, server/persist,
+// server/world, server/gameplay, server/reactor, and client/net_client modules.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/os/time.asm" as ostime
+import "std/mem.asm" as smem
+import "std/crypto/noise.asm" as noise
+
+import "vapor/types.asm" as vt
+import "vapor/net.asm" as vnet
+import "vapor/storage.asm" as vsto
+import "vapor/clock.asm" as vclk
+import "vapor/coverage.asm" as vcov
+import "vapor/engine.asm" as veng
+import "vapor/scenario.asm" as vscn
+
+import "build/gen/engine/sim/container.hydro.asm" as cont
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/net/sync.hydro.asm" as sync
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/quest_vm.hydro.asm" as qvm_mod
+import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/server/auth.hydro.asm" as auth
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const LOOPBACK_IPV4_NET: u32 = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+const STEP_DT_NS: u64        = 10_000_000
+
+const CAP_ID_NET: u32     = 1
+const CAP_ID_CLOCK: u32   = 2
+const CAP_ID_STORAGE: u32 = 3
+const CAP_ID_SUT: u32     = 10
+
+const PROBE_NOISE_AEAD: u32     = 1
+const PROBE_SYNC_CANON: u32     = 2
+const PROBE_GE_DUPE: u32        = 3
+const PROBE_PERSIST_KEY0: u32   = 4
+const PROBE_PERSIST_CAP: u32    = 5
+const PROBE_AUTH_RESURRECT: u32 = 6
+const PROBE_AUTH_FOOTGUN: u32   = 7
+const PROBE_LOGIN_OVERFLOW: u32 = 8
+
+// Invariant failure codes
+const INV_AEAD_CORRUPT_ACCEPTED: i32 = 101
+const INV_SYNC_TRAILING_BYTES: i32   = 201
+const INV_SYNC_NONZERO_PADBITS: i32  = 202
+const INV_SYNC_DUPLICATE_IDX: i32    = 203
+const INV_GE_CRASH_DUPE: i32         = 301
+const INV_PERSIST_KEY0_ASYM: i32     = 401
+const INV_PERSIST_CAP_1024: i32      = 402
+const INV_TOKEN_RESURRECT: i32       = 501
+const INV_AUTH_DISABLE_FOOTGUN: i32  = 502
+const INV_LOGIN_TX_OVERFLOW: i32     = 601
+
+const MAX_MOVES: u32         = 64
+const NET_NODE_CAP: u32      = 8
+const NET_PKT_CAP: u32       = 256
+const NET_PAYLOAD_CAP: u32   = 65536
+const STO_ENTRY_CAP: u32     = 64
+const STO_DATA_CAP: u32      = 16384
+const EVENT_CAP: u32         = 512
+const CAP_CAP: u32           = 8
+const TOML_BUF_CAP: usize    = 16384
+const SIM_WORLD_ALLOC: usize = 262144
+const DOORS_ALLOC: usize     = 8192
+
+export struct CbTable
+	apply_move_fn: u64
+	step_fn:       u64
+	check_inv_fn:  u64
+	snap_hash_fn:  u64
+	reset_fn:      u64
+end
+
+struct SuiteCtx
+	probe_id: u32
+	inv_code: i32
+	step_idx: u32
+	_pad0:    u32
+
+	// Heap pointers (all vm.alloc_rw)
+	eng:           *veng.VaporEngine
+	caps:          *vt.VaporCapability
+	events:        *vt.VaporEvent
+	net:           *vnet.VaporNet
+	net_nodes:     *vnet.VaporNetNode
+	net_pkts:      *vnet.VaporNetPacket
+	net_payload:   *u8
+	sto:           *vsto.VaporStorage
+	sto_entries:   *vsto.VaporStorageEntry
+	sto_data:      *u8
+	clk:           *vclk.VaporClock
+	clk_nodes:     *vclk.VaporClockNode
+	cov:           *vcov.VaporCoverage
+	cov_state:     *u64
+	cov_trans:     *u64
+	in_moves:      *vt.VaporMove
+	out_moves:     *vt.VaporMove
+	scratch_moves: *vt.VaporMove
+	toml_buf:      *u8
+
+	w:             *world.WorldState
+	sim:           *gameplay.SimWorld
+	r:             *reactor.Reactor
+	cli:           *netc.NetClient
+	ps:            *persist.PersistStore
+	doors:         *world.DoorEntry
+
+	// Probe 1: Noise_XX AEAD over CAP_NET
+	cli_tx:           noise.NoiseCipher
+	srv_rx:           noise.NoiseCipher
+	p1_sent:          u32
+	p1_opened_ok:     u32
+	p1_corrupt_rej:   u32
+	p1_corrupt_acc:   u32
+	p1_desync_rej:    u32
+	p1_dup_seen:      u32
+
+	// Probe 2: GPI/GNI bitstream canonicality
+	p2_gpi_trailing:  u32
+	p2_gni_trailing:  u32
+	p2_gpi_padbits:   u32
+	p2_gni_padbits:   u32
+	p2_gpi_dup_idx:   u32
+	p2_gni_dup_idx:   u32
+
+	// Probe 3: GE Trade + Crash Dupe
+	p3_traded:        u32
+	p3_a_saved:       u32
+	p3_crashed:       u32
+	p3_recovered:     u32
+	p3_total_scims:   u64
+	p3_total_coins:   u64
+
+	// Probe 4: PersistStore key-0 + 1024 cap
+	p4_key0_save_ok:  u32
+	p4_key0_load_rc:  i32
+	p4_cap_fail_acct: u32
+	p4_cap_written:   u32
+
+	// Probe 5: Auth token tick-reset & reactor_configure_auth footgun
+	p5_seed32:        [32]u8
+	p5_pub32:         [32]u8
+	p5_tok:           auth.SessionToken
+	p5_cur_tick:      u64
+	p5_ever_expired:  u32
+	p5_resurrected:   u32
+	p5_lfd:           i64
+	p5_auth_before:   u8
+	p5_auth_after:    u8
+	p5_cfg_rc:        u8
+	_pad1:            u8
+
+	// Probe 6: Unflushed login burst tx_buf overflow
+	p6_lfd:           i64
+	p6_port:          u16
+	p6_doors_set:     u16
+	p6_clean_ok:      u32
+	p6_burst_logged:  u32
+	p6_burst_conn:    u32
+	p6_world_players: u32
+	p6_attempted:     u32
+
+	blob_a:           persist.PlayerSaveBlob
+	blob_b:           persist.PlayerSaveBlob
+
+	state_hash:       u64
+end
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then
+			return 1
+		end
+		return 0
+	end
+
+	// ---- Printing Helpers ----
+
+	function write_str(s: *const u8, len: usize)
+		osfs.write(1, s, len)
+	end
+
+	function cstr_len(s: *const u8): usize
+		local n: usize = 0
+		while s[n] ~= 0 do
+			n += 1
+		end
+		return n
+	end
+
+	function write_cstr(s: *const u8)
+		write_str(s, cstr_len(s))
+	end
+
+	function write_u64(v: u64)
+		local buf: [24]u8
+		if v == 0 then
+			buf[0] = 48
+			write_str(&buf[0], 1)
+			return
+		end
+		local pos: usize = 24
+		local cur: u64 = v
+		while cur > 0 do
+			pos -= 1
+			buf[pos] = (48 + (cur % 10)) as u8
+			cur = cur / 10
+		end
+		write_str(&buf[pos], 24 - pos)
+	end
+
+	function write_i64(v: i64)
+		if v < 0 then
+			write_cstr("-")
+			write_u64((0 - v) as u64)
+		else
+			write_u64(v as u64)
+		end
+	end
+
+	function write_hex64(v: u64)
+		local buf: [18]u8
+		buf[0] = 48
+		buf[1] = 120
+		local i: usize = 0
+		local cur: u64 = v
+		while i < 16 do
+			local nib: u8 = ((cur >> 60) & 0x0F) as u8
+			if nib < 10 then
+				buf[2 + i] = 48 + nib
+			else
+				buf[2 + i] = 87 + nib
+			end
+			cur = cur << 4
+			i += 1
+		end
+		write_str(&buf[0], 18)
+	end
+
+	function print_probe_line(
+		tag: *const u8,
+		res: *const vt.VaporResult,
+		in_moves: u32,
+		out_moves: u32
+	)
+		if res.passed ~= 0 then
+			write_cstr("[HOLD]   ")
+		else
+			write_cstr("[CAUGHT] ")
+		end
+		write_cstr(tag)
+		write_cstr(" inv=")
+		if res.passed ~= 0 then
+			write_i64(0)
+		else
+			write_i64(res.fail_inv_code as i64)
+		end
+		write_cstr(" step=")
+		if res.passed ~= 0 then
+			write_u64(res.steps_run as u64)
+		else
+			write_u64(res.fail_step as u64)
+		end
+		write_cstr(" moves=")
+		write_u64(in_moves as u64)
+		write_cstr("->")
+		write_u64(out_moves as u64)
+		write_cstr(" trace=")
+		write_hex64(res.trace_hash)
+		write_cstr("\n")
+	end
+
+	function save_shrunk_toml(
+		ctx: *SuiteCtx,
+		path: *const u8,
+		name: *const u8,
+		seed: u64,
+		steps: u32,
+		move_count: u32
+	)
+		local cfg: vscn.VaporScenarioConfig
+		vscn.scenario_config_init(&cfg)
+		local nlen: usize = cstr_len(name)
+		if nlen > 31 then
+			nlen = 31
+		end
+		local i: usize = 0
+		while i < nlen do
+			cfg.name[i] = name[i]
+			i += 1
+		end
+		cfg.name_len = nlen as u32
+		cfg.seed = seed
+		cfg.seeds = 1
+		cfg.steps = steps
+		cfg.step_ms = 10
+		cfg.shrink = 1
+		cfg.move_count = move_count
+
+		local wlen: usize = vscn.scenario_format_toml(&cfg, ctx.out_moves, move_count, ctx.toml_buf, TOML_BUF_CAP)
+		if wlen > 0 then
+			osfs.write_file_all(path, ctx.toml_buf as *const u8, wlen)
+		end
+	end
+
+	function init_move(
+		mv: *vt.VaporMove,
+		kind: u32,
+		cap_id: u32,
+		at_step: u32,
+		dur: u32,
+		param_u32: u32
+	)
+		vt.move_init(mv)
+		mv.kind = kind
+		mv.cap_id = cap_id
+		mv.at_step = at_step
+		mv.duration_steps = dur
+		mv.target_node = vt.NODE_ALL
+		mv.intensity_pct = 100
+		mv.param_u32 = param_u32
+	end
+
+	function pump_net(c: *netc.NetClient, r: *reactor.Reactor, now_ns: u64)
+		local i: u32 = 0
+		while i < 10 do
+			reactor.reactor_step(r, now_ns, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, now_ns)
+			end
+			i += 1
+		end
+	end
+
+	function fill_valid_blob(b: *persist.PlayerSaveBlob, x: u16, y: u16)
+		smem.zero((b as u64) as *u8, sizeof(persist.PlayerSaveBlob))
+		b.x = x
+		b.y = y
+		b.plane = 0
+		b.hp_cur = 10
+		b.pray_cur = 1
+		b.run_energy = 100
+		b.appearance[2] = 1
+		b.appearance[13] = 1
+	end
+
+	// ---- Probe-Specific Reset Helpers ----
+
+	function reset_probe_1(ctx: *SuiteCtx)
+		local key: [32]u8
+		local i: usize = 0
+		while i < 32 do
+			key[i] = ((i * 13 + 0x5A) & 0xFF) as u8
+			i += 1
+		end
+		noise.cipher_init(&ctx.cli_tx, &key[0])
+		noise.cipher_init(&ctx.srv_rx, &key[0])
+		ctx.p1_sent = 0
+		ctx.p1_opened_ok = 0
+		ctx.p1_corrupt_rej = 0
+		ctx.p1_corrupt_acc = 0
+		ctx.p1_desync_rej = 0
+		ctx.p1_dup_seen = 0
+	end
+
+	function reset_probe_2(ctx: *SuiteCtx)
+		ctx.p2_gpi_trailing = 0
+		ctx.p2_gni_trailing = 0
+		ctx.p2_gpi_padbits = 0
+		ctx.p2_gni_padbits = 0
+		ctx.p2_gpi_dup_idx = 0
+		ctx.p2_gni_dup_idx = 0
+	end
+
+	function reset_probe_3(ctx: *SuiteCtx)
+		local path: *const u8 = "/tmp/opencode/vapor_dupe.kkv"
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+		osfs.unlink(path)
+
+		ctx.p3_traded = 0
+		ctx.p3_a_saved = 0
+		ctx.p3_crashed = 0
+		ctx.p3_recovered = 0
+		ctx.p3_total_scims = 0
+		ctx.p3_total_coins = 0
+
+		persist.persist_open(ctx.ps, path)
+		world.world_init(ctx.w)
+		gameplay.sim_init(ctx.sim)
+
+		local pid_a: i32 = world.world_add_player(ctx.w, 32, 32)
+		local pid_b: i32 = world.world_add_player(ctx.w, 33, 32)
+		if pid_a > 0 and pid_b > 0 then
+			gameplay.sim_player_init(ctx.sim, ctx.w, pid_a as u32)
+			gameplay.sim_player_init(ctx.sim, ctx.w, pid_b as u32)
+
+			gameplay.sim_player_export_blob(ctx.sim, ctx.w, pid_a as u32, &ctx.blob_a)
+			gameplay.sim_player_export_blob(ctx.sim, ctx.w, pid_b as u32, &ctx.blob_b)
+			persist.persist_save_blob(ctx.ps, 101, &ctx.blob_a)
+			persist.persist_save_blob(ctx.ps, 102, &ctx.blob_b)
+
+			ctx.p3_total_scims = cont.container_count(&ctx.sim.players[1].inv, gameplay.ITEM_BRONZE_SCIMITAR)
+				+ cont.container_count(&ctx.sim.players[2].inv, gameplay.ITEM_BRONZE_SCIMITAR)
+			ctx.p3_total_coins = cont.container_count(&ctx.sim.players[1].inv, gameplay.ITEM_COINS)
+				+ cont.container_count(&ctx.sim.players[2].inv, gameplay.ITEM_COINS)
+		end
+	end
+
+	function reset_probe_4a(ctx: *SuiteCtx)
+		local path: *const u8 = "/tmp/opencode/vapor_key0.kkv"
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+		osfs.unlink(path)
+		persist.persist_open(ctx.ps, path)
+		ctx.p4_key0_save_ok = 0
+		ctx.p4_key0_load_rc = 0
+	end
+
+	function reset_probe_4b(ctx: *SuiteCtx)
+		local path: *const u8 = "/tmp/opencode/vapor_cap.kkv"
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+		osfs.unlink(path)
+		persist.persist_open(ctx.ps, path)
+		ctx.p4_cap_fail_acct = 0
+		ctx.p4_cap_written = 0
+	end
+
+	function reset_probe_5a(ctx: *SuiteCtx)
+		local i: usize = 0
+		while i < 32 do
+			ctx.p5_seed32[i] = ((i * 7 + 0x19) & 0xFF) as u8
+			i += 1
+		end
+		auth.auth_derive_pubkey(&ctx.p5_pub32[0], &ctx.p5_seed32[0])
+		auth.auth_issue_token(&ctx.p5_tok, 9001, 0, 5, &ctx.p5_seed32[0], &ctx.p5_pub32[0])
+		ctx.p5_cur_tick = 0
+		ctx.p5_ever_expired = 0
+		ctx.p5_resurrected = 0
+	end
+
+	function close_probe_5b_reactor(ctx: *SuiteCtx)
+		if ctx.p5_lfd >= 0 then
+			reactor.reactor_close(ctx.r)
+			osnet.close(ctx.p5_lfd as i32)
+			ctx.p5_lfd = -1
+		end
+	end
+
+	function reset_probe_5b(ctx: *SuiteCtx)
+		close_probe_5b_reactor(ctx)
+		local i: usize = 0
+		while i < 32 do
+			ctx.p5_seed32[i] = ((i * 11 + 0x33) & 0xFF) as u8
+			i += 1
+		end
+		auth.auth_derive_pubkey(&ctx.p5_pub32[0], &ctx.p5_seed32[0])
+		world.world_init(ctx.w)
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 8)
+		ctx.p5_lfd = lfd
+		if lfd >= 0 then
+			osnet.set_nonblock(lfd, 1)
+			reactor.reactor_init(ctx.r, ctx.w, lfd, 1_000_000_000, TICK_NS)
+			reactor.reactor_configure_auth(ctx.r, &ctx.p5_pub32[0], 1)
+		end
+		ctx.p5_auth_before = ctx.r.require_auth_token
+		ctx.p5_auth_after = ctx.r.require_auth_token
+		ctx.p5_cfg_rc = 1
+	end
+
+	function close_probe_6_reactor(ctx: *SuiteCtx)
+		if ctx.p6_lfd >= 0 then
+			reactor.reactor_close(ctx.r)
+			osnet.close(ctx.p6_lfd as i32)
+			ctx.p6_lfd = -1
+		end
+	end
+
+	function reset_probe_6(ctx: *SuiteCtx)
+		close_probe_6_reactor(ctx)
+		world.world_init(ctx.w)
+		gameplay.sim_init(ctx.sim)
+		ctx.w.doors = ctx.doors
+		ctx.w.doors_alloc = 0
+		ctx.w.door_count = 0
+		ctx.p6_doors_set = 0
+		ctx.p6_burst_logged = 0
+		ctx.p6_burst_conn = 0
+		ctx.p6_world_players = 0
+		ctx.p6_attempted = 0
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4_NET, 0, 8)
+		ctx.p6_lfd = lfd
+		if lfd >= 0 then
+			osnet.set_nonblock(lfd, 1)
+			ctx.p6_port = osnet.local_port(lfd) as u16
+			local now_ns: u64 = ostime.clock_monotonic_ns()
+			reactor.reactor_init(ctx.r, ctx.w, lfd, now_ns, TICK_NS)
+			reactor.reactor_attach_sim(ctx.r, ctx.sim, 0 as *qvm_mod.QuestVm)
+		end
+	end
+
+	// ---- Probe 2 Mutation Executors ----
+
+	function run_p2_trailing(ctx: *SuiteCtx)
+		local sd: sync.PlayerSyncDelta
+		local od: sync.PlayerSyncDelta
+		smem.zero((&sd as u64) as *u8, sizeof(sync.PlayerSyncDelta))
+		smem.zero((&od as u64) as *u8, sizeof(sync.PlayerSyncDelta))
+		sd.player_idx = 1
+		od.player_idx = 2
+		od.move_kind = sync.MOVE_WALK
+		od.dir1 = 3
+
+		local gbuf: [64]u8
+		local glen: usize = sync.gpi_encode_local(&gbuf[0], 60, &sd, &od, 1)
+		if glen > 0 then
+			gbuf[glen + 0] = 0xDE
+			gbuf[glen + 1] = 0xAD
+			gbuf[glen + 2] = 0xBE
+			gbuf[glen + 3] = 0xEF
+			local out_s: sync.PlayerSyncDelta
+			local out_o: [4]sync.PlayerSyncDelta
+			local rc: i32 = sync.gpi_decode_local(&gbuf[0], glen + 4, &out_s, &out_o[0], 4)
+			if rc >= 0 then
+				ctx.p2_gpi_trailing = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_TRAILING_BYTES
+				end
+			end
+		end
+
+		local nd: [2]sync.NpcSyncDelta
+		smem.zero((&nd[0] as u64) as *u8, sizeof(sync.NpcSyncDelta) * 2)
+		nd[0].npc_idx = 10
+		nd[0].npc_type = 1
+		nd[1].npc_idx = 11
+		nd[1].npc_type = 2
+		local nbuf: [64]u8
+		local nlen: usize = sync.gni_encode_local(&nbuf[0], 60, &nd[0], 2)
+		if nlen > 0 then
+			nbuf[nlen + 0] = 0xBA
+			nbuf[nlen + 1] = 0xAD
+			nbuf[nlen + 2] = 0xF0
+			nbuf[nlen + 3] = 0x0D
+			local out_n: [4]sync.NpcSyncDelta
+			local rc2: i32 = sync.gni_decode_local(&nbuf[0], nlen + 4, &out_n[0], 4)
+			if rc2 >= 0 then
+				ctx.p2_gni_trailing = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_TRAILING_BYTES
+				end
+			end
+		end
+	end
+
+	function run_p2_padbits(ctx: *SuiteCtx)
+		// GPI: self(11+1=12 bits) + count(8 bits) = 20 bits -> 4 low pad bits in byte 2
+		local sd: sync.PlayerSyncDelta
+		smem.zero((&sd as u64) as *u8, sizeof(sync.PlayerSyncDelta))
+		sd.player_idx = 1
+		local gbuf: [32]u8
+		local glen: usize = sync.gpi_encode_local(&gbuf[0], 32, &sd, 0 as *const sync.PlayerSyncDelta, 0)
+		if glen == 3 then
+			gbuf[2] = gbuf[2] | 0x0F
+			local out_s: sync.PlayerSyncDelta
+			local out_o: [4]sync.PlayerSyncDelta
+			local rc: i32 = sync.gpi_decode_local(&gbuf[0], glen, &out_s, &out_o[0], 4)
+			if rc >= 0 then
+				ctx.p2_gpi_padbits = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_NONZERO_PADBITS
+				end
+			end
+		end
+
+		// GNI: count(8) + 1 npc(15+14+1=30) = 38 bits -> 2 low pad bits in byte 4
+		local nd: sync.NpcSyncDelta
+		smem.zero((&nd as u64) as *u8, sizeof(sync.NpcSyncDelta))
+		nd.npc_idx = 5
+		nd.npc_type = 12
+		local nbuf: [32]u8
+		local nlen: usize = sync.gni_encode_local(&nbuf[0], 32, &nd, 1)
+		if nlen == 5 then
+			nbuf[4] = nbuf[4] | 0x03
+			local out_n: [4]sync.NpcSyncDelta
+			local rc2: i32 = sync.gni_decode_local(&nbuf[0], nlen, &out_n[0], 4)
+			if rc2 >= 0 then
+				ctx.p2_gni_padbits = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_NONZERO_PADBITS
+				end
+			end
+		end
+	end
+
+	function run_p2_dup_idx(ctx: *SuiteCtx)
+		local sd: sync.PlayerSyncDelta
+		local od: [2]sync.PlayerSyncDelta
+		smem.zero((&sd as u64) as *u8, sizeof(sync.PlayerSyncDelta))
+		smem.zero((&od[0] as u64) as *u8, sizeof(sync.PlayerSyncDelta) * 2)
+		sd.player_idx = 1
+		od[0].player_idx = 42
+		od[1].player_idx = 42
+		local gbuf: [64]u8
+		local glen: usize = sync.gpi_encode_local(&gbuf[0], 64, &sd, &od[0], 2)
+		if glen > 0 then
+			local out_s: sync.PlayerSyncDelta
+			local out_o: [4]sync.PlayerSyncDelta
+			local rc: i32 = sync.gpi_decode_local(&gbuf[0], glen, &out_s, &out_o[0], 4)
+			if rc == 2 and out_o[0].player_idx == out_o[1].player_idx then
+				ctx.p2_gpi_dup_idx = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_DUPLICATE_IDX
+				end
+			end
+		end
+
+		local nd: [2]sync.NpcSyncDelta
+		smem.zero((&nd[0] as u64) as *u8, sizeof(sync.NpcSyncDelta) * 2)
+		nd[0].npc_idx = 77
+		nd[0].npc_type = 1
+		nd[1].npc_idx = 77
+		nd[1].npc_type = 1
+		local nbuf: [64]u8
+		local nlen: usize = sync.gni_encode_local(&nbuf[0], 64, &nd[0], 2)
+		if nlen > 0 then
+			local out_n: [4]sync.NpcSyncDelta
+			local rc2: i32 = sync.gni_decode_local(&nbuf[0], nlen, &out_n[0], 4)
+			if rc2 == 2 and out_n[0].npc_idx == out_n[1].npc_idx then
+				ctx.p2_gni_dup_idx = 1
+				if ctx.inv_code == 0 then
+					ctx.inv_code = INV_SYNC_DUPLICATE_IDX
+				end
+			end
+		end
+	end
+
+	// ---- VAPOR Custom Capability Callbacks ----
+
+	export function vs_cap_reset(eng_raw: *u8, cap_raw: *u8): i32
+		local cap: *vt.VaporCapability = (cap_raw as u64) as *vt.VaporCapability
+		local ctx: *SuiteCtx = (cap.user_ctx) as *SuiteCtx
+		ctx.inv_code = 0
+		ctx.step_idx = 0
+		ctx.state_hash = 0x564F494453434150
+
+		if ctx.probe_id == PROBE_NOISE_AEAD then
+			reset_probe_1(ctx)
+		elseif ctx.probe_id == PROBE_SYNC_CANON then
+			reset_probe_2(ctx)
+		elseif ctx.probe_id == PROBE_GE_DUPE then
+			reset_probe_3(ctx)
+		elseif ctx.probe_id == PROBE_PERSIST_KEY0 then
+			reset_probe_4a(ctx)
+		elseif ctx.probe_id == PROBE_PERSIST_CAP then
+			reset_probe_4b(ctx)
+		elseif ctx.probe_id == PROBE_AUTH_RESURRECT then
+			reset_probe_5a(ctx)
+		elseif ctx.probe_id == PROBE_AUTH_FOOTGUN then
+			reset_probe_5b(ctx)
+		elseif ctx.probe_id == PROBE_LOGIN_OVERFLOW then
+			reset_probe_6(ctx)
+		end
+		return vt.VAPOR_OK
+	end
+
+	export function vs_cap_apply_move(eng_raw: *u8, cap_raw: *u8, mv_raw: *const u8): i32
+		local cap: *vt.VaporCapability = (cap_raw as u64) as *vt.VaporCapability
+		local ctx: *SuiteCtx = (cap.user_ctx) as *SuiteCtx
+		local mv: *const vt.VaporMove = (mv_raw as u64) as *const vt.VaporMove
+
+		ctx.state_hash = vt.hash_mix_u64(ctx.state_hash, (mv.kind as u64) | ((mv.param_u32 as u64) << 32))
+
+		if ctx.probe_id == PROBE_SYNC_CANON then
+			if mv.kind == vt.MOVE_SPIKES and mv.param_u32 == 1 then
+				run_p2_trailing(ctx)
+			elseif mv.kind == vt.MOVE_WILL_O_WISP and mv.param_u32 == 2 then
+				run_p2_padbits(ctx)
+			elseif mv.kind == vt.MOVE_DOUBLE_TEAM and mv.param_u32 == 3 then
+				run_p2_dup_idx(ctx)
+			end
+		elseif ctx.probe_id == PROBE_GE_DUPE then
+			if mv.kind == vt.MOVE_TRICK_ROOM and mv.param_u32 == 1 and ctx.p3_crashed == 0 then
+				// B sells 1 bronze scimitar at 32 GP, A buys 1 bronze scimitar at 32 GP
+				local s_slot: i32 = gameplay.sim_handle_ge_offer(ctx.sim, 2, 1, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1)
+				local b_slot: i32 = gameplay.sim_handle_ge_offer(ctx.sim, 1, 0, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1)
+				if s_slot >= 0 and b_slot >= 0 then
+					ctx.p3_traded = 1
+				end
+			elseif mv.kind == vt.MOVE_REFRESH and mv.param_u32 == 2 and ctx.p3_crashed == 0 then
+				// Player A logs out cleanly -> persists A's post-trade state
+				if gameplay.sim_player_export_blob(ctx.sim, ctx.w, 1, &ctx.blob_a) then
+					if persist.persist_save_blob(ctx.ps, 101, &ctx.blob_a) then
+						ctx.p3_a_saved = 1
+					end
+				end
+			elseif mv.kind == vt.MOVE_PERISH_SONG and mv.param_u32 == 3 then
+				// Server crashes BEFORE Player B logs out!
+				if ctx.ps.opened ~= 0 then
+					persist.persist_close(ctx.ps)
+				end
+				ctx.p3_crashed = 1
+			elseif mv.kind == vt.MOVE_RECOVER and mv.param_u32 == 4 and ctx.p3_crashed ~= 0 then
+				// Server restarts and reloads both players from PersistStore
+				local path: *const u8 = "/tmp/opencode/vapor_dupe.kkv"
+				if persist.persist_open(ctx.ps, path) then
+					world.world_init(ctx.w)
+					gameplay.sim_init(ctx.sim)
+					world.world_add_player(ctx.w, 32, 32)
+					world.world_add_player(ctx.w, 33, 32)
+					gameplay.sim_player_init(ctx.sim, ctx.w, 1)
+					gameplay.sim_player_init(ctx.sim, ctx.w, 2)
+					if persist.persist_load_blob_status(ctx.ps, 101, &ctx.blob_a) == 1 then
+						gameplay.sim_player_import_blob(ctx.sim, ctx.w, 1, &ctx.blob_a)
+					end
+					if persist.persist_load_blob_status(ctx.ps, 102, &ctx.blob_b) == 1 then
+						gameplay.sim_player_import_blob(ctx.sim, ctx.w, 2, &ctx.blob_b)
+					end
+					ctx.p3_crashed = 0
+					ctx.p3_recovered = 1
+				end
+			end
+			if ctx.p3_crashed == 0 then
+				ctx.p3_total_scims = cont.container_count(&ctx.sim.players[1].inv, gameplay.ITEM_BRONZE_SCIMITAR)
+					+ cont.container_count(&ctx.sim.players[2].inv, gameplay.ITEM_BRONZE_SCIMITAR)
+				ctx.p3_total_coins = cont.container_count(&ctx.sim.players[1].inv, gameplay.ITEM_COINS)
+					+ cont.container_count(&ctx.sim.players[2].inv, gameplay.ITEM_COINS)
+			end
+		elseif ctx.probe_id == PROBE_PERSIST_KEY0 then
+			if mv.kind == vt.MOVE_TOXIC and mv.param_u32 == 1 then
+				fill_valid_blob(&ctx.blob_a, 32, 32)
+				if persist.persist_save_blob(ctx.ps, 0, &ctx.blob_a) then
+					ctx.p4_key0_save_ok = 1
+				end
+				ctx.p4_key0_load_rc = persist.persist_load_blob_status(ctx.ps, 0, &ctx.blob_b)
+				if ctx.p4_key0_save_ok == 1 and ctx.p4_key0_load_rc ~= 1 then
+					ctx.inv_code = INV_PERSIST_KEY0_ASYM
+				end
+			end
+		elseif ctx.probe_id == PROBE_PERSIST_CAP then
+			if mv.kind == vt.MOVE_SPIKES and mv.param_u32 == 2 then
+				fill_valid_blob(&ctx.blob_a, 32, 32)
+				local acct: u32 = 1
+				while acct <= 1100 do
+					if not persist.persist_save_blob(ctx.ps, acct as u64, &ctx.blob_a) then
+						ctx.p4_cap_fail_acct = acct
+						ctx.inv_code = INV_PERSIST_CAP_1024
+						break
+					end
+					ctx.p4_cap_written = acct
+					acct += 1
+				end
+			end
+		elseif ctx.probe_id == PROBE_AUTH_RESURRECT then
+			if mv.kind == vt.MOVE_THUNDER_WAVE and mv.param_u32 == 1 then
+				ctx.p5_cur_tick = 10
+				if not auth.auth_verify_token(&ctx.p5_tok, ctx.p5_cur_tick, &ctx.p5_pub32[0]) then
+					ctx.p5_ever_expired = 1
+				end
+			elseif mv.kind == vt.MOVE_PERISH_SONG and mv.param_u32 == 2 then
+				// Server restart resets tick counter to 0
+				ctx.p5_cur_tick = 0
+			end
+		elseif ctx.probe_id == PROBE_AUTH_FOOTGUN then
+			if mv.kind == vt.MOVE_DISABLE and mv.param_u32 == 1 then
+				local zero32: [32]u8
+				smem.zero(&zero32[0], 32)
+				ctx.p5_auth_before = ctx.r.require_auth_token
+				if reactor.reactor_configure_auth(ctx.r, &zero32[0], 1) then
+					ctx.p5_cfg_rc = 1
+				else
+					ctx.p5_cfg_rc = 0
+				end
+				ctx.p5_auth_after = ctx.r.require_auth_token
+				if ctx.p5_auth_before == 1 and ctx.p5_auth_after == 0 then
+					ctx.inv_code = INV_AUTH_DISABLE_FOOTGUN
+				end
+			end
+		elseif ctx.probe_id == PROBE_LOGIN_OVERFLOW then
+			if mv.kind == vt.MOVE_SPIKES and mv.param_u32 == 1 then
+				// Populate 230 toggled doors (230 * 34B = 7820B + ~900B login snapshot > 8192B REACTOR_TX_BUF_CAP)
+				local i: u32 = 0
+				while i < 230 do
+					local d: *world.DoorEntry = &ctx.doors[i as usize]
+					d.obj_id = 1530 + i
+					d.orig_x = (10 + (i % 40)) as u8
+					d.orig_y = (10 + (i / 40)) as u8
+					d.orig_rot = 0
+					d.plane = 0
+					d.alt_x = d.orig_x + 1
+					d.alt_y = d.orig_y
+					d.alt_rot = 1
+					d.flags = world.DOOR_FLAG_TOGGLED
+					d.raw_plane = 0
+					i += 1
+				end
+				ctx.w.door_count = 230
+				ctx.p6_doors_set = 230
+			elseif mv.kind == vt.MOVE_TRICK_ROOM and mv.param_u32 == 2 and ctx.p6_lfd >= 0 then
+				// Legitimate NetClient attempts login
+				local st: noise.NoiseState
+				local now_ns: u64 = ostime.clock_monotonic_ns()
+				if netc.net_client_connect_begin(ctx.cli, &st, LOOPBACK_IPV4_NET, ctx.p6_port) then
+					reactor.reactor_step(ctx.r, now_ns + 1_000_000, 5)
+					if netc.net_client_connect_finish_account(ctx.cli, &st, 7777, now_ns + 2_000_000) then
+						pump_net(ctx.cli, ctx.r, now_ns + 3_000_000)
+						ctx.p6_attempted = 1
+						ctx.p6_burst_logged = ctx.cli.logged_in as u32
+						ctx.p6_burst_conn = ctx.cli.connected as u32
+						ctx.p6_world_players = ctx.w.player_count
+						if ctx.cli.connected ~= 0 then
+							netc.net_client_disconnect(ctx.cli)
+							reactor.reactor_step(ctx.r, now_ns + 4_000_000, 2)
+						end
+						if ctx.p6_burst_logged == 0 or ctx.p6_world_players == 0 then
+							ctx.inv_code = INV_LOGIN_TX_OVERFLOW
+						end
+					end
+				end
+			end
+		end
+		return vt.VAPOR_OK
+	end
+
+	export function vs_cap_step(eng_raw: *u8, cap_raw: *u8, now_ns: u64): i32
+		local cap: *vt.VaporCapability = (cap_raw as u64) as *vt.VaporCapability
+		local ctx: *SuiteCtx = (cap.user_ctx) as *SuiteCtx
+		ctx.step_idx += 1
+
+		if ctx.probe_id == PROBE_NOISE_AEAD then
+			// Build a 48-byte Voidscape wire frame, seal with Noise_XX AEAD, send over VAPOR CAP_NET
+			local pay: [44]u8
+			local i: usize = 0
+			while i < 44 do
+				pay[i] = ((ctx.p1_sent + (i as u32) * 3) & 0xFF) as u8
+				i += 1
+			end
+			local pt: [64]u8
+			local pt_len: usize = proto.frame_write(&pt[0], 64, proto.C2S_WALK, &pay[0], 44)
+			local wire: [128]u8
+			local wlen: usize = proto.noise_seal_frame(&ctx.cli_tx, &pt[0], pt_len, &wire[0], 128)
+			if wlen > 0 then
+				vnet.net_send(ctx.net, now_ns, 0, 1, &wire[0], wlen as u32)
+				ctx.p1_sent += 1
+			end
+
+			// Drain all ready packets from VAPOR CAP_NET and open with Noise_XX AEAD
+			local meta: vnet.VaporNetPacket
+			local rx: [128]u8
+			local dec: [128]u8
+			local loops: u32 = 0
+			while loops < 32 do
+				local rlen: i32 = vnet.net_recv(ctx.net, now_ns, &meta, &rx[0], 128)
+				if rlen <= 0 then
+					break
+				end
+				if (meta.flags & vnet.PKT_FLAG_DUP) ~= 0 then
+					ctx.p1_dup_seen += 1
+				end
+				local is_corrupt: bool = (meta.flags & vnet.PKT_FLAG_CORRUPTED) ~= 0
+				local orc: isize = proto.noise_open_frame(&ctx.srv_rx, &rx[0], rlen as usize, &dec[0], 128)
+				if orc >= 0 then
+					if is_corrupt then
+						ctx.p1_corrupt_acc += 1
+						ctx.inv_code = INV_AEAD_CORRUPT_ACCEPTED
+					else
+						ctx.p1_opened_ok += 1
+					end
+				else
+					if is_corrupt then
+						ctx.p1_corrupt_rej += 1
+					else
+						ctx.p1_desync_rej += 1
+					end
+				end
+				loops += 1
+			end
+			ctx.state_hash = vt.hash_mix_u64(ctx.state_hash, (ctx.p1_sent as u64) | ((ctx.p1_opened_ok as u64) << 16) | ((ctx.p1_corrupt_rej as u64) << 32) | ((ctx.p1_desync_rej as u64) << 48))
+		end
+
+		return vt.VAPOR_OK
+	end
+
+	export function vs_cap_check_inv(eng_raw: *u8, cap_raw: *u8): i32
+		local cap: *vt.VaporCapability = (cap_raw as u64) as *vt.VaporCapability
+		local ctx: *SuiteCtx = (cap.user_ctx) as *SuiteCtx
+
+		if ctx.inv_code ~= 0 then
+			return ctx.inv_code
+		end
+
+		if ctx.probe_id == PROBE_GE_DUPE then
+			if ctx.p3_recovered ~= 0 then
+				if ctx.p3_total_scims ~= 2 or ctx.p3_total_coins ~= 2000 then
+					ctx.inv_code = INV_GE_CRASH_DUPE
+					return INV_GE_CRASH_DUPE
+				end
+			end
+		elseif ctx.probe_id == PROBE_AUTH_RESURRECT then
+			if ctx.p5_ever_expired ~= 0 then
+				if auth.auth_verify_token(&ctx.p5_tok, ctx.p5_cur_tick, &ctx.p5_pub32[0]) then
+					ctx.p5_resurrected = 1
+					ctx.inv_code = INV_TOKEN_RESURRECT
+					return INV_TOKEN_RESURRECT
+				end
+			end
+		end
+
+		return 0
+	end
+
+	export function vs_cap_snap_hash(eng_raw: *u8, cap_raw: *u8): u64
+		local cap: *vt.VaporCapability = (cap_raw as u64) as *vt.VaporCapability
+		local ctx: *SuiteCtx = (cap.user_ctx) as *SuiteCtx
+		return ctx.state_hash
+	end
+
+	// ---- Generic VAPOR Engine + ddmin Shrinker Runner ----
+
+	function setup_engine(ctx: *SuiteCtx, cb: *const CbTable)
+		veng.engine_init(ctx.eng, ctx.caps, CAP_CAP, ctx.events, EVENT_CAP)
+		veng.engine_set_step_dt(ctx.eng, STEP_DT_NS)
+
+		vcov.coverage_init(ctx.cov, ctx.cov_state, 64, ctx.cov_trans, 64)
+		veng.engine_set_coverage(ctx.eng, ctx.cov)
+
+		vnet.net_init(ctx.net, ctx.net_nodes, NET_NODE_CAP, ctx.net_pkts, NET_PKT_CAP)
+		vnet.net_set_payload_buf(ctx.net, ctx.net_payload, NET_PAYLOAD_CAP)
+		vnet.net_set_base_latency(ctx.net, 5_000_000)
+		veng.engine_register_net(ctx.eng, CAP_ID_NET, ctx.net)
+
+		vclk.clock_init(ctx.clk, ctx.clk_nodes, NET_NODE_CAP)
+		veng.engine_register_clock(ctx.eng, CAP_ID_CLOCK, ctx.clk)
+
+		vsto.storage_init(ctx.sto, ctx.sto_entries, STO_ENTRY_CAP, ctx.sto_data, STO_DATA_CAP)
+		vsto.storage_set_cap_id(ctx.sto, CAP_ID_STORAGE)
+		veng.engine_register_storage(ctx.eng, CAP_ID_STORAGE, ctx.sto)
+
+		local cap: vt.VaporCapability
+		smem.zero((&cap as u64) as *u8, sizeof(vt.VaporCapability))
+		cap.id = CAP_ID_SUT
+		cap.kind = vt.CAP_KIND_CUSTOM
+		cap.name_hash = 0x564F494453555400
+		cap.user_ctx = ctx as u64
+		cap.apply_move_fn = cb.apply_move_fn
+		cap.step_fn = cb.step_fn
+		cap.check_inv_fn = cb.check_inv_fn
+		cap.snap_hash_fn = cb.snap_hash_fn
+		cap.reset_fn = cb.reset_fn
+		veng.engine_register_cap(ctx.eng, &cap)
+	end
+
+	function run_probe_with_shrink(
+		ctx: *SuiteCtx,
+		cb: *const CbTable,
+		tag: *const u8,
+		toml_path: *const u8,
+		seed: u64,
+		steps_in_packed: u64
+	): bool
+		local steps: u32 = (steps_in_packed & 0xFFFFFFFF) as u32
+		local in_count: u32 = (steps_in_packed >> 32) as u32
+		setup_engine(ctx, cb)
+
+		local res: vt.VaporResult
+		smem.zero((&res as u64) as *u8, sizeof(vt.VaporResult))
+		veng.engine_run_steps(ctx.eng, seed, steps, ctx.in_moves, in_count, &res)
+
+		if res.passed ~= 0 then
+			print_probe_line(tag, &res, in_count, in_count)
+			return true
+		end
+
+		// Run Zeller ddmin shrinker
+		local plan: vscn.VaporShrinkPlan
+		plan.in_moves = ctx.in_moves
+		plan.out_moves = ctx.out_moves
+		plan.scratch_moves = ctx.scratch_moves
+		plan.in_count = in_count
+		plan.out_count = 0
+		plan.max_iters = 64
+		plan._pad = 0
+
+		local shrunk_res: vt.VaporResult
+		smem.zero((&shrunk_res as u64) as *u8, sizeof(vt.VaporResult))
+		vscn.scenario_shrink(ctx.eng, seed, steps, &plan, &shrunk_res)
+
+		// Re-run shrunk minimal repro once so ctx metrics reflect the shrunk failure
+		local final_res: vt.VaporResult
+		smem.zero((&final_res as u64) as *u8, sizeof(vt.VaporResult))
+		veng.engine_run_steps(ctx.eng, seed, steps, ctx.out_moves, plan.out_count, &final_res)
+
+		save_shrunk_toml(ctx, toml_path, tag, seed, steps, plan.out_count)
+		print_probe_line(tag, &final_res, in_count, plan.out_count)
+		return false
+	end
+
+	// ---- Individual Probe Drivers ----
+
+	function drive_probe_1(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SANDSTORM,   CAP_ID_NET, 2,  30, 0)
+		m[0].intensity_pct = 25
+		init_move(&m[1], vt.MOVE_CONFUSE_RAY, CAP_ID_NET, 3,  30, 0)
+		m[1].intensity_pct = 60
+		init_move(&m[2], vt.MOVE_DOUBLE_TEAM, CAP_ID_NET, 4,  30, 0)
+		m[2].intensity_pct = 50
+		init_move(&m[3], vt.MOVE_WILL_O_WISP, CAP_ID_NET, 5,  30, 0)
+		m[3].intensity_pct = 60
+		init_move(&m[4], vt.MOVE_HAZE,        CAP_ID_NET, 35, 1,  0)
+		m[4].intensity_pct = 0
+
+		ctx.probe_id = PROBE_NOISE_AEAD
+		run_probe_with_shrink(ctx, cb, "noise_aead_chaos", "/tmp/opencode/repro_net_noise_aead.toml", 0x5641504F52303031, 40 | (5 << 32))
+		write_cstr("         detail: sent=")
+		write_u64(ctx.p1_sent as u64)
+		write_cstr(" opened_ok=")
+		write_u64(ctx.p1_opened_ok as u64)
+		write_cstr(" corrupt_rej=")
+		write_u64(ctx.p1_corrupt_rej as u64)
+		write_cstr(" corrupt_acc=")
+		write_u64(ctx.p1_corrupt_acc as u64)
+		write_cstr(" desync_rej=")
+		write_u64(ctx.p1_desync_rej as u64)
+		write_cstr(" dup_seen=")
+		write_u64(ctx.p1_dup_seen as u64)
+		write_cstr("\n")
+	end
+
+	function drive_probe_2(ctx: *SuiteCtx, cb: *const CbTable)
+		// First measure all 3 canonicality defects directly for full visibility
+		reset_probe_2(ctx)
+		ctx.inv_code = 0
+		run_p2_trailing(ctx)
+		run_p2_padbits(ctx)
+		run_p2_dup_idx(ctx)
+		local tr_gpi: u32 = ctx.p2_gpi_trailing
+		local tr_gni: u32 = ctx.p2_gni_trailing
+		local pb_gpi: u32 = ctx.p2_gpi_padbits
+		local pb_gni: u32 = ctx.p2_gni_padbits
+		local dp_gpi: u32 = ctx.p2_gpi_dup_idx
+		local dp_gni: u32 = ctx.p2_gni_dup_idx
+
+		// Now run inside VAPOR with decoy moves + ddmin shrinker
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN,  CAP_ID_NET, 1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_MIST,         CAP_ID_NET, 2, 1, 0)
+		m[1].intensity_pct = 0
+		init_move(&m[2], vt.MOVE_SPIKES,       CAP_ID_SUT, 3, 1, 1)
+		init_move(&m[3], vt.MOVE_WILL_O_WISP,  CAP_ID_SUT, 4, 1, 2)
+		init_move(&m[4], vt.MOVE_DOUBLE_TEAM,  CAP_ID_SUT, 5, 1, 3)
+		init_move(&m[5], vt.MOVE_HAZE,         CAP_ID_NET, 6, 1, 0)
+		m[5].intensity_pct = 0
+
+		ctx.probe_id = PROBE_SYNC_CANON
+		run_probe_with_shrink(ctx, cb, "sync_canon", "/tmp/opencode/repro_net_sync_canon.toml", 0x5641504F52303032, 10 | (6 << 32))
+		write_cstr("         detail: gpi_trailing=")
+		write_u64(tr_gpi as u64)
+		write_cstr(" gni_trailing=")
+		write_u64(tr_gni as u64)
+		write_cstr(" gpi_padbits=")
+		write_u64(pb_gpi as u64)
+		write_cstr(" gni_padbits=")
+		write_u64(pb_gni as u64)
+		write_cstr(" gpi_dup_idx=")
+		write_u64(dp_gpi as u64)
+		write_cstr(" gni_dup_idx=")
+		write_u64(dp_gni as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_sync_canon.toml\n")
+	end
+
+	function drive_probe_3(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN,  CAP_ID_NET,     1, 2, 0)
+		m[0].intensity_pct = 15
+		init_move(&m[1], vt.MOVE_TRICK_ROOM,   CAP_ID_SUT,     2, 1, 1) // GE trade A<->B
+		init_move(&m[2], vt.MOVE_MIST,         CAP_ID_NET,     3, 1, 0)
+		m[2].intensity_pct = 0
+		init_move(&m[3], vt.MOVE_REFRESH,      CAP_ID_SUT,     4, 1, 2) // Player A logs out cleanly
+		init_move(&m[4], vt.MOVE_THUNDER_WAVE, CAP_ID_CLOCK,   5, 2, 0)
+		m[4].intensity_pct = 50
+		init_move(&m[5], vt.MOVE_PERISH_SONG,  CAP_ID_SUT,     6, 1, 3) // Server crash before B logs out
+		init_move(&m[6], vt.MOVE_PERISH_SONG,  CAP_ID_STORAGE, 6, 1, 0)
+		init_move(&m[7], vt.MOVE_RECOVER,      CAP_ID_SUT,     8, 1, 4) // Reload fresh World+Sim from PersistStore
+
+		ctx.probe_id = PROBE_GE_DUPE
+		run_probe_with_shrink(ctx, cb, "ge_dupe", "/tmp/opencode/repro_net_ge_dupe.toml", 0x5641504F52303033, 12 | (8 << 32))
+		write_cstr("         detail: scims=2->")
+		write_u64(ctx.p3_total_scims)
+		write_cstr(" coins=2000->")
+		write_u64(ctx.p3_total_coins)
+		write_cstr(" repro=/tmp/opencode/repro_net_ge_dupe.toml\n")
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+	end
+
+	function drive_probe_4a(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN, CAP_ID_NET, 1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_TOXIC,       CAP_ID_SUT, 2, 1, 1)
+		init_move(&m[2], vt.MOVE_HAZE,        CAP_ID_NET, 3, 1, 0)
+		m[2].intensity_pct = 0
+
+		ctx.probe_id = PROBE_PERSIST_KEY0
+		run_probe_with_shrink(ctx, cb, "persist_key0", "/tmp/opencode/repro_net_persist_key0.toml", 0x5641504F52303034, 6 | (3 << 32))
+		write_cstr("         detail: save_key0_ok=")
+		write_u64(ctx.p4_key0_save_ok as u64)
+		write_cstr(" load_key0_rc=")
+		write_i64(ctx.p4_key0_load_rc as i64)
+		write_cstr(" repro=/tmp/opencode/repro_net_persist_key0.toml\n")
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+	end
+
+	function drive_probe_4b(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN, CAP_ID_NET, 1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_SPIKES,      CAP_ID_SUT, 2, 1, 2)
+		init_move(&m[2], vt.MOVE_MIST,        CAP_ID_NET, 3, 1, 0)
+		m[2].intensity_pct = 0
+
+		ctx.probe_id = PROBE_PERSIST_CAP
+		run_probe_with_shrink(ctx, cb, "persist_cap", "/tmp/opencode/repro_net_persist_cap.toml", 0x5641504F52303035, 6 | (3 << 32))
+		write_cstr("         detail: index_cap=")
+		write_u64(persist.PERSIST_INDEX_CAP as u64)
+		write_cstr(" written_ok=")
+		write_u64(ctx.p4_cap_written as u64)
+		write_cstr(" first_fail_acct=")
+		write_u64(ctx.p4_cap_fail_acct as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_persist_cap.toml\n")
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+	end
+
+	function drive_probe_5a(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN,  CAP_ID_NET,   1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_THUNDER_WAVE, CAP_ID_SUT,   2, 1, 1) // advance tick=10 -> expired
+		init_move(&m[2], vt.MOVE_MIST,         CAP_ID_CLOCK, 3, 1, 0)
+		m[2].intensity_pct = 0
+		init_move(&m[3], vt.MOVE_PERISH_SONG,  CAP_ID_SUT,   4, 1, 2) // server restart resets tick=0
+		init_move(&m[4], vt.MOVE_HAZE,         CAP_ID_NET,   5, 1, 0)
+		m[4].intensity_pct = 0
+
+		ctx.probe_id = PROBE_AUTH_RESURRECT
+		run_probe_with_shrink(ctx, cb, "auth_resurrect", "/tmp/opencode/repro_net_auth_resurrect.toml", 0x5641504F52303036, 8 | (5 << 32))
+		write_cstr("         detail: issued=0 expires=5 expired_at=10 restart_tick=")
+		write_u64(ctx.p5_cur_tick)
+		write_cstr(" resurrected=")
+		write_u64(ctx.p5_resurrected as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_auth_resurrect.toml\n")
+	end
+
+	function drive_probe_5b(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN, CAP_ID_NET, 1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_DISABLE,     CAP_ID_SUT, 2, 1, 1)
+		init_move(&m[2], vt.MOVE_HAZE,        CAP_ID_NET, 3, 1, 0)
+		m[2].intensity_pct = 0
+
+		ctx.probe_id = PROBE_AUTH_FOOTGUN
+		run_probe_with_shrink(ctx, cb, "auth_footgun", "/tmp/opencode/repro_net_auth_footgun.toml", 0x5641504F52303037, 6 | (3 << 32))
+		write_cstr("         detail: require_auth_before=")
+		write_u64(ctx.p5_auth_before as u64)
+		write_cstr(" configure_zero_rc=")
+		write_u64(ctx.p5_cfg_rc as u64)
+		write_cstr(" require_auth_after=")
+		write_u64(ctx.p5_auth_after as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_auth_footgun.toml\n")
+		close_probe_5b_reactor(ctx)
+	end
+
+	function drive_probe_6(ctx: *SuiteCtx, cb: *const CbTable)
+		// Baseline check: 0 toggled doors -> legitimate login succeeds
+		reset_probe_6(ctx)
+		local st0: noise.NoiseState
+		local now0: u64 = ostime.clock_monotonic_ns()
+		ctx.p6_clean_ok = 0
+		if ctx.p6_lfd >= 0 and netc.net_client_connect_begin(ctx.cli, &st0, LOOPBACK_IPV4_NET, ctx.p6_port) then
+			reactor.reactor_step(ctx.r, now0 + 1_000_000, 5)
+			if netc.net_client_connect_finish_account(ctx.cli, &st0, 7776, now0 + 2_000_000) then
+				pump_net(ctx.cli, ctx.r, now0 + 3_000_000)
+				if ctx.cli.logged_in ~= 0 and ctx.w.player_count == 1 then
+					ctx.p6_clean_ok = 1
+				end
+				netc.net_client_disconnect(ctx.cli)
+				reactor.reactor_step(ctx.r, now0 + 4_000_000, 2)
+			end
+		end
+		close_probe_6_reactor(ctx)
+
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SMOKESCREEN, CAP_ID_NET, 1, 2, 0)
+		m[0].intensity_pct = 10
+		init_move(&m[1], vt.MOVE_SPIKES,      CAP_ID_SUT, 2, 1, 1) // 230 toggled doors
+		init_move(&m[2], vt.MOVE_MIST,        CAP_ID_NET, 3, 1, 0)
+		m[2].intensity_pct = 0
+		init_move(&m[3], vt.MOVE_TRICK_ROOM,  CAP_ID_SUT, 4, 1, 2) // NetClient login attempt
+		init_move(&m[4], vt.MOVE_HAZE,        CAP_ID_NET, 5, 1, 0)
+		m[4].intensity_pct = 0
+
+		ctx.probe_id = PROBE_LOGIN_OVERFLOW
+		run_probe_with_shrink(ctx, cb, "login_tx_overflow", "/tmp/opencode/repro_net_login_tx_overflow.toml", 0x5641504F52303038, 8 | (5 << 32))
+		write_cstr("         detail: clean_0doors_ok=")
+		write_u64(ctx.p6_clean_ok as u64)
+		write_cstr(" toggled_doors=")
+		write_u64(ctx.p6_doors_set as u64)
+		write_cstr(" tx_buf_cap=")
+		write_u64(reactor.REACTOR_TX_BUF_CAP as u64)
+		write_cstr(" logged_in=")
+		write_u64(ctx.p6_burst_logged as u64)
+		write_cstr(" connected=")
+		write_u64(ctx.p6_burst_conn as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_login_tx_overflow.toml\n")
+		close_probe_6_reactor(ctx)
+	end
+
+	// ---- Entry Point ----
+
+	export function run_test(cb: *const CbTable): i64
+		write_cstr("=== VAPOR Deterministic Chaos Suite #2: Voidscape Net & Persistence ===\n")
+
+		// Allocate SuiteCtx and all large structs via vm.alloc_rw (never on stack!)
+		local ctx_mem: *u8 = vm.alloc_rw(16384)
+		if (ctx_mem as u64) == 0 then
+			return 1
+		end
+		smem.zero(ctx_mem, 16384)
+		local ctx: *SuiteCtx = (ctx_mem as u64) as *SuiteCtx
+		ctx.p5_lfd = -1
+		ctx.p6_lfd = -1
+
+		local v_arena: *u8   = vm.alloc_rw(131072)
+		local net_pay: *u8   = vm.alloc_rw(NET_PAYLOAD_CAP as usize)
+		local sto_dat: *u8   = vm.alloc_rw(STO_DATA_CAP as usize)
+		local toml_mem: *u8  = vm.alloc_rw(TOML_BUF_CAP)
+		local w_mem: *u8     = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local sim_mem: *u8   = vm.alloc_rw(SIM_WORLD_ALLOC)
+		local r_mem: *u8     = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local cli_mem: *u8   = vm.alloc_rw(8192)
+		local ps_mem: *u8    = vm.alloc_rw(4096)
+		local doors_mem: *u8 = vm.alloc_rw(DOORS_ALLOC)
+
+		if (v_arena as u64) == 0 or (net_pay as u64) == 0 or (sto_dat as u64) == 0
+			or (toml_mem as u64) == 0 or (w_mem as u64) == 0 or (sim_mem as u64) == 0
+			or (r_mem as u64) == 0 or (cli_mem as u64) == 0 or (ps_mem as u64) == 0
+			or (doors_mem as u64) == 0 then
+			return 2
+		end
+
+		smem.zero(v_arena, 131072)
+		smem.zero(ps_mem, 4096)
+		smem.zero(doors_mem, DOORS_ALLOC)
+
+		// Carve VAPOR engine/cap/event/net/storage/clock/coverage/move structs out of v_arena (131072 B)
+		local base: u64 = v_arena as u64
+		ctx.eng           = (base + 0)     as *veng.VaporEngine        // 168 B
+		ctx.caps          = (base + 256)   as *vt.VaporCapability      // 8 * 88 = 704 B
+		ctx.events        = (base + 1024)  as *vt.VaporEvent           // 512 * 64 = 32768 B
+		ctx.net           = (base + 33792) as *vnet.VaporNet           // ~256 B
+		ctx.net_nodes     = (base + 34304) as *vnet.VaporNetNode       // 8 * 32 = 256 B
+		ctx.net_pkts      = (base + 34816) as *vnet.VaporNetPacket     // 256 * 40 = 10240 B
+		ctx.sto           = (base + 45568) as *vsto.VaporStorage       // ~256 B
+		ctx.sto_entries   = (base + 46080) as *vsto.VaporStorageEntry  // 64 * 48 = 3072 B
+		ctx.clk           = (base + 49664) as *vclk.VaporClock         // ~128 B
+		ctx.clk_nodes     = (base + 50176) as *vclk.VaporClockNode     // 8 * 32 = 256 B
+		ctx.cov           = (base + 50688) as *vcov.VaporCoverage      // ~64 B
+		ctx.cov_state     = (base + 51200) as *u64                     // 64 * 8 = 512 B
+		ctx.cov_trans     = (base + 51712) as *u64                     // 64 * 8 = 512 B
+		ctx.in_moves      = (base + 53248) as *vt.VaporMove            // 64 * 64 = 4096 B
+		ctx.out_moves     = (base + 57344) as *vt.VaporMove            // 64 * 64 = 4096 B
+		ctx.scratch_moves = (base + 61440) as *vt.VaporMove            // 64 * 64 = 4096 B
+
+		ctx.net_payload = net_pay
+		ctx.sto_data    = sto_dat
+		ctx.toml_buf    = toml_mem
+		ctx.w           = (w_mem as u64) as *world.WorldState
+		ctx.sim         = (sim_mem as u64) as *gameplay.SimWorld
+		ctx.r           = (r_mem as u64) as *reactor.Reactor
+		ctx.cli         = (cli_mem as u64) as *netc.NetClient
+		ctx.ps          = (ps_mem as u64) as *persist.PersistStore
+		ctx.doors       = (doors_mem as u64) as *world.DoorEntry
+
+		// Execute all 6 VAPOR chaos probes (8 probe runs)
+		drive_probe_1(ctx, cb)
+		drive_probe_2(ctx, cb)
+		drive_probe_3(ctx, cb)
+		drive_probe_4a(ctx, cb)
+		drive_probe_4b(ctx, cb)
+		drive_probe_5a(ctx, cb)
+		drive_probe_5b(ctx, cb)
+		drive_probe_6(ctx, cb)
+
+		// Cleanup
+		close_probe_5b_reactor(ctx)
+		close_probe_6_reactor(ctx)
+		if ctx.ps.opened ~= 0 then
+			persist.persist_close(ctx.ps)
+		end
+
+		vm.free(doors_mem, DOORS_ALLOC)
+		vm.free(ps_mem, 4096)
+		vm.free(cli_mem, 8192)
+		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(sim_mem, SIM_WORLD_ALLOC)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+		vm.free(toml_mem, TOML_BUF_CAP)
+		vm.free(sto_dat, STO_DATA_CAP as usize)
+		vm.free(net_pay, NET_PAYLOAD_CAP as usize)
+		vm.free(v_arena, 131072)
+		vm.free(ctx_mem, 16384)
+
+		write_cstr("=== VAPOR Suite #2 Complete ===\n")
+		return 0
+	end
+
+end
