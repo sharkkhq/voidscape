@@ -1545,6 +1545,40 @@ region text
 		return col
 	end
 
+	function abs_f32_fast(v: f32): f32
+		if v < 0.0 then
+			return -v
+		end
+		return v
+	end
+
+	// Exact Cauchy-Schwarz L2 clip-space bounding-sphere frustum test (zero false edge culls at any FOV/aspect).
+	function model_outside_frustum(cam: *const cam_mod.OrbitCamera, wx: f32, mwy: f32, wz: f32, r_world: f32): bool
+		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * mwy + cam.view_proj[8] * wz + cam.view_proj[12]
+		local mcy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * mwy + cam.view_proj[9] * wz + cam.view_proj[13]
+		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * mwy + cam.view_proj[10] * wz + cam.view_proj[14]
+		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * mwy + cam.view_proj[11] * wz + cam.view_proj[15]
+		local r: f32 = r_world
+		if r < 1.5 then r = 1.5 end
+		r = r + 1.0
+		// For P * V with orthonormal V, row3 has exact L2 norm 1.0; rows 0/1/2 have exact L2 norms p00/p11/|p22|.
+		local sx: f32 = cam_mod.sqrt_f32(cam.view_proj[0] * cam.view_proj[0] + cam.view_proj[4] * cam.view_proj[4] + cam.view_proj[8] * cam.view_proj[8])
+		local sy: f32 = cam_mod.sqrt_f32(cam.view_proj[1] * cam.view_proj[1] + cam.view_proj[5] * cam.view_proj[5] + cam.view_proj[9] * cam.view_proj[9])
+		local sz: f32 = cam_mod.sqrt_f32(cam.view_proj[2] * cam.view_proj[2] + cam.view_proj[6] * cam.view_proj[6] + cam.view_proj[10] * cam.view_proj[10])
+		if mcw < -r or mcz < -(r * sz) then
+			return true
+		end
+		local rx: f32 = r * (sx + 1.0)
+		local ry: f32 = r * (sy + 1.0)
+		if mcx < -(mcw + rx) or mcx > (mcw + rx) then
+			return true
+		end
+		if mcy < -(mcw + ry) or mcy > (mcw + ry) then
+			return true
+		end
+		return false
+	end
+
 	export function render_rs578_model(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform)
 		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
 			return
@@ -1583,15 +1617,8 @@ region text
 			return
 		end
 
-		// Model-level view-frustum bounding-sphere cull
-		local mwy: f32 = wy + 1.0
-		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * mwy + cam.view_proj[8] * wz + cam.view_proj[12]
-		local mcy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * mwy + cam.view_proj[9] * wz + cam.view_proj[13]
-		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * mwy + cam.view_proj[10] * wz + cam.view_proj[14]
-		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * mwy + cam.view_proj[11] * wz + cam.view_proj[15]
-		local r_pad: f32 = xf.scale * 4.0
-		local mcw_pad: f32 = mcw + r_pad
-		if mcw < -r_pad or mcz < -r_pad or mcx < -mcw_pad or mcx > mcw_pad or mcy < -mcw_pad or mcy > mcw_pad then
+		// Model-level view-frustum bounding-sphere cull (projection-scaled, zero false edge culls)
+		if model_outside_frustum(cam, wx, wy + 1.0, wz, xf.scale * 4.0) then
 			return
 		end
 
@@ -1972,18 +1999,12 @@ region text
 			return
 		end
 
-		// Model-level view-frustum bounding-sphere cull
-		local mwy: f32 = wy + 1.0
-		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * mwy + cam.view_proj[8] * wz + cam.view_proj[12]
-		local mcy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * mwy + cam.view_proj[9] * wz + cam.view_proj[13]
-		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * mwy + cam.view_proj[10] * wz + cam.view_proj[14]
-		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * mwy + cam.view_proj[11] * wz + cam.view_proj[15]
+		// Model-level view-frustum bounding-sphere cull (projection-scaled, zero false edge culls)
 		local r_pad: f32 = xf.scale * 3.5
 		if xf._pad[2] ~= 0 then
 			r_pad = xf.scale * ((xf._pad[2] as f32) * 0.0625)
 		end
-		local mcw_pad: f32 = mcw + r_pad
-		if mcw < -r_pad or mcz < -r_pad or mcx < -mcw_pad or mcx > mcw_pad or mcy < -mcw_pad or mcy > mcw_pad then
+		if model_outside_frustum(cam, wx, wy + 1.0, wz, r_pad) then
 			return
 		end
 

@@ -175,17 +175,20 @@ struct ClickCross
 end
 
 struct WalkPredState
-    active:       u8
-    run_mode:     u8
-    flag_active:  u8
-    origin_plane: u8
-    origin_x:     u16
-    origin_y:     u16
-    flag_x:       u16
-    flag_y:       u16
-    start_ns:     u64
-    bfs:          *pathfind.BfsScratch
-    steps:        pathfind.StepQueue
+    active:           u8
+    run_mode:         u8
+    flag_active:      u8
+    origin_plane:     u8
+    origin_x:         u16
+    origin_y:         u16
+    flag_x:           u16
+    flag_y:           u16
+    server_seen_move: u8
+    _wpad:            [3]u8
+    cur_step_f:       f32
+    start_ns:         u64
+    bfs:              *pathfind.BfsScratch
+    steps:            pathfind.StepQueue
 end
 
 struct WorldState
@@ -3663,21 +3666,15 @@ region text
             pm_target_yaw[0] = yaw_from_delta(fdx, fdz)
         end
 
-        // Visual-only walk start when idle (never mutates nc.local_player; smoothly caught up by S2C_GPI_SYNC)
+        // Continuous visual path prediction along synced BFS steps (zero 600ms pause between tick #1 and tick #2!)
         if has_path then
-            local sdx: i32 = (nc.local_player.curr_x as i32) - (nc.local_player.prev_x as i32)
-            local sdz: i32 = (nc.local_player.curr_y as i32) - (nc.local_player.prev_y as i32)
-            local age: u64 = 650_000_000
-            if now_ns >= nc.local_player.step_tick_ns then
-                age = now_ns - nc.local_player.step_tick_ns
-            end
-            if (sdx == 0 and sdz == 0) or age >= 550_000_000 then
-                pred.origin_x     = nc.local_player.curr_x
-                pred.origin_y     = nc.local_player.curr_y
-                pred.origin_plane = nc.local_player.plane
-                pred.start_ns     = now_ns
-                pred.active       = 1
-            end
+            pred.origin_x         = nc.local_player.curr_x
+            pred.origin_y         = nc.local_player.curr_y
+            pred.origin_plane     = nc.local_player.plane
+            pred.start_ns         = now_ns
+            pred.cur_step_f       = 0.0
+            pred.server_seen_move = 0
+            pred.active           = 1
         end
     end
 
@@ -3701,46 +3698,73 @@ region text
                     end
                 end
 
-                // Check if visual-only idle walk start is active (server hasn't ticked yet)
+                // Continuous smooth path prediction across the entire BFS route, reconciling seamlessly with server ticks
                 local used_pred: bool = false
                 if pred ~= (0 as *WalkPredState) and pred.active ~= 0 then
-                    if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane then
+                    if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane or pred.steps.count == 0 then
                         pred.active = 0
                         pred.flag_active = 0
-                    elseif nc.local_player.curr_x ~= pred.origin_x or nc.local_player.curr_y ~= pred.origin_y then
-                        // Server S2C_GPI_SYNC arrived! Hand off cleanly with zero backward snap
-                        pred.active = 0
-                    elseif now_ns >= pred.start_ns and (now_ns - pred.start_ns) < 650_000_000 and pred.steps.count > 0 then
-                        local max_st: u32 = 1
-                        if pred.run_mode ~= 0 and nc.run_energy > 0 and pred.steps.count >= 2 then
-                            max_st = 2
-                        end
-                        local t: f32 = ((now_ns - pred.start_ns) as f32) / 600_000_000.0
-                        if t > 1.0 then t = 1.0 end
-                        local scaled: f32 = t * (max_st as f32)
-                        local seg: u32 = scaled as u32
-                        if seg >= max_st then seg = max_st - 1 end
-                        local local_t: f32 = scaled - (seg as f32)
-                        if local_t < 0.0 then local_t = 0.0 elseif local_t > 1.0 then local_t = 1.0 end
-                        local x0: f32 = (pred.origin_x as f32) + 0.5
-                        local z0: f32 = (pred.origin_y as f32) + 0.5
-                        if seg > 0 then
-                            x0 = (pred.steps.xs[seg - 1] as f32) + 0.5
-                            z0 = (pred.steps.ys[seg - 1] as f32) + 0.5
-                        end
-                        local x1: f32 = (pred.steps.xs[seg] as f32) + 0.5
-                        local z1: f32 = (pred.steps.ys[seg] as f32) + 0.5
-                        pm.x = x0 + (x1 - x0) * local_t
-                        pm.z = z0 + (z1 - z0) * local_t
-                        pm.moving = 1
-                        if max_st >= 2 then
-                            pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
-                        else
-                            pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
-                        end
-                        used_pred = true
                     else
-                        pred.active = 0
+                        if nc.local_player.curr_x ~= pred.origin_x or nc.local_player.curr_y ~= pred.origin_y then
+                            pred.server_seen_move = 1
+                        end
+                        local elapsed_ns: u64 = 0
+                        if now_ns >= pred.start_ns then
+                            elapsed_ns = now_ns - pred.start_ns
+                        end
+                        // Check if server stopped moving (blocked/finished) or rejected walk or diverged significantly
+                        local srv_cx: f32 = (nc.local_player.curr_x as f32) + 0.5
+                        local srv_cz: f32 = (nc.local_player.curr_y as f32) + 0.5
+                        local sdx_e: f32 = srv_cx - pm.x
+                        local sdz_e: f32 = srv_cz - pm.z
+                        local srv_err_sq: f32 = sdx_e * sdx_e + sdz_e * sdz_e
+                        local srv_stopped: bool = (pred.server_seen_move ~= 0) and (nc.local_player.move_kind == 0)
+                        local srv_timeout: bool = (pred.server_seen_move == 0) and (elapsed_ns > 1_200_000_000)
+                        if srv_stopped or srv_timeout or srv_err_sq > 12.25 then
+                            pred.active = 0
+                        else
+                            local is_running: bool = (pred.run_mode ~= 0) and (nc.run_energy > 0) and (pred.steps.count >= 2)
+                            local speed_tps: f32 = 1.6666667 // 1 tile / 600ms
+                            if is_running then
+                                speed_tps = 3.3333333        // 2 tiles / 600ms
+                            end
+                            local step_dt: f32 = dt_s
+                            if step_dt < 0.0 then step_dt = 0.0 elseif step_dt > 0.1 then step_dt = 0.1 end
+                            pred.cur_step_f = pred.cur_step_f + step_dt * speed_tps
+                            local total_f: f32 = pred.steps.count as f32
+                            if pred.cur_step_f >= total_f then
+                                local last_i: u32 = pred.steps.count - 1
+                                pm.x = (pred.steps.xs[last_i] as f32) + 0.5
+                                pm.z = (pred.steps.ys[last_i] as f32) + 0.5
+                                // Hold cleanly at destination until server confirms arrival (prevents backward snap on final tick)
+                                if nc.local_player.curr_x == pred.steps.xs[last_i] and nc.local_player.curr_y == pred.steps.ys[last_i] then
+                                    pred.active = 0
+                                end
+                                used_pred = true
+                            else
+                                local seg: u32 = pred.cur_step_f as u32
+                                if seg >= pred.steps.count then seg = pred.steps.count - 1 end
+                                local local_t: f32 = pred.cur_step_f - (seg as f32)
+                                if local_t < 0.0 then local_t = 0.0 elseif local_t > 1.0 then local_t = 1.0 end
+                                local x0: f32 = (pred.origin_x as f32) + 0.5
+                                local z0: f32 = (pred.origin_y as f32) + 0.5
+                                if seg > 0 then
+                                    x0 = (pred.steps.xs[seg - 1] as f32) + 0.5
+                                    z0 = (pred.steps.ys[seg - 1] as f32) + 0.5
+                                end
+                                local x1: f32 = (pred.steps.xs[seg] as f32) + 0.5
+                                local z1: f32 = (pred.steps.ys[seg] as f32) + 0.5
+                                pm.x = x0 + (x1 - x0) * local_t
+                                pm.z = z0 + (z1 - z0) * local_t
+                                pm.moving = 1
+                                if is_running then
+                                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
+                                else
+                                    pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_WALK as u8
+                                end
+                                used_pred = true
+                            end
+                        end
                     end
                 end
 
@@ -4756,7 +4780,7 @@ region text
                     if mmb_drag then
                         local ddx: f32 = (ev.a - drag_x) as f32
                         local ddy: f32 = (ev.b - drag_y) as f32
-                        cam_mod.camera_orbit(&cam, ddx * 0.006, ddy * 0.006)
+                        cam_mod.camera_orbit(&cam, -ddx * 0.006, -ddy * 0.006)
                         drag_x = ev.a
                         drag_y = ev.b
                     end
@@ -5267,16 +5291,16 @@ region text
 
             // Smooth arrow-key camera orbit (inverted horizontal convention: Left turns CCW / right-drag pulls world right)
             if key_left then
-                cam_mod.camera_orbit(&cam, 0.045, 0.0)
-            end
-            if key_right then
                 cam_mod.camera_orbit(&cam, -0.045, 0.0)
             end
+            if key_right then
+                cam_mod.camera_orbit(&cam, 0.045, 0.0)
+            end
             if key_up then
-                cam_mod.camera_orbit(&cam, 0.0, 0.03)
+                cam_mod.camera_orbit(&cam, 0.0, -0.03)
             end
             if key_down then
-                cam_mod.camera_orbit(&cam, 0.0, -0.03)
+                cam_mod.camera_orbit(&cam, 0.0, 0.03)
             end
 
             // Fresh timestamp before motion interpolation so newly arrived GPI steps begin moving immediately
