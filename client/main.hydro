@@ -3676,10 +3676,24 @@ region text
         local rot: u32 = (loc_p.flags & 3) as u32
         local ltype: u32 = ((loc_p.flags >> 2) & 31) as u32
         local is_door: u32 = 0
+        local n_cands: u32 = 2
         if ltype == 0 then
-            is_door = 1
+            local ldef: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, loc_p.obj_id)
+            if ldef ~= (0 as *const vpak.VpakLocDef) and (ldef.flags & vpak.VPAK_LOC_FLAG_HAS_ACTION) ~= 0 then
+                local a0: u8 = ldef.action0[0]
+                if a0 == 79 or a0 == 111 or a0 == 67 or a0 == 99 then // Open / Close
+                    is_door = 1
+                    if vsc.loc_toggled ~= (0 as *u8) and vsc.loc_toggled[li] ~= 0 and cg ~= (0 as *const col.CollisionPlane) then
+                        local wdx: i32 = col.clip_wall_rot_dx(rot as u8)
+                        local wdy: i32 = col.clip_wall_rot_dy(rot as u8)
+                        if not col.clip_edge_clear(cg, (loc_p.x as u32) & 63, (loc_p.y as u32) & 63, wdx, wdy) then
+                            n_cands = 1
+                        end
+                    end
+                end
+            end
         end
-        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (2 << 19) | ((rm as u32) << 21) | ((nc.last_walk_seq as u32) << 24)
+        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
         wpred.walk_pred_set_start_ns(pred, now_ns)
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (loc_p.x as f32) + 0.5, (loc_p.y as f32) + 0.5)
@@ -3859,7 +3873,7 @@ region text
                 pa.run_mode = 1
                 if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: On (Running).", 0xFF005000) end
             end
-            return 1
+            return 3
         end
         return 0
     end
@@ -4930,8 +4944,21 @@ region text
                             if mm_act == 2 then
                                 running = false
                             elseif mm_act == 1 then
-                                // Sync live Run Orb toggle into in-flight prediction immediately
-                                walk_pred.run_mode = anim_ctrl.run_mode
+                                // Help (?) handled
+                            elseif mm_act == 3 then
+                                // Sync live Run Orb toggle into both client prediction and server run_enabled immediately
+                                if walk_pred.is_interact == 0 then
+                                    walk_pred.run_mode = anim_ctrl.run_mode
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                        if walk_pred.active ~= 0 then
+                                            local _rs: bool = netc.net_client_send_walk(nc, walk_pred.dest_x, walk_pred.dest_y, anim_ctrl.run_mode)
+                                            walk_pred.seq = nc.last_walk_seq
+                                            walk_pred.seq_acked = 0
+                                        else
+                                            local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, anim_ctrl.run_mode)
+                                        end
+                                    end
+                                end
                             elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then

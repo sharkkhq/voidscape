@@ -1067,6 +1067,8 @@ region text
 		end
 		slot.pend_kind = 0
 		if world.world_can_interact_npc(r.world, slot.pid, npc_idx as u32) then
+			r.world.players[slot.pid].steps.count = 0
+			r.world.players[slot.pid].steps.head  = 0
 			return execute_interact_npc(r, slot, slot_idx, npc_idx, op)
 		end
 		if world.world_queue_walk_to_npc(r.world, slot.pid, npc_idx as u32) then
@@ -1340,8 +1342,34 @@ region text
 			end
 			return 1
 		elseif ares.effect == region_vm.REGION_EFFECT_CHOP_TREE then
+			// Authoritative proximity check when real region collision is loaded: must be plane 0 near a solid CLIP_LOC tree
+			if r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
+				if p.plane ~= 0 then return 1 end
+				local pg_t: *const col.CollisionPlane = world.world_grid(r.world, 0)
+				local found_loc: bool = false
+				local oy_t: i32 = -3
+				while oy_t <= 3 and not found_loc do
+					local ox_t: i32 = -3
+					while ox_t <= 3 and not found_loc do
+						local tx_t: i32 = (p.x as i32) + ox_t
+						local ty_t: i32 = (p.y as i32) + oy_t
+						if tx_t >= 0 and tx_t < 64 and ty_t >= 0 and ty_t < 64 then
+							if (col.clip_get(pg_t, tx_t as u32, ty_t as u32) & types.CLIP_LOC) ~= 0 then
+								found_loc = true
+							end
+						end
+						ox_t += 1
+					end
+					oy_t += 1
+				end
+				if not found_loc then return 1 end
+			end
 			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_WOODCUT, 0, 0)
 		elseif ares.effect == region_vm.REGION_EFFECT_COOK_RANGE then
+			// Authoritative Lumbridge Castle Kitchen Range proximity check when real region collision is loaded
+			if r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
+				if p.plane ~= 0 or p.x > 24 or p.y > 24 then return 1 end
+			end
 			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_COOK, 0, 0)
 		end
 		return 1
@@ -1386,6 +1414,8 @@ region text
 		local didx: i32 = world.world_find_door_at(r.world, obj_id, lx, ly, pl)
 		if didx >= 0 then
 			if world.world_can_reach_door(r.world, slot.pid, didx as u32) then
+				r.world.players[slot.pid].steps.count = 0
+				r.world.players[slot.pid].steps.head  = 0
 				return execute_door_toggle(r, slot, slot_idx, didx as u32)
 			end
 			if world.world_queue_walk_to_door(r.world, slot.pid, didx as u32) then
@@ -1408,6 +1438,7 @@ region text
 			end
 			return 1
 		end
+		local pg_loc: *const col.CollisionPlane = world.world_grid(r.world, pl)
 		if abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
 			if world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled) then
 				slot.pend_kind      = 3
@@ -1417,6 +1448,14 @@ region text
 			end
 			return 1
 		end
+		if not col.clip_can_see_loc(pg_loc, p.x as u32, p.y as u32, lx as u32, ly as u32) then
+			if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
+				return -1
+			end
+			return 1
+		end
+		p.steps.count = 0
+		p.steps.head  = 0
 		return dispatch_region_loc_action(r, slot, slot_idx, (opt as u32) & 3, obj_id)
 	end
 
@@ -2395,8 +2434,17 @@ region text
 						elseif abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
 							local lobj: u32 = aslot.pend_id
 							aslot.pend_kind = 0
-							if dispatch_region_loc_action(r, aslot, pi_arr, popt, lobj) < 0 then
-								conn_close(r, pi_arr)
+							local pg_arr: *const col.CollisionPlane = world.world_grid(r.world, ppl)
+							if col.clip_can_see_loc(pg_arr, ap.x as u32, ap.y as u32, plx, ply) then
+								r.world.players[apid].steps.count = 0
+								r.world.players[apid].steps.head  = 0
+								if dispatch_region_loc_action(r, aslot, pi_arr, popt, lobj) < 0 then
+									conn_close(r, pi_arr)
+								end
+							else
+								if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+									conn_close(r, pi_arr)
+								end
 							end
 						elseif ap.steps.head >= ap.steps.count then
 							aslot.pend_kind = 0

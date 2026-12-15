@@ -89,6 +89,7 @@ $(GEN_DIR)/tests/test_vfx_m22.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN
 $(GEN_DIR)/tests/test_b1_sprites.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
 $(GEN_DIR)/tests/test_lumbridge_p2.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/common/vpak_loader.hydro.asm $(GEN_DIR)/common/content_loader.hydro.asm $(GEN_DIR)/toolkit/packer.hydro.asm $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/quest_vm.hydro.asm $(GEN_DIR)/server/region_vm.hydro.asm $(GEN_DIR)/server/persist.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/tests/test_correctness_pass.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/client/input.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
+$(GEN_DIR)/tests/test_walk_pred.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/server/world.hydro.asm $(GEN_DIR)/server/gameplay.hydro.asm $(GEN_DIR)/server/reactor.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/walk_pred.hydro.asm
 $(GEN_DIR)/tests/test_live_chaos_driver.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/server/auth.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/tests/test_vapor_client_render.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
 $(GEN_DIR)/tests/test_vapor_econ_world.hydro.asm: $(SERVER_GEN)
@@ -157,6 +158,7 @@ check: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) $(GEN_DIR)/engine/sim/era2009.
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_b1_sprites.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_lumbridge_p2.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_correctness_pass.asm
+	$(SAPPHIRE) check --target $(CHECK_TARGETS) --contracts $(SAPPHIRE_FLAGS) tests/test_walk_pred.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) server/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) toolkit/spine.asm
 	$(SAPPHIRE) check --target $(CHECK_TARGETS_FULL) --contracts $(SAPPHIRE_FLAGS) client/spine.asm
@@ -286,6 +288,10 @@ $(BUILD_DIR)/test_correctness_pass: tests/test_correctness_pass.asm $(GEN_DIR)/t
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_correctness_pass.asm -o $@
 	@chmod +x $@
 
+$(BUILD_DIR)/test_walk_pred: tests/test_walk_pred.asm $(GEN_DIR)/tests/test_walk_pred.hydro.asm $(SERVER_GEN) $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/walk_pred.hydro.asm | $(BUILD_DIR)
+	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_walk_pred.asm -o $@
+	@chmod +x $@
+
 $(BUILD_DIR)/test_live_chaos_driver: tests/test_live_chaos_driver.asm $(GEN_DIR)/tests/test_live_chaos_driver.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm $(GEN_DIR)/server/auth.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm | $(BUILD_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_live_chaos_driver.asm -o $@
 	@chmod +x $@
@@ -392,6 +398,9 @@ test-lumbridge-p2: server $(BUILD_DIR)/test_lumbridge_p2
 test-correctness: server client $(BUILD_DIR)/test_correctness_pass
 	$(BUILD_DIR)/test_correctness_pass
 
+test-walk-pred: server client $(BUILD_DIR)/test_walk_pred
+	$(BUILD_DIR)/test_walk_pred
+
 test-live-chaos: server client $(BUILD_DIR)/test_live_chaos_driver
 	python3 scripts/chaos_live_suite.py
 
@@ -422,7 +431,7 @@ audit-release: $(SERVER_GEN) $(TOOLKIT_GEN) $(CLIENT_GEN) server/spine.asm clien
 		ls -lh build/$$tgt/voidscape-server build/$$tgt/voidscape-client build/$$tgt/voidscape-toolkit; \
 	done
 
-test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15 test-m16 test-m17 test-m18 test-m19 test-m20 test-m21 test-m22 test-b1-sprites test-lumbridge-p2 test-correctness
+test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-m9 test-m10 test-m11 test-m12 test-m13 test-m14 test-m15 test-m16 test-m17 test-m18 test-m19 test-m20 test-m21 test-m22 test-b1-sprites test-lumbridge-p2 test-correctness test-walk-pred
 
 clean:
 	rm -rf build

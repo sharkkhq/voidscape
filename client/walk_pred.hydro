@@ -353,6 +353,8 @@ region text
 			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
 			return true
 		end
+		pred.flag_active = 0
+		handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
 		return false
 	end
 
@@ -393,6 +395,8 @@ region text
 				commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
 				return true
 			end
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
 			return false
 		end
 
@@ -412,6 +416,8 @@ region text
 			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
 			return true
 		end
+		pred.flag_active = 0
+		handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
 		return false
 	end
 
@@ -431,7 +437,7 @@ region text
 		return -1
 	end
 
-	function check_step_blocked_truncate(pred: *WalkPredState, cg: *const col.CollisionPlane, seg: u32): bool
+	function check_step_blocked_truncate(pred: *WalkPredState, cg: *const col.CollisionPlane, seg: u32, pm_x: f32, pm_z: f32): bool
 		if cg == (0 as *const col.CollisionPlane) or seg >= pred.steps.count then
 			return false
 		end
@@ -446,6 +452,17 @@ region text
 		local sdx_c: i32 = (to_x as i32) - (from_x as i32)
 		local sdy_c: i32 = (to_y as i32) - (from_y as i32)
 		if not col.clip_can_step(cg, from_x, from_y, sdx_c, sdy_c) then
+			// Capture visual delta into C0 error spring BEFORE truncating cur_step_f (zero backward snap!)
+			local stop_x: f32 = (from_x as f32) + 0.5
+			local stop_z: f32 = (from_y as f32) + 0.5
+			local dx_e: f32 = pm_x - stop_x
+			local dz_e: f32 = pm_z - stop_z
+			if dx_e * dx_e + dz_e * dz_e <= 100.0 then
+				pred.err_x = dx_e
+				pred.err_z = dz_e
+			end
+			pred.sim_x = stop_x
+			pred.sim_z = stop_z
 			pred.steps.count = seg
 			pred.cur_step_f = seg as f32
 			pred.dest_x = from_x as u16
@@ -474,10 +491,17 @@ region text
 		end
 
 		local step_dt: f32 = dt_s
-		if step_dt < 0.0 then step_dt = 0.0 elseif step_dt > 0.1 then step_dt = 0.1 end
+		if not (step_dt >= 0.0) then step_dt = 0.0 elseif step_dt > 0.1 then step_dt = 0.1 end
 
-		// Decay C0 error spring every frame (zeroed immediately on teleport)
-		if nc.local_player.move_kind == 3 then
+		local gpi_changed: bool = nc.gpi_count ~= pred.last_gpi
+		if gpi_changed then
+			pred.last_gpi = nc.gpi_count
+			pred.sim_energy = nc.run_energy
+		end
+		local fresh_tele: bool = gpi_changed and (nc.local_player.move_kind == 3)
+
+		// Decay C0 error spring every frame (zeroed immediately on a fresh teleport)
+		if fresh_tele then
 			pred.err_x = 0.0
 			pred.err_z = 0.0
 		else
@@ -503,27 +527,23 @@ region text
 			end
 		end
 
-		local gpi_changed: bool = nc.gpi_count ~= pred.last_gpi
-		if gpi_changed then
-			pred.last_gpi = nc.gpi_count
-			pred.sim_energy = nc.run_energy
-		end
-
 		local auth_x: f32 = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, now_ns)
 		local auth_z: f32 = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, now_ns)
 
 		local used_pred: bool = false
 		if pred.active ~= 0 then
-			// Hard abort on teleport, plane change, or empty path
-			if nc.local_player.move_kind == 3 or nc.local_player.plane ~= pred.origin_plane or pred.steps.count == 0 then
+			// Hard abort on fresh teleport, plane change, or empty path
+			if fresh_tele or nc.local_player.plane ~= pred.origin_plane or pred.steps.count == 0 then
 				pred.active = 0
 				pred.flag_active = 0
 				pred.err_x = 0.0
 				pred.err_z = 0.0
 			else
 				// Sequence-ack state machine: ignore pre-click ticks until server acks pred.seq!
-				if pred.seq == 0 or nc.ack_walk_seq == pred.seq then
+				local newly_acked: bool = false
+				if pred.seq_acked == 0 and (pred.seq == 0 or nc.ack_walk_seq == pred.seq) then
 					pred.seq_acked = 1
+					newly_acked = true
 				end
 
 				local elapsed_ns: u64 = 0
@@ -536,9 +556,10 @@ region text
 
 				if pred.seq_acked == 0 then
 					if elapsed_ns > ACK_TIMEOUT_NS then
+						pred.flag_active = 0
 						abort_to_auth = true
 					end
-				elseif gpi_changed then
+				elseif gpi_changed or newly_acked then
 					local has_steps: bool = (nc.orbs_flags & proto.ORB_FLAG_HAS_STEPS) ~= 0
 					local on_idx: i32 = find_tile_on_path(pred, nc.local_player.curr_x, nc.local_player.curr_y)
 					if not has_steps then
@@ -603,7 +624,7 @@ region text
 				else
 					// Live door collision guard: never clip through a newly closed door on pred.steps[seg]!
 					local cur_seg: u32 = pred.cur_step_f as u32
-					local _blk0: bool = check_step_blocked_truncate(pred, cg, cur_seg)
+					local _blk0: bool = check_step_blocked_truncate(pred, cg, cur_seg, prev_pm_x, prev_pm_z)
 
 					if pred.steps.count == 0 then
 						pred.sim_x = (pred.origin_x as f32) + 0.5
@@ -632,7 +653,7 @@ region text
 						pred.cur_step_f = pred.cur_step_f + step_dt * speed_tps
 						local next_seg: u32 = pred.cur_step_f as u32
 						if next_seg > cur_seg and next_seg < pred.steps.count then
-							local _blk1: bool = check_step_blocked_truncate(pred, cg, next_seg)
+							local _blk1: bool = check_step_blocked_truncate(pred, cg, next_seg, prev_pm_x, prev_pm_z)
 						end
 						local total_f: f32 = pred.steps.count as f32
 						if pred.cur_step_f >= total_f then
@@ -673,7 +694,7 @@ region text
 				step_age = now_ns - nc.local_player.step_tick_ns
 			end
 
-			if nc.local_player.move_kind == 3 then
+			if fresh_tele then
 				pred.sim_x = auth_x
 				pred.sim_z = auth_z
 				pred.err_x = 0.0

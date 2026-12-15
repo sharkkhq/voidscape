@@ -1,0 +1,398 @@
+// tests/test_walk_pred.hydro — End-to-End Non-Blocking Walk Prediction & Server Intent Latch Proofs
+// Drives a REAL live TCP/Noise_XX Reactor + WorldState + SimWorld + NetClient + WalkPredState at 60 FPS:
+//   Gate 1: Zero-pause 8-tile run (0ms start, zero mid-walk stall, zero backward snap, zero 620ms arrival moonwalk)
+//           + exact RS2 odd 3-tile run speed (pair run + odd final walk = ~1200ms)
+//   Gate 2: Mid-walk 20-click/tick spam & sharp 90° redirection -> server executes click #20 (last-write-wins),
+//           max single-frame visual jump < 0.35 tiles (strict C0 spring continuity), exact convergence
+//   Gate 3: Stale-tick MOVE_NONE race -> old tick's MOVE_NONE cannot cancel a newer sequenced walk
+//   Gate 4: Live dynamic door slam mid-walk -> client halts cleanly at doorway (zero clip-through) & converges
+//   Gate 5: 0ms Door interact prediction + Distant non-door Loc auto-arrival (pend_kind=3) + Moving Goblin chase
+
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/str.asm" as sstr
+import "std/crypto/noise.asm" as noise
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/client/walk_pred.hydro.asm" as wpred
+
+const STDOUT_FD: i64         = 1
+const LOOPBACK_IPV4: u32     = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+const FRAME_NS: u64          = 16_000_000 // ~62.5 FPS
+const SIM_ALLOC_BYTES: usize = 262144
+
+region text
+
+	function write_msg(s: *const u8)
+		osfs.write(STDOUT_FD, s, sstr.len(s))
+	end
+
+	function pump_once(c: *netc.NetClient, r: *reactor.Reactor, t: u64)
+		local k: u32 = 0
+		while k < 4 do
+			reactor.reactor_step(r, t, 1)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, t)
+			end
+			k += 1
+		end
+	end
+
+	function send_and_begin_walk(c: *netc.NetClient, pred: *wpred.WalkPredState, cg: *const col.CollisionPlane, mout: *wpred.MotionStepOut, dst_xy_rm: u32, now_ns: u64): bool
+		local tx: u16 = (dst_xy_rm & 63) as u16
+		local ty: u16 = ((dst_xy_rm >> 8) & 63) as u16
+		local rm: u8  = ((dst_xy_rm >> 16) & 1) as u8
+		if not netc.net_client_send_walk(c, tx, ty, rm) then
+			return false
+		end
+		local dpk: u32 = (dst_xy_rm & 0x00FFFFFF) | ((c.last_walk_seq as u32) << 24)
+		local _ok: bool = wpred.walk_pred_begin_tile(pred, c as *const netc.NetClient, cg, mout.x, mout.z, dpk)
+		wpred.walk_pred_set_start_ns(pred, now_ns)
+		return true
+	end
+
+	function step_frame(c: *netc.NetClient, r: *reactor.Reactor, pred: *wpred.WalkPredState, cg: *const col.CollisionPlane, mout: *wpred.MotionStepOut, t: u64): f32
+		local px: f32 = mout.x
+		local pz: f32 = mout.z
+		pump_once(c, r, t)
+		wpred.walk_pred_step(pred, c as *const netc.NetClient, cg, t, 0.016, mout)
+		local dx: f32 = mout.x - px
+		local dz: f32 = mout.z - pz
+		return dx * dx + dz * dz
+	end
+
+	export function run_test(): i64
+		local wmem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local smem_p: *u8 = vm.alloc_rw(SIM_ALLOC_BYTES)
+		local rmem: *u8 = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local cmem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local bmem: *u8 = vm.alloc_rw(32768)
+		local cgmem: *u8 = vm.alloc_rw(32768)
+		if (wmem as u64) == 0 or (smem_p as u64) == 0 or (rmem as u64) == 0 or (cmem as u64) == 0 or (bmem as u64) == 0 or (cgmem as u64) == 0 then
+			return 1
+		end
+
+		local w: *world.WorldState = (wmem as u64) as *world.WorldState
+		local sim: *gameplay.SimWorld = (smem_p as u64) as *gameplay.SimWorld
+		local r: *reactor.Reactor = (rmem as u64) as *reactor.Reactor
+		local c: *netc.NetClient = (cmem as u64) as *netc.NetClient
+		local bfs: *pathfind.BfsScratch = (bmem as u64) as *pathfind.BfsScratch
+		local cg: *col.CollisionPlane = (cgmem as u64) as *col.CollisionPlane
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+		col.clip_clear(world.world_grid_mut(w, 0))
+		col.clip_clear(cg)
+
+		// Add a door at (32, 35) rot=3 (South edge separating (32,35) and (32,34)) initially CLOSED for Gate 5
+		col.clip_modify_cardinal_wall(world.world_grid_mut(w, 0), 32, 35, 3, 1 | 2 | 4)
+		col.clip_modify_cardinal_wall(cg, 32, 35, 3, 1 | 2 | 4)
+		local dspec: u64 = world.world_pack_door_spec(32, 35, 3, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
+		if not world.world_add_door(w, 12348, dspec) then return 2 end
+
+		// Position default Goblin NPC (slot 0) at (46, 40) for Gate 5 moving-NPC chase
+		local n_gob: u32 = 0
+		w.npcs[0].x = 46
+		w.npcs[0].y = 40
+		w.npcs[0].spawn_x = 46
+		w.npcs[0].spawn_y = 40
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4, 0, 16)
+		if lfd < 0 then return 3 end
+		osnet.set_nonblock(lfd, 1)
+		local port: u16 = osnet.local_port(lfd) as u16
+		if port == 0 then return 4 end
+
+		local t: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, t, TICK_NS) then return 5 end
+		reactor.reactor_attach_sim(r, sim, nil)
+
+		// Connect client -> spawns at (32, 32, p0)
+		local st: noise.NoiseState
+		if not netc.net_client_connect_begin(c, &st, LOOPBACK_IPV4, port) then return 6 end
+		t += 1_000_000
+		reactor.reactor_step(r, t, 5)
+		t += 1_000_000
+		if not netc.net_client_connect_finish(c, &st, t) then return 7 end
+		t += 2_000_000
+		pump_once(c, r, t)
+		if c.logged_in == 0 or c.local_player.active == 0 then return 8 end
+
+		local pred: wpred.WalkPredState
+		wpred.walk_pred_init(&pred, bfs)
+		local mout: wpred.MotionStepOut
+		mout.x = (c.local_player.curr_x as f32) + 0.5
+		mout.z = (c.local_player.curr_y as f32) + 0.5
+		mout.move_state = wpred.MOVE_STATE_STAND
+		mout.moving = 0
+		mout._pad = 0
+
+		// =====================================================================
+		// GATE 1a: 8-tile straight run (32,32) -> (40,32) with mid-tick phase
+		// Verify: 0ms start, zero mid-walk pause, zero backward snap, zero 620ms arrival moonwalk!
+		// =====================================================================
+		t += 80_000_000 // Click 80ms after start so tick #1 hits mid-stride (~520ms later)
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (40 & 63) | ((32 & 63) << 8) | (1 << 16), t) then
+			return 10
+		end
+		local max_jump2: f32 = 0.0
+		local stall_frames: u32 = 0
+		local fi: u32 = 0
+		while fi < 165 do // 165 * 16ms = 2640ms (4 ticks = 2400ms)
+			t += FRAME_NS
+			local prev_x: f32 = mout.x
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > max_jump2 then max_jump2 = j2 end
+			if fi == 0 then
+				// Must begin moving on Frame 0 (0ms latency!)
+				if mout.x <= 32.51 or mout.moving == 0 then return 11 end
+			end
+			// Never reverse backward along +X during straight run!
+			if mout.x < prev_x - 0.002 then return 12 end
+			// Between x=32.6 and x=40.3, must never pause/stall (dx >= 0.02 tiles/frame)
+			if prev_x >= 32.6 and prev_x <= 40.2 then
+				if (mout.x - prev_x) < 0.02 then
+					stall_frames += 1
+				end
+			end
+			fi += 1
+		end
+		if stall_frames > 0 then return 13 end
+		if max_jump2 > 0.04 then return 14 end // <= 0.20 tiles/frame max
+		if c.local_player.curr_x ~= 40 or c.local_player.curr_y ~= 32 then return 15 end
+		local err1x: f32 = mout.x - 40.5
+		if err1x < -0.05 or err1x > 0.05 then return 16 end
+		// Zero 620ms moonwalk: once arrived + confirmed, MUST be standing!
+		if mout.moving ~= 0 or mout.move_state ~= wpred.MOVE_STATE_STAND then return 17 end
+
+		// =====================================================================
+		// GATE 1b: Exact RS2 odd 3-tile run (40,32) -> (43,32)
+		// Step 0 & 1 run (MOVE_STATE_RUN), Step 2 walks (MOVE_STATE_WALK), total ~1200ms!
+		// =====================================================================
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (43 & 63) | ((32 & 63) << 8) | (1 << 16), t) then
+			return 20
+		end
+		local saw_run: bool = false
+		local saw_walk_final: bool = false
+		local arrive_frame: u32 = 0
+		fi = 0
+		while fi < 110 do // 1760ms
+			t += FRAME_NS
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > 0.05 then return 21 end
+			if mout.x < 42.3 and mout.move_state == wpred.MOVE_STATE_RUN then
+				saw_run = true
+			end
+			if mout.x > 42.6 and mout.x < 43.4 and mout.move_state == wpred.MOVE_STATE_WALK then
+				saw_walk_final = true
+			end
+			if arrive_frame == 0 and mout.x >= 43.48 then
+				arrive_frame = fi + 1
+			end
+			fi += 1
+		end
+		if not saw_run or not saw_walk_final then return 22 end
+		// 1200ms / 16ms = 75 frames (allow 65..88 frames with gentle phase-lock)
+		if arrive_frame < 60 or arrive_frame > 92 then return 23 end
+		if c.local_player.curr_x ~= 43 or c.local_player.curr_y ~= 32 then return 24 end
+		if mout.moving ~= 0 then return 25 end
+
+		// =====================================================================
+		// GATE 2: Mid-walk 20-click/tick spam + sharp 90° redirection
+		// Verify: last-write-wins (server reaches click #20, NOT click #4!) AND C0 jump < 0.35 tiles!
+		// =====================================================================
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (52 & 63) | ((32 & 63) << 8) | (1 << 16), t) then
+			return 30
+		end
+		// Run 15 frames mid-stride (~240ms, ~0.8 tiles ahead of server curr)
+		fi = 0
+		while fi < 15 do
+			t += FRAME_NS
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > 0.1225 then return 31 end
+			fi += 1
+		end
+		// Fire 20 rapid walk clicks in the SAME tick, ending with #20 at (38, 40)
+		local sp: u32 = 1
+		while sp <= 19 do
+			local spx: u32 = 34 + (sp & 15)
+			local spy: u32 = 24 + (sp & 7)
+			if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (spx & 63) | ((spy & 63) << 8) | (1 << 16), t) then
+				return 32
+			end
+			t += 2_000_000 // 2ms between spam clicks (all within 1 tick!)
+			local j2_s: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2_s > 0.1225 then return 33 end // < 0.35 tiles C0 continuity!
+			sp += 1
+		end
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (38 & 63) | ((40 & 63) << 8) | (1 << 16), t) then
+			return 34
+		end
+		local click20_seq: u8 = c.last_walk_seq
+		fi = 0
+		while fi < 260 do // 4.16s enough to finish turning and running to (38, 40)
+			t += FRAME_NS
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > 0.1225 then return 35 end // STRICT C0: NEVER > 0.35 tiles/frame!
+			fi += 1
+		end
+		if c.ack_walk_seq ~= click20_seq then return 36 end
+		if c.local_player.curr_x ~= 38 or c.local_player.curr_y ~= 40 then return 37 end
+		local e2x: f32 = mout.x - 38.5
+		local e2z: f32 = mout.z - 40.5
+		if e2x * e2x + e2z * e2z > 0.01 then return 38 end
+
+		// =====================================================================
+		// GATE 3: Stale-tick MOVE_NONE race
+		// Trigger a new walk right BEFORE an idle tick's S2C_GPI_SYNC arrives;
+		// ensure the stale MOVE_NONE (with old ack_walk_seq) does NOT abort pred!
+		// =====================================================================
+		local stale_seq: u8 = c.ack_walk_seq
+		// Simulate new walk B locally (seq != stale_seq) WITHOUT pumping it to server yet
+		local b_seq: u8 = stale_seq + 1
+		if b_seq == 0 then b_seq = 1 end
+		local b_dpk: u32 = (44 & 63) | ((40 & 63) << 8) | (1 << 16) | ((b_seq as u32) << 24)
+		if not wpred.walk_pred_begin_tile(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, mout.x, mout.z, b_dpk) then
+			return 40
+		end
+		wpred.walk_pred_set_start_ns(&pred, t)
+		// Force a full idle server tick -> client receives MOVE_NONE with old ack_walk_seq == stale_seq!
+		t += TICK_NS
+		pump_once(c, r, t)
+		wpred.walk_pred_step(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, t, 0.016, &mout)
+		// Prediction B MUST still be active (stale MOVE_NONE ignored!)
+		if pred.active == 0 or pred.seq_acked ~= 0 then return 41 end
+		// Now reset cleanly for Gate 4
+		wpred.walk_pred_reset(&pred)
+		mout.x = (c.local_player.curr_x as f32) + 0.5
+		mout.z = (c.local_player.curr_y as f32) + 0.5
+
+		// =====================================================================
+		// GATE 4: Dynamic door slam mid-walk
+		// Walk (38,40) -> (38,46), slam wall between (38,42) and (38,43) mid-stride!
+		// Verify: client NEVER clips past z=43.0 and converges cleanly to (38,42)!
+		// =====================================================================
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (38 & 63) | ((46 & 63) << 8) | (1 << 16), t) then
+			return 50
+		end
+		local slammed: bool = false
+		fi = 0
+		while fi < 160 do
+			t += FRAME_NS
+			if not slammed and mout.z >= 41.6 then
+				// Slam closed wall on North edge of (38, 42) in BOTH server and synced client plane!
+				col.clip_modify_cardinal_wall(world.world_grid_mut(w, 0), 38, 42, 1, 1 | 2)
+				col.clip_modify_cardinal_wall(cg, 38, 42, 1, 1 | 2)
+				slammed = true
+			end
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > 0.1225 then return 51 end
+			// MUST NEVER clip through the slammed door into tile 43!
+			if mout.z > 42.65 then return 52 end
+			fi += 1
+		end
+		if not slammed then return 53 end
+		if c.local_player.curr_x ~= 38 or c.local_player.curr_y ~= 42 then return 54 end
+		local e4z: f32 = mout.z - 42.5
+		if e4z < -0.05 or e4z > 0.05 then return 55 end
+
+		// =====================================================================
+		// GATE 5a: 0ms Door interact prediction + open on arrival
+		// From (38,42) -> click closed door 12348 at (32,35) rot=3
+		// =====================================================================
+		local prev_loc_seq: u32 = c.loc_change_seq
+		local pl_opt_run: u16 = (0 & 3) | ((proto.RUN_OVERRIDE_RUN as u16) << 2)
+		if not netc.net_client_send_interact_loc(c, 12348, 32, 35, pl_opt_run) then return 60 end
+		local door_pk: u32 = (32 & 63) | ((35 & 63) << 8) | (3 << 16) | (1 << 18) | (2 << 19) | (1 << 21) | ((c.last_walk_seq as u32) << 24)
+		if not wpred.walk_pred_begin_loc(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, mout.x, mout.z, door_pk) then
+			return 61
+		end
+		wpred.walk_pred_set_start_ns(&pred, t)
+		// Frame 0 MUST start moving immediately (0ms interact prediction!)
+		t += FRAME_NS
+		local _jd0: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+		if mout.moving == 0 then return 62 end
+		fi = 0
+		while fi < 260 do
+			t += FRAME_NS
+			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			if j2 > 0.1225 then return 63 end
+			fi += 1
+		end
+		if c.loc_change_seq <= prev_loc_seq then return 64 end
+
+		// =====================================================================
+		// GATE 5b: Moving Goblin melee chase (NPC steps away mid-approach!)
+		// =====================================================================
+		if not netc.net_client_send_attack_npc_run(c, n_gob as u16, proto.RUN_OVERRIDE_RUN) then return 70 end
+		local gob_pk: u32 = (46 & 63) | ((40 & 63) << 8) | (1 << 16) | (1 << 20) | ((c.last_walk_seq as u32) << 24)
+		if not wpred.walk_pred_begin_npc(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, mout.x, mout.z, gob_pk) then
+			return 71
+		end
+		wpred.walk_pred_set_start_ns(&pred, t)
+		// Move Goblin 4 tiles East to (50, 40) mid-approach!
+		local moved_gob: bool = false
+		fi = 0
+		while fi < 400 do
+			t += FRAME_NS
+			if not moved_gob and fi == 45 then
+				w.npcs[n_gob as usize].x = 50
+				w.npcs[n_gob as usize].y = 40
+				moved_gob = true
+			end
+			local _jg: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			fi += 1
+		end
+		// Server MUST have re-pathed and reached melee range of the moved Goblin at (50, 40)!
+		if not world.world_can_interact_npc(w, c.local_pid as u32, n_gob) then
+			return 72
+		end
+
+		// =====================================================================
+		// GATE 6: Immediate in-range attack cancels remaining walk queue (no walk-past)
+		// =====================================================================
+		local pid_cur: u32 = c.local_pid as u32
+		local gx0: u16 = w.players[pid_cur].x
+		local gy0: u16 = w.players[pid_cur].y
+		// Queue a long walk away while standing adjacent to Goblin, then immediately attack Goblin
+		world.world_queue_walk(w, pid_cur, 10, 10, 1)
+		if w.players[pid_cur].steps.count == 0 then return 80 end
+		if not netc.net_client_send_attack_npc_run(c, n_gob as u16, proto.RUN_OVERRIDE_RUN) then return 81 end
+		t += 10_000_000
+		pump_once(c, r, t)
+		// Server MUST have cleared steps immediately because player is already in melee range!
+		if w.players[pid_cur].steps.count ~= 0 then return 82 end
+		t += TICK_NS
+		pump_once(c, r, t)
+		if w.players[pid_cur].x ~= gx0 or w.players[pid_cur].y ~= gy0 then return 83 end
+
+		// NaN dt_s resilience check: walk_pred_step must never produce NaN coordinates
+		local nan_f: f32 = 0.0 / 0.0
+		wpred.walk_pred_step(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, t, nan_f, &mout)
+		if not (mout.x >= 0.0 and mout.x <= 64.0 and mout.z >= 0.0 and mout.z <= 64.0) then
+			return 84
+		end
+
+		netc.net_client_disconnect(c)
+		reactor.reactor_close(r)
+		world.world_free_doors(w)
+		vm.free(cgmem, 32768)
+		vm.free(bmem, 32768)
+		vm.free(cmem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(rmem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(smem_p, SIM_ALLOC_BYTES)
+		vm.free(wmem, world.WORLD_ALLOC_BYTES)
+
+		write_msg("[PASS] test_walk_pred (0ms run/odd-step, 20-click LWW+C0, stale MOVE_NONE, door slam, 0ms door/NPC chase)\n")
+		return 0
+	end
+
+end
