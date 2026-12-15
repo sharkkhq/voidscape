@@ -2249,14 +2249,26 @@ region text
 				end
 				local inv_slot: u32 = ((rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)) as u32
 				local eq_slot: u32  = ((rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)) as u32
-				if r.sim ~= (0 as *gameplay.SimWorld) then
-					if gameplay.sim_handle_equip_item(r.sim, slot.pid, inv_slot, eq_slot) and inv_slot < cont.INV_SLOTS and eq_slot < cont.EQUIP_SLOTS then
-						local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
-						if not send_container_slot(r, idx, gameplay.CONT_INV, inv_slot as u8, ps.inv_slots[inv_slot as usize].item_id, ps.inv_slots[inv_slot as usize].amount) then
+				if r.sim ~= (0 as *gameplay.SimWorld) and inv_slot < cont.INV_SLOTS and eq_slot < cont.EQUIP_SLOTS then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local prev_sh_id: u32 = ps.equip_slots[5].item_id
+					local prev_wp_id: u32 = ps.equip_slots[3].item_id
+					if gameplay.sim_handle_equip_item(r.sim, slot.pid, inv_slot, eq_slot) then
+						if not send_full_inv(r, slot, idx, ps) then
 							return -1
 						end
 						if not send_container_slot(r, idx, gameplay.CONT_EQUIP, eq_slot as u8, ps.equip_slots[eq_slot as usize].item_id, ps.equip_slots[eq_slot as usize].amount) then
 							return -1
+						end
+						if eq_slot ~= 5 and ps.equip_slots[5].item_id ~= prev_sh_id then
+							if not send_container_slot(r, idx, gameplay.CONT_EQUIP, 5, ps.equip_slots[5].item_id, ps.equip_slots[5].amount) then
+								return -1
+							end
+						end
+						if eq_slot ~= 3 and ps.equip_slots[3].item_id ~= prev_wp_id then
+							if not send_container_slot(r, idx, gameplay.CONT_EQUIP, 3, ps.equip_slots[3].item_id, ps.equip_slots[3].amount) then
+								return -1
+							end
 						end
 					end
 				end

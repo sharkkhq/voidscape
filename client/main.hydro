@@ -4371,6 +4371,31 @@ region text
         return 0
     end
 
+    function equip_hash_u64(nc: *const netc.NetClient): u64
+        if nc == (0 as *const netc.NetClient) or nc.connected == 0 then
+            return 0
+        end
+        local h: u64 = 14695981039346656037
+        local i: usize = 0
+        while i < 11 do
+            local v: u64 = nc.equip_id[i] as u64
+            if nc.equip_amt[i] == 0 then v = 0 end
+            h = (h ^ v) * 1099511628211
+            i += 1
+        end
+        return h
+    end
+
+    function rebuild_player_with_equip(nc: *const netc.NetClient, vsc: *vpak_scene.VpakScene, app: *const char_mod.CharAppearance)
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 then
+            local _ok: bool = char_mod.char_rebuild_player_mesh_equip(vsc, app, &nc.equip_id[0])
+            vsc.player_equip_hash = equip_hash_u64(nc)
+        else
+            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app, 0)
+            vsc.player_equip_hash = 0
+        end
+    end
+
     function restore_confirmed_appearance(nc: *netc.NetClient, vsc: *vpak_scene.VpakScene, app: *char_mod.CharAppearance)
         if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
             mem.copy(app as *u8, &nc.local_appearance[0] as *const u8, sizeof(char_mod.CharAppearance))
@@ -4379,21 +4404,18 @@ region text
             char_mod.char_appearance_default(app)
         end
         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-            local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
-            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
-            vsc.player_weapon_id = wep_id
+            rebuild_player_with_equip(nc as *const netc.NetClient, vsc, app as *const char_mod.CharAppearance)
         end
     end
 
     function handle_char_create_action(act: u32, vsc: *vpak_scene.VpakScene, nc: *netc.NetClient, app: *char_mod.CharAppearance, ui_st: *uiviews.UiState, chat_log: *examine_mod.ChatLog)
-        local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
         if act == char_mod.CHAR_ACT_CHANGED then
             if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
+                rebuild_player_with_equip(nc as *const netc.NetClient, vsc, app as *const char_mod.CharAppearance)
             end
         elseif act == char_mod.CHAR_ACT_CONFIRM then
             if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
+                rebuild_player_with_equip(nc as *const netc.NetClient, vsc, app as *const char_mod.CharAppearance)
             end
             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                 mem.copy(&nc.local_appearance[0], app as *const u8, sizeof(char_mod.CharAppearance))
@@ -4420,13 +4442,12 @@ region text
             char_mod.char_appearance_sanitize(app)
             need_rebuild = true
         end
-        local wep_id: u32 = current_weapon_id(nc as *const netc.NetClient)
-        if wep_id ~= vsc.player_weapon_id then
+        local eh: u64 = equip_hash_u64(nc as *const netc.NetClient)
+        if eh ~= vsc.player_equip_hash then
             need_rebuild = true
         end
         if need_rebuild then
-            local _ok: bool = char_mod.char_rebuild_player_mesh(vsc, app as *const char_mod.CharAppearance, wep_id)
-            vsc.player_weapon_id = wep_id
+            rebuild_player_with_equip(nc as *const netc.NetClient, vsc, app as *const char_mod.CharAppearance)
         end
     end
 

@@ -352,16 +352,66 @@ region text
 	export function item_name(item_id: u32): *const u8
 		match item_id
 		when 995   then return "Coins"
-		when 1321  then return "Bronze scimitar"
-		when 1333  then return "Rune scimitar"
+		// Head
+		when 1139  then return "Bronze med helm"
+		when 1155  then return "Bronze full helm"
+		when 1153  then return "Iron full helm"
+		when 1163  then return "Rune full helm"
+		when 1169  then return "Coif"
+		// Cape
+		when 1007  then return "Cape"
+		when 1019  then return "Black cape"
+		when 1052  then return "Cape of legends"
+		// Neck
+		when 1704  then return "Amulet of glory"
+		when 1725  then return "Amulet of strength"
+		when 1727  then return "Amulet of magic"
+		when 1731  then return "Amulet of power"
+		// Weapons & Tools
 		when 1205  then return "Bronze dagger"
+		when 1277  then return "Bronze sword"
+		when 1321  then return "Bronze scimitar"
+		when 1323  then return "Iron scimitar"
+		when 1325  then return "Steel scimitar"
+		when 1329  then return "Mithril scimitar"
+		when 1331  then return "Adamant scimitar"
+		when 1333  then return "Rune scimitar"
 		when 1351  then return "Bronze hatchet"
 		when 1265  then return "Bronze pickaxe"
-		when 1061  then return "Leather boots"
-		when 882   then return "Bronze arrow"
+		when 841   then return "Shortbow"
+		when 1381  then return "Staff of air"
 		when 4151  then return "Abyssal whip"
 		when 14484 then return "Dragon claws"
+		// Body
+		when 1103  then return "Bronze chainbody"
+		when 1117  then return "Bronze platebody"
+		when 1115  then return "Iron platebody"
+		when 1127  then return "Rune platebody"
+		when 1129  then return "Leather body"
+		// Shield
+		when 1171  then return "Wooden shield"
+		when 1189  then return "Bronze kiteshield"
+		when 1191  then return "Iron kiteshield"
+		when 1193  then return "Steel kiteshield"
+		when 1201  then return "Rune kiteshield"
+		// Legs
+		when 1075  then return "Bronze platelegs"
+		when 1067  then return "Iron platelegs"
+		when 1079  then return "Rune platelegs"
+		when 1095  then return "Leather chaps"
+		// Hands & Feet
+		when 1059  then return "Leather gloves"
+		when 1061  then return "Leather boots"
+		when 4121  then return "Iron boots"
+		when 4131  then return "Rune boots"
+		// Rings & Ammo
 		when 2568  then return "Ring of forging"
+		when 2550  then return "Ring of recoil"
+		when 6737  then return "Berserker ring"
+		when 882   then return "Bronze arrow"
+		when 884   then return "Iron arrow"
+		when 892   then return "Rune arrow"
+		// Food, Runes, Skilling & Quest
 		when 315   then return "Shrimps"
 		when 317   then return "Raw shrimps"
 		when 333   then return "Trout"
@@ -410,15 +460,59 @@ region text
 
 	export function item_primary_verb(item_id: u32): *const u8
 		match item_id
-		when 1321  then return "Wield"
-		when 1333  then return "Wield"
+		// Weapons & Shields (Wield)
 		when 1205  then return "Wield"
+		when 1277  then return "Wield"
+		when 1321  then return "Wield"
+		when 1323  then return "Wield"
+		when 1325  then return "Wield"
+		when 1329  then return "Wield"
+		when 1331  then return "Wield"
+		when 1333  then return "Wield"
 		when 1351  then return "Wield"
 		when 1265  then return "Wield"
+		when 841   then return "Wield"
+		when 1381  then return "Wield"
 		when 4151  then return "Wield"
 		when 14484 then return "Wield"
-		when 2568  then return "Wear"
+		when 1171  then return "Wield"
+		when 1189  then return "Wield"
+		when 1191  then return "Wield"
+		when 1193  then return "Wield"
+		when 1201  then return "Wield"
+		when 882   then return "Wield"
+		when 884   then return "Wield"
+		when 892   then return "Wield"
+		// Armor, Helm, Cape, Amulet, Gloves, Boots, Ring (Wear)
+		when 1139  then return "Wear"
+		when 1155  then return "Wear"
+		when 1153  then return "Wear"
+		when 1163  then return "Wear"
+		when 1169  then return "Wear"
+		when 1007  then return "Wear"
+		when 1019  then return "Wear"
+		when 1052  then return "Wear"
+		when 1704  then return "Wear"
+		when 1725  then return "Wear"
+		when 1727  then return "Wear"
+		when 1731  then return "Wear"
+		when 1103  then return "Wear"
+		when 1117  then return "Wear"
+		when 1115  then return "Wear"
+		when 1127  then return "Wear"
+		when 1129  then return "Wear"
+		when 1075  then return "Wear"
+		when 1067  then return "Wear"
+		when 1079  then return "Wear"
+		when 1095  then return "Wear"
+		when 1059  then return "Wear"
 		when 1061  then return "Wear"
+		when 4121  then return "Wear"
+		when 4131  then return "Wear"
+		when 2568  then return "Wear"
+		when 2550  then return "Wear"
+		when 6737  then return "Wear"
+		// Food
 		when 315   then return "Eat"
 		when 333   then return "Eat"
 		when 379   then return "Eat"
@@ -427,6 +521,7 @@ region text
 		when 2309  then return "Eat"
 		when 1891  then return "Eat"
 		when 1965  then return "Eat"
+		// Bones & Logs
 		when 526   then return "Bury"
 		when 536   then return "Bury"
 		when 1511  then return "Light"
@@ -439,33 +534,8 @@ region text
 	end
 
 	export function item_has_primary(item_id: u32): bool
-		match item_id
-		when 1321  then return true
-		when 1333  then return true
-		when 1205  then return true
-		when 1351  then return true
-		when 1265  then return true
-		when 4151  then return true
-		when 14484 then return true
-		when 2568  then return true
-		when 1061  then return true
-		when 315   then return true
-		when 333   then return true
-		when 379   then return true
-		when 385   then return true
-		when 15272 then return true
-		when 2309  then return true
-		when 1891  then return true
-		when 1965  then return true
-		when 526   then return true
-		when 536   then return true
-		when 1511  then return true
-		when 1521  then return true
-		when 1519  then return true
-		when 1515  then return true
-		when 1513  then return true
-		else return false
-		end
+		local v: *const u8 = item_primary_verb(item_id)
+		return v[0] ~= 85 // anything other than default "Use"
 	end
 
 	export function item_action_feedback(action_kind: u8, item_id: u32, out: *u8, out_cap: usize): usize
@@ -474,19 +544,22 @@ region text
 		end
 		local name: *const u8 = item_name(item_id)
 		if action_kind == 1 then
-			if item_id == 379 or item_id == 15272 or item_id == 2309 or item_id == 1891 then
+			local verb: *const u8 = item_primary_verb(item_id)
+			if verb[0] == 69 then // "Eat"
 				local pos: usize = copy_cstr(out, out_cap, "You eat the ")
 				pos = append_cstr(out, out_cap, pos, name)
 				return append_cstr(out, out_cap, pos, ". It heals some health.")
-			elseif item_id == 526 or item_id == 536 then
+			elseif verb[0] == 66 then // "Bury"
 				return copy_cstr(out, out_cap, "You dig a hole in the ground and bury the bones.")
-			elseif item_id == 1511 then
-				return copy_cstr(out, out_cap, "You light the logs.")
-			elseif item_id == 2568 then
+			elseif verb[0] == 76 then // "Light"
+				local pos: usize = copy_cstr(out, out_cap, "You light the ")
+				pos = append_cstr(out, out_cap, pos, name)
+				return append_cstr(out, out_cap, pos, ".")
+			elseif verb[0] == 87 and verb[1] == 101 then // "Wear"
 				local pos: usize = copy_cstr(out, out_cap, "You wear the ")
 				pos = append_cstr(out, out_cap, pos, name)
 				return append_cstr(out, out_cap, pos, ".")
-			elseif item_id == 1321 or item_id == 1333 or item_id == 4151 or item_id == 14484 then
+			elseif verb[0] == 87 and verb[1] == 105 then // "Wield"
 				local pos: usize = copy_cstr(out, out_cap, "You wield the ")
 				pos = append_cstr(out, out_cap, pos, name)
 				return append_cstr(out, out_cap, pos, ".")

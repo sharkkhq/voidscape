@@ -201,6 +201,7 @@ export struct VpakScene
 	item_icon_ids_alloc:   usize
 	item_icon_count:       u32
 	_item_icon_pad:        u32
+	player_equip_hash:     u64
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1355,6 +1356,27 @@ region text
 		while si < 24 do
 			local _ = load_sprite_chunk(arc, skill_icon_sprite_id(si), 0, &bank.sp_skill_icons[si])
 			si += 1
+		end
+		// 3b. Load Build 578 Equipment Panel (Interface 387) sprites: slot box (170), connectors (821/822), 11 slot silhouettes
+		local _eqb: bool = load_sprite_chunk(arc, 170, 0, &bank.sp_equip_box)
+		local _eqv: bool = load_sprite_chunk(arc, 821, 0, &bank.sp_equip_vline)
+		local _eqh: bool = load_sprite_chunk(arc, 822, 0, &bank.sp_equip_hline)
+		local eq_sids: [11]u32
+		eq_sids[0]  = 156 // Head
+		eq_sids[1]  = 157 // Cape
+		eq_sids[2]  = 158 // Neck
+		eq_sids[3]  = 159 // Weapon
+		eq_sids[4]  = 161 // Body
+		eq_sids[5]  = 162 // Shield
+		eq_sids[6]  = 163 // Legs
+		eq_sids[7]  = 164 // Hands
+		eq_sids[8]  = 165 // Feet
+		eq_sids[9]  = 160 // Ring
+		eq_sids[10] = 166 // Ammo
+		local eqi: usize = 0
+		while eqi < 11 do
+			local _eqs: bool = load_sprite_chunk(arc, eq_sids[eqi], 0, &bank.sp_equip_icons[eqi])
+			eqi += 1
 		end
 
 		// 4. Core 3D NPC, player, weapon, spell VFX, and fallback scenery models

@@ -49,6 +49,8 @@ RPAK_TYPE_ITEM_DEFS = 33
 
 NPC_MODEL_ID_BASE = 910000
 ITEM_MODEL_ID_BASE = 920000
+WORN_MALE_MODEL_BASE = 940000
+WORN_FEMALE_MODEL_BASE = 960000
 
 # Canonical Dec 2009 Lumbridge & Misthalin starter NPCs packed with full Build 578 3D models & defs
 WORLD_NPC_IDS: Tuple[int, ...] = (
@@ -76,7 +78,7 @@ WORLD_NPC_IDS: Tuple[int, ...] = (
     5913,  # Banker
 )
 
-# Canonical Dec 2009 Lumbridge ground, starter, combat & skilling items packed with Build 578 3D models & defs
+# Canonical Dec 2009 Lumbridge ground, starter, combat, equipment & skilling items packed with Build 578 3D models & defs
 WORLD_ITEM_IDS: Tuple[int, ...] = (
     315,   # Shrimps
     317,   # Raw shrimps
@@ -99,20 +101,56 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     565,   # Blood rune
     590,   # Tinderbox
     592,   # Ashes
+    841,   # Shortbow
     882,   # Bronze arrow
+    884,   # Iron arrow
+    892,   # Rune arrow
     946,   # Knife
     995,   # Coins
+    1007,  # Cape (red)
+    1019,  # Black cape
+    1052,  # Cape of legends
+    1059,  # Leather gloves
     1061,  # Leather boots
+    1067,  # Iron platelegs
+    1075,  # Bronze platelegs
+    1079,  # Rune platelegs
+    1095,  # Leather chaps
+    1103,  # Bronze chainbody
+    1115,  # Iron platebody
+    1117,  # Bronze platebody
+    1127,  # Rune platebody
+    1129,  # Leather body
+    1139,  # Bronze med helm
+    1153,  # Iron full helm
+    1155,  # Bronze full helm
+    1163,  # Rune full helm
+    1169,  # Coif
+    1171,  # Wooden shield
+    1189,  # Bronze kiteshield
+    1191,  # Iron kiteshield
+    1193,  # Steel kiteshield
+    1201,  # Rune kiteshield
     1205,  # Bronze dagger
     1265,  # Bronze pickaxe
+    1277,  # Bronze sword
     1321,  # Bronze scimitar
+    1323,  # Iron scimitar
+    1325,  # Steel scimitar
+    1329,  # Mithril scimitar
+    1331,  # Adamant scimitar
     1333,  # Rune scimitar
     1351,  # Bronze hatchet
+    1381,  # Staff of air
     1511,  # Logs
     1513,  # Magic logs
     1515,  # Yew logs
     1519,  # Willow logs
     1521,  # Oak logs
+    1704,  # Amulet of glory
+    1725,  # Amulet of strength
+    1727,  # Amulet of magic
+    1731,  # Amulet of power
     1735,  # Shears
     1891,  # Cake
     1925,  # Bucket
@@ -125,8 +163,12 @@ WORLD_ITEM_IDS: Tuple[int, ...] = (
     2309,  # Bread
     2347,  # Hammer
     2351,  # Iron bar
+    2550,  # Ring of recoil
     2568,  # Ring of forging
+    4121,  # Iron boots
+    4131,  # Rune boots
     4151,  # Abyssal whip
+    6737,  # Berserker ring
     9075,  # Astral rune
     14484, # Dragon claws
     15270, # Raw rocktail
@@ -397,6 +439,10 @@ BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (2198, 0),
     (2201, 0),
     (2204, 0),
+    # 14 Build 578 Equipment Panel (Interface 387) sprites: 11 slot silhouettes + slot box + v/h connector lines
+    (156, 0), (157, 0), (158, 0), (159, 0), (160, 0), (161, 0),
+    (162, 0), (163, 0), (164, 0), (165, 0), (166, 0),
+    (170, 0), (821, 0), (822, 0),
 )
 
 BUILD1_FONTS = (495, 496)
@@ -2655,6 +2701,10 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
     n = len(buf)
     name = ""
     inv_model = 0
+    male_wear1 = 0
+    male_wear2 = 0
+    female_wear1 = 0
+    female_wear2 = 0
     zoom2d = 2000
     xan2d = 0
     yan2d = 0
@@ -2694,7 +2744,19 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
         elif op == 95:
             zan2d = struct.unpack_from(">H", buf, pos)[0]
             pos += 2
-        elif op in (7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 110, 111, 112):
+        elif op == 23:
+            male_wear1 = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 24:
+            male_wear2 = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 25:
+            female_wear1 = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 26:
+            female_wear2 = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op in (7, 8, 18, 78, 79, 90, 91, 92, 93, 110, 111, 112):
             pos += 2
         elif op == 97:
             cert_id = struct.unpack_from(">H", buf, pos)[0]
@@ -2770,6 +2832,10 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
         "members": members,
         "tradeable": tradeable,
         "inv_model": inv_model,
+        "male_wear1": male_wear1,
+        "male_wear2": male_wear2,
+        "female_wear1": female_wear1,
+        "female_wear2": female_wear2,
         "zoom2d": zoom2d,
         "xan2d": xan2d,
         "yan2d": yan2d,
@@ -3594,7 +3660,19 @@ def _pack_regions_and_scenery(
                 if imid <= 0:
                     continue
                 vid_item = ITEM_MODEL_ID_BASE + iid
-                models_to_pack[vid_item] = ((imid,), tuple(od.get("recol", ())), tuple(od.get("retex", ())), False, (128, 128, 128), (0, 0, 0), False)
+                recol_t = tuple(od.get("recol", ()))
+                retex_t = tuple(od.get("retex", ()))
+                models_to_pack[vid_item] = ((imid,), recol_t, retex_t, False, (128, 128, 128), (0, 0, 0), False)
+                mw1 = int(od.get("male_wear1", 0))
+                mw2 = int(od.get("male_wear2", 0))
+                if mw1 > 0:
+                    mparts = (mw1, mw2) if mw2 > 0 else (mw1,)
+                    models_to_pack[WORN_MALE_MODEL_BASE + iid] = (mparts, recol_t, retex_t, False, (128, 128, 128), (0, 0, 0), False)
+                fw1 = int(od.get("female_wear1", 0))
+                fw2 = int(od.get("female_wear2", 0))
+                if fw1 > 0 and (fw1 != mw1 or fw2 != mw2):
+                    fparts = (fw1, fw2) if fw2 > 0 else (fw1,)
+                    models_to_pack[WORN_FEMALE_MODEL_BASE + iid] = (fparts, recol_t, retex_t, False, (128, 128, 128), (0, 0, 0), False)
                 iflags = (1 if od.get("stackable") else 0) | (2 if od.get("members") else 0)
                 xan_b = (int(od.get("xan2d", 0)) >> 3) & 0xFF
                 yan_b = (int(od.get("yan2d", 0)) >> 3) & 0xFF
@@ -3867,8 +3945,8 @@ def _pack_regions_and_scenery(
                         if obj_id not in loc_anims:
                             loc_anims[obj_id] = (anim_id, base_id)
 
-        # Auto-pack RPAK_TYPE_VSKIN (30) for every World NPC model with vc <= 1024 and vertex skins!
-        if NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE and len(vx) <= LOC_ANIM_MAX_VERTS:
+        # Auto-pack RPAK_TYPE_VSKIN (30) for every World NPC model and Worn Equipment model with vc <= 1024 and vertex skins!
+        if ((NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE) or (WORN_MALE_MODEL_BASE <= vmodel_id < 980000)) and len(vx) <= LOC_ANIM_MAX_VERTS:
             if sum(1 for g in vgroups if 0 <= g <= 254) > 0:
                 vskin_model_ids.add(vmodel_id)
 

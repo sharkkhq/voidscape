@@ -400,13 +400,13 @@ region text
 		return (x & 63) | ((y & 63) << 6) | ((pl & 3) << 12) | ((resp & 0xFFFF) << 16)
 	end
 
-	// Spawns a temporary dynamic floor drop (respawn_ticks=0, TTL=100 ticks / 60s) into slots [23..63].
+	// Spawns a temporary dynamic floor drop (respawn_ticks=0, TTL=100 ticks / 60s) into slots [31..63].
 	// xy_pl = (x & 63) | ((y & 63) << 6) | ((plane & 3) << 12)
 	export function world_spawn_ground_drop(w: *WorldState, item_id: u32, amount: u32, xy_pl: u32): i32
 		if w == (0 as *WorldState) or item_id == 0 or amount == 0 then
 			return -1
 		end
-		local slot: u32 = 23
+		local slot: u32 = 31
 		local found: i32 = -1
 		while slot < MAX_GROUND_ITEMS do
 			if w.ground_items[slot].active == 0 and w.ground_items[slot].respawn_ticks == 0 then
@@ -416,8 +416,8 @@ region text
 			slot += 1
 		end
 		if found < 0 then
-			// Recycle oldest dynamic drop slot (23) if all 41 dynamic slots are full
-			found = 23
+			// Recycle oldest dynamic drop slot (31) if all 33 dynamic slots are full
+			found = 31
 		end
 		local idx: u32 = found as u32
 		w.ground_items[idx].active        = 1
@@ -497,6 +497,15 @@ region text
 		world_set_ground_item(w, 20,  882,  5, pack_gi_loc(23, 35, 0, 50)) // Bronze arrows x5 (Archery)
 		world_set_ground_item(w, 21, 2347,  1, pack_gi_loc(30,  4, 0, 50)) // Hammer (Bob's shop)
 		world_set_ground_item(w, 22,  995, 25, pack_gi_loc(33, 19, 0, 50)) // Coins x25 (Town square)
+		// Starter Lumbridge Castle Courtyard armor, shield, cape, amulet, gloves & sword pickups (open walkway tiles)
+		world_set_ground_item(w, 23, 1171,  1, pack_gi_loc(21, 18, 0, 50)) // Wooden shield
+		world_set_ground_item(w, 24, 1155,  1, pack_gi_loc(21, 19, 0, 50)) // Bronze full helm
+		world_set_ground_item(w, 25, 1117,  1, pack_gi_loc(23, 19, 0, 50)) // Bronze platebody
+		world_set_ground_item(w, 26, 1075,  1, pack_gi_loc(23, 20, 0, 50)) // Bronze platelegs
+		world_set_ground_item(w, 27, 1007,  1, pack_gi_loc(21, 20, 0, 50)) // Cape (red)
+		world_set_ground_item(w, 28, 1725,  1, pack_gi_loc(22, 20, 0, 50)) // Amulet of strength
+		world_set_ground_item(w, 29, 1059,  1, pack_gi_loc(22, 21, 0, 50)) // Leather gloves
+		world_set_ground_item(w, 30, 1277,  1, pack_gi_loc(23, 18, 0, 50)) // Bronze sword
 	end
 
 	export function world_free_doors(w: *WorldState)

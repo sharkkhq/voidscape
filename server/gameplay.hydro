@@ -87,8 +87,17 @@ const SKILL_MINING: u32      = 14
 
 // ---- Equipment Slot Indices ----
 
+const EQUIP_HEAD: u32   = 0
+const EQUIP_CAPE: u32   = 1
+const EQUIP_NECK: u32   = 2
 const EQUIP_WEAPON: u32 = 3
-const EQUIP_RING: u32   = 10
+const EQUIP_BODY: u32   = 4
+const EQUIP_SHIELD: u32 = 5
+const EQUIP_LEGS: u32   = 6
+const EQUIP_HANDS: u32  = 7
+const EQUIP_FEET: u32   = 8
+const EQUIP_RING: u32   = 9
+const EQUIP_AMMO: u32   = 10
 
 // ---- Combat / Respawn Constants ----
 
@@ -260,10 +269,20 @@ region text
 				return def.stackable ~= 0
 			end
 		end
-		if item_id == ITEM_COINS then
-			return true
+		match item_id
+		when ITEM_COINS then return true
+		when 554 then return true
+		when 555 then return true
+		when 556 then return true
+		when 558 then return true
+		when 560 then return true
+		when 565 then return true
+		when 9075 then return true
+		when 882 then return true
+		when 884 then return true
+		when 892 then return true
+		else return false
 		end
-		return false
 	end
 
 	// Canonical 2009 Grand Exchange guide price lookup for tradeable gameplay items (0 = untradeable/rejected).
@@ -303,13 +322,73 @@ region text
 			end
 		end
 		match item_id
-		when ITEM_BRONZE_SCIMITAR then return EQUIP_WEAPON as i32
-		when ITEM_RUNE_SCIMITAR   then return EQUIP_WEAPON as i32
-		when ITEM_ABYSSAL_WHIP    then return EQUIP_WEAPON as i32
-		when ITEM_DRAGON_CLAWS    then return EQUIP_WEAPON as i32
-		when ITEM_RING_OF_FORGING then return EQUIP_RING as i32
+		// Head (0)
+		when 1139 then return EQUIP_HEAD as i32 // Bronze med helm
+		when 1155 then return EQUIP_HEAD as i32 // Bronze full helm
+		when 1153 then return EQUIP_HEAD as i32 // Iron full helm
+		when 1163 then return EQUIP_HEAD as i32 // Rune full helm
+		when 1169 then return EQUIP_HEAD as i32 // Coif
+		// Cape (1)
+		when 1007 then return EQUIP_CAPE as i32 // Red cape
+		when 1019 then return EQUIP_CAPE as i32 // Black cape
+		when 1052 then return EQUIP_CAPE as i32 // Cape of legends
+		// Neck (2)
+		when 1704 then return EQUIP_NECK as i32 // Amulet of glory
+		when 1725 then return EQUIP_NECK as i32 // Amulet of strength
+		when 1727 then return EQUIP_NECK as i32 // Amulet of magic
+		when 1731 then return EQUIP_NECK as i32 // Amulet of power
+		// Weapon (3)
+		when 1205 then return EQUIP_WEAPON as i32 // Bronze dagger
+		when 1277 then return EQUIP_WEAPON as i32 // Bronze sword
+		when 1321 then return EQUIP_WEAPON as i32 // Bronze scimitar
+		when 1323 then return EQUIP_WEAPON as i32 // Iron scimitar
+		when 1325 then return EQUIP_WEAPON as i32 // Steel scimitar
+		when 1329 then return EQUIP_WEAPON as i32 // Mithril scimitar
+		when 1331 then return EQUIP_WEAPON as i32 // Adamant scimitar
+		when 1333 then return EQUIP_WEAPON as i32 // Rune scimitar
+		when 1351 then return EQUIP_WEAPON as i32 // Bronze hatchet
+		when 1265 then return EQUIP_WEAPON as i32 // Bronze pickaxe
+		when 841  then return EQUIP_WEAPON as i32 // Shortbow (2H)
+		when 1381 then return EQUIP_WEAPON as i32 // Staff of air
+		when 4151 then return EQUIP_WEAPON as i32 // Abyssal whip
+		when 14484 then return EQUIP_WEAPON as i32 // Dragon claws (2H)
+		// Body (4)
+		when 1103 then return EQUIP_BODY as i32 // Bronze chainbody
+		when 1117 then return EQUIP_BODY as i32 // Bronze platebody
+		when 1115 then return EQUIP_BODY as i32 // Iron platebody
+		when 1127 then return EQUIP_BODY as i32 // Rune platebody
+		when 1129 then return EQUIP_BODY as i32 // Leather body
+		// Shield (5)
+		when 1171 then return EQUIP_SHIELD as i32 // Wooden shield
+		when 1189 then return EQUIP_SHIELD as i32 // Bronze kiteshield
+		when 1191 then return EQUIP_SHIELD as i32 // Iron kiteshield
+		when 1193 then return EQUIP_SHIELD as i32 // Steel kiteshield
+		when 1201 then return EQUIP_SHIELD as i32 // Rune kiteshield
+		// Legs (6)
+		when 1075 then return EQUIP_LEGS as i32 // Bronze platelegs
+		when 1067 then return EQUIP_LEGS as i32 // Iron platelegs
+		when 1079 then return EQUIP_LEGS as i32 // Rune platelegs
+		when 1095 then return EQUIP_LEGS as i32 // Leather chaps
+		// Hands (7)
+		when 1059 then return EQUIP_HANDS as i32 // Leather gloves
+		// Feet (8)
+		when 1061 then return EQUIP_FEET as i32 // Leather boots
+		when 4121 then return EQUIP_FEET as i32 // Iron boots
+		when 4131 then return EQUIP_FEET as i32 // Rune boots
+		// Ring (9)
+		when 2568 then return EQUIP_RING as i32 // Ring of forging
+		when 2550 then return EQUIP_RING as i32 // Ring of recoil
+		when 6737 then return EQUIP_RING as i32 // Berserker ring
+		// Ammo (10)
+		when 882  then return EQUIP_AMMO as i32 // Bronze arrow
+		when 884  then return EQUIP_AMMO as i32 // Iron arrow
+		when 892  then return EQUIP_AMMO as i32 // Rune arrow
 		else return -1
 		end
+	end
+
+	function item_is_two_handed(item_id: u32): bool
+		return item_id == 14484 or item_id == 841
 	end
 
 	// Checks whether `p` can accept a single (item_id, amount) credit into inv or bank, updating simulated free slot counts.
@@ -454,21 +533,105 @@ region text
 		return atk_pct, str_pct
 	end
 
-	// Weapon Attack & Strength bonuses for equipped weapon slot.
-	function weapon_bonuses(cs: *const content.ContentStore, weapon_id: u32): (i32, i32)
+	// Per-item melee (attack, strength) bonuses across all 11 RS2 slots.
+	function item_offence_bonuses(cs: *const content.ContentStore, item_id: u32): (i32, i32)
+		if item_id == 0 then
+			return 0, 0
+		end
 		if cs ~= (0 as *const content.ContentStore) then
-			local def: *const content.ItemDef = find_content_item(cs, weapon_id)
+			local def: *const content.ItemDef = find_content_item(cs, item_id)
 			if def ~= (0 as *const content.ItemDef) then
 				return def.slash_atk as i32, def.melee_str as i32
 			end
 		end
-		match weapon_id
-		when ITEM_BRONZE_SCIMITAR then return 7, 6
-		when ITEM_RUNE_SCIMITAR   then return 45, 44
-		when ITEM_ABYSSAL_WHIP    then return 82, 82
-		when ITEM_DRAGON_CLAWS    then return 57, 56
+		match item_id
+		when 1205  then return 4, 3
+		when 1277  then return 4, 5
+		when 1321  then return 7, 6
+		when 1323  then return 10, 9
+		when 1325  then return 15, 14
+		when 1329  then return 21, 20
+		when 1331  then return 29, 28
+		when 1333  then return 45, 44
+		when 1351  then return 4, 5
+		when 1265  then return 4, 5
+		when 1381  then return 2, 3
+		when 4151  then return 82, 82
+		when 14484 then return 57, 56
+		when 1704  then return 10, 6
+		when 1725  then return 0, 10
+		when 1731  then return 6, 6
+		when 4131  then return 0, 2
+		when 6737  then return 0, 4
 		else return 0, 0
 		end
+	end
+
+	// Per-item melee defence bonus across all 11 RS2 slots.
+	function item_defence_bonus(item_id: u32): i32
+		match item_id
+		when 1321, 1323, 1325, 1329, 1331, 1333 then return 1
+		when 1381  then return 2
+		when 14484 then return 26
+		when 1139  then return 4
+		when 1155  then return 6
+		when 1153  then return 9
+		when 1163  then return 32
+		when 1169  then return 7
+		when 1007  then return 1
+		when 1019  then return 2
+		when 1052  then return 7
+		when 1704  then return 3
+		when 1731  then return 6
+		when 1103  then return 9
+		when 1117  then return 15
+		when 1115  then return 21
+		when 1127  then return 82
+		when 1129  then return 8
+		when 1171  then return 4
+		when 1189  then return 7
+		when 1191  then return 10
+		when 1193  then return 14
+		when 1201  then return 48
+		when 1075  then return 8
+		when 1067  then return 11
+		when 1079  then return 51
+		when 1095  then return 4
+		when 1059  then return 2
+		when 1061  then return 1
+		when 4121  then return 4
+		when 4131  then return 13
+		else return 0
+		end
+	end
+
+	// Sums Attack and Strength bonuses across all 11 equipped slots.
+	function player_offence_bonuses(cs: *const content.ContentStore, p: *const PlayerSim): (i32, i32)
+		local tot_a: i32 = 0
+		local tot_s: i32 = 0
+		local ei: u32 = 0
+		while ei < container.EQUIP_SLOTS do
+			if p.equip_slots[ei as usize].item_id ~= 0 and p.equip_slots[ei as usize].amount > 0 then
+				local a, s = item_offence_bonuses(cs, p.equip_slots[ei as usize].item_id)
+				tot_a += a
+				tot_s += s
+			end
+			ei += 1
+		end
+		return tot_a, tot_s
+	end
+
+	// Sums Defence bonus across all 11 equipped slots.
+	function player_defence_bonus(p: *const PlayerSim): i32
+		local tot_d: i32 = 0
+		local ei: u32 = 0
+		while ei < container.EQUIP_SLOTS do
+			if p.equip_slots[ei as usize].item_id ~= 0 and p.equip_slots[ei as usize].amount > 0 then
+				tot_d += item_defence_bonus(p.equip_slots[ei as usize].item_id)
+			end
+			ei += 1
+		end
+		return tot_d
 	end
 
 	// Clears a single FarmPatch to EMPTY.
@@ -1410,6 +1573,78 @@ region text
 		local old_id: u32 = p.equip_slots[equip_slot].item_id
 		local old_amt: u32 = p.equip_slots[equip_slot].amount
 
+		// Stackable ammo merge into existing matching ammo stack in EQUIP_AMMO (saturating at INT32_MAX)
+		if equip_slot == EQUIP_AMMO and old_id == item_id and old_amt > 0 and item_is_stackable(s.content, item_id) then
+			local sum64: u64 = (old_amt as u64) + (inv_amt as u64)
+			if sum64 > (container.INT32_MAX as u64) then
+				return false
+			end
+			p.equip_slots[equip_slot].amount = sum64 as u32
+			p.inv_slots[inv_slot].item_id = 0
+			p.inv_slots[inv_slot].amount = 0
+			if p.inv.used_slots > 0 then
+				p.inv.used_slots -= 1
+			end
+			p.inv.revision += 1
+			p.equip.revision += 1
+			return true
+		end
+
+		// 2H weapon <-> Shield conflict handling: keep conservation atomic (reject if no free inv slot for shield)
+		if equip_slot == EQUIP_WEAPON and item_is_two_handed(item_id) and p.equip_slots[EQUIP_SHIELD].item_id ~= 0 and p.equip_slots[EQUIP_SHIELD].amount > 0 then
+			local free_s: i32 = -1
+			if old_id == 0 or old_amt == 0 then
+				free_s = inv_slot as i32
+			else
+				local fi: u32 = 0
+				while fi < container.INV_SLOTS do
+					if fi ~= inv_slot and p.inv_slots[fi].item_id == 0 then
+						free_s = fi as i32
+						break
+					end
+					fi += 1
+				end
+			end
+			if free_s < 0 then
+				return false
+			end
+			local sh_id: u32  = p.equip_slots[EQUIP_SHIELD].item_id
+			local sh_amt: u32 = p.equip_slots[EQUIP_SHIELD].amount
+			p.equip_slots[EQUIP_SHIELD].item_id = 0
+			p.equip_slots[EQUIP_SHIELD].amount  = 0
+			if p.equip.used_slots > 0 then p.equip.used_slots -= 1 end
+			p.equip_slots[EQUIP_WEAPON].item_id = item_id
+			p.equip_slots[EQUIP_WEAPON].amount  = inv_amt
+			if old_id == 0 or old_amt == 0 then
+				p.equip.used_slots += 1
+				p.inv_slots[inv_slot].item_id = sh_id
+				p.inv_slots[inv_slot].amount  = sh_amt
+			else
+				p.inv_slots[inv_slot].item_id = old_id
+				p.inv_slots[inv_slot].amount  = old_amt
+				p.inv_slots[free_s as u32].item_id = sh_id
+				p.inv_slots[free_s as u32].amount  = sh_amt
+				p.inv.used_slots += 1
+			end
+			p.inv.revision += 1
+			p.equip.revision += 1
+			return true
+		end
+
+		if equip_slot == EQUIP_SHIELD and p.equip_slots[EQUIP_WEAPON].item_id ~= 0 and p.equip_slots[EQUIP_WEAPON].amount > 0 and item_is_two_handed(p.equip_slots[EQUIP_WEAPON].item_id) then
+			local w2_id: u32  = p.equip_slots[EQUIP_WEAPON].item_id
+			local w2_amt: u32 = p.equip_slots[EQUIP_WEAPON].amount
+			p.equip_slots[EQUIP_WEAPON].item_id = 0
+			p.equip_slots[EQUIP_WEAPON].amount  = 0
+			p.equip_slots[EQUIP_SHIELD].item_id = item_id
+			p.equip_slots[EQUIP_SHIELD].amount  = inv_amt
+			p.inv_slots[inv_slot].item_id = w2_id
+			p.inv_slots[inv_slot].amount  = w2_amt
+			p.inv.revision += 1
+			p.equip.revision += 1
+			return true
+		end
+
 		// Direct exact-slot swap preserves conservation and avoids item-ID collision across slots
 		p.equip_slots[equip_slot].item_id = item_id
 		p.equip_slots[equip_slot].amount = inv_amt
@@ -2227,7 +2462,7 @@ region text
 
 							if in_range and p.attack_cd == 0 then
 								local pray_atk, pray_str = prayer_melee_multipliers(&p.pray)
-								local eq_atk, eq_str = weapon_bonuses(s.content, p.equip_slots[EQUIP_WEAPON].item_id)
+								local eq_atk, eq_str = player_offence_bonuses(s.content, p)
 
 								local minp: combat.MeleeInput
 								minp.atk_lvl = p.cur_lvl[SKILL_ATTACK] as u32
@@ -2356,7 +2591,10 @@ region text
 									local npc_atk_roll: u64 = ((s.npcs[ni].def_lvl as u64) + 9) * 64
 									local def_stance: u64 = 0
 									if tp.combat_style == 2 then def_stance = 3 end
-									local p_def_roll: u64 = ((tp.cur_lvl[SKILL_DEFENCE] as u64) + def_stance + 9) * 64
+									local eq_def: i32 = player_defence_bonus(tp)
+									local def_mult: i64 = 64 + (eq_def as i64)
+									if def_mult < 1 then def_mult = 1 end
+									local p_def_roll: u64 = ((tp.cur_lvl[SKILL_DEFENCE] as u64) + def_stance + 9) * (def_mult as u64)
 									local r_nacc: u64 = rng_next(&tp.combat_rng)
 									if xp.roll_hit_check(npc_atk_roll, p_def_roll, r_nacc) then
 										local r_ndmg: u64 = rng_next(&tp.combat_rng)

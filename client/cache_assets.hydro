@@ -77,6 +77,10 @@ export struct Rs578AssetBank
 	sp_tab_active:    rs578.Rs578Sprite
 	sp_tab_icons:     [14]rs578.Rs578Sprite
 	sp_skill_icons:   [24]rs578.Rs578Sprite
+	sp_equip_box:     rs578.Rs578Sprite
+	sp_equip_vline:   rs578.Rs578Sprite
+	sp_equip_hline:   rs578.Rs578Sprite
+	sp_equip_icons:   [11]rs578.Rs578Sprite
 	vpak_icon_ids:    *const u32
 	vpak_icon_px:     *const u32
 	vpak_icon_count:  u32

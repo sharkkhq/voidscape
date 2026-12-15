@@ -305,17 +305,119 @@ region text
 		u.ge_status = 0
 	end
 
+	function ui_weapon_name(wep_id: u32): *const u8
+		match wep_id
+		when 0     then return "Unarmed"
+		when 1205  then return "Bronze dagger"
+		when 1277  then return "Bronze sword"
+		when 1321  then return "Bronze scimitar"
+		when 1323  then return "Iron scimitar"
+		when 1325  then return "Steel scimitar"
+		when 1329  then return "Mithril scimitar"
+		when 1331  then return "Adamant scimitar"
+		when 1333  then return "Rune scimitar"
+		when 1351  then return "Bronze hatchet"
+		when 1265  then return "Bronze pickaxe"
+		when 841   then return "Shortbow"
+		when 1381  then return "Staff of air"
+		when 4151  then return "Abyssal whip"
+		when 14484 then return "Dragon claws"
+		else return "Weapon"
+		end
+	end
+
+	function ui_item_offence(item_id: u32): (i32, i32)
+		match item_id
+		when 1205  then return 4, 3
+		when 1277  then return 4, 5
+		when 1321  then return 7, 6
+		when 1323  then return 10, 9
+		when 1325  then return 15, 14
+		when 1329  then return 21, 20
+		when 1331  then return 29, 28
+		when 1333  then return 45, 44
+		when 1351  then return 4, 5
+		when 1265  then return 4, 5
+		when 1381  then return 2, 3
+		when 4151  then return 82, 82
+		when 14484 then return 57, 56
+		when 1704  then return 10, 6
+		when 1725  then return 0, 10
+		when 1731  then return 6, 6
+		when 4131  then return 0, 2
+		when 6737  then return 0, 4
+		else return 0, 0
+		end
+	end
+
+	function ui_item_defence(item_id: u32): i32
+		match item_id
+		when 1321, 1323, 1325, 1329, 1331, 1333 then return 1
+		when 1381  then return 2
+		when 14484 then return 26
+		when 1139  then return 4
+		when 1155  then return 6
+		when 1153  then return 9
+		when 1163  then return 32
+		when 1169  then return 7
+		when 1007  then return 1
+		when 1019  then return 2
+		when 1052  then return 7
+		when 1704  then return 3
+		when 1731  then return 6
+		when 1103  then return 9
+		when 1117  then return 15
+		when 1115  then return 21
+		when 1127  then return 82
+		when 1129  then return 8
+		when 1171  then return 4
+		when 1189  then return 7
+		when 1191  then return 10
+		when 1193  then return 14
+		when 1201  then return 48
+		when 1075  then return 8
+		when 1067  then return 11
+		when 1079  then return 51
+		when 1095  then return 4
+		when 1059  then return 2
+		when 1061  then return 1
+		when 4121  then return 4
+		when 4131  then return 13
+		else return 0
+		end
+	end
+
+	function ui_item_has_primary_click(iid: u32): bool
+		match iid
+		when 1139, 1155, 1153, 1163, 1169 then return true
+		when 1007, 1019, 1052 then return true
+		when 1704, 1725, 1727, 1731 then return true
+		when 1205, 1277, 1321, 1323, 1325, 1329, 1331, 1333, 1351, 1265, 841, 1381, 4151, 14484 then return true
+		when 1103, 1117, 1115, 1127, 1129 then return true
+		when 1171, 1189, 1191, 1193, 1201 then return true
+		when 1075, 1067, 1079, 1095 then return true
+		when 1059, 1061, 4121, 4131 then return true
+		when 2568, 2550, 6737 then return true
+		when 882, 884, 892 then return true
+		when 315, 333, 379, 385, 15272, 2309, 1891, 1965 then return true
+		when 526, 536 then return true
+		when 1511, 1521, 1519, 1515, 1513 then return true
+		else return false
+		end
+	end
+
 	// ---- Individual Tab Drawers (each <= 6 params) ----
 
 	function draw_tab_combat(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Combat Options", COL_TEXT_ORANGE)
-		local wl_w: i32 = assets.assets_measure_text(ui_font_p12(bank), "Weapon: ")
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local wl_w: i32 = assets.assets_measure_text(fp, "Weapon: ")
 		ui_text(fb, bank, r.x + 4, r.y + 18, "Weapon: ", COL_TEXT_GOLD)
 		local wep_id: u32 = 0
 		if nc ~= nil then
 			wep_id = nc.equip_id[3]
 		end
-		ui_u32(fb, bank, r.x + 4 + wl_w, r.y + 18, wep_id, COL_TEXT_WHITE)
+		assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(r.x + 4 + wl_w, r.y + 18), r.x + r.w - 4, ui_weapon_name(wep_id), COL_TEXT_WHITE)
 
 		local by0: i32 = r.y + 32
 		local bh: i32 = clamp_i32((r.h - 48) / 4, 16, 28)
@@ -526,70 +628,164 @@ region text
 		end
 	end
 
+	// Authentic RS2 2009 Interface 387 11-slot equipment paperdoll geometry scaled cleanly inside panel_content_rect.
+	function equip_slot_rect(r: *const Rect, slot: u32, out_xy: *u64, out_wh: *u64): bool
+		if r == nil or slot >= 11 or r.w < 48 or r.h < 64 then
+			return false
+		end
+		local footer_h: i32 = 22
+		if r.h < 140 then footer_h = 0 end
+		local avail_h: i32 = r.h - footer_h - 8
+		local row_h: i32 = avail_h / 5
+		if row_h < 14 then row_h = 14 end
+		local sz: i32 = row_h - 4
+		if sz > 36 then sz = 36 end
+		if sz > (r.w - 16) / 3 then sz = (r.w - 16) / 3 end
+		if sz < 14 then sz = 14 end
+
+		local cx: i32 = r.x + r.w / 2
+		local total_h: i32 = row_h * 5
+		local y0: i32 = r.y + 4 + (avail_h - total_h) / 2
+		local dx_wide: i32 = (r.w * 56) / 190
+		if dx_wide < sz + 4 then dx_wide = sz + 4 end
+		if dx_wide > (r.w - sz - 8) / 2 then dx_wide = (r.w - sz - 8) / 2 end
+		local dx_mid: i32 = (dx_wide * 41) / 56
+		if dx_mid < sz + 2 then dx_mid = sz + 2 end
+
+		local col_off: i32 = 0
+		local row: i32 = 0
+		match slot
+		when 0  then col_off = 0;        row = 0 // Head
+		when 1  then col_off = -dx_mid;  row = 1 // Cape
+		when 2  then col_off = 0;        row = 1 // Neck
+		when 10 then col_off = dx_mid;   row = 1 // Ammo
+		when 3  then col_off = -dx_wide; row = 2 // Weapon
+		when 4  then col_off = 0;        row = 2 // Body
+		when 5  then col_off = dx_wide;  row = 2 // Shield
+		when 6  then col_off = 0;        row = 3 // Legs
+		when 7  then col_off = -dx_wide; row = 4 // Hands
+		when 8  then col_off = 0;        row = 4 // Feet
+		when 9  then col_off = dx_wide;  row = 4 // Ring
+		else return false
+		end
+		local sx: i32 = cx + col_off - sz / 2
+		local sy: i32 = y0 + row * row_h + (row_h - sz) / 2
+		out_xy[0] = assets.assets_pack_xy(sx, sy)
+		out_wh[0] = assets.assets_pack_wh(sz, sz)
+		return true
+	end
+
 	function draw_tab_equipment(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Worn Equipment", COL_TEXT_ORANGE)
-		local ey0: i32 = r.y + 18
-		local eh: i32 = r.h - 52
-		if eh < 36 then
-			eh = r.h - 20
+		local has_eq_sp: bool = bank ~= nil and bank.loaded ~= 0 and bank.sp_equip_box.loaded ~= 0
+
+		// 1. Authentic RS2 paperdoll connector bars behind the 11 equipment slot boxes
+		local sxy0: u64 = 0; local swh0: u64 = 0
+		local sxy8: u64 = 0; local swh8: u64 = 0
+		local sxy1: u64 = 0; local swh1: u64 = 0
+		local sxy10: u64 = 0; local swh10: u64 = 0
+		local sxy3: u64 = 0; local swh3: u64 = 0
+		local sxy5: u64 = 0; local swh5: u64 = 0
+		local sxy7: u64 = 0; local swh7: u64 = 0
+		local sxy9: u64 = 0; local swh9: u64 = 0
+		if equip_slot_rect(r, 0, &sxy0, &swh0) and equip_slot_rect(r, 8, &sxy8, &swh8)
+			and equip_slot_rect(r, 1, &sxy1, &swh1) and equip_slot_rect(r, 10, &sxy10, &swh10)
+			and equip_slot_rect(r, 3, &sxy3, &swh3) and equip_slot_rect(r, 5, &sxy5, &swh5)
+			and equip_slot_rect(r, 7, &sxy7, &swh7) and equip_slot_rect(r, 9, &sxy9, &swh9) then
+			local sz: i32 = (swh0 & 0xFFFFFFFF) as i32
+			local hsz: i32 = sz / 2
+			local cx0: i32 = ((sxy0 & 0xFFFFFFFF) as i32) + hsz
+			local y_top: i32 = ((sxy0 >> 32) as i32) + hsz
+			local y_bot: i32 = ((sxy8 >> 32) as i32) + hsz
+			local x1: i32 = ((sxy1 & 0xFFFFFFFF) as i32) + hsz
+			local x10: i32 = ((sxy10 & 0xFFFFFFFF) as i32) + hsz
+			local y1: i32 = ((sxy1 >> 32) as i32) + hsz
+			local x3: i32 = ((sxy3 & 0xFFFFFFFF) as i32) + hsz
+			local x5: i32 = ((sxy5 & 0xFFFFFFFF) as i32) + hsz
+			local y2: i32 = ((sxy3 >> 32) as i32) + hsz
+			local y4: i32 = ((sxy7 >> 32) as i32) + hsz
+			// Center vertical spine (Head -> Feet)
+			swfb.draw_rect_filled(fb, cx0 - 2, y_top, 4, y_bot - y_top, 0xFF28221A)
+			swfb.draw_rect_filled(fb, cx0 - 1, y_top, 2, y_bot - y_top, 0xFF4C4338)
+			// Left arm vertical (Weapon -> Hands) & Right arm vertical (Shield -> Ring)
+			swfb.draw_rect_filled(fb, x3 - 2, y2, 4, y4 - y2, 0xFF28221A)
+			swfb.draw_rect_filled(fb, x3 - 1, y2, 2, y4 - y2, 0xFF4C4338)
+			swfb.draw_rect_filled(fb, x5 - 2, y2, 4, y4 - y2, 0xFF28221A)
+			swfb.draw_rect_filled(fb, x5 - 1, y2, 2, y4 - y2, 0xFF4C4338)
+			// Upper crossbar (Cape <-> Neck <-> Ammo)
+			swfb.draw_rect_filled(fb, x1, y1 - 2, x10 - x1, 4, 0xFF28221A)
+			swfb.draw_rect_filled(fb, x1, y1 - 1, x10 - x1, 2, 0xFF4C4338)
+			// Middle crossbar (Weapon <-> Body <-> Shield)
+			swfb.draw_rect_filled(fb, x3, y2 - 2, x5 - x3, 4, 0xFF28221A)
+			swfb.draw_rect_filled(fb, x3, y2 - 1, x5 - x3, 2, 0xFF4C4338)
 		end
-		local col_w: i32 = (r.w - 6) / 2
-		local row_h: i32 = eh / 6
-		if row_h < 12 then
-			row_h = 12
-		end
+
+		// 2. Render all 11 Build 578 paperdoll slots with sprite 170 box, silhouette icon (156..166), or 3D item icon
+		local tot_a: i32 = 0
+		local tot_s: i32 = 0
+		local tot_d: i32 = 0
 		local i: u32 = 0
 		while i < 11 do
-			local c: i32 = (i % 2) as i32
-			local row: i32 = (i / 2) as i32
-			local ex: i32 = r.x + 3 + c * col_w
-			local ey: i32 = ey0 + row * row_h
-			if ey + row_h <= r.y + r.h then
-				swfb.draw_rect_filled(fb, ex, ey, col_w - 2, row_h - 2, COL_SLOT_BG)
-				swfb.draw_rect_outline(fb, ex, ey, col_w - 2, row_h - 2, COL_BORDER)
-				local ty: i32 = assets.assets_center_y(fp, ey, row_h - 2)
-				local sname: *const u8 = equip_slot_name(i)
-				assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(ex + 4, ty), ex + col_w - 4, sname, COL_TEXT_GOLD)
-				local eq_id: u32 = 0
-				if nc ~= nil then
-					eq_id = nc.equip_id[i as usize]
-				end
-				if eq_id ~= 0 then
-					local vw: i32 = assets.assets_measure_u32(fp, eq_id)
-					local vx: i32 = ex + (col_w - 2) - vw - 4
-					if vx < ex + 38 then vx = ex + 38 end
-					ui_u32(fb, bank, vx, ty, eq_id, COL_TEXT_GREEN)
+			local xy: u64 = 0
+			local wh: u64 = 0
+			if equip_slot_rect(r, i, &xy, &wh) then
+				local ex: i32 = (xy & 0xFFFFFFFF) as i32
+				local ey: i32 = (xy >> 32) as i32
+				local sz: i32 = (wh & 0xFFFFFFFF) as i32
+				if has_eq_sp then
+					assets.assets_blit_sprite_clipped(fb, ex + sz / 2, ey + sz / 2, &bank.sp_equip_box, assets.assets_pack_xy(ex, ey), wh)
 				else
-					local dw: i32 = assets.assets_measure_text(fp, "-")
-					ui_text(fb, bank, ex + (col_w - 2) - dw - 6, ty, "-", COL_TEXT_MUTED)
+					swfb.draw_rect_filled(fb, ex, ey, sz, sz, COL_SLOT_BG)
+					swfb.draw_rect_outline(fb, ex, ey, sz, sz, COL_BORDER_HI)
+				end
+				local eq_id: u32 = 0
+				local eq_amt: u32 = 0
+				if nc ~= nil then
+					eq_id  = nc.equip_id[i as usize]
+					eq_amt = nc.equip_amt[i as usize]
+				end
+				if eq_id ~= 0 and eq_amt > 0 then
+					local ia, is_v = ui_item_offence(eq_id)
+					tot_a += ia
+					tot_s += is_v
+					tot_d += ui_item_defence(eq_id)
+					draw_item_in_slot(fb, bank, eq_id, ex, ey, wh)
+					if eq_amt > 1 then
+						draw_stack_count(fb, bank, ex + 2, ey + 1, eq_amt)
+					end
+				elseif has_eq_sp and bank.sp_equip_icons[i as usize].loaded ~= 0 then
+					assets.assets_blit_sprite_clipped(fb, ex + sz / 2, ey + sz / 2, &bank.sp_equip_icons[i as usize], assets.assets_pack_xy(ex + 1, ey + 1), assets.assets_pack_wh(sz - 2, sz - 2))
+				else
+					local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+					local ty: i32 = assets.assets_center_y(fp, ey, sz)
+					assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(ex + 2, ty), ex + sz - 2, equip_slot_name(i), COL_TEXT_MUTED)
 				end
 			end
 			i += 1
 		end
 
-		// Weapon 3D icon preview strip at bottom when weapon equipped, plus remove hint when any slot occupied
-		local any_eq: bool = false
-		if nc ~= nil then
-			local ei: u32 = 0
-			while ei < 11 do
-				if nc.equip_id[ei as usize] ~= 0 and nc.equip_amt[ei as usize] > 0 then
-					any_eq = true
-					break
-				end
-				ei += 1
-			end
-		end
-		if r.h >= 124 and nc ~= nil and nc.equip_id[3] ~= 0 then
-			local wy: i32 = r.y + r.h - 32
-			swfb.draw_rect_filled(fb, r.x + 4, wy, r.w - 8, 30, COL_SLOT_BG)
-			swfb.draw_rect_outline(fb, r.x + 4, wy, r.w - 8, 30, COL_BORDER_HI)
-			draw_item_in_slot(fb, bank, nc.equip_id[3], r.x + 6, wy + 1, assets.assets_pack_wh(36, 28))
-			ui_text(fb, bank, r.x + 46, wy + 2, "Weapon:", COL_TEXT_GOLD)
-			ui_u32(fb, bank, r.x + 94, wy + 2, nc.equip_id[3], COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 46, wy + 15, "Click to remove", COL_TEXT_MUTED)
-		elseif r.h >= 124 and any_eq then
-			ui_text(fb, bank, r.x + 6, r.y + r.h - 16, "Click to remove", COL_TEXT_MUTED)
+		// 3. Live Equipment Bonus footer strip (Atk / Str / Def)
+		if r.h >= 140 then
+			local fy: i32 = r.y + r.h - 20
+			swfb.draw_rect_filled(fb, r.x + 6, fy - 2, r.w - 12, 18, 0xFF28221A)
+			swfb.draw_rect_outline(fb, r.x + 6, fy - 2, r.w - 12, 18, COL_BORDER)
+			local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+			local ty: i32 = assets.assets_center_y(fp, fy - 2, 18)
+			local bx: i32 = r.x + 12
+			local sec_w: i32 = (r.w - 24) / 3
+			local da: u32 = 0; if tot_a > 0 then da = tot_a as u32 end
+			local ds: u32 = 0; if tot_s > 0 then ds = tot_s as u32 end
+			local dd: u32 = 0; if tot_d > 0 then dd = tot_d as u32 end
+			ui_text(fb, bank, bx, ty, "Atk:", COL_TEXT_ORANGE)
+			local aw: i32 = assets.assets_measure_text(fp, "Atk:")
+			ui_u32(fb, bank, bx + aw + 2, ty, da, COL_TEXT_GOLD)
+
+			ui_text(fb, bank, bx + sec_w, ty, "Str:", COL_TEXT_ORANGE)
+			local sw_t: i32 = assets.assets_measure_text(fp, "Str:")
+			ui_u32(fb, bank, bx + sec_w + sw_t + 2, ty, ds, COL_TEXT_GOLD)
+
+			ui_text(fb, bank, bx + sec_w * 2, ty, "Def:", COL_TEXT_ORANGE)
+			local dw: i32 = assets.assets_measure_text(fp, "Def:")
+			ui_u32(fb, bank, bx + sec_w * 2 + dw + 2, ty, dd, COL_TEXT_GOLD)
 		end
 	end
 
@@ -855,43 +1051,23 @@ region text
 		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) then
 			return 0
 		end
-		// Check bottom Weapon preview strip first when weapon is equipped (only when tall enough not to overlap row 4..5)
-		if r.h >= 124 and nc.equip_id[3] ~= 0 and nc.equip_amt[3] > 0 then
-			local wy: i32 = r.y + r.h - 32
-			if pt_in_rect(mx, my, r.x + 4, wy, r.w - 8, 30) then
-				if out_slot ~= nil then
-					out_slot[0] = 3
-				end
-				return nc.equip_id[3]
-			end
-		end
-		local ey0: i32 = r.y + 18
-		local eh: i32 = r.h - 52
-		if eh < 36 then
-			eh = r.h - 20
-		end
-		local col_w: i32 = (r.w - 6) / 2
-		local row_h: i32 = eh / 6
-		if row_h < 12 then
-			row_h = 12
-		end
-		if col_w < 8 then
-			return 0
-		end
 		local i: u32 = 0
 		while i < 11 do
-			local c: i32 = (i % 2) as i32
-			local row: i32 = (i / 2) as i32
-			local ex: i32 = r.x + 3 + c * col_w
-			local ey: i32 = ey0 + row * row_h
-			if ey + row_h <= r.y + r.h and pt_in_rect(mx, my, ex, ey, col_w - 2, row_h - 2) then
-				if nc.equip_amt[i as usize] > 0 and nc.equip_id[i as usize] > 0 then
-					if out_slot ~= nil then
-						out_slot[0] = i as u8
+			local xy: u64 = 0
+			local wh: u64 = 0
+			if equip_slot_rect(&r, i, &xy, &wh) then
+				local ex: i32 = (xy & 0xFFFFFFFF) as i32
+				local ey: i32 = (xy >> 32) as i32
+				local sz: i32 = (wh & 0xFFFFFFFF) as i32
+				if pt_in_rect(mx, my, ex, ey, sz, sz) then
+					if nc.equip_amt[i as usize] > 0 and nc.equip_id[i as usize] > 0 then
+						if out_slot ~= nil then
+							out_slot[0] = i as u8
+						end
+						return nc.equip_id[i as usize]
 					end
-					return nc.equip_id[i as usize]
+					return 0
 				end
-				return 0
 			end
 			i += 1
 		end
@@ -1015,7 +1191,7 @@ region text
 							return UI_ACT_NONE
 						end
 						local iid: u32 = nc.inv_id[slot]
-						local has_primary: bool = iid == 1321 or iid == 1333 or iid == 4151 or iid == 14484 or iid == 2568 or iid == 1205 or iid == 1351 or iid == 1265 or iid == 1061 or iid == 315 or iid == 333 or iid == 379 or iid == 385 or iid == 15272 or iid == 2309 or iid == 1891 or iid == 1965 or iid == 526 or iid == 536 or iid == 1511 or iid == 1521 or iid == 1519 or iid == 1515 or iid == 1513
+						local has_primary: bool = ui_item_has_primary_click(iid)
 						if has_primary then
 							ui.use_active = 0
 							ui.use_slot = 0xFF

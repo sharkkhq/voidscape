@@ -525,9 +525,20 @@ region text
 		return recolor_argb(src, target)
 	end
 
-	// ---- Player Mesh Rebuild (7 IdentiKit Parts + Optional Equipped Weapon + VSKIN CSR) ----
+	// ---- Player Mesh Rebuild (7 IdentiKit Parts + All 11 Equipped Gear Slots + VSKIN CSR) ----
 
-	export function char_rebuild_player_mesh(sc: *vpak_scene.VpakScene, app: *const CharAppearance, weapon_id: u32): bool
+	const WORN_MALE_MODEL_BASE: u32   = 940000
+	const WORN_FEMALE_MODEL_BASE: u32 = 960000
+
+	function is_full_helm_id(iid: u32): bool
+		return iid == 1155 or iid == 1153 or iid == 1163
+	end
+
+	function is_full_body_id(iid: u32): bool
+		return iid == 1117 or iid == 1115 or iid == 1127
+	end
+
+	export function char_rebuild_player_mesh_equip(sc: *vpak_scene.VpakScene, app: *const CharAppearance, equip_ids: *const u32): bool
 		if sc == nil or app == nil or sc.loaded == 0 then
 			return false
 		end
@@ -550,6 +561,17 @@ region text
 		smem.copy((&a) as *u8, app as *const u8, sizeof(CharAppearance))
 		char_appearance_sanitize(&a)
 
+		local eq: [11]u32
+		local ei0: usize = 0
+		while ei0 < 11 do
+			if equip_ids ~= (0 as *const u32) then
+				eq[ei0] = equip_ids[ei0]
+			else
+				eq[ei0] = 0
+			end
+			ei0 += 1
+		end
+
 		local dst: *rs578.Rs578Model = (stage_mem as u64) as *rs578.Rs578Model
 		smem.zero(dst as *u8, sizeof(rs578.Rs578Model))
 		local vm_i: usize = 0
@@ -562,7 +584,27 @@ region text
 		local dst_fc: u32 = 0
 		local slot: u32 = 0
 		while slot < 7 do
-			local mid: u32 = part_model_id(&a, slot)
+			// Hide base IdentiKit body parts covered by equipped armor (head/jaw/torso/arms/hands/legs/feet)
+			local skip_part: bool = false
+			if slot == 0 and eq[0] ~= 0 then
+				skip_part = true // Helm covers hair/head
+			elseif slot == 1 and is_full_helm_id(eq[0]) then
+				skip_part = true // Full helm covers jaw/beard
+			elseif slot == 2 and eq[4] ~= 0 then
+				skip_part = true // Body armor covers torso
+			elseif slot == 3 and is_full_body_id(eq[4]) then
+				skip_part = true // Platebody includes full sleeves/arms
+			elseif slot == 4 and eq[7] ~= 0 then
+				skip_part = true // Gloves cover hands
+			elseif slot == 5 and eq[6] ~= 0 then
+				skip_part = true // Platelegs/chaps cover legs
+			elseif slot == 6 and eq[8] ~= 0 then
+				skip_part = true // Boots cover feet
+			end
+			local mid: u32 = 0
+			if not skip_part then
+				mid = part_model_id(&a, slot)
+			end
 			if mid ~= 0 then
 				if vpak_scene.vpak_unpack_model(&sc.arc, mid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP) then
 					local has_vskin: bool = false
@@ -587,10 +629,12 @@ region text
 						dst.vx[dvi] = tmp_m.vx[svi]
 						dst.vy[dvi] = tmp_m.vy[svi]
 						dst.vz[dvi] = tmp_m.vz[svi]
-						if has_vskin and vi < svc then
-							vskin_merged[dvi] = vskin_part[4 + svi]
-						else
-							vskin_merged[dvi] = 255
+						if dvi < 1024 then
+							if has_vskin and vi < svc then
+								vskin_merged[dvi] = vskin_part[4 + svi]
+							else
+								vskin_merged[dvi] = 255
+							end
 						end
 						vi += 1
 					end
@@ -619,65 +663,85 @@ region text
 			slot += 1
 		end
 
-		// Merge equipped weapon directly into player mesh so weapon vertices share exact body pivots.
-		local wmid: u32 = 0
-		if weapon_id == 1321 then
-			wmid = 490
-		elseif weapon_id == 1333 then
-			wmid = 48112
-		end
-		if wmid ~= 0 then
-			if vpak_scene.vpak_unpack_model(&sc.arc, wmid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP) then
-				local whas_vskin: bool = false
-				local wsvc: u32 = 0
-				local wgot_vs: isize = vpak.vpak_extract_chunk(&sc.arc, rpak.RPAK_TYPE_VSKIN, wmid, vskin_part, SCRATCH_VSKIN_P_CAP)
-				if wgot_vs >= 4 then
-					wsvc = rd_le16(vskin_part as *const u8, 0) as u32
-					if wsvc > 0 and (4 + (wsvc as usize)) <= (wgot_vs as usize) then
-						whas_vskin = true
+		// Merge ALL equipped worn models (Head, Cape, Neck, Weapon, Body, Shield, Legs, Hands, Feet) + VSKIN weights!
+		local eq_s: usize = 0
+		while eq_s < 9 do
+			local iid: u32 = eq[eq_s]
+			if iid ~= 0 then
+				local wmid: u32 = 0
+				local unpacked: bool = false
+				if a.gender ~= 0 then
+					wmid = WORN_FEMALE_MODEL_BASE + iid
+					unpacked = vpak_scene.vpak_unpack_model(&sc.arc, wmid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP)
+				end
+				if not unpacked then
+					wmid = WORN_MALE_MODEL_BASE + iid
+					unpacked = vpak_scene.vpak_unpack_model(&sc.arc, wmid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP)
+				end
+				if not unpacked and eq_s == 3 then
+					if iid == 1321 then
+						wmid = 490
+						unpacked = vpak_scene.vpak_unpack_model(&sc.arc, wmid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP)
+					elseif iid == 1333 then
+						wmid = 48112
+						unpacked = vpak_scene.vpak_unpack_model(&sc.arc, wmid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP)
 					end
 				end
-
-				local wadd_vc: u32 = tmp_m.vert_count as u32
-				if dst_vc + wadd_vc > rs578.RS578_MAX_VERTS then
-					wadd_vc = rs578.RS578_MAX_VERTS - dst_vc
-				end
-
-				local wvi: u32 = 0
-				while wvi < wadd_vc do
-					local dvi: usize = (dst_vc + wvi) as usize
-					local svi: usize = wvi as usize
-					dst.vx[dvi] = tmp_m.vx[svi]
-					dst.vy[dvi] = tmp_m.vy[svi]
-					dst.vz[dvi] = tmp_m.vz[svi]
-					if whas_vskin and wvi < wsvc then
-						vskin_merged[dvi] = vskin_part[4 + svi]
-					else
-						vskin_merged[dvi] = 255
+				if unpacked then
+					local whas_vskin: bool = false
+					local wsvc: u32 = 0
+					local wgot_vs: isize = vpak.vpak_extract_chunk(&sc.arc, rpak.RPAK_TYPE_VSKIN, wmid, vskin_part, SCRATCH_VSKIN_P_CAP)
+					if wgot_vs >= 4 then
+						wsvc = rd_le16(vskin_part as *const u8, 0) as u32
+						if wsvc > 0 and (4 + (wsvc as usize)) <= (wgot_vs as usize) then
+							whas_vskin = true
+						end
 					end
-					wvi += 1
-				end
 
-				local wpfc: u32 = tmp_m.face_count as u32
-				local wfi: u32 = 0
-				while wfi < wpfc and dst_fc < rs578.RS578_MAX_FACES do
-					local sfi: usize = wfi as usize
-					local fa: u32 = tmp_m.fa[sfi] as u32
-					local fb: u32 = tmp_m.fb[sfi] as u32
-					local fc: u32 = tmp_m.fc[sfi] as u32
-					if fa < wadd_vc and fb < wadd_vc and fc < wadd_vc then
-						local dfi: usize = dst_fc as usize
-						dst.fa[dfi] = (dst_vc + fa) as u16
-						dst.fb[dfi] = (dst_vc + fb) as u16
-						dst.fc[dfi] = (dst_vc + fc) as u16
-						dst.face_rgb[dfi] = tmp_m.face_rgb[sfi]
-						dst_fc += 1
+					local wadd_vc: u32 = tmp_m.vert_count as u32
+					if dst_vc + wadd_vc > rs578.RS578_MAX_VERTS then
+						wadd_vc = rs578.RS578_MAX_VERTS - dst_vc
 					end
-					wfi += 1
-				end
 
-				dst_vc += wadd_vc
+					local wvi: u32 = 0
+					while wvi < wadd_vc do
+						local dvi: usize = (dst_vc + wvi) as usize
+						local svi: usize = wvi as usize
+						dst.vx[dvi] = tmp_m.vx[svi]
+						dst.vy[dvi] = tmp_m.vy[svi]
+						dst.vz[dvi] = tmp_m.vz[svi]
+						if dvi < 1024 then
+							if whas_vskin and wvi < wsvc then
+								vskin_merged[dvi] = vskin_part[4 + svi]
+							else
+								vskin_merged[dvi] = 255
+							end
+						end
+						wvi += 1
+					end
+
+					local wpfc: u32 = tmp_m.face_count as u32
+					local wfi: u32 = 0
+					while wfi < wpfc and dst_fc < rs578.RS578_MAX_FACES do
+						local sfi: usize = wfi as usize
+						local fa: u32 = tmp_m.fa[sfi] as u32
+						local fb: u32 = tmp_m.fb[sfi] as u32
+						local fc: u32 = tmp_m.fc[sfi] as u32
+						if fa < wadd_vc and fb < wadd_vc and fc < wadd_vc then
+							local dfi: usize = dst_fc as usize
+							dst.fa[dfi] = (dst_vc + fa) as u16
+							dst.fb[dfi] = (dst_vc + fb) as u16
+							dst.fc[dfi] = (dst_vc + fc) as u16
+							dst.face_rgb[dfi] = tmp_m.face_rgb[sfi]
+							dst_fc += 1
+						end
+						wfi += 1
+					end
+
+					dst_vc += wadd_vc
+				end
 			end
+			eq_s += 1
 		end
 
 		dst.vert_count = dst_vc as u16
@@ -700,9 +764,11 @@ region text
 			end
 			if sc.player_merged ~= nil and sc.csr_player ~= nil then
 				smem.copy(sc.player_merged as *u8, dst as *const u8, sizeof(rs578.Rs578Model))
-				skel.skel_build_csr(vskin_merged as *const u8, dst_vc as u16, sc.csr_player)
+				local csr_vc: u32 = dst_vc
+				if csr_vc > 1024 then csr_vc = 1024 end
+				skel.skel_build_csr(vskin_merged as *const u8, csr_vc as u16, sc.csr_player)
 				sc.player_prev_vc = 0
-				sc.player_weapon_id = weapon_id
+				sc.player_weapon_id = eq[3]
 				ok = true
 			end
 		end
@@ -710,6 +776,17 @@ region text
 		vm.free(stage_mem, VPAK_TMP_MODEL_BYTES)
 		vm.free(scratch, REBUILD_SCRATCH_BYTES)
 		return ok
+	end
+
+	export function char_rebuild_player_mesh(sc: *vpak_scene.VpakScene, app: *const CharAppearance, weapon_id: u32): bool
+		local eq: [11]u32
+		local i: usize = 0
+		while i < 11 do
+			eq[i] = 0
+			i += 1
+		end
+		eq[3] = weapon_id
+		return char_rebuild_player_mesh_equip(sc, app, &eq[0])
 	end
 
 	// ---- Offscreen 192x240 Live 3D Character Preview ----

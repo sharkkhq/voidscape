@@ -542,6 +542,37 @@ region text
 		end
 		if not saw_p_dying or not saw_p_resp then return 120 end
 
+		// =====================================================================
+		// GATE 10: Full 11-Slot Equipment (Weapons, Armor, Shield, 2H Swap, Stackable Ammo Merge & Unequip)
+		// =====================================================================
+		// Seed inventory with Helm (1155), Platebody (1117), Wooden Shield (1171), Dragon Claws 2H (14484), Arrows (882 x10 + x15)
+		sim.players[pid_cur].inv_slots[10].item_id = 1155;  sim.players[pid_cur].inv_slots[10].amount = 1
+		sim.players[pid_cur].inv_slots[11].item_id = 1117;  sim.players[pid_cur].inv_slots[11].amount = 1
+		sim.players[pid_cur].inv_slots[12].item_id = 1171;  sim.players[pid_cur].inv_slots[12].amount = 1
+		sim.players[pid_cur].inv_slots[13].item_id = 14484; sim.players[pid_cur].inv_slots[13].amount = 1
+		sim.players[pid_cur].inv_slots[14].item_id = 882;   sim.players[pid_cur].inv_slots[14].amount = 10
+		sim.players[pid_cur].inv_slots[15].item_id = 882;   sim.players[pid_cur].inv_slots[15].amount = 15
+		sim.players[pid_cur].inv.used_slots += 6
+		// Equip Helm (slot 0), Body (slot 4), Shield (slot 5) via C2S_ITEM_ACTION primary
+		if not netc.net_client_send_item_action(c, 0, 10, 1, 1155) then return 128 end
+		if not netc.net_client_send_item_action(c, 0, 11, 1, 1117) then return 128 end
+		if not netc.net_client_send_item_action(c, 0, 12, 1, 1171) then return 128 end
+		t += 10_000_000; pump_once(c, r, t)
+		if c.equip_id[0] ~= 1155 or c.equip_id[4] ~= 1117 or c.equip_id[5] ~= 1171 then return 129 end
+		// Equip 2H Dragon claws (14484) -> MUST equip into slot 3 AND auto-unequip Wooden shield from slot 5!
+		if not netc.net_client_send_item_action(c, 0, 13, 1, 14484) then return 130 end
+		t += 10_000_000; pump_once(c, r, t)
+		if c.equip_id[3] ~= 14484 or c.equip_id[5] ~= 0 then return 131 end
+		// Equip Bronze arrows x10 then x15 -> MUST merge into 25 in Ammo slot (10)!
+		if not netc.net_client_send_item_action(c, 0, 14, 1, 882) then return 132 end
+		if not netc.net_client_send_item_action(c, 0, 15, 1, 882) then return 132 end
+		t += 10_000_000; pump_once(c, r, t)
+		if c.equip_id[10] ~= 882 or c.equip_amt[10] ~= 25 then return 133 end
+		// Unequip Platebody from slot 4 -> returns to inventory cleanly!
+		if not netc.net_client_send_item_action(c, 1, 4, 3, 1117) then return 134 end
+		t += 10_000_000; pump_once(c, r, t)
+		if c.equip_id[4] ~= 0 then return 135 end
+
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)
 		world.world_free_doors(w)
@@ -552,7 +583,7 @@ region text
 		vm.free(smem_p, SIM_ALLOC_BYTES)
 		vm.free(wmem, world.WORLD_ALLOC_BYTES)
 
-		write_msg("[PASS] test_walk_pred (9 gates: 0ms run/odd-step, 20+300-click LWW+254w, door slam, stance XP, NPC retal/death/drops, player respawn)\n")
+		write_msg("[PASS] test_walk_pred (10 gates: 0ms run/odd-step, 20+300-click LWW+254w, door slam, stance XP, NPC retal/death/drops, player respawn, 11-slot equip+2H+ammo)\n")
 		return 0
 	end
 
