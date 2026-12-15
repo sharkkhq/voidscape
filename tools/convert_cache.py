@@ -66,6 +66,11 @@ CORE_VSKIN_MODEL_IDS = (
     48112,  # Rune scimitar
 )
 
+IDENTIKIT_HEAD_MODEL_IDS: Set[int] = {
+    230, 210, 214, 217, 223, 215, 235, 206,
+    403, 378, 387, 390, 393, 399, 391, 408,
+}
+
 # Curated Build 578 Character Creation IdentiKit single-part models (both MODEL(24) & VSKIN(30))
 IDENTIKIT_SINGLE_MODEL_IDS = (
     # Male Hair (8)
@@ -1673,6 +1678,73 @@ def decode_model_parts(
         face_argb[fi] = argb
 
     return vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups
+
+
+def enhance_head_eyes(
+    vx: List[int],
+    vy: List[int],
+    vz: List[int],
+    fa: List[int],
+    fb: List[int],
+    fc_arr: List[int],
+    face_argb: List[int],
+    vgroups: List[int],
+) -> None:
+    """Replace pitch-black (#000000) RS2 eye-socket voids on player/NPC heads with warm-white sclera + shaded dark iris."""
+    eye_tris = []
+    for fi, col in enumerate(face_argb):
+        if col == 0xFF000000:
+            a, b, c = fa[fi], fb[fi], fc_arr[fi]
+            cy = (vy[a] + vy[b] + vy[c]) / 3.0
+            if cy < -155.0:
+                eye_tris.append(fi)
+    if not eye_tris:
+        return
+    sides: Dict[str, List[int]] = {"L": [], "R": []}
+    for fi in eye_tris:
+        a, b, c = fa[fi], fb[fi], fc_arr[fi]
+        cx = (vx[a] + vx[b] + vx[c]) / 3.0
+        sides["L" if cx < 0.0 else "R"].append(fi)
+    for flist in sides.values():
+        if not flist:
+            continue
+        verts: Set[int] = set()
+        nx_s, ny_s, nz_s = 0.0, 0.0, 0.0
+        for fi in flist:
+            face_argb[fi] = 0xFFEAE6DC  # Warm off-white sclera
+            a, b, c = fa[fi], fb[fi], fc_arr[fi]
+            verts.update((a, b, c))
+            e1 = (vx[b] - vx[a], vy[b] - vy[a], vz[b] - vz[a])
+            e2 = (vx[c] - vx[a], vy[c] - vy[a], vz[c] - vz[a])
+            nx_s += e1[1] * e2[2] - e1[2] * e2[1]
+            ny_s += e1[2] * e2[0] - e1[0] * e2[2]
+            nz_s += e1[0] * e2[1] - e1[1] * e2[0]
+        nlen = (nx_s * nx_s + ny_s * ny_s + nz_s * nz_s) ** 0.5
+        if nlen < 1e-6:
+            nlen = 1.0
+        nx, ny, nz = nx_s / nlen, ny_s / nlen, nz_s / nlen
+        vlist = list(verts)
+        if len(vx) + len(vlist) > RS578_MAX_VERTS or len(fa) + len(flist) > RS578_MAX_FACES:
+            continue
+        ecx = sum(vx[v] for v in vlist) / len(vlist)
+        ecy = sum(vy[v] for v in vlist) / len(vlist)
+        ecz = sum(vz[v] for v in vlist) / len(vlist)
+        vmap: Dict[int, int] = {}
+        for v in vlist:
+            new_idx = len(vx)
+            vx.append(int(round(ecx + (vx[v] - ecx) * 0.54 + nx * 1.0)))
+            vy.append(int(round(ecy + (vy[v] - ecy) * 0.72 + ny * 1.0)))
+            vz.append(int(round(ecz + (vz[v] - ecz) * 0.54 + nz * 1.0)))
+            if v < len(vgroups):
+                vgroups.append(vgroups[v])
+            else:
+                vgroups.append(255)
+            vmap[v] = new_idx
+        for fi in flist:
+            fa.append(vmap[fa[fi]])
+            fb.append(vmap[fb[fi]])
+            fc_arr.append(vmap[fc_arr[fi]])
+            face_argb.append(0xFF282018)  # Shaded warm dark-brown iris/pupil
 
 
 def merge_model_parts(
@@ -3400,6 +3472,8 @@ def _pack_regions_and_scenery(
                 stats=model_stats,
             )
             if part is not None:
+                if mid in IDENTIKIT_HEAD_MODEL_IDS or vmodel_id >= 910000:
+                    enhance_head_eyes(*part)
                 decoded_parts.append(part)
         if not decoded_parts:
             skipped_models += 1

@@ -4679,7 +4679,7 @@ region text
                     if mmb_drag then
                         local ddx: f32 = (ev.a - drag_x) as f32
                         local ddy: f32 = (ev.b - drag_y) as f32
-                        cam_mod.camera_orbit(&cam, -ddx * 0.006, -ddy * 0.006)
+                        cam_mod.camera_orbit(&cam, -ddx * 0.006, ddy * 0.006)
                         drag_x = ev.a
                         drag_y = ev.b
                     end
@@ -5227,10 +5227,10 @@ region text
                 cam_mod.camera_orbit(&cam, 0.045, 0.0)
             end
             if key_up then
-                cam_mod.camera_orbit(&cam, 0.0, -0.03)
+                cam_mod.camera_orbit(&cam, 0.0, 0.03)
             end
             if key_down then
-                cam_mod.camera_orbit(&cam, 0.0, 0.03)
+                cam_mod.camera_orbit(&cam, 0.0, -0.03)
             end
 
             // Fresh timestamp before motion interpolation so newly arrived GPI steps begin moving immediately

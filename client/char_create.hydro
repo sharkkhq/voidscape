@@ -496,11 +496,12 @@ region text
 		local b: u32 = src & 0xFF
 		local lum: u32 = (r * 77 + g * 150 + b * 29) >> 8
 		local is_skin: bool = (r > 135 and g > 80 and r > (b + 22) and r >= g)
+		local is_eye_white: bool = (r > 205 and g > 200 and b > 190)
 		local target: u32 = 0
 		if slot == 0 or slot == 1 then
 			if is_skin then
 				target = palette_skin(app.col_skin)
-			elseif lum >= 42 then
+			elseif (not is_eye_white) and lum >= 48 then
 				target = palette_hair(app.col_hair)
 			end
 		elseif slot == 2 or slot == 3 then
