@@ -253,18 +253,15 @@ region text
 		// =====================================================================
 		// GATE 3: Stale-tick MOVE_NONE race
 		// Trigger a new walk right BEFORE an idle tick's S2C_GPI_SYNC arrives;
-		// ensure the stale MOVE_NONE (with old ack_walk_seq) does NOT abort pred!
+		// ensure the stale MOVE_NONE (with old wire_acked_count) does NOT abort pred!
 		// =====================================================================
-		local stale_seq: u8 = c.ack_walk_seq
-		// Simulate new walk B locally (seq != stale_seq) WITHOUT pumping it to server yet
-		local b_seq: u8 = stale_seq + 1
-		if b_seq == 0 then b_seq = 1 end
-		local b_dpk: u32 = (44 & 63) | ((40 & 63) << 8) | (1 << 16) | ((b_seq as u32) << 24)
+		local b_dpk: u32 = (44 & 63) | ((40 & 63) << 8) | (1 << 16)
 		if not wpred.walk_pred_begin_tile(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, mout.x, mout.z, b_dpk) then
 			return 40
 		end
+		pred.target_gen = c.wire_acked_count + 1
 		wpred.walk_pred_set_start_ns(&pred, t)
-		// Force a full idle server tick -> client receives MOVE_NONE with old ack_walk_seq == stale_seq!
+		// Force a full idle server tick -> client receives MOVE_NONE with old ack_walk_seq!
 		t += TICK_NS
 		pump_once(c, r, t)
 		wpred.walk_pred_step(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, t, 0.016, &mout)
@@ -381,6 +378,62 @@ region text
 			return 84
 		end
 
+		// =====================================================================
+		// GATE 7: 300-click extreme-delay wraparound & 254-slot bounded window
+		// Fire 300 clicks across 8-bit wrap (255 -> 1) BEFORE any server ack!
+		// Verify: in_flight capped at 254 (0 aliasing), click #300 coalesced,
+		//         never false-acked by #1..#254, flushes cleanly & converges to (20, 44)!
+		// =====================================================================
+		// Ensure window starts drained
+		t += TICK_NS
+		pump_once(c, r, t)
+		if netc.net_client_in_flight_walk_seqs(c as *const netc.NetClient) ~= 0 then return 90 end
+		local base_sent: u32 = c.wire_sent_count
+		local b_i: u32 = 1
+		while b_i <= 299 do
+			local bx: u32 = 16 + (b_i & 31)
+			local by: u32 = 16 + ((b_i >> 2) & 15)
+			if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (bx & 63) | ((by & 63) << 8) | (1 << 16), t) then
+				return 91
+			end
+			// Drain server rx buffer periodically WITHOUT advancing clock to tick time (simulates huge burst in 1 tick!)
+			if (b_i & 15) == 0 then
+				reactor.reactor_step(r, t, 0)
+			end
+			b_i += 1
+		end
+		// Click #300 -> final destination (20, 44)
+		if not send_and_begin_walk(c, &pred, cg as *const col.CollisionPlane, &mout, (20 & 63) | ((44 & 63) << 8) | (1 << 16), t) then
+			return 92
+		end
+		// Bounded window invariant: strictly 254 on wire, click #300 coalesced, target_gen = base_sent + 255!
+		if netc.net_client_in_flight_walk_seqs(c as *const netc.NetClient) ~= netc.MAX_UNACKED_WALK_SEQS then return 93 end
+		if c.pend_tx_kind ~= 1 then return 94 end
+		if pred.target_gen ~= base_sent + 255 then return 95 end
+
+		// Tick #1: server drains & acks click #254 -> client MUST NOT false-ack #300, AND MUST flush #300!
+		t += TICK_NS
+		pump_once(c, r, t)
+		if c.wire_acked_count ~= base_sent + 254 then return 96 end
+		if c.pend_tx_kind ~= 0 then return 97 end // #300 automatically flushed!
+		if c.wire_sent_count ~= base_sent + 255 then return 98 end
+		wpred.walk_pred_step(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, t, 0.016, &mout)
+		if pred.seq_acked ~= 0 then return 99 end // #254 MUST NOT false-ack #300!
+
+		// Run frames until #300 completes on BOTH server & client!
+		fi = 0
+		while fi < 900 do
+			t += FRAME_NS
+			local _j7: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
+			fi += 1
+		end
+		if c.wire_acked_count ~= base_sent + 255 then return 100 end
+		if netc.net_client_in_flight_walk_seqs(c as *const netc.NetClient) ~= 0 then return 101 end
+		if c.local_player.curr_x ~= 20 or c.local_player.curr_y ~= 44 then return 102 end
+		local e7x: f32 = mout.x - 20.5
+		local e7z: f32 = mout.z - 44.5
+		if e7x * e7x + e7z * e7z > 0.01 then return 103 end
+
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)
 		world.world_free_doors(w)
@@ -391,7 +444,7 @@ region text
 		vm.free(smem_p, SIM_ALLOC_BYTES)
 		vm.free(wmem, world.WORLD_ALLOC_BYTES)
 
-		write_msg("[PASS] test_walk_pred (0ms run/odd-step, 20-click LWW+C0, stale MOVE_NONE, door slam, 0ms door/NPC chase)\n")
+		write_msg("[PASS] test_walk_pred (0ms run/odd-step, 20-click LWW+C0, stale MOVE_NONE, door slam, 0ms door/NPC chase, 300-click 254-window)\n")
 		return 0
 	end
 

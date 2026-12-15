@@ -1802,6 +1802,9 @@ region text
 				local dy: u16 = (rx_pt[poff + 2] as u16) | ((rx_pt[poff + 3] as u16) << 8)
 				local rc: u8  = rx_pt[poff + 4] & 1
 				local seq: u8 = rx_pt[poff + 5]
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				// Last-write-wins intent latch: guarantees <= 1 BFS/player/tick AND zero silently dropped clicks at any CPS!
 				if dx < 64 and dy < 64 then
 					slot.latched_kind = LATCH_WALK
@@ -1809,9 +1812,7 @@ region text
 					slot.latched_x    = dx
 					slot.latched_y    = dy
 					slot.latched_id   = 0
-					slot.latched_meta = seq as u32
-				elseif seq ~= 0 then
-					slot.staged_walk_seq = seq
+					slot.latched_meta = 0
 				end
 				return 1
 			elseif hdr.opcode == proto.C2S_INTERACT_NPC then
@@ -1823,6 +1824,9 @@ region text
 				local op: u8       = raw_op & 0x3F
 				local run_ov: u8   = (raw_op >> 6) & 3
 				local seq: u8      = rx_pt[poff + 3]
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					// Never drop the player's latest intent under spam-click: latch for next tick!
 					slot.latched_kind = LATCH_INTERACT_NPC
@@ -1830,15 +1834,12 @@ region text
 					slot.latched_x    = npc_idx
 					slot.latched_y    = 0
 					slot.latched_id   = 0
-					slot.latched_meta = (run_ov as u32) | ((seq as u32) << 8)
+					slot.latched_meta = run_ov as u32
 					return 1
 				end
 				slot.latched_kind = LATCH_NONE
 				slot.walk_budget += 1
 				apply_run_override(r.world, slot.pid, run_ov)
-				if seq ~= 0 then
-					slot.staged_walk_seq = seq
-				end
 				return handle_interact_npc(r, slot, idx, npc_idx, op)
 			elseif hdr.opcode == proto.C2S_INTERACT_LOC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 10 then
@@ -1853,15 +1854,17 @@ region text
 				local run_ov: u8   = ((raw_pl >> 2) & 3) as u8
 				local opt: u32     = raw_opt & 3
 				local seq: u8      = (((raw_pl >> 4) & 0x0F) | (raw_opt & 0xF0)) as u8
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				if lx >= 64 or ly >= 64 then
-					if seq ~= 0 then slot.staged_walk_seq = seq end
 					return 1
 				end
 				local packed: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | ((pl & 3) << 16) | ((opt & 3) << 24)
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					slot.latched_kind = LATCH_INTERACT_LOC
 					slot.latched_opt  = run_ov
-					slot.latched_x    = seq as u16
+					slot.latched_x    = 0
 					slot.latched_y    = 0
 					slot.latched_id   = obj_id
 					slot.latched_meta = packed
@@ -1870,9 +1873,6 @@ region text
 				slot.latched_kind = LATCH_NONE
 				slot.walk_budget += 1
 				apply_run_override(r.world, slot.pid, run_ov)
-				if seq ~= 0 then
-					slot.staged_walk_seq = seq
-				end
 				return handle_interact_loc(r, slot, idx, obj_id, packed)
 			elseif hdr.opcode == proto.C2S_ATTACK_NPC then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 4 then
@@ -1882,21 +1882,21 @@ region text
 				local npc_idx: u16 = (rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)
 				local run_ov: u8   = rx_pt[poff + 2] & 3
 				local seq: u8      = rx_pt[poff + 3]
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					slot.latched_kind = LATCH_ATTACK_NPC
 					slot.latched_opt  = run_ov
 					slot.latched_x    = npc_idx
 					slot.latched_y    = 0
 					slot.latched_id   = 0
-					slot.latched_meta = seq as u32
+					slot.latched_meta = 0
 					return 1
 				end
 				slot.latched_kind = LATCH_NONE
 				slot.walk_budget += 1
 				apply_run_override(r.world, slot.pid, run_ov)
-				if seq ~= 0 then
-					slot.staged_walk_seq = seq
-				end
 				if r.sim ~= (0 as *gameplay.SimWorld) then
 					gameplay.sim_handle_attack_npc(r.sim, r.world, slot.pid, npc_idx)
 				end
@@ -2345,28 +2345,20 @@ region text
 					local lk: u8 = lslot.latched_kind
 					lslot.latched_kind = LATCH_NONE
 					if lk == LATCH_WALK then
-						local lseq: u8 = (lslot.latched_meta & 0xFF) as u8
-						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
 						world.world_queue_walk(r.world, lslot.pid, lslot.latched_x, lslot.latched_y, lslot.latched_opt)
 					elseif lk == LATCH_INTERACT_NPC then
 						local lrun: u8 = (lslot.latched_meta & 3) as u8
-						local lseq: u8 = ((lslot.latched_meta >> 8) & 0xFF) as u8
 						apply_run_override(r.world, lslot.pid, lrun)
-						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
 						if handle_interact_npc(r, lslot, wi_r, lslot.latched_x, lslot.latched_opt) < 0 then
 							conn_close(r, wi_r)
 						end
 					elseif lk == LATCH_INTERACT_LOC then
-						local lseq: u8 = (lslot.latched_x & 0xFF) as u8
 						apply_run_override(r.world, lslot.pid, lslot.latched_opt)
-						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
 						if handle_interact_loc(r, lslot, wi_r, lslot.latched_id, lslot.latched_meta) < 0 then
 							conn_close(r, wi_r)
 						end
 					elseif lk == LATCH_ATTACK_NPC then
-						local lseq: u8 = (lslot.latched_meta & 0xFF) as u8
 						apply_run_override(r.world, lslot.pid, lslot.latched_opt)
-						if lseq ~= 0 then lslot.staged_walk_seq = lseq end
 						if r.sim ~= (0 as *gameplay.SimWorld) then
 							gameplay.sim_handle_attack_npc(r.sim, r.world, lslot.pid, lslot.latched_x)
 						end

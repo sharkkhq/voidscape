@@ -46,6 +46,7 @@ const PROBE_PERSIST_CAP: u32    = 5
 const PROBE_AUTH_RESURRECT: u32 = 6
 const PROBE_AUTH_FOOTGUN: u32   = 7
 const PROBE_LOGIN_OVERFLOW: u32 = 8
+const PROBE_SEQ_WRAP_ALIAS: u32 = 9
 
 // Invariant failure codes
 const INV_AEAD_CORRUPT_ACCEPTED: i32 = 101
@@ -58,6 +59,10 @@ const INV_PERSIST_CAP_1024: i32      = 402
 const INV_TOKEN_RESURRECT: i32       = 501
 const INV_AUTH_DISABLE_FOOTGUN: i32  = 502
 const INV_LOGIN_TX_OVERFLOW: i32     = 601
+const INV_SEQ_WINDOW_OVERFLOW: i32   = 701
+const INV_SEQ_ALIAS_DETECTED: i32    = 702
+const INV_SEQ_FALSE_ACK: i32         = 703
+const INV_SEQ_CORRUPT_ACK: i32       = 704
 
 const MAX_MOVES: u32         = 64
 const NET_NODE_CAP: u32      = 8
@@ -167,6 +172,19 @@ struct SuiteCtx
 	p6_burst_conn:    u32
 	p6_world_players: u32
 	p6_attempted:     u32
+
+	// Probe 7 (run #9): 8-bit sequence wraparound & extreme ack delay aliasing proof
+	p7_clicks:        u32
+	p7_coalesced:     u32
+	p7_acks_applied:  u32
+	p7_corrupt_rej:   u32
+	p7_wraps:         u32
+	p7_max_inflight:  u32
+	p7_alias_hits:    u32
+	p7_false_acks:    u32
+	p7_delay_head:    u32
+	p7_delay_tail:    u32
+	p7_delay_gens:    [64]u32
 
 	blob_a:           persist.PlayerSaveBlob
 	blob_b:           persist.PlayerSaveBlob
@@ -675,6 +693,20 @@ region text
 			reset_probe_5b(ctx)
 		elseif ctx.probe_id == PROBE_LOGIN_OVERFLOW then
 			reset_probe_6(ctx)
+		elseif ctx.probe_id == PROBE_SEQ_WRAP_ALIAS then
+			smem.zero(ctx.cli as *u8, sizeof(netc.NetClient))
+			ctx.cli.connected = 1
+			ctx.cli.logged_in = 1
+			ctx.p7_clicks = 0
+			ctx.p7_coalesced = 0
+			ctx.p7_acks_applied = 0
+			ctx.p7_corrupt_rej = 0
+			ctx.p7_wraps = 0
+			ctx.p7_max_inflight = 0
+			ctx.p7_alias_hits = 0
+			ctx.p7_false_acks = 0
+			ctx.p7_delay_head = 0
+			ctx.p7_delay_tail = 0
 		end
 		return vt.VAPOR_OK
 	end
@@ -855,6 +887,207 @@ region text
 					end
 				end
 			end
+		elseif ctx.probe_id == PROBE_SEQ_WRAP_ALIAS then
+			local nc: *netc.NetClient = ctx.cli
+			if mv.kind == vt.MOVE_SPIKES then
+				// Burst 320 rapid clicks with ZERO acks arriving -> saturates 254-slot window across 8-bit wrap!
+				local n_burst: u32 = mv.param_u32
+				if n_burst == 0 then n_burst = 320 end
+				local bi: u32 = 0
+				while bi < n_burst do
+					local inf_b: u32 = netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient)
+					if inf_b >= netc.MAX_UNACKED_WALK_SEQS then
+						// Window full: coalesce into pend_tx (must never allocate an aliased 8-bit seq!)
+						nc.pend_tx_kind = 1
+						ctx.p7_coalesced += 1
+					else
+						nc.pend_tx_kind = 0
+						nc.wire_sent_count += 1
+						local s: u8 = netc.net_client_seq_for_wire_count(nc.wire_sent_count)
+						if s == 1 and nc.wire_sent_count > 1 then
+							ctx.p7_wraps += 1
+						end
+						nc.next_walk_seq = s
+						nc.last_walk_seq = s
+						// Record delayed server ack snapshot every 37th packet (simulates extreme delayed ack queue)
+						if ((nc.wire_sent_count % 37) == 0 or bi + 1 == n_burst) and ((ctx.p7_delay_tail - ctx.p7_delay_head) < 64) then
+							ctx.p7_delay_gens[(ctx.p7_delay_tail & 63) as usize] = nc.wire_sent_count
+							ctx.p7_delay_tail += 1
+						end
+					end
+					ctx.p7_clicks += 1
+					local inf_now: u32 = netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient)
+					if inf_now > ctx.p7_max_inflight then ctx.p7_max_inflight = inf_now end
+					if inf_now > netc.MAX_UNACKED_WALK_SEQS then
+						ctx.inv_code = INV_SEQ_WINDOW_OVERFLOW
+						break
+					end
+					bi += 1
+				end
+				// Verify pairwise uniqueness of EVERY active unacked 8-bit seq in (wire_acked_count .. wire_sent_count] + ack_walk_seq!
+				local seen: [256]u8
+				smem.zero(&seen[0], 256)
+				if nc.ack_walk_seq ~= 0 then
+					seen[nc.ack_walk_seq as usize] = 1
+				end
+				local g: u32 = nc.wire_acked_count + 1
+				while g <= nc.wire_sent_count do
+					local sg: u8 = netc.net_client_seq_for_wire_count(g)
+					if sg == 0 or seen[sg as usize] ~= 0 then
+						ctx.p7_alias_hits += 1
+						ctx.inv_code = INV_SEQ_ALIAS_DETECTED
+						break
+					end
+					seen[sg as usize] = 1
+					g += 1
+				end
+			elseif mv.kind == vt.MOVE_DISABLE then
+				// Exhaustively probe ALL 256 possible u8 ack values (0..255):
+				// every value OUTSIDE the active in-flight window MUST be strictly rejected!
+				local probe_a: u32 = 0
+				while probe_a < 256 do
+					local a8: u8 = probe_a as u8
+					// Check ground truth: is a8 actually inside (wire_acked_count .. wire_sent_count]?
+					local in_win: bool = false
+					local g_chk: u32 = nc.wire_acked_count + 1
+					while g_chk <= nc.wire_sent_count do
+						if netc.net_client_seq_for_wire_count(g_chk) == a8 then
+							in_win = true
+							break
+						end
+						g_chk += 1
+					end
+					if not in_win then
+						local saved_ack_cnt: u32 = nc.wire_acked_count
+						local saved_ack_seq: u8  = nc.ack_walk_seq
+						if netc.net_client_apply_ack_seq(nc, a8) then
+							ctx.inv_code = INV_SEQ_CORRUPT_ACK
+							break
+						end
+						if nc.wire_acked_count ~= saved_ack_cnt or nc.ack_walk_seq ~= saved_ack_seq then
+							ctx.inv_code = INV_SEQ_CORRUPT_ACK
+							break
+						end
+						ctx.p7_corrupt_rej += 1
+					end
+					probe_a += 1
+				end
+			elseif mv.kind == vt.MOVE_TRICK_ROOM then
+				// Release delayed server acks (FIFO + skipped server ticks) and assert exact ground-truth generation advance
+				// AND assert coalesced click (target_gen = wire_sent_count + 1) is NEVER false-acked by older clicks!
+				local target_coalesced: u32 = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
+				local had_pend: bool = nc.pend_tx_kind ~= 0
+				while ctx.p7_delay_head < ctx.p7_delay_tail do
+					local g_true: u32 = ctx.p7_delay_gens[(ctx.p7_delay_head & 63) as usize]
+					ctx.p7_delay_head += 1
+					if g_true > nc.wire_acked_count and g_true <= nc.wire_sent_count then
+						local ack_byte: u8 = netc.net_client_seq_for_wire_count(g_true)
+						if not netc.net_client_apply_ack_seq(nc, ack_byte) then
+							ctx.p7_false_acks += 1
+							ctx.inv_code = INV_SEQ_FALSE_ACK
+							break
+						end
+						if nc.wire_acked_count ~= g_true then
+							ctx.p7_false_acks += 1
+							ctx.inv_code = INV_SEQ_FALSE_ACK
+							break
+						end
+						// Older delayed acks MUST NEVER prematurely ack a coalesced click!
+						if had_pend and nc.wire_acked_count >= target_coalesced then
+							ctx.p7_false_acks += 1
+							ctx.inv_code = INV_SEQ_FALSE_ACK
+							break
+						end
+						ctx.p7_acks_applied += 1
+						// Duplicate idle echo of same ack_byte immediately after MUST be rejected!
+						if netc.net_client_apply_ack_seq(nc, ack_byte) then
+							ctx.inv_code = INV_SEQ_CORRUPT_ACK
+							break
+						end
+						// Auto-flush coalesced pending click as soon as window opens!
+						if nc.pend_tx_kind ~= 0 and netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient) < netc.MAX_UNACKED_WALK_SEQS then
+							nc.pend_tx_kind = 0
+							nc.wire_sent_count += 1
+							local sf: u8 = netc.net_client_seq_for_wire_count(nc.wire_sent_count)
+							if sf == 1 and nc.wire_sent_count > 1 then ctx.p7_wraps += 1 end
+							nc.next_walk_seq = sf
+							nc.last_walk_seq = sf
+							if nc.wire_sent_count ~= target_coalesced then
+								ctx.p7_false_acks += 1
+								ctx.inv_code = INV_SEQ_FALSE_ACK
+								break
+							end
+							had_pend = false
+						end
+					end
+				end
+				// Also drain tail to latest wire_sent_count (simulates final tick acking latest LWW intent)
+				if ctx.inv_code == 0 and nc.wire_acked_count < nc.wire_sent_count then
+					local final_g: u32 = nc.wire_sent_count
+					local final_s: u8 = netc.net_client_seq_for_wire_count(final_g)
+					if not netc.net_client_apply_ack_seq(nc, final_s) or nc.wire_acked_count ~= final_g then
+						ctx.p7_false_acks += 1
+						ctx.inv_code = INV_SEQ_FALSE_ACK
+					else
+						ctx.p7_acks_applied += 1
+					end
+				end
+			elseif mv.kind == vt.MOVE_PERISH_SONG then
+				// 10-wraparound endurance gauntlet (~2,550 clicks) with randomized delayed partial acks!
+				local rng_s: u64 = 0x9E3779B97F4A7C15 ^ (ctx.step_idx as u64)
+				local round: u32 = 0
+				while round < 40 and ctx.inv_code == 0 do
+					rng_s = rng_s * 6364136223846793005 + 1442695040888963407
+					local burst_n: u32 = 30 + (((rng_s >> 32) % 90) as u32)
+					local k: u32 = 0
+					while k < burst_n do
+						local inf_k: u32 = netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient)
+						if inf_k >= netc.MAX_UNACKED_WALK_SEQS then
+							nc.pend_tx_kind = 1
+							ctx.p7_coalesced += 1
+						else
+							nc.pend_tx_kind = 0
+							nc.wire_sent_count += 1
+							local sk: u8 = netc.net_client_seq_for_wire_count(nc.wire_sent_count)
+							if sk == 1 and nc.wire_sent_count > 1 then ctx.p7_wraps += 1 end
+							nc.next_walk_seq = sk
+							nc.last_walk_seq = sk
+						end
+						ctx.p7_clicks += 1
+						k += 1
+					end
+					// Every round, ack a partial delayed slice [1 .. in_flight] (never letting oldest alias!)
+					local inf_r: u32 = netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient)
+					if inf_r > ctx.p7_max_inflight then ctx.p7_max_inflight = inf_r end
+					if inf_r > netc.MAX_UNACKED_WALK_SEQS then
+						ctx.inv_code = INV_SEQ_WINDOW_OVERFLOW
+						break
+					end
+					if inf_r > 0 then
+						rng_s = rng_s * 6364136223846793005 + 1442695040888963407
+						local step_adv: u32 = 1 + (((rng_s >> 33) % (inf_r as u64)) as u32)
+						local g_ack: u32 = nc.wire_acked_count + step_adv
+						local a_b: u8 = netc.net_client_seq_for_wire_count(g_ack)
+						if not netc.net_client_apply_ack_seq(nc, a_b) or nc.wire_acked_count ~= g_ack then
+							ctx.p7_false_acks += 1
+							ctx.inv_code = INV_SEQ_FALSE_ACK
+							break
+						end
+						ctx.p7_acks_applied += 1
+						// Flush any coalesced click once space opens
+						if nc.pend_tx_kind ~= 0 and netc.net_client_in_flight_walk_seqs(nc as *const netc.NetClient) < netc.MAX_UNACKED_WALK_SEQS then
+							nc.pend_tx_kind = 0
+							nc.wire_sent_count += 1
+							local sfl: u8 = netc.net_client_seq_for_wire_count(nc.wire_sent_count)
+							if sfl == 1 and nc.wire_sent_count > 1 then ctx.p7_wraps += 1 end
+							nc.next_walk_seq = sfl
+							nc.last_walk_seq = sfl
+						end
+					end
+					round += 1
+				end
+			end
+			ctx.state_hash = vt.hash_mix_u64(ctx.state_hash, (ctx.p7_clicks as u64) | ((ctx.p7_wraps as u64) << 20) | ((ctx.p7_acks_applied as u64) << 32) | ((ctx.p7_corrupt_rej as u64) << 48))
 		end
 		return vt.VAPOR_OK
 	end
@@ -1260,6 +1493,36 @@ region text
 		close_probe_6_reactor(ctx)
 	end
 
+	function drive_probe_7(ctx: *SuiteCtx, cb: *const CbTable)
+		local m: *vt.VaporMove = ctx.in_moves
+		init_move(&m[0], vt.MOVE_SPIKES,      CAP_ID_SUT, 1, 1, 320) // 320-click burst across 254-window + wrap
+		init_move(&m[1], vt.MOVE_DISABLE,     CAP_ID_SUT, 2, 1, 0)   // exhaustive 0..255 out-of-window ack rejection
+		init_move(&m[2], vt.MOVE_TRICK_ROOM,  CAP_ID_SUT, 3, 1, 0)   // delayed FIFO/skipped acks + coalesced flush
+		init_move(&m[3], vt.MOVE_DISABLE,     CAP_ID_SUT, 4, 1, 0)   // exhaustive 0..255 rejection when idle
+		init_move(&m[4], vt.MOVE_PERISH_SONG, CAP_ID_SUT, 5, 1, 0)   // ~10 full 8-bit wraparounds under partial delayed acks
+		init_move(&m[5], vt.MOVE_TRICK_ROOM,  CAP_ID_SUT, 6, 1, 0)   // final drain & exact convergence check
+
+		ctx.probe_id = PROBE_SEQ_WRAP_ALIAS
+		run_probe_with_shrink(ctx, cb, "seq_wrap_alias", "/tmp/opencode/repro_net_seq_wrap_alias.toml", 0x5641504F52303039, 10 | (6 << 32))
+		write_cstr("         detail: clicks=")
+		write_u64(ctx.p7_clicks as u64)
+		write_cstr(" coalesced=")
+		write_u64(ctx.p7_coalesced as u64)
+		write_cstr(" wraps=")
+		write_u64(ctx.p7_wraps as u64)
+		write_cstr(" max_inflight=")
+		write_u64(ctx.p7_max_inflight as u64)
+		write_cstr(" acks=")
+		write_u64(ctx.p7_acks_applied as u64)
+		write_cstr(" corrupt_rej=")
+		write_u64(ctx.p7_corrupt_rej as u64)
+		write_cstr(" alias=")
+		write_u64(ctx.p7_alias_hits as u64)
+		write_cstr(" false_acks=")
+		write_u64(ctx.p7_false_acks as u64)
+		write_cstr(" repro=/tmp/opencode/repro_net_seq_wrap_alias.toml\n")
+	end
+
 	// ---- Entry Point ----
 
 	export function run_test(cb: *const CbTable): i64
@@ -1335,6 +1598,7 @@ region text
 		drive_probe_5a(ctx, cb)
 		drive_probe_5b(ctx, cb)
 		drive_probe_6(ctx, cb)
+		drive_probe_7(ctx, cb)
 
 		// Cleanup
 		close_probe_5b_reactor(ctx)

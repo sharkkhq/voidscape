@@ -63,6 +63,13 @@ const assert(offsetof(NetEntity, step_tick_ns) == 16)
 export const NET_CLIENT_ALLOC_BYTES: usize = 49152
 export const NET_CHAT_RING_CAP: u32        = 4
 export const NET_LOC_RING_CAP: u32         = 64
+export const MAX_UNACKED_WALK_SEQS: u32    = 254 // strict bound on 1..255 ring: mathematically guarantees 0 sequence aliasing!
+
+const PEND_TX_NONE: u8         = 0
+const PEND_TX_WALK: u8         = 1
+const PEND_TX_INTERACT_NPC: u8 = 2
+const PEND_TX_INTERACT_LOC: u8 = 3
+const PEND_TX_ATTACK_NPC: u8   = 4
 
 export struct NetClient
 	fd:               i64
@@ -144,8 +151,17 @@ export struct NetClient
 	chat_msgs:             [384]u8
 	loc_changes:           [64]proto.PktLocChange
 	rx_pt:                 [16384]u8
+	wire_sent_count:       u32
+	wire_acked_count:      u32
+	pend_tx_kind:          u8
+	pend_tx_opt:           u8
+	pend_tx_a:             u16
+	pend_tx_b:             u16
+	pend_tx_c:             u16
+	pend_tx_id:            u32
+	_seq_pad:              u32
 end
-const assert(sizeof(NetClient) == 37808)
+const assert(sizeof(NetClient) == 37832)
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
@@ -776,30 +792,66 @@ region text
 		return true
 	end
 
-	function alloc_walk_seq(nc: *NetClient): u8
-		local s: u8 = nc.next_walk_seq
-		if s == 0 or s == 255 then
-			s = 1
-		else
-			s = (s + 1) as u8
+	// Pure bijection for 1-based monotonic wire generation k -> 8-bit non-zero wire seq (1..255).
+	export function net_client_seq_for_wire_count(k: u32): u8
+		if k == 0 then
+			return 0
 		end
-		if s == nc.ack_walk_seq then
-			if s == 255 then
-				s = 1
-			else
-				s = (s + 1) as u8
-			end
-		end
-		nc.next_walk_seq = s
-		nc.last_walk_seq = s
-		return s
+		return (((k - 1) % 255) + 1) as u8
 	end
 
-	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
-		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+	function dist_mod255(base: u8, ack: u8): u32
+		if ack > base then
+			return (ack - base) as u32
+		elseif ack < base then
+			return (255 - (base as u32)) + (ack as u32)
+		end
+		return 0
+	end
+
+	export function net_client_in_flight_walk_seqs(nc: *const NetClient): u32
+		if nc == (0 as *const NetClient) or nc.wire_sent_count < nc.wire_acked_count then
+			return 0
+		end
+		return nc.wire_sent_count - nc.wire_acked_count
+	end
+
+	export function net_client_target_walk_gen(nc: *const NetClient): u32
+		if nc == (0 as *const NetClient) then
+			return 0
+		end
+		if nc.pend_tx_kind ~= PEND_TX_NONE then
+			return nc.wire_sent_count + 1
+		end
+		return nc.wire_sent_count
+	end
+
+	// Validates an incoming 8-bit S2C_ORBS_UPDATE ack byte against the bounded 254-slot in-flight window.
+	// Rejects duplicate idle echoes and out-of-window/corrupt seqs; advances monotonic wire_acked_count.
+	export function net_client_apply_ack_seq(nc: *NetClient, ack: u8): bool
+		if nc == (0 as *NetClient) or ack == 0 then
 			return false
 		end
-		local seq: u8 = alloc_walk_seq(nc)
+		if nc.wire_sent_count <= nc.wire_acked_count then
+			return false
+		end
+		local in_flight: u32 = nc.wire_sent_count - nc.wire_acked_count
+		local base: u8 = 255
+		if nc.wire_acked_count > 0 then
+			base = net_client_seq_for_wire_count(nc.wire_acked_count)
+		end
+		local adv: u32 = dist_mod255(base, ack)
+		if adv == 0 or adv > in_flight then
+			return false
+		end
+		nc.wire_acked_count += adv
+		nc.ack_walk_seq = ack
+		return true
+	end
+
+	function send_walk_raw(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
+		local next_k: u32 = nc.wire_sent_count + 1
+		local seq: u8 = net_client_seq_for_wire_count(next_k)
 		local payload: [6]u8
 		payload[0] = (dest_x & 0xFF) as u8
 		payload[1] = ((dest_x >> 8) & 0xFF) as u8
@@ -811,14 +863,15 @@ region text
 			disconnect_internal(nc, false)
 			return false
 		end
+		nc.wire_sent_count = next_k
+		nc.next_walk_seq   = seq
+		nc.last_walk_seq   = seq
 		return true
 	end
 
-	export function net_client_send_interact_npc_run(nc: *NetClient, npc_idx: u16, op: u8, run_ov: u8): bool
-		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
-			return false
-		end
-		local seq: u8 = alloc_walk_seq(nc)
+	function send_interact_npc_raw(nc: *NetClient, npc_idx: u16, op: u8, run_ov: u8): bool
+		local next_k: u32 = nc.wire_sent_count + 1
+		local seq: u8 = net_client_seq_for_wire_count(next_k)
 		local payload: [4]u8
 		payload[0] = (npc_idx & 0xFF) as u8
 		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
@@ -828,19 +881,15 @@ region text
 			disconnect_internal(nc, false)
 			return false
 		end
+		nc.wire_sent_count = next_k
+		nc.next_walk_seq   = seq
+		nc.last_walk_seq   = seq
 		return true
 	end
 
-	export function net_client_send_interact_npc(nc: *NetClient, npc_idx: u16, op: u8): bool
-		return net_client_send_interact_npc_run(nc, npc_idx, op, proto.RUN_OVERRIDE_NONE)
-	end
-
-	// plane_opt_run = (plane & 3) | ((run_ov & 3) << 2) | ((opt & 3) << 8)
-	export function net_client_send_interact_loc(nc: *NetClient, obj_id: u32, x: u16, y: u16, plane_opt: u16): bool
-		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
-			return false
-		end
-		local seq: u8 = alloc_walk_seq(nc)
+	function send_interact_loc_raw(nc: *NetClient, obj_id: u32, x: u16, y: u16, plane_opt: u16): bool
+		local next_k: u32 = nc.wire_sent_count + 1
+		local seq: u8 = net_client_seq_for_wire_count(next_k)
 		local pl: u8     = (plane_opt & 3) as u8
 		local run_ov: u8 = ((plane_opt >> 2) & 3) as u8
 		local opt: u8    = ((plane_opt >> 8) & 3) as u8
@@ -859,14 +908,15 @@ region text
 			disconnect_internal(nc, false)
 			return false
 		end
+		nc.wire_sent_count = next_k
+		nc.next_walk_seq   = seq
+		nc.last_walk_seq   = seq
 		return true
 	end
 
-	export function net_client_send_attack_npc_run(nc: *NetClient, npc_idx: u16, run_ov: u8): bool
-		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
-			return false
-		end
-		local seq: u8 = alloc_walk_seq(nc)
+	function send_attack_npc_raw(nc: *NetClient, npc_idx: u16, run_ov: u8): bool
+		local next_k: u32 = nc.wire_sent_count + 1
+		local seq: u8 = net_client_seq_for_wire_count(next_k)
 		local payload: [4]u8
 		payload[0] = (npc_idx & 0xFF) as u8
 		payload[1] = ((npc_idx >> 8) & 0xFF) as u8
@@ -876,7 +926,102 @@ region text
 			disconnect_internal(nc, false)
 			return false
 		end
+		nc.wire_sent_count = next_k
+		nc.next_walk_seq   = seq
+		nc.last_walk_seq   = seq
 		return true
+	end
+
+	function flush_pending_tx(nc: *NetClient): bool
+		local pk: u8 = nc.pend_tx_kind
+		if pk == PEND_TX_NONE then
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		if pk == PEND_TX_WALK then
+			return send_walk_raw(nc, nc.pend_tx_a, nc.pend_tx_b, nc.pend_tx_opt)
+		elseif pk == PEND_TX_INTERACT_NPC then
+			return send_interact_npc_raw(nc, nc.pend_tx_a, nc.pend_tx_opt, (nc.pend_tx_c & 3) as u8)
+		elseif pk == PEND_TX_INTERACT_LOC then
+			return send_interact_loc_raw(nc, nc.pend_tx_id, nc.pend_tx_a, nc.pend_tx_b, nc.pend_tx_c)
+		elseif pk == PEND_TX_ATTACK_NPC then
+			return send_attack_npc_raw(nc, nc.pend_tx_a, nc.pend_tx_opt)
+		end
+		return true
+	end
+
+	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if (nc.wire_sent_count - nc.wire_acked_count) >= MAX_UNACKED_WALK_SEQS then
+			// Bounded 254-slot window full under extreme ack delay: coalesce last-write-wins (0 aliasing, 0 block!)
+			nc.pend_tx_kind = PEND_TX_WALK
+			nc.pend_tx_opt  = run_ctrl & 1
+			nc.pend_tx_a    = dest_x
+			nc.pend_tx_b    = dest_y
+			nc.pend_tx_c    = 0
+			nc.pend_tx_id   = 0
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		return send_walk_raw(nc, dest_x, dest_y, run_ctrl)
+	end
+
+	export function net_client_send_interact_npc_run(nc: *NetClient, npc_idx: u16, op: u8, run_ov: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if (nc.wire_sent_count - nc.wire_acked_count) >= MAX_UNACKED_WALK_SEQS then
+			nc.pend_tx_kind = PEND_TX_INTERACT_NPC
+			nc.pend_tx_opt  = op & 0x3F
+			nc.pend_tx_a    = npc_idx
+			nc.pend_tx_b    = 0
+			nc.pend_tx_c    = (run_ov & 3) as u16
+			nc.pend_tx_id   = 0
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		return send_interact_npc_raw(nc, npc_idx, op, run_ov)
+	end
+
+	export function net_client_send_interact_npc(nc: *NetClient, npc_idx: u16, op: u8): bool
+		return net_client_send_interact_npc_run(nc, npc_idx, op, proto.RUN_OVERRIDE_NONE)
+	end
+
+	// plane_opt_run = (plane & 3) | ((run_ov & 3) << 2) | ((opt & 3) << 8)
+	export function net_client_send_interact_loc(nc: *NetClient, obj_id: u32, x: u16, y: u16, plane_opt: u16): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if (nc.wire_sent_count - nc.wire_acked_count) >= MAX_UNACKED_WALK_SEQS then
+			nc.pend_tx_kind = PEND_TX_INTERACT_LOC
+			nc.pend_tx_opt  = 0
+			nc.pend_tx_a    = x
+			nc.pend_tx_b    = y
+			nc.pend_tx_c    = plane_opt
+			nc.pend_tx_id   = obj_id
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		return send_interact_loc_raw(nc, obj_id, x, y, plane_opt)
+	end
+
+	export function net_client_send_attack_npc_run(nc: *NetClient, npc_idx: u16, run_ov: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if (nc.wire_sent_count - nc.wire_acked_count) >= MAX_UNACKED_WALK_SEQS then
+			nc.pend_tx_kind = PEND_TX_ATTACK_NPC
+			nc.pend_tx_opt  = run_ov & 3
+			nc.pend_tx_a    = npc_idx
+			nc.pend_tx_b    = 0
+			nc.pend_tx_c    = 0
+			nc.pend_tx_id   = 0
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		return send_attack_npc_raw(nc, npc_idx, run_ov)
 	end
 
 	export function net_client_send_attack_npc(nc: *NetClient, npc_idx: u16): bool
@@ -1178,7 +1323,12 @@ region text
 					nc.run_energy = nc.rx_pt[poff + 4]
 					nc.summ_cur   = nc.rx_pt[poff + 5]
 					nc.orbs_flags = nc.rx_pt[poff + 6]
-					nc.ack_walk_seq = nc.rx_pt[poff + 7]
+					local _acked_w: bool = net_client_apply_ack_seq(nc, nc.rx_pt[poff + 7])
+					if nc.pend_tx_kind ~= PEND_TX_NONE and (nc.wire_sent_count - nc.wire_acked_count) < MAX_UNACKED_WALK_SEQS then
+						if not flush_pending_tx(nc) then
+							return -1
+						end
+					end
 					if nc.pray_cur == 0 then
 						nc.pray_active_mask = 0
 					end

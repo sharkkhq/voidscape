@@ -24,10 +24,10 @@ export struct WalkPredState
 	run_mode:     u8
 	flag_active:  u8
 	origin_plane: u8
-	seq:          u8
 	seq_acked:    u8
 	sim_energy:   u8
 	is_interact:  u8
+	_pad0:        u8
 	origin_x:     u16
 	origin_y:     u16
 	flag_x:       u16
@@ -41,7 +41,7 @@ export struct WalkPredState
 	cur_step_f:   f32
 	start_ns:     u64
 	last_gpi:     u32
-	_pad0:        u32
+	target_gen:   u32
 	bfs:          *pathfind.BfsScratch
 	steps:        pathfind.StepQueue
 end
@@ -64,10 +64,10 @@ region text
 		pred.run_mode     = 1
 		pred.flag_active  = 0
 		pred.origin_plane = 0
-		pred.seq          = 0
 		pred.seq_acked    = 0
 		pred.sim_energy   = 100
 		pred.is_interact  = 0
+		pred._pad0        = 0
 		pred.origin_x     = 0
 		pred.origin_y     = 0
 		pred.flag_x       = 0
@@ -81,7 +81,7 @@ region text
 		pred.cur_step_f   = 0.0
 		pred.start_ns     = 0
 		pred.last_gpi     = 0
-		pred._pad0        = 0
+		pred.target_gen   = 0
 		pred.bfs          = bfs
 		pred.steps.count  = 0
 		pred.steps.head   = 0
@@ -215,15 +215,14 @@ region text
 		end
 	end
 
-	// Activates a freshly computed pred.steps route with C0 spring attachment & exact wire sequence tracking.
-	// meta_pk = (run_mode & 1) | ((is_interact & 1) << 1) | ((seq & 0xFF) << 8)
+	// Activates a freshly computed pred.steps route with C0 spring attachment & exact monotonic generation tracking.
+	// meta_pk = (run_mode & 1) | ((is_interact & 1) << 1)
 	function commit_predicted_path(pred: *WalkPredState, nc: *const netc.NetClient, pm_x: f32, pm_z: f32, meta_pk: u32, now_ns: u64)
 		local rm: u8 = (meta_pk & 1) as u8
 		local is_int: u8 = ((meta_pk >> 1) & 1) as u8
-		local seq: u8 = ((meta_pk >> 8) & 0xFF) as u8
 		pred.run_mode     = rm
 		pred.is_interact  = is_int
-		pred.seq          = seq
+		pred.target_gen   = netc.net_client_target_walk_gen(nc)
 		pred.seq_acked    = 0
 		pred.sim_energy   = nc.run_energy
 		pred.origin_x     = nc.local_player.curr_x
@@ -270,7 +269,6 @@ region text
 		local tx: u16 = (dst_pk & 63) as u16
 		local ty: u16 = ((dst_pk >> 8) & 63) as u16
 		local rm: u8  = ((dst_pk >> 16) & 1) as u8
-		local seq: u8 = ((dst_pk >> 24) & 0xFF) as u8
 
 		pred.run_mode = rm
 		pred.flag_x = tx
@@ -292,8 +290,7 @@ region text
 		local src_xy: u32 = pathfind.pack_xy(sx, sy)
 		local dst_xy: u32 = pathfind.pack_xy(tx as u32, ty as u32)
 		if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy, &pred.steps) and pred.steps.count > 0 then
-			local meta_pk: u32 = (rm as u32) | ((seq as u32) << 8)
-			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			commit_predicted_path(pred, nc, pm_x, pm_z, rm as u32, nc.local_player.step_tick_ns)
 			return true
 		end
 		handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
@@ -321,7 +318,6 @@ region text
 		local sz: u32 = (npc_pk >> 16) & 15
 		if sz < 1 then sz = 1 end
 		local rm: u8  = ((npc_pk >> 20) & 1) as u8
-		local seq: u8 = ((npc_pk >> 24) & 0xFF) as u8
 
 		local sx: u32 = (nc.local_player.curr_x as u32) & 63
 		local sy: u32 = (nc.local_player.curr_y as u32) & 63
@@ -349,8 +345,7 @@ region text
 		local src_xy: u32 = pathfind.pack_xy(sx, sy)
 		local perim_pk: u32 = (nx & 0xFF) | ((ny & 0xFF) << 8) | ((sz & 0xFF) << 16)
 		if pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, perim_pk, &pred.steps) and pred.steps.count > 0 then
-			local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
-			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
 			return true
 		end
 		pred.flag_active = 0
@@ -374,7 +369,6 @@ region text
 		local n_cands: u32 = (loc_pk >> 19) & 3
 		if n_cands == 0 then n_cands = 2 end
 		local rm: u8       = ((loc_pk >> 21) & 1) as u8
-		local seq: u8      = ((loc_pk >> 24) & 0xFF) as u8
 
 		local sx: u32 = (nc.local_player.curr_x as u32) & 63
 		local sy: u32 = (nc.local_player.curr_y as u32) & 63
@@ -391,8 +385,7 @@ region text
 			end
 			local door_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (rot << 16) | (n_cands << 18)
 			if pathfind.bfs_find_path_to_door_edge(cg, pred.bfs, src_xy, door_pk, &pred.steps) and pred.steps.count > 0 then
-				local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
-				commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+				commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
 				return true
 			end
 			pred.flag_active = 0
@@ -412,8 +405,7 @@ region text
 		end
 		local dst_xy: u32 = pathfind.pack_xy(lx, ly)
 		if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy, &pred.steps) and pred.steps.count > 0 then
-			local meta_pk: u32 = (rm as u32) | (2 as u32) | ((seq as u32) << 8)
-			commit_predicted_path(pred, nc, pm_x, pm_z, meta_pk, nc.local_player.step_tick_ns)
+			commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
 			return true
 		end
 		pred.flag_active = 0
@@ -539,9 +531,9 @@ region text
 				pred.err_x = 0.0
 				pred.err_z = 0.0
 			else
-				// Sequence-ack state machine: ignore pre-click ticks until server acks pred.seq!
+				// Monotonic 32-bit generation ack check (backed by bounded 254-slot 8-bit wire window: 0 aliasing!)
 				local newly_acked: bool = false
-				if pred.seq_acked == 0 and (pred.seq == 0 or nc.ack_walk_seq == pred.seq) then
+				if pred.seq_acked == 0 and (pred.target_gen == 0 or nc.wire_acked_count >= pred.target_gen) then
 					pred.seq_acked = 1
 					newly_acked = true
 				end

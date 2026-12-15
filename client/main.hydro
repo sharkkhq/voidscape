@@ -4952,7 +4952,7 @@ region text
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                                         if walk_pred.active ~= 0 then
                                             local _rs: bool = netc.net_client_send_walk(nc, walk_pred.dest_x, walk_pred.dest_y, anim_ctrl.run_mode)
-                                            walk_pred.seq = nc.last_walk_seq
+                                            walk_pred.target_gen = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
                                             walk_pred.seq_acked = 0
                                         else
                                             local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, anim_ctrl.run_mode)
