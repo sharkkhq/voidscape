@@ -44,6 +44,65 @@ RPAK_TYPE_ANIM = 28
 RPAK_TYPE_ANIM_BASE = 29
 RPAK_TYPE_VSKIN = 30
 RPAK_TYPE_LOC_ANIMS = 31
+RPAK_TYPE_NPC_DEFS = 32
+RPAK_TYPE_ITEM_DEFS = 33
+
+NPC_MODEL_ID_BASE = 910000
+ITEM_MODEL_ID_BASE = 920000
+
+# Canonical Dec 2009 Lumbridge & Misthalin starter NPCs packed with full Build 578 3D models & defs
+WORLD_NPC_IDS: Tuple[int, ...] = (
+    0,     # Hans
+    1,     # Man
+    2,     # Man
+    4,     # Woman
+    41,    # Chicken
+    43,    # Sheep
+    81,    # Cow
+    86,    # Giant rat
+    100,   # Goblin (lv 2)
+    101,   # Goblin (lv 5)
+    278,   # Cook
+    456,   # Father Aereck
+    519,   # Bob
+    520,   # Shopkeeper
+    521,   # Shop assistant
+    705,   # Melee instructor (Harlan)
+    741,   # Duke Horacio
+    2238,  # Donie
+    2244,  # Lumbridge Sage
+    4707,  # Magic instructor (Mikasi)
+    4906,  # Wilfred (Woodcutting tutor)
+    5913,  # Banker
+)
+
+# Canonical Dec 2009 Lumbridge ground & starter items packed with Build 578 3D models & defs
+WORLD_ITEM_IDS: Tuple[int, ...] = (
+    526,   # Bones
+    555,   # Water rune
+    558,   # Mind rune
+    590,   # Tinderbox
+    882,   # Bronze arrow
+    946,   # Knife
+    995,   # Coins
+    1061,  # Leather boots
+    1205,  # Bronze dagger
+    1265,  # Bronze pickaxe
+    1321,  # Bronze scimitar
+    1333,  # Rune scimitar
+    1351,  # Bronze hatchet
+    1511,  # Logs
+    1735,  # Shears
+    1925,  # Bucket
+    1927,  # Bucket of milk
+    1931,  # Empty pot
+    1933,  # Pot of flour
+    1935,  # Jug
+    1944,  # Egg
+    1965,  # Cabbage
+    2309,  # Bread
+    2347,  # Hammer
+)
 
 RPAK_ANIM_MAGIC_SKEL = 0x534B454C  # "SKEL" little-endian
 
@@ -2515,6 +2574,8 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
     lent_id = -1
     lent_template = -1
     actions = ["", "", "", "", ""]
+    recol: List[Tuple[int, int]] = []
+    retex: List[Tuple[int, int]] = []
     while pos < n:
         op = buf[pos]
         pos += 1
@@ -2556,9 +2617,18 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
             end = buf.index(0, pos)
             actions[op - 35] = buf[pos:end].decode("latin1")
             pos = end + 1
-        elif op in (40, 41):
+        elif op == 40:
             cnt = buf[pos]
-            pos += 1 + cnt * 4
+            pos += 1
+            for _ in range(cnt):
+                recol.append(struct.unpack_from(">HH", buf, pos))
+                pos += 4
+        elif op == 41:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                retex.append(struct.unpack_from(">HH", buf, pos))
+                pos += 4
         elif op == 42:
             cnt = buf[pos]
             pos += 1 + cnt
@@ -2599,6 +2669,8 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
         "lent_id": lent_id,
         "lent_template": lent_template,
         "actions": actions,
+        "recol": recol,
+        "retex": retex,
     }
 
 
@@ -2637,6 +2709,12 @@ def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
     size = 1
     combat_level = 0
     actions = ["", "", "", "", ""]
+    models: List[int] = []
+    recol: List[Tuple[int, int]] = []
+    retex: List[Tuple[int, int]] = []
+    width_scale = 128
+    height_scale = 128
+    bas_id = -1
     while pos < n:
         op = buf[pos]
         pos += 1
@@ -2644,7 +2722,10 @@ def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
             break
         elif op == 1:
             cnt = buf[pos]
-            pos += 1 + cnt * 2
+            pos += 1
+            for _ in range(cnt):
+                models.append(struct.unpack_from(">H", buf, pos)[0])
+                pos += 2
         elif op == 2:
             end = buf.index(0, pos)
             name = buf[pos:end].decode("latin1")
@@ -2660,9 +2741,18 @@ def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
             end = buf.index(0, pos)
             actions[op - 150] = buf[pos:end].decode("latin1")
             pos = end + 1
-        elif op in (40, 41):
+        elif op == 40:
             cnt = buf[pos]
-            pos += 1 + cnt * 4
+            pos += 1
+            for _ in range(cnt):
+                recol.append(struct.unpack_from(">HH", buf, pos))
+                pos += 4
+        elif op == 41:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                retex.append(struct.unpack_from(">HH", buf, pos))
+                pos += 4
         elif op == 42:
             cnt = buf[pos]
             pos += 1 + cnt
@@ -2674,7 +2764,16 @@ def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
         elif op == 95:
             combat_level = struct.unpack_from(">H", buf, pos)[0]
             pos += 2
-        elif op in (97, 98, 102, 103, 114, 115, 122, 123, 127, 137, 138, 139, 142):
+        elif op == 97:
+            width_scale = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 98:
+            height_scale = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 127:
+            bas_id = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op in (102, 103, 114, 115, 122, 123, 137, 138, 139, 142):
             pos += 2
         elif op in (100, 101, 119, 125, 128, 140):
             pos += 1
@@ -2714,6 +2813,12 @@ def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
         "combat_level": combat_level,
         "size": size,
         "actions": actions,
+        "models": models,
+        "recol": recol,
+        "retex": retex,
+        "width_scale": width_scale,
+        "height_scale": height_scale,
+        "bas_id": bas_id,
     }
 
 
@@ -3282,6 +3387,116 @@ def _pack_regions_and_scenery(
             | set(IDENTIKIT_SINGLE_MODEL_IDS)
             | set(IDENTIKIT_MERGED_MODELS.keys())
         )
+
+        # Pack Build 578 World NPC 3D models & RPAK_TYPE_NPC_DEFS (32) catalog
+        ref18_p = os.path.join(cache_dir, "255", "18.dat")
+        if os.path.exists(ref18_p):
+            _, _, fids18 = parse_ref_table(js5_decompress(open(ref18_p, "rb").read()))
+            arch18_cache: Dict[int, Dict[int, bytes]] = {}
+            npc_def_records: List[bytes] = []
+            for nid in sorted(set(WORLD_NPC_IDS)):
+                arch_id, fid = nid >> 7, nid & 0x7F
+                if arch_id not in fids18 or fid not in fids18[arch_id]:
+                    continue
+                if arch_id not in arch18_cache:
+                    ap = os.path.join(cache_dir, "18", f"{arch_id}.dat")
+                    if not os.path.exists(ap):
+                        continue
+                    arch18_cache[arch_id] = unpack_js5_archive(js5_decompress(open(ap, "rb").read()), fids18[arch_id])
+                nbuf = arch18_cache[arch_id].get(fid)
+                if not nbuf:
+                    continue
+                nd = parse_npc_def(nid, nbuf)
+                mids = tuple(nd["models"])
+                if not mids:
+                    continue
+                vid_npc = NPC_MODEL_ID_BASE + nid
+                sx = max(32, min(255, int(nd.get("width_scale", 128))))
+                sy = max(32, min(255, int(nd.get("height_scale", 128))))
+                models_to_pack[vid_npc] = (mids, tuple(nd["recol"]), tuple(nd["retex"]), False, (sx, sy, sx), (0, 0, 0), False)
+                acts = nd["actions"]
+                nflags = 0
+                act0 = ""
+                for a in acts:
+                    al = a.lower()
+                    if not act0 and a:
+                        act0 = a
+                    if al == "attack":
+                        nflags |= 1
+                    elif al == "talk-to":
+                        nflags |= 2
+                    elif al == "trade":
+                        nflags |= 4
+                    elif al == "bank":
+                        nflags |= 8
+                    elif al == "shear":
+                        nflags |= 16
+                if nd["combat_level"] > 0 and (nflags & 1) == 0 and any(a.lower() == "attack" for a in acts):
+                    nflags |= 1
+                name_b = nd["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
+                act0_b = act0.encode("latin1", errors="ignore")[:19].ljust(20, b"\x00")
+                npc_def_records.append(struct.pack(
+                    "<HHBBBBII28s20s",
+                    nid & 0xFFFF,
+                    nd["combat_level"] & 0xFFFF,
+                    max(1, min(8, int(nd["size"]))),
+                    nflags & 0xFF,
+                    sx & 0xFF,
+                    sy & 0xFF,
+                    vid_npc,
+                    0,
+                    name_b,
+                    act0_b,
+                ))
+            if npc_def_records:
+                npc_blob = struct.pack("<I", len(npc_def_records)) + b"".join(npc_def_records)
+                pak.add_chunk(RPAK_TYPE_NPC_DEFS, 0, npc_blob, "npc_defs")
+                if not quiet:
+                    print(f"[ok] packed {len(npc_def_records)} Build 578 NPC defs + 3D models into RPAK_TYPE_NPC_DEFS (32)")
+
+        # Pack Build 578 World Ground/Starter Item 3D models & RPAK_TYPE_ITEM_DEFS (33) catalog
+        ref19_p = os.path.join(cache_dir, "255", "19.dat")
+        if os.path.exists(ref19_p):
+            _, _, fids19 = parse_ref_table(js5_decompress(open(ref19_p, "rb").read()))
+            arch19_cache: Dict[int, Dict[int, bytes]] = {}
+            item_def_records: List[bytes] = []
+            for iid in sorted(set(WORLD_ITEM_IDS)):
+                arch_id, fid = iid >> 8, iid & 0xFF
+                if arch_id not in fids19 or fid not in fids19[arch_id]:
+                    continue
+                if arch_id not in arch19_cache:
+                    ap = os.path.join(cache_dir, "19", f"{arch_id}.dat")
+                    if not os.path.exists(ap):
+                        continue
+                    arch19_cache[arch_id] = unpack_js5_archive(js5_decompress(open(ap, "rb").read()), fids19[arch_id])
+                ibuf = arch19_cache[arch_id].get(fid)
+                if not ibuf:
+                    continue
+                od = parse_obj_def(iid, ibuf)
+                imid = int(od.get("inv_model", 0))
+                if imid <= 0:
+                    continue
+                vid_item = ITEM_MODEL_ID_BASE + iid
+                models_to_pack[vid_item] = ((imid,), tuple(od.get("recol", ())), tuple(od.get("retex", ())), False, (128, 128, 128), (0, 0, 0), False)
+                iflags = (1 if od.get("stackable") else 0) | (2 if od.get("members") else 0)
+                name_b = od["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
+                exam_b = f"It's {od['name']}.".encode("latin1", errors="ignore")[:19].ljust(20, b"\x00")
+                item_def_records.append(struct.pack(
+                    "<IIIBBH28s20s",
+                    iid & 0xFFFFFFFF,
+                    vid_item,
+                    max(0, int(od.get("value", 1))) & 0xFFFFFFFF,
+                    iflags & 0xFF,
+                    128,
+                    0,
+                    name_b,
+                    exam_b,
+                ))
+            if item_def_records:
+                item_blob = struct.pack("<I", len(item_def_records)) + b"".join(item_def_records)
+                pak.add_chunk(RPAK_TYPE_ITEM_DEFS, 0, item_blob, "item_defs")
+                if not quiet:
+                    print(f"[ok] packed {len(item_def_records)} Build 578 Item defs + 3D models into RPAK_TYPE_ITEM_DEFS (33)")
 
     used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
     candidate_loc_anims: Dict[int, List[Tuple[int, int]]] = {}

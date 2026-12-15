@@ -78,6 +78,53 @@ const assert(offsetof(VpakLocDef, flags) == 11)
 const assert(offsetof(VpakLocDef, name) == 12)
 const assert(offsetof(VpakLocDef, action0) == 44)
 
+// Matches tools/convert_cache.py `<HHBBBBII28s20s` 64-byte RPAK_TYPE_NPC_DEFS (32) record.
+export const VPAK_NPC_FLAG_ATTACKABLE: u8 = 1
+export const VPAK_NPC_FLAG_TALK: u8       = 2
+export const VPAK_NPC_FLAG_TRADE: u8      = 4
+export const VPAK_NPC_FLAG_BANK: u8       = 8
+export const VPAK_NPC_FLAG_SHEAR: u8      = 16
+
+export struct VpakNpcDef
+	npc_id:       u16
+	combat_level: u16
+	size:         u8
+	flags:        u8
+	scale_xz:     u8
+	scale_y:      u8
+	model_id:     u32
+	anim_pack:    u32 // (stand_anim & 0xFFFF) | ((walk_anim & 0xFFFF) << 16)
+	name:         [28]u8
+	action0:      [20]u8
+end
+const assert(sizeof(VpakNpcDef) == 64)
+const assert(alignof(VpakNpcDef) == 4)
+const assert(offsetof(VpakNpcDef, npc_id) == 0)
+const assert(offsetof(VpakNpcDef, model_id) == 8)
+const assert(offsetof(VpakNpcDef, name) == 16)
+const assert(offsetof(VpakNpcDef, action0) == 44)
+
+// Matches tools/convert_cache.py `<IIIBBH28s20s` 64-byte RPAK_TYPE_ITEM_DEFS (33) record.
+export const VPAK_ITEM_FLAG_STACKABLE: u8 = 1
+export const VPAK_ITEM_FLAG_MEMBERS: u8   = 2
+
+export struct VpakItemDef
+	item_id:  u32
+	model_id: u32
+	value:    u32
+	flags:    u8
+	zoom:     u8
+	_pad:     u16
+	name:     [28]u8
+	examine:  [20]u8
+end
+const assert(sizeof(VpakItemDef) == 64)
+const assert(alignof(VpakItemDef) == 4)
+const assert(offsetof(VpakItemDef, item_id) == 0)
+const assert(offsetof(VpakItemDef, model_id) == 4)
+const assert(offsetof(VpakItemDef, name) == 16)
+const assert(offsetof(VpakItemDef, examine) == 44)
+
 region text
 
 	// Uncalled helper: osfs and vm invoke OS wrappers that clobber volatile FP/SIMD regs on Win64;
@@ -365,6 +412,52 @@ region text
 		end
 
 		return 0 as *const VpakLocDef
+	end
+
+	// Binary search over sorted defs[0..count) by npc_id.
+	export function vpak_find_npc_def(defs: *const VpakNpcDef, count: usize, npc_id: u16): *const VpakNpcDef
+		if defs == (0 as *const VpakNpcDef) or count == 0 then
+			return 0 as *const VpakNpcDef
+		end
+		local lo: usize = 0
+		local hi: usize = count
+		local base: u64 = defs as u64
+		while lo < hi do
+			local mid: usize = lo + ((hi - lo) >> 1)
+			local cur: *const VpakNpcDef = (base + ((mid as u64) * 64)) as *const VpakNpcDef
+			local cid: u16 = cur.npc_id
+			if cid == npc_id then
+				return cur
+			elseif cid < npc_id then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return 0 as *const VpakNpcDef
+	end
+
+	// Binary search over sorted defs[0..count) by item_id.
+	export function vpak_find_item_def(defs: *const VpakItemDef, count: usize, item_id: u32): *const VpakItemDef
+		if defs == (0 as *const VpakItemDef) or count == 0 then
+			return 0 as *const VpakItemDef
+		end
+		local lo: usize = 0
+		local hi: usize = count
+		local base: u64 = defs as u64
+		while lo < hi do
+			local mid: usize = lo + ((hi - lo) >> 1)
+			local cur: *const VpakItemDef = (base + ((mid as u64) * 64)) as *const VpakItemDef
+			local cid: u32 = cur.item_id
+			if cid == item_id then
+				return cur
+			elseif cid < item_id then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return 0 as *const VpakItemDef
 	end
 
 end
