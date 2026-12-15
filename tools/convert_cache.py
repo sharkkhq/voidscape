@@ -3913,6 +3913,43 @@ def _pack_regions_and_scenery(
         else:
             vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
 
+        # Skin-preserving spatial vertex welding for oversized (>1024v / >2048f) World NPC models
+        # (e.g., Lumbridge Sage 2244 / model 49374: 1409v/2658f -> 955v/1896f with 100% vskin bone groups intact)
+        if (NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE) and (len(vx) > LOC_ANIM_MAX_VERTS or len(fa) > 2048):
+            for wstep in range(4, 33):
+                buckets = {}
+                vmap = [0] * len(vx)
+                for vi in range(len(vx)):
+                    key = (vx[vi] // wstep, vy[vi] // wstep, vz[vi] // wstep, vgroups[vi])
+                    ent = buckets.get(key)
+                    if ent is None:
+                        idx_b = len(buckets)
+                        buckets[key] = [idx_b, vx[vi], vy[vi], vz[vi], 1, vgroups[vi]]
+                        vmap[vi] = idx_b
+                    else:
+                        ent[1] += vx[vi]
+                        ent[2] += vy[vi]
+                        ent[3] += vz[vi]
+                        ent[4] += 1
+                        vmap[vi] = ent[0]
+                if len(buckets) > LOC_ANIM_MAX_VERTS:
+                    continue
+                nfa, nfb, nfc, nargb = [], [], [], []
+                for ai, bi, ci, co in zip(fa, fb, fc_arr, face_argb):
+                    na, nb, nc = vmap[ai], vmap[bi], vmap[ci]
+                    if na != nb and nb != nc and nc != na:
+                        nfa.append(na); nfb.append(nb); nfc.append(nc); nargb.append(co)
+                if len(nfa) <= 2048:
+                    nv = len(buckets)
+                    nvx = [0] * nv; nvy = [0] * nv; nvz = [0] * nv; nvg = [255] * nv
+                    for idx_b, sx_b, sy_b, sz_b, cnt_b, sk_b in buckets.values():
+                        nvx[idx_b] = round(sx_b / cnt_b)
+                        nvy[idx_b] = round(sy_b / cnt_b)
+                        nvz[idx_b] = round(sz_b / cnt_b)
+                        nvg[idx_b] = sk_b
+                    vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = nvx, nvy, nvz, nfa, nfb, nfc, nargb, nvg
+                    break
+
         mesh_blob = pack_model_parts(vmodel_id, vx, vy, vz, fa, fb, fc_arr, face_argb)
         if mirror:
             mod_counts["mirror"] += 1
