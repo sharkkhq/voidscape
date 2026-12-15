@@ -1545,13 +1545,6 @@ region text
 		return col
 	end
 
-	function abs_f32_fast(v: f32): f32
-		if v < 0.0 then
-			return -v
-		end
-		return v
-	end
-
 	// Exact Cauchy-Schwarz L2 clip-space bounding-sphere frustum test (zero false edge culls at any FOV/aspect).
 	function model_outside_frustum(cam: *const cam_mod.OrbitCamera, wx: f32, mwy: f32, wz: f32, r_world: f32): bool
 		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * mwy + cam.view_proj[8] * wz + cam.view_proj[12]
