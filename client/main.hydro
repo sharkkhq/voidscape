@@ -615,9 +615,18 @@ region text
         assets.assets_draw_u32(sfb, hud_font_p12(bank), x, y, val, rgba)
     end
 
-    function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ox: i32, oy: i32, oi: u32, val: u32)
+    function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ox: i32, oy: i32, oi: u32, val_pk: u32)
         if oi >= 4 then
             return
+        end
+        local cur: u32 = val_pk & 0xFFFF
+        local max_v: u32 = (val_pk >> 16) & 0xFFFF
+        if max_v == 0 then
+            max_v = 1
+        end
+        local pct: u32 = (cur * 100) / max_v
+        if pct > 100 then
+            pct = 100
         end
         // Sprite 1207 (57x34): right 27x27 socket center at local (40, 16), left number plaque at x=[3..26]
         local bg_x: i32 = ox - 40
@@ -628,18 +637,34 @@ region text
         local cx: i32 = bg_x + 40
         local cy: i32 = bg_y + 16
         assets.assets_blit_sprite(sfb, bg_x, bg_y, &bank.sp_orb_bg)
-        assets.assets_blit_sprite_centered(sfb, cx, cy, &bank.sp_orb_fills[oi as usize])
+        local fill_sp: *const rs578.Rs578Sprite = &bank.sp_orb_fills[oi as usize]
+        local fw: i32 = fill_sp.w as i32
+        local fh: i32 = fill_sp.h as i32
+        if fw > 0 and fh > 0 and cur > 0 then
+            local vis_h: i32 = (((fh as u32) * cur) / max_v) as i32
+            if vis_h < 1 then
+                vis_h = 1
+            elseif vis_h > fh then
+                vis_h = fh
+            end
+            local top_y: i32 = (cy - (fh / 2)) + (fh - vis_h)
+            assets.assets_blit_sprite_clipped(sfb, cx, cy, fill_sp, assets.assets_pack_xy(cx - (fw / 2), top_y), assets.assets_pack_wh(fw, vis_h))
+        end
         assets.assets_blit_sprite_centered(sfb, cx, cy, &bank.sp_orb_icons[oi as usize])
-        local col: u32 = 0xFF60E8D8
-        if oi == 0 then
-            col = 0xFFFF8080
-        elseif oi == 1 then
-            col = 0xFF70F0FF
-        elseif oi == 2 then
-            col = 0xFFFFE060
+        local col: u32 = 0xFFFF3830
+        if pct >= 75 then
+            if oi == 1 or oi == 3 then
+                col = 0xFF60F0FF
+            else
+                col = 0xFF50FF70
+            end
+        elseif pct >= 40 then
+            col = 0xFFFFE040
+        elseif pct >= 20 then
+            col = 0xFFFF9028
         end
         local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
-        assets.assets_draw_u32_centered(sfb, f_p12, assets.assets_pack_xy(bg_x + 2, bg_y + 7), assets.assets_pack_wh(26, 20), val, col)
+        assets.assets_draw_u32_centered(sfb, f_p12, assets.assets_pack_xy(bg_x + 2, bg_y + 7), assets.assets_pack_wh(26, 20), cur, col)
     end
 
     function format_menu_entry(ent: *const inp.ContextMenuEntry, vsc: *const vpak_scene.VpakScene, out_verb: *u8, out_target: *u8, out_tcol: *u32)
@@ -1473,14 +1498,25 @@ region text
             local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
 
             local hp_val: u32 = 10
+            local hp_max: u32 = 10
             local pry_val: u32 = 1
+            local pry_max: u32 = 1
             local run_val: u32 = 100
-            local sum_val: u32 = 1
+            local spec_val: u32 = 100
             if online_ready then
                 hp_val = nc.hp_cur as u32
+                hp_max = nc.hp_max as u32
+                if hp_max == 0 then hp_max = 10 end
                 pry_val = nc.pray_cur as u32
+                pry_max = nc.pray_max as u32
+                if pry_max == 0 then pry_max = 1 end
                 run_val = nc.run_energy as u32
+                spec_val = nc.spec_energy as u32
             end
+            local hp_pk: u32   = (hp_val & 0xFFFF) | ((hp_max & 0xFFFF) << 16)
+            local pry_pk: u32  = (pry_val & 0xFFFF) | ((pry_max & 0xFFFF) << 16)
+            local run_pk: u32  = (run_val & 0xFFFF) | (100 << 16)
+            local spec_pk: u32 = (spec_val & 0xFFFF) | (100 << 16)
 
             if has_chrome then
                 draw_real_minimap(&sfb, &hud, cam, chunk, ws, nc)
@@ -1495,10 +1531,10 @@ region text
                 vpak_scene.vpak_blit_big(&sfb, comp_cx - 21, comp_cy - 21, &vsc.sp_compass_bezel)
 
                 if has_hud_sprites then
-                    draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_val)
-                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_val)
-                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_val)
-                    draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, sum_val)
+                    draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_pk)
+                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_pk)
+                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_pk)
+                    draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, spec_pk)
                 end
 
                 local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
@@ -1571,10 +1607,10 @@ region text
                 end
                 assets.assets_blit_sprite_circle(&sfb, comp_cx, comp_cy, &bank.sp_compass, comp_clip)
 
-                draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_val)
-                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_val)
-                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_val)
-                draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, sum_val)
+                draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_pk)
+                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_pk)
+                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_pk)
+                draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, spec_pk)
             else
                 local tx_orb: i32 = orb_x - orb_r - 24
                 if tx_orb < 2 then
@@ -1715,21 +1751,118 @@ region text
 
             uiviews.ui_draw_stone_tab(&sfb, &hud, active_tab, nc, bank, ui_state)
         end
+
+        // 4. Interactive cast-spell target banner (top-left playfield)
+        if ui_state ~= (0 as *const uiviews.UiState) and ui_state.cast_spell_id ~= 0 then
+            local b_msg: *const u8 = "Cast spell -> click target (Esc to cancel)"
+            local b_fnt: *const rs578.Rs578Font = hud_font_b12(bank)
+            local b_tw: i32 = assets.assets_measure_text(b_fnt, b_msg)
+            local b_w: i32 = b_tw + 16
+            if b_w < 220 then
+                b_w = 220
+            end
+            fb.draw_rect_filled(&sfb, 8, 8, b_w, 22, 0xFF181428)
+            fb.draw_rect_outline(&sfb, 8, 8, b_w, 22, 0xFF78C8FF)
+            assets.assets_draw_text(&sfb, b_fnt, 16, 13, b_msg, 0xFF90E0FF)
+        end
     end
 
-    function draw_entity_hitsplat(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, ent: *const netc.NetEntity)
+    function draw_one_hitsplat(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, sx: i32, sy: i32, dmg: u32, hit_type: u8)
+        if hit_type == 8 then
+            return // Splash: watery splash VFX handles it
+        end
+        local has_sprites: bool = bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(bank)
+        if hit_type == 2 then
+            fb.draw_rect_filled(sfb, sx - 12, sy - 9, 24, 18, 0xFF209830)
+            fb.draw_rect_outline(sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+            assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg, 0xFFFFFFFF)
+        elseif hit_type == 4 then
+            fb.draw_rect_filled(sfb, sx - 12, sy - 9, 24, 18, 0xFF9038C8)
+            fb.draw_rect_outline(sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+            assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg, 0xFFFFFFFF)
+        elseif hit_type == 5 then
+            if has_sprites then
+                assets.assets_blit_sprite_centered(sfb, sx, sy, &bank.sp_hitsplat_red)
+                fb.draw_rect_outline(sfb, sx - 12, sy - 10, 24, 20, 0xFFFFD840)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg, 0xFFFFFFFF)
+            else
+                fb.draw_rect_filled(sfb, sx - 12, sy - 9, 24, 18, 0xFFC82020)
+                fb.draw_rect_outline(sfb, sx - 12, sy - 9, 24, 18, 0xFFFFD840)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg, 0xFFFFFFFF)
+            end
+        elseif hit_type == 0 or dmg == 0 then
+            if has_sprites then
+                assets.assets_blit_sprite_centered(sfb, sx, sy, &bank.sp_hitsplat_blue)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg, 0xFFFFFFFF)
+            else
+                fb.draw_rect_filled(sfb, sx - 12, sy - 9, 24, 18, 0xFF2060C8)
+                fb.draw_rect_outline(sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg, 0xFFFFFFFF)
+            end
+        else
+            if has_sprites then
+                assets.assets_blit_sprite_centered(sfb, sx, sy, &bank.sp_hitsplat_red)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg, 0xFFFFFFFF)
+            else
+                fb.draw_rect_filled(sfb, sx - 12, sy - 9, 24, 18, 0xFFC82020)
+                fb.draw_rect_outline(sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+                assets.assets_draw_u32_centered(sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg, 0xFFFFFFFF)
+            end
+        end
+    end
+
+    // target_pk = (kind & 0xFF) | ((slot & 0xFFFF) << 8), kind: 0=local player, 1=NPC, 2=remote player
+    function draw_entity_hitsplats(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient, target_pk: u32): bool
+        local kind: u32 = target_pk & 0xFF
+        local slot: u32 = (target_pk >> 8) & 0xFFFF
+        local ent: *const netc.NetEntity = 0 as *const netc.NetEntity
+        local match_kind: u8 = 0
+        local match_idx: u16 = 0
+        if kind == 0 then
+            ent = &nc.local_player
+            match_kind = 0
+            match_idx = nc.local_pid
+        elseif kind == 1 and slot < netc.MAX_NET_NPCS then
+            ent = &nc.npcs[slot as usize]
+            match_kind = 1
+            match_idx = ent.entity_id
+        elseif kind == 2 and slot < netc.MAX_NET_PLAYERS then
+            ent = &nc.remote_players[slot as usize]
+            match_kind = 0
+            match_idx = ent.entity_id
+        else
+            return false
+        end
+        if ent.active == 0 then
+            return false
+        end
+        local found_idx: [4]usize
+        local found_n: usize = 0
+        local si: usize = 0
+        while si < netc.NET_MAX_SPLATS and found_n < 4 do
+            if nc.splats[si].active ~= 0 and ws.now_ns < nc.splats[si].until_ns and nc.splats[si].target_kind == match_kind and nc.splats[si].target_idx == match_idx then
+                found_idx[found_n] = si
+                found_n += 1
+            end
+            si += 1
+        end
+        local has_ent_hit: bool = ent.hit_active ~= 0 and ws.now_ns < ent.hit_until_ns
+        if found_n == 0 and not has_ent_hit then
+            return false
+        end
         local nx: f32 = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, ws.now_ns)
         local nz: f32 = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, ws.now_ns)
         if nx < 0.0 or nz < 0.0 then
-            return
+            return false
         end
         local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
         local ndc: [4]f32
         if not cam_mod.camera_project(cam, nx, nh + 1.55, nz, &ndc[0]) then
-            return
+            return false
         end
         if ndc[0] < -1.0 or ndc[0] > 1.0 or ndc[1] < -1.0 or ndc[1] > 1.0 then
-            return
+            return false
         end
         local sx_u: u32, sy_u: u32 = cam_mod.camera_ndc_to_px(&ndc[0], rt.width, rt.height)
         local sx: i32 = sx_u as i32
@@ -1744,9 +1877,17 @@ region text
         fb.draw_rect_filled(&sfb, bar_x, bar_y, bar_w, 5, 0xFFC82020)
         local hp_max: i32 = ent.hit_max as i32
         if hp_max < 1 then
-            hp_max = 10
+            if kind == 0 and nc.hp_max > 0 then
+                hp_max = nc.hp_max as i32
+            else
+                hp_max = 10
+            end
         end
-        local hp_fill: i32 = ((ent.hit_hp as i32) * bar_w) / hp_max
+        local hp_cur: i32 = ent.hit_hp as i32
+        if kind == 0 and ent.hit_max == 0 then
+            hp_cur = nc.hp_cur as i32
+        end
+        local hp_fill: i32 = (hp_cur * bar_w) / hp_max
         if hp_fill > bar_w then
             hp_fill = bar_w
         elseif hp_fill < 0 then
@@ -1757,25 +1898,32 @@ region text
         end
         fb.draw_rect_outline(&sfb, bar_x - 1, bar_y - 1, bar_w + 2, 7, 0xFF101010)
 
-        local has_sprites: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0 and ws.assets.has_hud_sprites ~= 0
-        local dmg_val: u32 = ent.hit_dmg as u32
-        local f_b12: *const rs578.Rs578Font = hud_font_b12(ws.assets)
-        if has_sprites then
-            if ent.hit_dmg > 0 then
-                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_red)
-            else
-                assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_blue)
+        if found_n > 0 then
+            local k: usize = 0
+            while k < found_n do
+                local ox: i32 = 0
+                local oy: i32 = 0
+                if k == 1 then
+                    oy = 18
+                elseif k == 2 then
+                    ox = -15
+                    oy = 9
+                elseif k == 3 then
+                    ox = 15
+                    oy = 9
+                end
+                local sp: *const netc.NetHitsplat = &nc.splats[found_idx[k]]
+                draw_one_hitsplat(&sfb, ws.assets, sx + ox, sy + oy, sp.dmg as u32, sp.hit_type)
+                k += 1
             end
-            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg_val, 0xFFFFFFFF)
         else
-            local splat_col: u32 = 0xFF2060C8
+            local ht_leg: u8 = 0
             if ent.hit_dmg > 0 then
-                splat_col = 0xFFC82020
+                ht_leg = 1
             end
-            fb.draw_rect_filled(&sfb, sx - 12, sy - 9, 24, 18, splat_col)
-            fb.draw_rect_outline(&sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
-            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg_val, 0xFFFFFFFF)
+            draw_one_hitsplat(&sfb, ws.assets, sx, sy, ent.hit_dmg as u32, ht_leg)
         end
+        return true
     end
 
     function draw_hitsplat_overlay(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
@@ -1785,15 +1933,26 @@ region text
         local drew_any: bool = false
         local ni: u32 = 0
         while ni < netc.MAX_NET_NPCS do
-            if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].hit_active ~= 0 and ws.now_ns < nc.npcs[ni as usize].hit_until_ns then
-                draw_entity_hitsplat(rt, cam, chunk, ws, &nc.npcs[ni as usize])
-                drew_any = true
+            if nc.npcs[ni as usize].active ~= 0 then
+                if draw_entity_hitsplats(rt, cam, chunk, ws, nc, 1 | (ni << 8)) then
+                    drew_any = true
+                end
             end
             ni = ni + 1
         end
-        if nc.local_player.active ~= 0 and nc.local_player.hit_active ~= 0 and ws.now_ns < nc.local_player.hit_until_ns then
-            draw_entity_hitsplat(rt, cam, chunk, ws, &nc.local_player)
-            drew_any = true
+        if nc.local_player.active ~= 0 then
+            if draw_entity_hitsplats(rt, cam, chunk, ws, nc, 0) then
+                drew_any = true
+            end
+        end
+        local pi: u32 = 0
+        while pi < netc.MAX_NET_PLAYERS do
+            if nc.remote_players[pi as usize].active ~= 0 then
+                if draw_entity_hitsplats(rt, cam, chunk, ws, nc, 2 | (pi << 8)) then
+                    drew_any = true
+                end
+            end
+            pi = pi + 1
         end
         if drew_any then
             return
@@ -3213,29 +3372,35 @@ region text
             local ov_fb: fb.SwFb
             rt_to_swfb(rt, &ov_fb)
             local pray_mask: u32 = 0
+            local pray_book: u8 = 0
             if online_ready then
                 pray_mask = nc.pray_active_mask
+                pray_book = nc.prayer_book
             end
-            local prot_mask: u32 = pray_mask & ((1 << 17) | (1 << 18) | (1 << 19))
-            if has_assets and ws.assets.has_hud_sprites ~= 0 and prot_mask ~= 0 then
-                local ov_ndc: [4]f32
-                if cam_mod.camera_project(cam, p_pos.x, p_pos.y + 2.05, p_pos.z, &ov_ndc[0]) then
-                    if ov_ndc[0] >= -1.0 and 1.0 >= ov_ndc[0] and ov_ndc[1] >= -1.0 and 1.0 >= ov_ndc[1] then
-                        local osx_u: u32, osy_u: u32 = cam_mod.camera_ndc_to_px(&ov_ndc[0], rt.width, rt.height)
-                        local pf: usize = 0
-                        if (pray_mask & (1 << 19)) ~= 0 then
-                            pf = 0
-                        elseif (pray_mask & (1 << 18)) ~= 0 then
-                            pf = 1
-                        else
-                            pf = 2
-                        end
-                        assets.assets_blit_sprite_centered(&ov_fb, osx_u as i32, osy_u as i32, &ws.assets.sp_pray_overheads[pf])
-                    end
-                end
-                vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, 0, ws.now_ns)
+            if pray_book == 1 then
+                vfx.vfx_render_overhead_curse(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
             else
-                vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
+                local prot_mask: u32 = pray_mask & ((1 << 17) | (1 << 18) | (1 << 19))
+                if has_assets and ws.assets.has_hud_sprites ~= 0 and prot_mask ~= 0 then
+                    local ov_ndc: [4]f32
+                    if cam_mod.camera_project(cam, p_pos.x, p_pos.y + 2.05, p_pos.z, &ov_ndc[0]) then
+                        if ov_ndc[0] >= -1.0 and 1.0 >= ov_ndc[0] and ov_ndc[1] >= -1.0 and 1.0 >= ov_ndc[1] then
+                            local osx_u: u32, osy_u: u32 = cam_mod.camera_ndc_to_px(&ov_ndc[0], rt.width, rt.height)
+                            local pf: usize = 0
+                            if (pray_mask & (1 << 19)) ~= 0 then
+                                pf = 0
+                            elseif (pray_mask & (1 << 18)) ~= 0 then
+                                pf = 1
+                            else
+                                pf = 2
+                            end
+                            assets.assets_blit_sprite_centered(&ov_fb, osx_u as i32, osy_u as i32, &ws.assets.sp_pray_overheads[pf])
+                        end
+                    end
+                    vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, 0, ws.now_ns)
+                else
+                    vfx.vfx_render_overheads(ws.vfx_state, &ov_fb, cam, &p_pos, pray_mask, ws.now_ns)
+                end
             end
         end
 
@@ -4166,7 +4331,11 @@ region text
                 e_talk.label_id = ntype as u32
                 inp.ctx_menu_push(router, &e_talk)
             else
-                if inp.ctx_menu_add_attack(router, npc_id, 5, 10) and router.menu_count > 0 then
+                local player_cl: u32 = 3
+                if nc ~= (0 as *const netc.NetClient) and nc.combat_level > 0 then
+                    player_cl = nc.combat_level as u32
+                end
+                if inp.ctx_menu_add_attack(router, npc_id, 5, player_cl) and router.menu_count > 0 then
                     router.menu[router.menu_count - 1].label_id = ntype as u32
                 end
             end
@@ -4307,7 +4476,12 @@ region text
             if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
                 cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
             end
-            local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | (1 << 16) | ((rm as u32) << 20) | ((nc.last_walk_seq as u32) << 24)
+            local rng_bits: u32 = 0
+            if is_atk ~= 0 then
+                local atk_rng: u32 = uiviews.ui_player_attack_range(nc as *const netc.NetClient)
+                rng_bits = (wpred.walk_pred_pack_range_code(atk_rng) & 7) << 21
+            end
+            local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | (1 << 16) | ((rm as u32) << 20) | rng_bits | ((nc.last_walk_seq as u32) << 24)
             local _ok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, npc_pk)
             wpred.walk_pred_set_start_ns(pred, now_ns)
             turn_toward_pred(pred as *const wpred.WalkPredState, pm, (nx as f32) + 0.5, (nz as f32) + 0.5)
@@ -4562,10 +4736,9 @@ region text
     end
 
     function handle_minimap_chrome_click(mx: i32, my: i32, hud: *const fb.HudLayout, pa: *PlayerAnimCtrl, chat_log: *examine_mod.ChatLog): i32
-        // Returns: 0 = not handled, 1 = handled, 2 = logout requested
+        // Returns: 0 = not handled, 1 = handled, 2 = logout, 3 = run orb, 4 = prayer orb, 5 = spec orb
         local mm_r: i32 = (hud.minimap_size as i32) / 2
         local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
-        local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
         local top_y: i32 = (hud.minimap_y as i32) - 4
         // Help (?) button (2198, 21x21)
         if mx >= mm_cx + mm_r - 32 and mx < mm_cx + mm_r - 11 and my >= top_y and my < top_y + 21 then
@@ -4578,17 +4751,25 @@ region text
         if mx >= mm_cx + mm_r - 8 and mx < mm_cx + mm_r + 13 and my >= top_y and my < top_y + 21 then
             return 2
         end
-        // Run Orb (3rd orb on left of minimap)
-        local orb_r: i32 = mm_r / 5
-        if orb_r < 7 then orb_r = 7 end
+        // Data Orbs on left of minimap (exact geometry from draw_live_hud_details / draw_hud_orb)
+        local orb_r: i32 = mm_r / 6
+        if orb_r < 6 then orb_r = 6 end
         local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
-        if orb_x < orb_r + 4 then orb_x = orb_r + 4 end
-        local step_y: i32 = (mm_r * 9) / 20
-        if step_y < 14 then step_y = 14 end
-        local run_cy: i32 = (hud.minimap_y as i32) + (mm_r / 4) + step_y * 2
-        local rdx: i32 = mx - (orb_x - 4)
-        local rdy: i32 = my - run_cy
-        if rdx * rdx + rdy * rdy <= (orb_r + 6) * (orb_r + 6) then
+        if orb_x < orb_r + 2 then orb_x = orb_r + 2 end
+        local step_y: i32 = (hud.minimap_size as i32) / 4
+        local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
+        // Orb 1: Prayer Orb (quick-prayer toggle)
+        local p_bgx: i32 = (orb_x - 4) - 40
+        if p_bgx < 2 then p_bgx = 2 end
+        local p_bgy: i32 = (base_oy + step_y) - 16
+        if mx >= p_bgx and mx < p_bgx + 57 and my >= p_bgy and my < p_bgy + 34 then
+            return 4
+        end
+        // Orb 2: Run Orb (walk/run toggle)
+        local r_bgx: i32 = (orb_x - 4) - 40
+        if r_bgx < 2 then r_bgx = 2 end
+        local r_bgy: i32 = (base_oy + step_y * 2) - 16
+        if mx >= r_bgx and mx < r_bgx + 57 and my >= r_bgy and my < r_bgy + 34 then
             if pa.run_mode ~= 0 then
                 pa.run_mode = 0
                 if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: Off (Walking).", 0xFF3A2814) end
@@ -4597,6 +4778,13 @@ region text
                 if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: On (Running).", 0xFF005000) end
             end
             return 3
+        end
+        // Orb 3: Special Attack Orb
+        local s_bgx: i32 = (orb_x + 2) - 40
+        if s_bgx < 2 then s_bgx = 2 end
+        local s_bgy: i32 = (base_oy + step_y * 3) - 16
+        if mx >= s_bgx and mx < s_bgx + 57 and my >= s_bgy and my < s_bgy + 34 then
+            return 5
         end
         return 0
     end
@@ -5101,6 +5289,7 @@ region text
         inp.input_init(&router)
         local ui_st: uiviews.UiState
         uiviews.ui_state_init(&ui_st)
+        ui_st.interactive_cast_mode = 1
 
         // M13/M22 Presentation State: 14-tab HUD + World Map 755, AudioHost (safe non-blocking ring-only), VfxState, PlayerMeshCache
         local hud_state_mem: *u8 = vm.alloc_rw(HUD_STATE_ALLOC_BYTES)
@@ -5211,6 +5400,13 @@ region text
                         chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
+                        // Snap local player & predicted walk immediately into the new region (no 60-tile camera glide)
+                        if nc.local_player.active ~= 0 then
+                            player_x = (nc.local_player.curr_x as f32) + 0.5
+                            player_z = (nc.local_player.curr_y as f32) + 0.5
+                            wpred.walk_pred_init(&walk_pred, bfs_ptr)
+                            pm.moving = 0
+                        end
                         if vfx_st ~= nil then
                             vfx.vfx_init(vfx_st)
                             vfx.vfx_set_assets(vfx_st, bank as *const assets.Rs578AssetBank)
@@ -5229,11 +5425,33 @@ region text
                     end
                 end
                 drain_net_events(nc, &net_drain)
+                local pev: netc.NetProjEvent
+                while netc.net_client_pop_proj(nc, &pev) do
+                    local src_pk: u32 = (pev.src_x as u32) | ((pev.src_y as u32) << 16)
+                    local dst_pk: u32 = (pev.dst_x as u32) | ((pev.dst_y as u32) << 16)
+                    if vfx_st ~= nil then
+                        vfx.vfx_spawn_server_proj(vfx_st, pev.proj_kind, src_pk, dst_pk, now_ns)
+                    end
+                    if pev.src_kind == 0 and pev.src_idx == (nc.local_pid as u8) then
+                        if pev.proj_kind >= 1 and pev.proj_kind <= 32 then
+                            trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                        end
+                    end
+                    if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
+                        if pev.src_x <= 64 and pev.src_y <= 64 then
+                            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, pev.src_x as i32, pev.src_y as i32)
+                        end
+                    end
+                end
                 if nc.local_atk_seq ~= last_local_atk_seq then
                     last_local_atk_seq = nc.local_atk_seq
-                    local slash_ms: u32 = vpak_scene.vpak_anim_duration_ms(vsc as *const vpak_scene.VpakScene, vpak_scene.VPAK_ANIM_PLAYER_SLASH)
-                    if slash_ms < 300 then slash_ms = 300 elseif slash_ms > 900 then slash_ms = 900 end
-                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_SLASH, slash_ms, now_ns)
+                    if nc.autocast_spell ~= 0 then
+                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                    else
+                        local slash_ms: u32 = vpak_scene.vpak_anim_duration_ms(vsc as *const vpak_scene.VpakScene, vpak_scene.VPAK_ANIM_PLAYER_SLASH)
+                        if slash_ms < 300 then slash_ms = 300 elseif slash_ms > 900 then slash_ms = 900 end
+                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_SLASH, slash_ms, now_ns)
+                    end
                 end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
@@ -5334,6 +5552,7 @@ region text
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
                             ui_st.dialogue_step = 0
+                            ui_st.cast_spell_id = 0
                             if ui_st.modal_kind == uiviews.MODAL_BANK then
                                 ui_st.modal_kind = uiviews.MODAL_NONE
                             else
@@ -5346,6 +5565,7 @@ region text
                             inp.ctx_menu_clear(&router)
                             inp.drag_abort(&router)
                             ui_st.dialogue_step = 0
+                            ui_st.cast_spell_id = 0
                             if ui_st.modal_kind == uiviews.MODAL_GE then
                                 ui_st.modal_kind = uiviews.MODAL_NONE
                             else
@@ -5360,6 +5580,7 @@ region text
                             ui_st.dialogue_step = 0
                             ui_st.use_active = 0
                             ui_st.use_slot = 255
+                            ui_st.cast_spell_id = 0
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
                                 ui_st.modal_kind = uiviews.MODAL_NONE
@@ -5375,6 +5596,7 @@ region text
                                 inp.drag_abort(&router)
                                 ui_st.modal_kind = uiviews.MODAL_NONE
                                 ui_st.dialogue_step = 0
+                                ui_st.cast_spell_id = 0
                                 hud_state.world_map.open = 1
                                 hud_state.world_map.center_x = (rstream.cur_rx as i32) * 64 + (player_x as i32)
                                 hud_state.world_map.center_y = (rstream.cur_ry as i32) * 64 + (player_z as i32)
@@ -5389,10 +5611,13 @@ region text
                                 nz = hud_state.world_map.zoom_q8 - 32
                             end
                             hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
+                        elseif ev.a == EVDEV_KEY_ESC and ui_st.cast_spell_id ~= 0 then
+                            ui_st.cast_spell_id = 0
                         elseif ev.a == EVDEV_KEY_ESC and ui_st.modal_kind ~= uiviews.MODAL_NONE then
                             inp.ctx_menu_clear(&router)
                             ui_st.use_active = 0
                             ui_st.use_slot = 255
+                            ui_st.cast_spell_id = 0
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
                             end
@@ -5400,10 +5625,14 @@ region text
                             ui_st.dialogue_step = 0
                         elseif ev.a == EVDEV_KEY_ESC and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
                             hud_state.world_map.open = 0
+                            ui_st.cast_spell_id = 0
                         elseif inp.input_handle_hotkey(&router, ev.a as u32) then
                             // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
                             ui_st.use_active = 0
                             ui_st.use_slot = 255
+                            if ev.a == EVDEV_KEY_ESC or (router.active_tab ~= (hud_mod.TAB_INVENTORY as u8) and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32) then
+                                ui_st.cast_spell_id = 0
+                            end
                             if hud_state ~= (0 as *hud_mod.HudState) then
                                 hud_mod.hud_set_tab(hud_state, router.active_tab as u32)
                             end
@@ -5457,6 +5686,7 @@ region text
                         end
                     elseif ev.c == wabi.BTN_RIGHT and is_press then
                         inp.ctx_menu_clear(&router)
+                        ui_st.cast_spell_id = 0
                         if (ui_st.modal_kind ~= uiviews.MODAL_NONE and ui_st.modal_kind ~= uiviews.MODAL_BANK) or (hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0) then
                             // Non-bank modal / World Map intercepts right-clicks
                         elseif ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < cur_w and (ev.b as u32) < cur_h then
@@ -5619,6 +5849,16 @@ region text
                                         end
                                     end
                                 end
+                            elseif mm_act == 4 then
+                                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                    local _qp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_QUICK_PRAYER, 0, 0)
+                                end
+                            elseif mm_act == 5 then
+                                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                    ui_st.spec_armed = ui_st.spec_armed ^ 1
+                                    nc.spec_armed = ui_st.spec_armed
+                                    local _sp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_SPEC_TOGGLE, ui_st.spec_armed, 0)
+                                end
                             elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
@@ -5626,10 +5866,12 @@ region text
                                 inp.drag_abort(&router)
                                 ui_st.modal_kind = uiviews.MODAL_NONE
                                 ui_st.dialogue_step = 0
+                                ui_st.cast_spell_id = 0
                                 hud_state.world_map.open = 1
                                 hud_state.world_map.center_x = (rstream.cur_rx as i32) * 64 + (player_x as i32)
                                 hud_state.world_map.center_y = (rstream.cur_ry as i32) * 64 + (player_z as i32)
                             elseif point_in_minimap_disc(ev.a, ev.b, &hud) then
+                                ui_st.cast_spell_id = 0
                                 local mm_r: i32 = (hud.minimap_size as i32) / 2
                                 local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
                                 local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
@@ -5638,15 +5880,15 @@ region text
                                     px_per_tile = 1.0 / 0.28
                                 end
                                 local mtx: i32, mtz: i32 = inp.minimap_click_to_tile((ev.a - mm_cx) as f32, (ev.b - mm_cy) as f32, px_per_tile, cam.yaw_rad, player_x as i32, player_z as i32)
-                                if mtx < 1 then
-                                    mtx = 1
-                                elseif mtx > 62 then
-                                    mtx = 62
+                                if mtx < 0 then
+                                    mtx = 0
+                                elseif mtx > 63 then
+                                    mtx = 63
                                 end
-                                if mtz < 1 then
-                                    mtz = 1
-                                elseif mtz > 62 then
-                                    mtz = 62
+                                if mtz < 0 then
+                                    mtz = 0
+                                elseif mtz > 63 then
+                                    mtz = 63
                                 end
                                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                     if nc.logged_in ~= 0 then
@@ -5692,10 +5934,27 @@ region text
                                     if hud_state ~= (0 as *hud_mod.HudState) then
                                         active_tab = hud_state.active_tab as u32
                                     end
-                                    local ui_act: u32 = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
+                                    local handled_alch: bool = false
+                                    if active_tab == hud_mod.TAB_INVENTORY and (ui_st.cast_spell_id == 31 or ui_st.cast_spell_id == 32) then
+                                        local alch_slot: u8 = 0xFF
+                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                            local alch_iid: u32 = uiviews.ui_inv_item_at(&hud, fb.pack_cursor(ev.a, ev.b), nc as *const netc.NetClient, &alch_slot)
+                                            if alch_iid ~= 0 and alch_slot < 28 then
+                                                local _as: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_HIGH_ALCH, alch_slot, ui_st.cast_spell_id)
+                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                                            end
+                                        end
+                                        ui_st.cast_spell_id = 0
+                                        handled_alch = true
+                                    end
+                                    local ui_act: u32 = uiviews.UI_ACT_NONE
+                                    if not handled_alch then
+                                        ui_act = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
+                                    end
                                     if ui_act == uiviews.UI_ACT_LOGOUT then
                                         running = false
                                     elseif ui_act == uiviews.UI_ACT_OPEN_CHAR_CREATE then
+                                        ui_st.cast_spell_id = 0
                                         ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
                                         if hud_state ~= (0 as *hud_mod.HudState) then
                                             hud_state.world_map.open = 0
@@ -5739,6 +5998,7 @@ region text
                                                 end
                                             elseif li_l ~= 0xFFFFFFFF and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
                                                 // Non-interactive scenery (bridge planks, grass tufts, pebbles, carpets) -> walk to its tile!
+                                                ui_st.cast_spell_id = 0
                                                 local ltx: u32 = (vsc.locs[li_l].x as u32) & 63
                                                 local ltz: u32 = (vsc.locs[li_l].y as u32) & 63
                                                 click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
@@ -5798,9 +6058,32 @@ region text
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                        handle_online_npc_left_click(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
-                                        player_target_yaw = pm.target_yaw
+                                        local ntype_l: u16 = find_online_npc_type(nc as *const netc.NetClient, peid)
+                                        if ui_st.cast_spell_id ~= 0 and npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype_l) then
+                                            local _cs: bool = netc.net_client_send_cast_spell(nc, ui_st.cast_spell_id, (peid & 0xFFFF) as u16)
+                                            local cnx: u32 = 0
+                                            local cnz: u32 = 0
+                                            if resolve_online_entity_tile(nc as *const netc.NetClient, terr_mod.PICK_NPC, peid, &cnx, &cnz) then
+                                                local ccg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+                                                if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+                                                    ccg = vpak_scene.vpak_scene_coll_plane(vsc as *const vpak_scene.VpakScene, nc.local_player.plane)
+                                                end
+                                                local crng: u32 = wpred.walk_pred_pack_range_code(10) & 7
+                                                local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | (1 << 16) | ((anim_ctrl.run_mode as u32) << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
+                                                local _cok: bool = wpred.walk_pred_begin_npc(&walk_pred, nc as *const netc.NetClient, ccg, pm.x, pm.z, cnpc_pk)
+                                                wpred.walk_pred_set_start_ns(&walk_pred, now_ns)
+                                                turn_toward_pred(&walk_pred as *const wpred.WalkPredState, &pm, (cnx as f32) + 0.5, (cnz as f32) + 0.5)
+                                                player_target_yaw = pm.target_yaw
+                                            end
+                                            trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                                            ui_st.cast_spell_id = 0
+                                        else
+                                            ui_st.cast_spell_id = 0
+                                            handle_online_npc_left_click(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
+                                            player_target_yaw = pm.target_yaw
+                                        end
                                     elseif pkind == terr_mod.PICK_GROUND_ITEM and is_online_ready then
+                                        ui_st.cast_spell_id = 0
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
                                         begin_online_take_ground_item(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
                                         player_target_yaw = pm.target_yaw
@@ -5822,6 +6105,7 @@ region text
                                             end
                                         end
                                         if has_dst then
+                                            ui_st.cast_spell_id = 0
                                             click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
                                                 if nc.logged_in ~= 0 then
