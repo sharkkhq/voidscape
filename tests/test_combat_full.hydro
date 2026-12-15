@@ -1,0 +1,738 @@
+// tests/test_combat_full.hydro — Comprehensive Live TCP/Noise_XX Combat Integration Suite
+// Drives a REAL live TCP/Noise_XX Reactor + WorldState + SimWorld + NetClient + WalkPredState across 6 gates:
+//   Gate 1: Fighting Styles & Weapon Speeds (Scimitar Controlled XP split + Whip style clamp + Combat Level sync)
+//   Gate 2: Special Attacks (Dragon Claws 4-hit + Spec Energy 100->50 + HIT_TYPE_SPEC + Spotanim + 50-tick Regen->60)
+//   Gate 3: Ranged Combat (Stop-at-Range walk_pred + Clear LoS + Rapid/Longrange XP + Ammo consume + Arrow S2C_PROJECTILE)
+//   Gate 4: Magic & Spells (Strict Runes + Staff of Air + Defensive Autocast + Ice/Blood Barrage + Vengeance + High Alch + Lumbridge Tele)
+//   Gate 5: Prayers & Ancient Curses (Protect Melee 0 dmg + Altar Recharge persistence + Quick-Prayer + Turmoil/Soul Split heal)
+//   Gate 6: Food, Potions, Combo-Eat, Poison & Ring of Recoil (Shark+Karambwan + Sara Brew + Super Restore + Poison/Antipoison + Recoil)
+
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/str.asm" as sstr
+import "std/crypto/noise.asm" as noise
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/engine/sim/combat.hydro.asm" as combat
+import "build/gen/engine/sim/prayer.hydro.asm" as prayer
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
+import "build/gen/net/proto.hydro.asm" as proto
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+import "build/gen/client/walk_pred.hydro.asm" as wpred
+
+const STDOUT_FD: i64         = 1
+const LOOPBACK_IPV4: u32     = 0x0100007F
+const TICK_NS: u64           = 600_000_000
+const SIM_ALLOC_BYTES: usize = 262144
+
+const SKILL_ATTACK: usize    = 0
+const SKILL_DEFENCE: usize   = 1
+const SKILL_STRENGTH: usize  = 2
+const SKILL_HITPOINTS: usize = 3
+const SKILL_RANGED: usize    = 4
+const SKILL_PRAYER: usize    = 5
+const SKILL_MAGIC: usize     = 6
+
+region text
+
+	function write_msg(s: *const u8)
+		osfs.write(STDOUT_FD, s, sstr.len(s))
+	end
+
+	function pump_once(c: *netc.NetClient, r: *reactor.Reactor, t: u64)
+		local k: u32 = 0
+		while k < 4 do
+			reactor.reactor_step(r, t, 1)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, t)
+			end
+			k += 1
+		end
+	end
+
+	function step_ticks(c: *netc.NetClient, r: *reactor.Reactor, t_ptr: *u64, n: u32)
+		local i: u32 = 0
+		while i < n do
+			t_ptr[0] += TICK_NS
+			if (i & 7) == 7 then
+				local _p: bool = netc.net_client_send_ping(c)
+			end
+			pump_once(c, r, t_ptr[0])
+			i += 1
+		end
+	end
+
+	function inv_clear(p: *gameplay.PlayerSim)
+		local i: usize = 0
+		while i < 28 do
+			p.inv_slots[i].item_id = 0
+			p.inv_slots[i].amount  = 0
+			i += 1
+		end
+		p.inv.used_slots = 0
+		p.inv.revision += 1
+	end
+
+	function inv_set(p: *gameplay.PlayerSim, slot: usize, item_id: u32, amount: u32)
+		if p.inv_slots[slot].amount == 0 and amount > 0 then
+			p.inv.used_slots += 1
+		elseif p.inv_slots[slot].amount > 0 and amount == 0 then
+			if p.inv.used_slots > 0 then p.inv.used_slots -= 1 end
+		end
+		p.inv_slots[slot].item_id = item_id
+		p.inv_slots[slot].amount  = amount
+		p.inv.revision += 1
+	end
+
+	function inv_count_item(p: *const gameplay.PlayerSim, item_id: u32): u32
+		local total: u32 = 0
+		local i: usize = 0
+		while i < 28 do
+			if p.inv_slots[i].item_id == item_id then
+				total += p.inv_slots[i].amount
+			end
+			i += 1
+		end
+		return total
+	end
+
+	function use_inv_slot(c: *netc.NetClient, r: *reactor.Reactor, t_ptr: *u64, slot: u8, item_id: u32): bool
+		if not netc.net_client_send_item_action(c, 0, slot, 1, item_id) then
+			return false
+		end
+		t_ptr[0] += 10_000_000
+		pump_once(c, r, t_ptr[0])
+		return true
+	end
+
+	function spawn_npc(w: *world.WorldState, sim: *gameplay.SimWorld, nidx: usize, xy_pk: u32, stats_pk: u32)
+		local x: u16       = (xy_pk & 0xFFFF) as u16
+		local y: u16       = ((xy_pk >> 16) & 0xFFFF) as u16
+		local hp: u16      = (stats_pk & 0xFFFF) as u16
+		local def_lvl: u16 = ((stats_pk >> 16) & 0xFF) as u16
+		local max_hit: u8  = ((stats_pk >> 24) & 0xFF) as u8
+		w.npcs[nidx].active        = 1
+		w.npcs[nidx].x             = x
+		w.npcs[nidx].y             = y
+		w.npcs[nidx].spawn_x       = x
+		w.npcs[nidx].spawn_y       = y
+		w.npcs[nidx].plane         = 0
+		w.npcs[nidx].npc_type      = 100
+		w.npcs[nidx].size          = 1
+		w.npcs[nidx].target_player = 0
+		w.npcs[nidx].flags         = 0
+		w.npc_freeze_until[nidx]   = 0
+		sim.npc_freeze_until[nidx] = 0
+		sim.npcs[nidx].active      = 1
+		sim.npcs[nidx].alive       = 1
+		sim.npcs[nidx].hp_cur      = hp
+		sim.npcs[nidx].hp_max      = hp
+		sim.npcs[nidx].def_lvl     = def_lvl
+		sim.npcs[nidx].max_hit     = max_hit
+		sim.npcs[nidx].attackable  = 1
+		sim.npcs[nidx].attack_cd   = 0
+		sim.npcs[nidx].dying_ticks = 0
+	end
+
+	function set_player_pos(w: *world.WorldState, c: *netc.NetClient, r: *reactor.Reactor, t_ptr: *u64, pid: usize, xy_pk: u32)
+		local x: u16 = (xy_pk & 0xFFFF) as u16
+		local y: u16 = ((xy_pk >> 16) & 0xFFFF) as u16
+		w.players[pid].plane       = 0
+		w.players[pid].x           = x
+		w.players[pid].y           = y
+		w.players[pid].prev_x      = x
+		w.players[pid].prev_y      = y
+		w.players[pid].move_kind   = 3
+		w.players[pid].steps.count = 0
+		w.players[pid].steps.head  = 0
+		step_ticks(c, r, t_ptr, 1)
+	end
+
+	function clear_projs(c: *netc.NetClient)
+		local ev: netc.NetProjEvent
+		while netc.net_client_pop_proj(c, &ev) do
+		end
+	end
+
+	function clear_splats(c: *netc.NetClient)
+		local i: usize = 0
+		while i < netc.NET_MAX_SPLATS do
+			c.splats[i].active = 0
+			i += 1
+		end
+	end
+
+	export function run_test(): i64
+		local wmem: *u8   = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local smem_p: *u8 = vm.alloc_rw(SIM_ALLOC_BYTES)
+		local rmem: *u8   = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local cmem: *u8   = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local bmem: *u8   = vm.alloc_rw(32768)
+		local cgmem: *u8  = vm.alloc_rw(32768)
+		if (wmem as u64) == 0 or (smem_p as u64) == 0 or (rmem as u64) == 0 or (cmem as u64) == 0 or (bmem as u64) == 0 or (cgmem as u64) == 0 then
+			return 1
+		end
+
+		local w: *world.WorldState     = (wmem as u64) as *world.WorldState
+		local sim: *gameplay.SimWorld  = (smem_p as u64) as *gameplay.SimWorld
+		local r: *reactor.Reactor      = (rmem as u64) as *reactor.Reactor
+		local c: *netc.NetClient       = (cmem as u64) as *netc.NetClient
+		local bfs: *pathfind.BfsScratch = (bmem as u64) as *pathfind.BfsScratch
+		local cg: *col.CollisionPlane  = (cgmem as u64) as *col.CollisionPlane
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+		col.clip_clear(world.world_grid_mut(w, 0))
+		col.clip_clear(cg)
+
+		local lfd: i64 = osnet.tcp_listen(LOOPBACK_IPV4, 0, 16)
+		if lfd < 0 then return 2 end
+		osnet.set_nonblock(lfd, 1)
+		local port: u16 = osnet.local_port(lfd) as u16
+		if port == 0 then return 3 end
+
+		local t: u64 = ostime.clock_monotonic_ns()
+		if not reactor.reactor_init(r, w, lfd, t, TICK_NS) then return 4 end
+		reactor.reactor_attach_sim(r, sim, nil)
+
+		local st: noise.NoiseState
+		if not netc.net_client_connect_begin(c, &st, LOOPBACK_IPV4, port) then return 5 end
+		t += 1_000_000
+		reactor.reactor_step(r, t, 5)
+		t += 1_000_000
+		if not netc.net_client_connect_finish(c, &st, t) then return 6 end
+		t += 2_000_000
+		pump_once(c, r, t)
+		if c.logged_in == 0 or c.local_player.active == 0 then return 7 end
+
+		local pid: usize = c.local_pid as usize
+		local p: *gameplay.PlayerSim = &sim.players[pid]
+
+		local pred: wpred.WalkPredState
+		wpred.walk_pred_init(&pred, bfs)
+
+		// =====================================================================
+		// GATE 1: Fighting Styles & Weapon Speeds
+		// =====================================================================
+		p.base_lvl[SKILL_ATTACK] = 40;    p.cur_lvl[SKILL_ATTACK] = 40
+		p.base_lvl[SKILL_DEFENCE] = 40;   p.cur_lvl[SKILL_DEFENCE] = 40
+		p.base_lvl[SKILL_STRENGTH] = 40;  p.cur_lvl[SKILL_STRENGTH] = 40
+		p.base_lvl[SKILL_HITPOINTS] = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		w.players[pid].hp_cur = 80;       w.players[pid].hp_max = 80
+
+		inv_clear(p)
+		inv_set(p, 0, 1321, 1) // Bronze Scimitar
+		inv_set(p, 1, 4151, 1) // Abyssal Whip
+		if not use_inv_slot(c, r, &t, 0, 1321) then return 10 end
+		if c.equip_id[3] ~= 1321 then return 11 end
+
+		// Switch to Controlled (style=2) via C2S_COMBAT_CMD(COMBAT_CMD_STYLE, 2)
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_STYLE, 2, 0) then return 12 end
+		step_ticks(c, r, &t, 1)
+		if c.combat_style ~= 2 then return 13 end
+
+		set_player_pos(w, c, r, &t, pid, 32 | (32 << 16))
+		spawn_npc(w, sim, 0, 33 | (32 << 16), 80 | (1 << 16) | (0 << 24))
+		local atk_xp_0: u32 = p.xp[SKILL_ATTACK]
+		local def_xp_0: u32 = p.xp[SKILL_DEFENCE]
+		local str_xp_0: u32 = p.xp[SKILL_STRENGTH]
+		local hp_xp_0: u32  = p.xp[SKILL_HITPOINTS]
+
+		if not netc.net_client_send_attack_npc(c, 0) then return 14 end
+		local gt: u32 = 0
+		while gt < 30 do
+			step_ticks(c, r, &t, 1)
+			if sim.npcs[0].hp_cur < 80 then break end
+			gt += 1
+		end
+		if sim.npcs[0].hp_cur >= 80 then return 15 end
+		// Controlled MUST award XP in Attack, Strength, Defence, AND Hitpoints!
+		if p.xp[SKILL_ATTACK] <= atk_xp_0 then return 16 end
+		if p.xp[SKILL_STRENGTH] <= str_xp_0 then return 17 end
+		if p.xp[SKILL_DEFENCE] <= def_xp_0 then return 18 end
+		if p.xp[SKILL_HITPOINTS] <= hp_xp_0 then return 19 end
+
+		// Switch Scimitar to style=3 (Defensive), then equip Abyssal Whip (4151) -> style MUST clamp to <= 2 & combat_level >= 3 synced!
+		p.target_npc = 0
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_STYLE, 3, 0) then return 20 end
+		step_ticks(c, r, &t, 1)
+		if c.combat_style ~= 3 then return 21 end
+		if not use_inv_slot(c, r, &t, 1, 4151) then return 22 end
+		step_ticks(c, r, &t, 1)
+		if c.equip_id[3] ~= 4151 then return 23 end
+		if c.combat_style > 2 then return 24 end
+		if c.combat_level < 3 then return 25 end
+
+		// =====================================================================
+		// GATE 2: Special Attacks (Dragon Claws 4-hit + Spec Energy + Regen)
+		// =====================================================================
+		p.base_lvl[SKILL_ATTACK] = 99;   p.cur_lvl[SKILL_ATTACK] = 99
+		p.base_lvl[SKILL_STRENGTH] = 99; p.cur_lvl[SKILL_STRENGTH] = 99
+		p.spec_energy = 1000
+		p.spec_regen_cd = 0
+		p.attack_cd = 0
+		p.target_npc = 0
+
+		inv_clear(p)
+		inv_set(p, 0, 14484, 1) // Dragon Claws
+		if not use_inv_slot(c, r, &t, 0, 14484) then return 30 end
+		step_ticks(c, r, &t, 1)
+		if c.equip_id[3] ~= 14484 then return 31 end
+
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_SPEC_TOGGLE, 1, 0) then return 32 end
+		step_ticks(c, r, &t, 1)
+		if c.spec_armed ~= 1 or c.spec_energy ~= 100 then return 33 end
+
+		spawn_npc(w, sim, 0, 33 | (32 << 16), 250 | (1 << 16) | (0 << 24))
+		clear_splats(c)
+		clear_projs(c)
+		if not netc.net_client_send_attack_npc(c, 0) then return 34 end
+		gt = 0
+		while gt < 10 do
+			step_ticks(c, r, &t, 1)
+			if c.spec_armed == 0 then break end
+			gt += 1
+		end
+		if c.spec_energy ~= 50 then return 35 end
+		if c.spec_armed ~= 0 then return 36 end
+
+		// Count HIT_TYPE_SPEC hitsplats received on client
+		local spec_splats: u32 = 0
+		local si: usize = 0
+		while si < netc.NET_MAX_SPLATS do
+			if c.splats[si].active ~= 0 and c.splats[si].hit_type == (combat.HIT_TYPE_SPEC as u8) then
+				spec_splats += 1
+			end
+			si += 1
+		end
+		if spec_splats < 2 then return 37 end
+
+		// Verify Dragon Claws spotanim / projectile emitted
+		local saw_spec_proj: bool = false
+		local pev: netc.NetProjEvent
+		while netc.net_client_pop_proj(c, &pev) do
+			if pev.proj_kind == 210 then
+				saw_spec_proj = true
+			end
+		end
+		if not saw_spec_proj then return 38 end
+
+		// Disengage & advance 50 ticks -> verify spec_energy regens from 50 to 60!
+		p.target_npc = 0
+		p.spec_regen_cd = 0
+		step_ticks(c, r, &t, 50)
+		if c.spec_energy ~= 60 then return 39 end
+
+		// =====================================================================
+		// GATE 3: Ranged Combat (Stop-at-Range + LoS + Rapid/Longrange + Ammo + Arrow Projectiles)
+		// =====================================================================
+		p.base_lvl[SKILL_RANGED] = 75; p.cur_lvl[SKILL_RANGED] = 75
+		p.target_npc = 0
+		p.attack_cd = 0
+		inv_clear(p)
+		inv_set(p, 0, 841, 1)  // Shortbow
+		inv_set(p, 1, 892, 20) // Rune arrows x20
+		if not use_inv_slot(c, r, &t, 0, 841) then return 40 end
+		if not use_inv_slot(c, r, &t, 1, 892) then return 41 end
+		step_ticks(c, r, &t, 1)
+		if c.equip_id[3] ~= 841 or c.equip_id[10] ~= 892 or c.equip_amt[10] ~= 20 then return 42 end
+
+		// Position player at (30, 32) and NPC at (35, 32) (5 tiles East, clear LoS)
+		set_player_pos(w, c, r, &t, pid, 30 | (32 << 16))
+		spawn_npc(w, sim, 0, 35 | (32 << 16), 250 | (1 << 16) | (0 << 24))
+
+		// Verify walk_pred_begin_npc with range_code(7) << 21 returns false (instant stop at range 5)
+		local rng_pk: u32 = (35 & 63) | ((32 & 63) << 8) | (1 << 16) | (1 << 20) | ((wpred.walk_pred_pack_range_code(7) & 7) << 21) | ((c.last_walk_seq as u32) << 24)
+		if wpred.walk_pred_begin_npc(&pred, c as *const netc.NetClient, cg as *const col.CollisionPlane, 30.5, 32.5, rng_pk) then
+			return 43
+		end
+
+		// Switch to Rapid (style=1) and attack -> stay at (30, 32), consume arrows, receive arrow proj (100..105), gain Ranged XP
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_STYLE, 1, 0) then return 44 end
+		step_ticks(c, r, &t, 1)
+		if c.combat_style ~= 1 then return 45 end
+
+		clear_projs(c)
+		local rng_xp_0: u32 = p.xp[SKILL_RANGED]
+		local ammo_0: u32   = c.equip_amt[10]
+		local saw_arrow_proj: bool = false
+		if not netc.net_client_send_attack_npc(c, 0) then return 46 end
+		gt = 0
+		while gt < 30 do
+			step_ticks(c, r, &t, 1)
+			while netc.net_client_pop_proj(c, &pev) do
+				if pev.proj_kind >= 100 and pev.proj_kind <= 105 then
+					saw_arrow_proj = true
+				end
+			end
+			if p.xp[SKILL_RANGED] > rng_xp_0 and saw_arrow_proj then break end
+			gt += 1
+		end
+		if w.players[pid].x ~= 30 or w.players[pid].y ~= 32 then return 47 end
+		if c.equip_amt[10] >= ammo_0 then return 48 end
+		if not saw_arrow_proj then return 49 end
+		if p.xp[SKILL_RANGED] <= rng_xp_0 then return 50 end
+
+		// Switch to Longrange (style=2) -> verify BOTH Ranged XP AND Defence XP gained!
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_STYLE, 2, 0) then return 51 end
+		step_ticks(c, r, &t, 1)
+		if c.combat_style ~= 2 then return 52 end
+		local rng_xp_1: u32 = p.xp[SKILL_RANGED]
+		local def_xp_1: u32 = p.xp[SKILL_DEFENCE]
+		gt = 0
+		while gt < 30 do
+			step_ticks(c, r, &t, 1)
+			if p.xp[SKILL_RANGED] > rng_xp_1 and p.xp[SKILL_DEFENCE] > def_xp_1 then break end
+			gt += 1
+		end
+		if p.xp[SKILL_RANGED] <= rng_xp_1 or p.xp[SKILL_DEFENCE] <= def_xp_1 then return 53 end
+
+		// =====================================================================
+		// GATE 4: Magic & Spells
+		// =====================================================================
+		p.target_npc = 0
+		p.attack_cd = 0
+		gameplay.sim_set_enforce_runes(sim, 1)
+		inv_clear(p)
+		// Unequip shortbow so weapon slot is clean before Staff of Air test
+		if not netc.net_client_send_item_action(c, 1, 3, 3, 841) then return 60 end
+		step_ticks(c, r, &t, 1)
+		inv_clear(p)
+
+		set_player_pos(w, c, r, &t, pid, 30 | (32 << 16))
+		spawn_npc(w, sim, 0, 36 | (32 << 16), 300 | (1 << 16) | (0 << 24))
+
+		// 4a: Wind Strike MUST fail with 0 runes
+		local mag_xp_0: u32 = p.xp[SKILL_MAGIC]
+		clear_projs(c)
+		if not netc.net_client_send_cast_spell(c, skilling.SPELL_WIND_STRIKE, 0) then return 61 end
+		step_ticks(c, r, &t, 2)
+		if p.xp[SKILL_MAGIC] ~= mag_xp_0 then return 62 end
+		if netc.net_client_pop_proj(c, &pev) then return 63 end
+
+		// 4b: Equip Staff of Air (1381) + Mind runes (558, qty 20) -> Wind Strike succeeds with 0 Air runes & consumes 1 Mind rune!
+		inv_set(p, 0, 1381, 1) // Staff of Air
+		inv_set(p, 1, 558, 20) // Mind runes x20
+		if not use_inv_slot(c, r, &t, 0, 1381) then return 64 end
+		step_ticks(c, r, &t, 1)
+		if c.equip_id[3] ~= 1381 then return 65 end
+
+		p.attack_cd = 0
+		if not netc.net_client_send_cast_spell(c, skilling.SPELL_WIND_STRIKE, 0) then return 66 end
+		step_ticks(c, r, &t, 1)
+		if p.xp[SKILL_MAGIC] <= mag_xp_0 then return 67 end
+		if inv_count_item(p as *const gameplay.PlayerSim, 558) ~= 19 then return 68 end
+
+		// 4c: Defensive Autocast (COMBAT_CMD_AUTOCAST, arg0=1, arg1=1) at range 6 -> casts without walking & awards Magic + Defence XP!
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_AUTOCAST, 1, 1) then return 69 end
+		step_ticks(c, r, &t, 1)
+		if c.autocast_spell ~= 1 or c.autocast_def ~= 1 then return 70 end
+
+		local mag_xp_ac: u32 = p.xp[SKILL_MAGIC]
+		local def_xp_ac: u32 = p.xp[SKILL_DEFENCE]
+		if not netc.net_client_send_attack_npc(c, 0) then return 71 end
+		gt = 0
+		while gt < 45 do
+			step_ticks(c, r, &t, 1)
+			if p.xp[SKILL_MAGIC] > mag_xp_ac and p.xp[SKILL_DEFENCE] > def_xp_ac then break end
+			gt += 1
+		end
+		if w.players[pid].x ~= 30 or w.players[pid].y ~= 32 then return 72 end
+		if p.xp[SKILL_MAGIC] <= mag_xp_ac or p.xp[SKILL_DEFENCE] <= def_xp_ac then return 73 end
+
+		// Clear autocast & disengage
+		p.target_npc = 0
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_AUTOCAST, 0, 0) then return 74 end
+		step_ticks(c, r, &t, 1)
+
+		// 4d: Magic lvl 99 + runes for Ice Barrage, Blood Barrage, Vengeance, High Alch, Lumbridge Tele
+		p.base_lvl[SKILL_MAGIC] = 99; p.cur_lvl[SKILL_MAGIC] = 99
+		inv_clear(p)
+		inv_set(p, 0, 554, 200)  // Fire
+		inv_set(p, 1, 555, 200)  // Water
+		inv_set(p, 2, 556, 200)  // Air
+		inv_set(p, 3, 557, 200)  // Earth
+		inv_set(p, 4, 560, 200)  // Death
+		inv_set(p, 5, 561, 200)  // Nature
+		inv_set(p, 6, 563, 200)  // Law
+		inv_set(p, 7, 565, 200)  // Blood
+		inv_set(p, 8, 566, 200)  // Soul
+		inv_set(p, 9, 9075, 200) // Astral
+		inv_set(p, 10, 1321, 1)  // Bronze Scimitar to High Alch
+
+		// Ice Barrage (3) -> freeze NPC & projectile received!
+		spawn_npc(w, sim, 0, 36 | (32 << 16), 400 | (1 << 16) | (0 << 24))
+		clear_projs(c)
+		local saw_ice_proj: bool = false
+		gt = 0
+		while gt < 40 do
+			if p.attack_cd == 0 then
+				if not netc.net_client_send_cast_spell(c, skilling.SPELL_ICE_BARRAGE, 0) then return 75 end
+			end
+			step_ticks(c, r, &t, 1)
+			while netc.net_client_pop_proj(c, &pev) do
+				if pev.proj_kind == skilling.SPELL_ICE_BARRAGE or pev.proj_kind == 202 then
+					saw_ice_proj = true
+				end
+			end
+			if sim.npc_freeze_until[0] > ((w.tick_count & 0xFFFFFFFF) as u32) and saw_ice_proj then break end
+			gt += 1
+		end
+		if sim.npc_freeze_until[0] <= ((w.tick_count & 0xFFFFFFFF) as u32) then return 76 end
+		if not saw_ice_proj then return 77 end
+
+		// Blood Barrage (28) -> damage player HP, cast until dmg > 0 -> verify player HP healed!
+		w.players[pid].hp_max = 99; p.base_lvl[SKILL_HITPOINTS] = 99
+		w.players[pid].hp_cur = 40; p.cur_lvl[SKILL_HITPOINTS]  = 40
+		gt = 0
+		while gt < 40 do
+			if p.attack_cd == 0 then
+				if not netc.net_client_send_cast_spell(c, skilling.SPELL_BLOOD_BARRAGE, 0) then return 78 end
+			end
+			step_ticks(c, r, &t, 1)
+			if w.players[pid].hp_cur > 40 then break end
+			gt += 1
+		end
+		if w.players[pid].hp_cur <= 40 then return 79 end
+
+		// Vengeance (4) -> let NPC hit player (ndmg > 0) -> NPC takes recoil damage & veng_armed == 0!
+		p.target_npc = 0
+		p.veng_ready_tick = 0
+		p.veng_armed = 0
+		if not netc.net_client_send_cast_spell(c, skilling.SPELL_VENGEANCE, 0) then return 80 end
+		step_ticks(c, r, &t, 1)
+		if p.veng_armed ~= 1 then return 81 end
+
+		spawn_npc(w, sim, 0, 31 | (32 << 16), 200 | (1 << 16) | (15 << 24))
+		w.npcs[0].target_player = pid as u16
+		p.auto_ret_off = 1
+		p.cur_lvl[SKILL_DEFENCE] = 1
+		w.players[pid].hp_cur = 99; p.cur_lvl[SKILL_HITPOINTS] = 99
+		gt = 0
+		while gt < 35 do
+			step_ticks(c, r, &t, 1)
+			if p.veng_armed == 0 then break end
+			gt += 1
+		end
+		if p.veng_armed ~= 0 then return 82 end
+		if sim.npcs[0].hp_cur >= 200 then return 83 end
+		p.cur_lvl[SKILL_DEFENCE] = p.base_lvl[SKILL_DEFENCE]
+
+		// High Alch (COMBAT_CMD_HIGH_ALCH) on slot 10 (Bronze Scimitar) -> item removed, Coins increased, Magic XP increased!
+		w.npcs[0].target_player = 0
+		local coins_0: u32   = inv_count_item(p as *const gameplay.PlayerSim, gameplay.ITEM_COINS)
+		local mag_xp_ha: u32 = p.xp[SKILL_MAGIC]
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_HIGH_ALCH, 10, skilling.SPELL_HIGH_ALCH) then return 84 end
+		step_ticks(c, r, &t, 1)
+		if inv_count_item(p as *const gameplay.PlayerSim, 1321) ~= 0 then return 85 end
+		if inv_count_item(p as *const gameplay.PlayerSim, gameplay.ITEM_COINS) <= coins_0 then return 86 end
+		if p.xp[SKILL_MAGIC] <= mag_xp_ha then return 87 end
+
+		// Lumbridge Teleport (30) -> player teleports to courtyard (32, 32) and target_npc == 0!
+		set_player_pos(w, c, r, &t, pid, 20 | (44 << 16))
+		p.target_npc = 1
+		if not netc.net_client_send_cast_spell(c, skilling.SPELL_LUMBRIDGE_TELE, 0) then return 88 end
+		step_ticks(c, r, &t, 1)
+		if w.players[pid].x ~= 32 or w.players[pid].y ~= 32 then return 89 end
+		if p.target_npc ~= 0 then return 90 end
+
+		// =====================================================================
+		// GATE 5: Prayers & Ancient Curses
+		// =====================================================================
+		gameplay.sim_set_enforce_runes(sim, 0)
+		p.base_lvl[SKILL_PRAYER] = 50; p.cur_lvl[SKILL_PRAYER] = 50
+		p.pray.max_points = 50;        p.pray.points = 50
+		w.players[pid].pray_max = 50;  w.players[pid].pray_cur = 50
+		p.pray.book = prayer.BOOK_STANDARD
+		p.prayer_book = prayer.BOOK_STANDARD
+		p.pray.active_mask = 0
+		p.quick_pray_on = 0
+
+		// 5a: Toggle Protect from Melee (19) -> verify nc.pray_active_mask synced & melee NPC deals 0 damage!
+		if not netc.net_client_send_toggle_prayer(c, prayer.BOOK_STANDARD, prayer.PRAY_PROTECT_MELEE as u8) then return 100 end
+		step_ticks(c, r, &t, 1)
+		local prot_melee_bit: u32 = (1 as u32) << prayer.PRAY_PROTECT_MELEE
+		if (c.pray_active_mask & prot_melee_bit) == 0 then return 101 end
+
+		spawn_npc(w, sim, 0, 33 | (32 << 16), 200 | (1 << 16) | (20 << 24))
+		w.npcs[0].target_player = pid as u16
+		p.auto_ret_off = 1
+		p.cur_lvl[SKILL_DEFENCE] = 1
+		w.players[pid].hp_cur = 99; p.cur_lvl[SKILL_HITPOINTS] = 99
+		step_ticks(c, r, &t, 12)
+		if w.players[pid].hp_cur ~= 99 then return 102 end
+		p.cur_lvl[SKILL_DEFENCE] = p.base_lvl[SKILL_DEFENCE]
+		w.npcs[0].target_player = 0
+
+		// Turn off Protect from Melee
+		if not netc.net_client_send_toggle_prayer(c, prayer.BOOK_STANDARD, prayer.PRAY_PROTECT_MELEE as u8) then return 103 end
+		step_ticks(c, r, &t, 1)
+		if c.pray_active_mask ~= 0 then return 104 end
+
+		// 5b: Drain prayer, call sim_recharge_prayer (Altar recharge), tick 3 times -> pray_cur == pray_max (no snap back!)
+		p.pray.points = 5; p.cur_lvl[SKILL_PRAYER] = 5; w.players[pid].pray_cur = 5
+		if not gameplay.sim_recharge_prayer(sim, w, pid as u32) then return 105 end
+		step_ticks(c, r, &t, 3)
+		if w.players[pid].pray_cur ~= w.players[pid].pray_max then return 106 end
+		if p.pray.points ~= p.pray.max_points then return 107 end
+
+		// 5c: Quick-Prayer toggle (COMBAT_CMD_QUICK_PRAYER)
+		p.quick_pray_mask = prot_melee_bit
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_QUICK_PRAYER, 0, 0) then return 108 end
+		step_ticks(c, r, &t, 1)
+		if (c.pray_active_mask & prot_melee_bit) == 0 or p.quick_pray_on ~= 1 then return 109 end
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_QUICK_PRAYER, 0, 0) then return 110 end
+		step_ticks(c, r, &t, 1)
+		if c.pray_active_mask ~= 0 or p.quick_pray_on ~= 0 then return 111 end
+
+		// 5d: Prayer lvl 99 -> Ancient Curses (COMBAT_CMD_PRAYER_BOOK, 1) -> Turmoil (19) + Soul Split (18) heals on hit!
+		p.base_lvl[SKILL_PRAYER] = 99; p.cur_lvl[SKILL_PRAYER] = 99
+		p.pray.max_points = 99;        p.pray.points = 99
+		w.players[pid].pray_max = 99;  w.players[pid].pray_cur = 99
+		if not netc.net_client_send_combat_cmd(c, proto.COMBAT_CMD_PRAYER_BOOK, 1, 0) then return 112 end
+		step_ticks(c, r, &t, 1)
+		if c.prayer_book ~= 1 then return 113 end
+
+		if not netc.net_client_send_toggle_prayer(c, prayer.BOOK_CURSES, prayer.CURSE_TURMOIL as u8) then return 114 end
+		if not netc.net_client_send_toggle_prayer(c, prayer.BOOK_CURSES, prayer.CURSE_SOUL_SPLIT as u8) then return 115 end
+		step_ticks(c, r, &t, 1)
+		local ss_turm_mask: u32 = ((1 as u32) << prayer.CURSE_TURMOIL) | ((1 as u32) << prayer.CURSE_SOUL_SPLIT)
+		if (c.pray_active_mask & ss_turm_mask) ~= ss_turm_mask then return 116 end
+
+		// Equip Abyssal Whip & attack NPC while damaged -> Soul Split heals player!
+		inv_clear(p)
+		inv_set(p, 0, 4151, 1)
+		if not use_inv_slot(c, r, &t, 0, 4151) then return 117 end
+		spawn_npc(w, sim, 0, 33 | (32 << 16), 300 | (1 << 16) | (0 << 24))
+		w.players[pid].hp_cur = 50; p.cur_lvl[SKILL_HITPOINTS] = 50
+		p.attack_cd = 0
+		if not netc.net_client_send_attack_npc(c, 0) then return 118 end
+		gt = 0
+		while gt < 30 do
+			step_ticks(c, r, &t, 1)
+			if w.players[pid].hp_cur > 50 then break end
+			gt += 1
+		end
+		if w.players[pid].hp_cur <= 50 then return 119 end
+
+		// Turn off curses & disengage for Gate 6
+		p.target_npc = 0
+		p.pray.active_mask = 0
+		w.npcs[0].active = 0; sim.npcs[0].active = 0
+		step_ticks(c, r, &t, 1)
+
+		// =====================================================================
+		// GATE 6: Food, Potions, Combo-Eat, Poison & Ring of Recoil
+		// =====================================================================
+		p.base_lvl[SKILL_ATTACK] = 80;    p.cur_lvl[SKILL_ATTACK] = 80
+		p.base_lvl[SKILL_DEFENCE] = 80;   p.cur_lvl[SKILL_DEFENCE] = 80
+		p.base_lvl[SKILL_STRENGTH] = 80;  p.cur_lvl[SKILL_STRENGTH] = 80
+		p.base_lvl[SKILL_HITPOINTS] = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		w.players[pid].hp_max = 80;       w.players[pid].hp_cur = 20
+		p.cur_lvl[SKILL_HITPOINTS] = 20
+		p.food_cd = 0
+		p.potion_cd = 0
+
+		inv_clear(p)
+		inv_set(p, 0, 385, 1)  // Shark #1
+		inv_set(p, 1, 385, 1)  // Shark #2
+		inv_set(p, 2, 3144, 1) // Karambwan
+		inv_set(p, 3, 6685, 1) // Saradomin Brew (4)
+		inv_set(p, 4, 3024, 1) // Super Restore (4)
+		inv_set(p, 5, 2446, 1) // Antipoison (4)
+		inv_set(p, 6, 2550, 1) // Ring of Recoil
+
+		// 6a: Eat Shark -> +20 HP & food_cd == 3; immediate 2nd Shark blocked; Karambwan combo-eat succeeds!
+		if not use_inv_slot(c, r, &t, 0, 385) then return 130 end
+		if w.players[pid].hp_cur ~= 40 or p.food_cd ~= 3 then return 131 end
+		if not use_inv_slot(c, r, &t, 1, 385) then return 132 end
+		if w.players[pid].hp_cur ~= 40 or p.inv_slots[1].item_id ~= 385 then return 133 end
+		if not use_inv_slot(c, r, &t, 2, 3144) then return 134 end
+		if w.players[pid].hp_cur ~= 58 or p.inv_slots[2].item_id ~= 0 then return 135 end
+
+		// 6b: Saradomin Brew (6685) -> overheal, Def boost, Atk/Str drain, decrements to 6687!
+		step_ticks(c, r, &t, 4)
+		w.players[pid].hp_cur = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		p.cur_lvl[SKILL_ATTACK] = 80; p.cur_lvl[SKILL_DEFENCE] = 80; p.cur_lvl[SKILL_STRENGTH] = 80
+		if not use_inv_slot(c, r, &t, 3, 6685) then return 136 end
+		if w.players[pid].hp_cur <= 80 then return 137 end
+		if p.cur_lvl[SKILL_DEFENCE] <= 80 then return 138 end
+		if p.cur_lvl[SKILL_ATTACK] >= 80 or p.cur_lvl[SKILL_STRENGTH] >= 80 then return 139 end
+		if p.inv_slots[3].item_id ~= 6687 then return 140 end
+
+		// 6c: Super Restore (3024) -> restores Atk/Str WITHOUT lowering Brew-boosted Def, restores Prayer, decrements to 3026!
+		local brew_def: u8 = p.cur_lvl[SKILL_DEFENCE]
+		step_ticks(c, r, &t, 4)
+		p.pray.points = 30; p.cur_lvl[SKILL_PRAYER] = 30; w.players[pid].pray_cur = 30
+		if not use_inv_slot(c, r, &t, 4, 3024) then return 141 end
+		if p.cur_lvl[SKILL_ATTACK] ~= 80 or p.cur_lvl[SKILL_STRENGTH] ~= 80 then return 142 end
+		if p.cur_lvl[SKILL_DEFENCE] ~= brew_def then return 143 end
+		if p.pray.points <= 30 then return 144 end
+		if p.inv_slots[4].item_id ~= 3026 then return 145 end
+
+		// 6d: Poison tick (HIT_TYPE_POISON) + Antipoison (2446) -> poison_dmg == 0!
+		step_ticks(c, r, &t, 4)
+		clear_splats(c)
+		w.players[pid].hp_cur = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		p.poison_dmg = 6
+		p.poison_cd = 1
+		local saw_poison_splat: bool = false
+		gt = 0
+		while gt < 35 do
+			step_ticks(c, r, &t, 1)
+			si = 0
+			while si < netc.NET_MAX_SPLATS do
+				if c.splats[si].active ~= 0 and c.splats[si].hit_type == (combat.HIT_TYPE_POISON as u8) then
+					saw_poison_splat = true
+				end
+				si += 1
+			end
+			if saw_poison_splat then break end
+			gt += 1
+		end
+		if not saw_poison_splat or w.players[pid].hp_cur >= 80 then return 146 end
+
+		if not use_inv_slot(c, r, &t, 5, 2446) then return 147 end
+		if p.poison_dmg ~= 0 then return 148 end
+
+		// 6e: Ring of Recoil (2550) -> non-zero NPC hit reduces recoil_charges < 40 & deals recoil damage to NPC!
+		if not use_inv_slot(c, r, &t, 6, 2550) then return 149 end
+		step_ticks(c, r, &t, 1)
+		if c.equip_id[9] ~= 2550 then return 150 end
+
+		p.recoil_charges = 40
+		p.cur_lvl[SKILL_DEFENCE] = 1
+		w.players[pid].hp_cur = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		p.auto_ret_off = 1
+		spawn_npc(w, sim, 0, 33 | (32 << 16), 200 | (1 << 16) | (15 << 24))
+		w.npcs[0].target_player = pid as u16
+		gt = 0
+		while gt < 35 do
+			step_ticks(c, r, &t, 1)
+			if p.recoil_charges < 40 then break end
+			gt += 1
+		end
+		if p.recoil_charges >= 40 then return 151 end
+		if sim.npcs[0].hp_cur >= 200 then return 152 end
+
+		// Clean shutdown & zero leaks
+		netc.net_client_disconnect(c)
+		reactor.reactor_close(r)
+		world.world_free_doors(w)
+		vm.free(cgmem, 32768)
+		vm.free(bmem, 32768)
+		vm.free(cmem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(rmem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(smem_p, SIM_ALLOC_BYTES)
+		vm.free(wmem, world.WORLD_ALLOC_BYTES)
+
+		write_msg("[PASS] test_combat_full (6 gates: styles+whip, dclaws spec+regen, ranged+LoS+arrows, magic+runes+autocast+barrages+veng+alch+tele, prayers+curses+soulsplit, food+combo+brew+restore+poison+recoil)\n")
+		return 0
+	end
+
+end
