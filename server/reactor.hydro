@@ -1977,15 +1977,34 @@ region text
 				end
 				if hit.hit_type ~= 255 and spell_id ~= skilling.SPELL_VENGEANCE and spell_id ~= skilling.SPELL_HOME_TELEPORT and spell_id ~= skilling.SPELL_LUMBRIDGE_TELE then
 					local sync_buf: [480]u8
+					local n_cast_hits: u32 = r.sim.aoe_hit_count
+					if n_cast_hits > 9 then n_cast_hits = 9 end
 					local ci: u32 = 0
 					while ci < MAX_CONNS do
 						if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
 							local cslot: *ConnSlot = &r.conns[ci as usize]
 							local send_ok: bool = true
-							if not send_combat_hit_ex(r, ci, &hit) then
-								send_ok = false
+							local any_killed: bool = false
+							if n_cast_hits > 0 then
+								local ahi: u32 = 0
+								while ahi < n_cast_hits and send_ok do
+									if not send_combat_hit_ex(r, ci, &r.sim.aoe_hits[ahi as usize]) then
+										send_ok = false
+									end
+									if r.sim.aoe_hits[ahi as usize].target_hp == 0 then
+										any_killed = true
+									end
+									ahi += 1
+								end
+							else
+								if not send_combat_hit_ex(r, ci, &hit) then
+									send_ok = false
+								end
+								if hit.target_hp == 0 then
+									any_killed = true
+								end
 							end
-							if send_ok and hit.target_hp == 0 then
+							if send_ok and any_killed then
 								local new_nmask: u64 = 0
 								local nlen: usize = world.world_build_gni_masked(r.world, cslot.pid, cslot.known_npcs, &new_nmask, &sync_buf[0], 480)
 								if nlen > 0 then
@@ -2007,6 +2026,7 @@ region text
 						end
 						ci += 1
 					end
+					r.sim.aoe_hit_count = 0
 				end
 			end
 		end

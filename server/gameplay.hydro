@@ -336,6 +336,8 @@ export struct SimWorld
 	proj_count:         u32
 	proj_events:        [32]SimProjEvent
 	dirty_combat_varps: [16]u8
+	aoe_hit_count:      u32
+	aoe_hits:           [9]CombatHitEvent
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -3771,21 +3773,38 @@ region text
 			if not skilling.skill_resolve_spell(p.cur_lvl[SKILL_MAGIC] as u32, sp, now_tick, 0, 0, &cres) or cres.ok == 0 then
 				return false
 			end
-			if not check_and_consume_runes(s, p, &meta) then
-				return false
-			end
 			local base_val: u32 = ge_guide_price(s.content, iid)
 			if base_val == 0 then base_val = 10 end
-			local gp: u32 = (base_val * 60) / 100
-			if sp == skilling.SPELL_LOW_ALCH then gp = (base_val * 40) / 100 end
-			if gp < 1 then gp = 1 end
-			p.inv_slots[inv_slot].amount -= 1
-			if p.inv_slots[inv_slot].amount == 0 then
-				p.inv_slots[inv_slot].item_id = 0
-				if p.inv.used_slots > 0 then p.inv.used_slots -= 1 end
+			local pct: u64 = 60
+			if sp == skilling.SPELL_LOW_ALCH then pct = 40 end
+			local gp64: u64 = ((base_val as u64) * pct) / 100
+			if gp64 < 1 then gp64 = 1 end
+			if gp64 > 2147483647 then gp64 = 2147483647 end
+			local gp: u32 = gp64 as u32
+			// Atomic ContainerTx: remove 1 of target item + required runes + add coins in one rollback-safe transaction
+			local tx: container.ContainerTx
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, iid, 1)
+			if s.enforce_runes ~= 0 then
+				local wid: u32 = 0
+				if p.equip_slots[EQUIP_WEAPON].amount > 0 then wid = p.equip_slots[EQUIP_WEAPON].item_id end
+				if meta.r0_id ~= 0 and meta.r0_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r0_id as u32) then
+					container.tx_stage_remove(&tx, &p.inv, meta.r0_id as u32, meta.r0_qty as u32)
+				end
+				if meta.r1_id ~= 0 and meta.r1_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r1_id as u32) then
+					container.tx_stage_remove(&tx, &p.inv, meta.r1_id as u32, meta.r1_qty as u32)
+				end
+				if meta.r2_id ~= 0 and meta.r2_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r2_id as u32) then
+					container.tx_stage_remove(&tx, &p.inv, meta.r2_id as u32, meta.r2_qty as u32)
+				end
+				if meta.r3_id ~= 0 and meta.r3_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r3_id as u32) then
+					container.tx_stage_remove(&tx, &p.inv, meta.r3_id as u32, meta.r3_qty as u32)
+				end
 			end
-			p.inv.revision += 1
-			local _ok: bool = container.container_add(&p.inv, ITEM_COINS, gp, true)
+			container.tx_stage_add(&tx, &p.inv, ITEM_COINS, gp, true)
+			if not container.tx_commit(&tx) then
+				return false
+			end
 			if cres.magic_xp > 0 then
 				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
 			end
@@ -3931,11 +3950,17 @@ region text
 			return false
 		end
 
+		s.aoe_hit_count = 0
 		local sink: HitSink
-		sink.buf = out_hit
+		sink.buf = &s.aoe_hits[0]
 		sink.count = 0
-		if out_hit ~= (0 as *CombatHitEvent) then sink.cap = 1 else sink.cap = 0 end
-		return execute_combat_spell(s, w, pid, nidx, spell_id, &sink)
+		sink.cap = 9
+		local ok: bool = execute_combat_spell(s, w, pid, nidx, spell_id, &sink)
+		s.aoe_hit_count = sink.count
+		if ok and out_hit ~= (0 as *CombatHitEvent) and sink.count > 0 then
+			out_hit[0] = s.aoe_hits[0]
+		end
+		return ok
 	end
 
 	// Advances the authoritative gameplay simulation by 1 deterministic 600ms tick.
@@ -3983,6 +4008,11 @@ region text
 						p.poison_dmg = 0
 						p.poison_cd = 0
 						p.poison_hits = 0
+						p.food_cd = 0
+						p.potion_cd = 0
+						p.combat_timer = 0
+						p.veng_armed = 0
+						p.pending_spell = 0
 						local rsi: u32 = 0
 						while rsi < types.SKILL_COUNT do
 							p.cur_lvl[rsi] = p.base_lvl[rsi]

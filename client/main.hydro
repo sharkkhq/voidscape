@@ -5966,6 +5966,7 @@ region text
                                     local psub: u8  = (pid & 0xFF) as u8
                                     local is_online_ready: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
                                     if pkind == terr_mod.PICK_LOC then
+                                        ui_st.cast_spell_id = 0
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
                                             local li_l: usize = 0xFFFFFFFF
                                             local oid_l: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, peid, psub, &li_l)
@@ -6045,7 +6046,7 @@ region text
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
                                         local ntype_l: u16 = find_online_npc_type(nc as *const netc.NetClient, peid)
-                                        if ui_st.cast_spell_id ~= 0 and npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype_l) then
+                                        if ui_st.cast_spell_id ~= 0 and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32 and npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype_l) then
                                             local _cs: bool = netc.net_client_send_cast_spell(nc, ui_st.cast_spell_id, (peid & 0xFFFF) as u16)
                                             local cnx: u32 = 0
                                             local cnz: u32 = 0
