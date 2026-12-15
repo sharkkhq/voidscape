@@ -2,6 +2,7 @@
 // Interactive Click Router, and Live Modals (NPC Dialogue, Bank of Gielinor, Grand Exchange).
 // Portable zero-global Hydro module wired directly to NetClient and Rs578AssetBank.
 
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/cache_assets.hydro.asm" as assets
@@ -46,7 +47,7 @@ const assert(offsetof(UiState, use_slot) == 10)
 const assert(offsetof(UiState, use_active) == 11)
 const assert(offsetof(UiState, ge_status) == 12)
 
-struct Rect
+export struct Rect
 	x: i32
 	y: i32
 	w: i32
@@ -111,35 +112,46 @@ region text
 		swfb.draw_rect_outline(fb, x, y, w, h, COL_BORDER_HI)
 	end
 
-	function text_line_h(bank: *const assets.Rs578AssetBank): i32
+	function ui_font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
 		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			return 12
+			return &bank.font_p12
 		end
-		return 7
+		return nil
+	end
+
+	function ui_font_b12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+			return &bank.font_b12
+		end
+		return nil
+	end
+
+	function ui_center_y(bank: *const assets.Rs578AssetBank, ry: i32, rh: i32): i32
+		return assets.assets_center_y(ui_font_p12(bank), ry, rh)
+	end
+
+	function ui_center_y_bold(bank: *const assets.Rs578AssetBank, ry: i32, rh: i32): i32
+		return assets.assets_center_y(ui_font_b12(bank), ry, rh)
 	end
 
 	function ui_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
-		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_text(fb, &bank.font_p12, x, y, s, rgba)
-		else
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
-		end
+		assets.assets_draw_text(fb, ui_font_p12(bank), x, y, s, rgba)
 	end
 
 	function ui_text_bold(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
-		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_text(fb, &bank.font_b12, x, y, s, rgba)
-		else
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
-		end
+		assets.assets_draw_text(fb, ui_font_b12(bank), x, y, s, rgba)
+	end
+
+	function ui_text_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_centered(fb, ui_font_p12(bank), xy, wh, s, rgba)
+	end
+
+	function ui_text_bold_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_centered(fb, ui_font_b12(bank), xy, wh, s, rgba)
 	end
 
 	function ui_u32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
-		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_u32(fb, &bank.font_p12, x, y, val, rgba)
-		else
-			swfb.draw_u32_5x7(fb, x, y, val, rgba)
-		end
+		assets.assets_draw_u32(fb, ui_font_p12(bank), x, y, val, rgba)
 	end
 
 	function panel_content_rect(hud: *const swfb.HudLayout, out: *Rect): bool
@@ -304,17 +316,17 @@ region text
 	// ---- Individual Tab Drawers (each <= 6 params) ----
 
 	function draw_tab_combat(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		local th: i32 = text_line_h(bank)
 		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Combat Options", COL_TEXT_ORANGE)
-		ui_text(fb, bank, r.x + 4, r.y + 17, "Weapon:", COL_TEXT_GOLD)
+		local wl_w: i32 = assets.assets_measure_text(ui_font_p12(bank), "Weapon: ")
+		ui_text(fb, bank, r.x + 4, r.y + 18, "Weapon: ", COL_TEXT_GOLD)
 		local wep_id: u32 = 0
 		if nc ~= nil then
 			wep_id = nc.equip_id[3]
 		end
-		ui_u32(fb, bank, r.x + 52, r.y + 17, wep_id, COL_TEXT_WHITE)
+		ui_u32(fb, bank, r.x + 4 + wl_w, r.y + 18, wep_id, COL_TEXT_WHITE)
 
-		local by0: i32 = r.y + 30
-		local bh: i32 = clamp_i32((r.h - 46) / 4, 16, 28)
+		local by0: i32 = r.y + 32
+		local bh: i32 = clamp_i32((r.h - 48) / 4, 16, 28)
 		local bw: i32 = r.w - 8
 		local style: u8 = 0
 		local autoret: u8 = 1
@@ -333,15 +345,14 @@ region text
 		else
 			c2 = COL_BTN_ACTIVE
 		end
-		local ty_off: i32 = (bh - th) / 2
 		draw_btn(fb, r.x + 4, by0, bw, bh, c0)
-		ui_text(fb, bank, r.x + 10, by0 + ty_off, "Accurate", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0), assets.assets_pack_wh(bw, bh), "Accurate", COL_TEXT_WHITE)
 
 		draw_btn(fb, r.x + 4, by0 + (bh + 4), bw, bh, c1)
-		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) + ty_off, "Aggressive", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0 + (bh + 4)), assets.assets_pack_wh(bw, bh), "Aggressive", COL_TEXT_WHITE)
 
 		draw_btn(fb, r.x + 4, by0 + (bh + 4) * 2, bw, bh, c2)
-		ui_text(fb, bank, r.x + 10, by0 + (bh + 4) * 2 + ty_off, "Defensive", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by0 + (bh + 4) * 2), assets.assets_pack_wh(bw, bh), "Defensive", COL_TEXT_WHITE)
 
 		local ret_bg: u32 = COL_BTN_BG
 		if autoret ~= 0 then
@@ -350,9 +361,9 @@ region text
 		local ry3: i32 = by0 + (bh + 4) * 3
 		draw_btn(fb, r.x + 4, ry3, bw, bh, ret_bg)
 		if autoret ~= 0 then
-			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "Auto Retaliate: On", COL_TEXT_GREEN)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry3), assets.assets_pack_wh(bw, bh), "Auto Retaliate: On", COL_TEXT_GREEN)
 		else
-			ui_text(fb, bank, r.x + 8, ry3 + ty_off, "Auto Retaliate: Off", COL_TEXT_MUTED)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, ry3), assets.assets_pack_wh(bw, bh), "Auto Retaliate: Off", COL_TEXT_MUTED)
 		end
 	end
 
@@ -364,7 +375,8 @@ region text
 		if cell_w < 12 or cell_h < 10 then
 			return
 		end
-		local th: i32 = text_line_h(bank)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
 		local has_icons: bool = bank ~= nil and bank.loaded ~= 0 and bank.has_hud_sprites ~= 0
 		local total_lvl: u32 = 0
 		local idx: u32 = 0
@@ -385,38 +397,29 @@ region text
 			end
 			total_lvl += lvl
 
-			local ty: i32 = cy + ((cell_h - 2) - th) / 2
-			if ty < cy + 1 then
-				ty = cy + 1
-			end
+			local ty: i32 = assets.assets_center_y(fp, cy, cell_h - 2)
+			local lw_px: i32 = assets.assets_measure_u32(fp, lvl)
+			local lx: i32 = cx + (cell_w - 2) - lw_px - 4
 			if has_icons and bank.sp_skill_icons[idx as usize].loaded ~= 0 then
 				local icon_cx: i32 = cx + 3 + ((bank.sp_skill_icons[idx as usize].w as i32) / 2)
 				local icon_cy: i32 = cy + (cell_h - 2) / 2
-				local clip_xy: u64 = (((cx + 1) as u32) as u64) | ((((cy + 1) as u32) as u64) << 32)
-				local clip_wh: u64 = (((cell_w - 4) as u32) as u64) | ((((cell_h - 4) as u32) as u64) << 32)
+				local clip_xy: u64 = assets.assets_pack_xy(cx + 1, cy + 1)
+				local clip_wh: u64 = assets.assets_pack_wh(cell_w - 4, cell_h - 4)
 				assets.assets_blit_sprite_clipped(fb, icon_cx, icon_cy, &bank.sp_skill_icons[idx as usize], clip_xy, clip_wh)
 				swfb.draw_rect_outline(fb, cx, cy, cell_w - 2, cell_h - 2, COL_BORDER)
-				local lx: i32 = cx + cell_w - 20
-				if lvl < 10 then
-					lx = cx + cell_w - 13
-				end
-				if lx < cx + 22 then
-					lx = cx + 22
-				end
+				if lx < cx + 22 then lx = cx + 22 end
 				ui_u32(fb, bank, lx, ty, lvl, COL_TEXT_WHITE)
 			else
-				ui_text(fb, bank, cx + 2, ty, skill_name(idx), COL_TEXT_GOLD)
-				local lx: i32 = cx + cell_w - 16
-				if lx < cx + 20 then
-					lx = cx + 20
-				end
+				ui_text(fb, bank, cx + 3, ty, skill_name(idx), COL_TEXT_GOLD)
+				if lx < cx + 22 then lx = cx + 22 end
 				ui_u32(fb, bank, lx, ty, lvl, COL_TEXT_WHITE)
 			end
 			idx += 1
 		end
-		local foot_y: i32 = r.y + r.h - 14
+		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
+		local tl_w: i32 = assets.assets_measure_text(fb_f, "Total level: ")
 		ui_text_bold(fb, bank, r.x + 4, foot_y, "Total level: ", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 76, foot_y, total_lvl, COL_TEXT_GOLD)
+		ui_u32(fb, bank, r.x + 4 + tl_w, foot_y, total_lvl, COL_TEXT_GOLD)
 	end
 
 	function draw_tab_quests(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
@@ -444,9 +447,11 @@ region text
 			ui_text(fb, bank, r.x + 4, r.y + 39, "Complete", COL_TEXT_GREEN)
 		end
 
-		local foot_y: i32 = r.y + r.h - 14
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "Quest Points:", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 84, foot_y, qp, COL_TEXT_GOLD)
+		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
+		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
+		local qp_w: i32 = assets.assets_measure_text(fb_f, "Quest Points: ")
+		ui_text_bold(fb, bank, r.x + 4, foot_y, "Quest Points: ", COL_TEXT_ORANGE)
+		ui_u32(fb, bank, r.x + 4 + qp_w, foot_y, qp, COL_TEXT_GOLD)
 	end
 
 	function draw_tab_inventory(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
@@ -492,7 +497,7 @@ region text
 	end
 
 	function draw_tab_equipment(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		local th: i32 = text_line_h(bank)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
 		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Worn Equipment", COL_TEXT_ORANGE)
 		local ey0: i32 = r.y + 18
 		local eh: i32 = r.h - 52
@@ -513,19 +518,21 @@ region text
 			if ey + row_h <= r.y + r.h then
 				swfb.draw_rect_filled(fb, ex, ey, col_w - 2, row_h - 2, COL_SLOT_BG)
 				swfb.draw_rect_outline(fb, ex, ey, col_w - 2, row_h - 2, COL_BORDER)
-				local ty: i32 = ey + ((row_h - 2) - th) / 2
-				if ty < ey + 1 then
-					ty = ey + 1
-				end
-				ui_text(fb, bank, ex + 3, ty, equip_slot_name(i), COL_TEXT_GOLD)
+				local ty: i32 = assets.assets_center_y(fp, ey, row_h - 2)
+				local sname: *const u8 = equip_slot_name(i)
+				assets.assets_draw_text_clipped(fb, fp, assets.assets_pack_xy(ex + 4, ty), ex + col_w - 4, sname, COL_TEXT_GOLD)
 				local eq_id: u32 = 0
 				if nc ~= nil then
 					eq_id = nc.equip_id[i as usize]
 				end
 				if eq_id ~= 0 then
-					ui_u32(fb, bank, ex + 36, ty, eq_id, COL_TEXT_GREEN)
+					local vw: i32 = assets.assets_measure_u32(fp, eq_id)
+					local vx: i32 = ex + (col_w - 2) - vw - 4
+					if vx < ex + 38 then vx = ex + 38 end
+					ui_u32(fb, bank, vx, ty, eq_id, COL_TEXT_GREEN)
 				else
-					ui_text(fb, bank, ex + 36, ty, "-", COL_TEXT_MUTED)
+					local dw: i32 = assets.assets_measure_text(fp, "-")
+					ui_text(fb, bank, ex + (col_w - 2) - dw - 6, ty, "-", COL_TEXT_MUTED)
 				end
 			end
 			i += 1
@@ -557,7 +564,7 @@ region text
 	end
 
 	function draw_tab_prayer(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		local th: i32 = text_line_h(bank)
+		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
 		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Prayer", COL_TEXT_ORANGE)
 		local mask: u32 = 0
 		local pts: u32 = 1
@@ -568,7 +575,6 @@ region text
 		local py0: i32 = r.y + 20
 		local rh: i32 = clamp_i32((r.h - 48) / 4, 18, 28)
 		local bw: i32 = r.w - 8
-		local ty_off: i32 = (rh - th) / 2
 
 		local bg0: u32 = COL_BTN_BG
 		local tc0: u32 = COL_TEXT_WHITE
@@ -577,7 +583,7 @@ region text
 			tc0 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0, bw, rh, bg0)
-		ui_text(fb, bank, r.x + 10, py0 + ty_off, "Protect from Melee", tc0)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0), assets.assets_pack_wh(bw, rh), "Protect from Melee", tc0)
 
 		local bg1: u32 = COL_BTN_BG
 		local tc1: u32 = COL_TEXT_WHITE
@@ -586,7 +592,7 @@ region text
 			tc1 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0 + (rh + 6), bw, rh, bg1)
-		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) + ty_off, "Protect from Magic", tc1)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0 + (rh + 6)), assets.assets_pack_wh(bw, rh), "Protect from Magic", tc1)
 
 		local bg2: u32 = COL_BTN_BG
 		local tc2: u32 = COL_TEXT_WHITE
@@ -595,20 +601,19 @@ region text
 			tc2 = COL_TEXT_CYAN
 		end
 		draw_btn(fb, r.x + 4, py0 + (rh + 6) * 2, bw, rh, bg2)
-		ui_text(fb, bank, r.x + 10, py0 + (rh + 6) * 2 + ty_off, "Protect from Missiles", tc2)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, py0 + (rh + 6) * 2), assets.assets_pack_wh(bw, rh), "Protect from Missiles", tc2)
 
-		local foot_y: i32 = r.y + r.h - 14
-		ui_text_bold(fb, bank, r.x + 4, foot_y, "Prayer:", COL_TEXT_ORANGE)
-		ui_u32(fb, bank, r.x + 52, foot_y, pts, COL_TEXT_CYAN)
+		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
+		local pw_lbl: i32 = assets.assets_measure_text(fb_f, "Prayer: ")
+		ui_text_bold(fb, bank, r.x + 4, foot_y, "Prayer: ", COL_TEXT_ORANGE)
+		ui_u32(fb, bank, r.x + 4 + pw_lbl, foot_y, pts, COL_TEXT_CYAN)
 	end
 
 	function draw_tab_magic(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		local th: i32 = text_line_h(bank)
 		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Magic", COL_TEXT_ORANGE)
 		local sy0: i32 = r.y + 20
 		local rh: i32 = clamp_i32((r.h - 36) / 4, 18, 34)
 		local bw: i32 = r.w - 8
-		local ty_off: i32 = (rh - th) / 2
 		local last_sp: u16 = 0
 		if ui ~= nil then
 			last_sp = ui.last_spell_id
@@ -617,22 +622,22 @@ region text
 		local bg0: u32 = COL_BTN_BG
 		if last_sp == 1 then bg0 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0, bw, rh, bg0)
-		ui_text(fb, bank, r.x + 8, sy0 + ty_off, "Wind Strike (1)", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0), assets.assets_pack_wh(bw, rh), "Wind Strike (1)", COL_TEXT_WHITE)
 
 		local bg1: u32 = COL_BTN_BG
 		if last_sp == 2 then bg1 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4), bw, rh, bg1)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) + ty_off, "Fire Surge (95)", COL_TEXT_ORANGE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4)), assets.assets_pack_wh(bw, rh), "Fire Surge (95)", COL_TEXT_ORANGE)
 
 		local bg2: u32 = COL_BTN_BG
 		if last_sp == 3 then bg2 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 2, bw, rh, bg2)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 2 + ty_off, "Ice Barrage (94)", COL_TEXT_CYAN)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4) * 2), assets.assets_pack_wh(bw, rh), "Ice Barrage (94)", COL_TEXT_CYAN)
 
 		local bg3: u32 = COL_BTN_BG
 		if last_sp == 4 then bg3 = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 4, sy0 + (rh + 4) * 3, bw, rh, bg3)
-		ui_text(fb, bank, r.x + 8, sy0 + (rh + 4) * 3 + ty_off, "Vengeance (94)", COL_TEXT_GOLD)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, sy0 + (rh + 4) * 3), assets.assets_pack_wh(bw, rh), "Vengeance (94)", COL_TEXT_GOLD)
 	end
 
 	// ---- Public 14-Tab Stone HUD Renderer ----
@@ -651,7 +656,6 @@ region text
 		if bank == nil or bank.loaded == 0 or bank.has_hud_sprites == 0 then
 			swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
 		end
-		local th: i32 = text_line_h(bank)
 
 		match active_tab
 		when 0 then
@@ -695,11 +699,7 @@ region text
 			local bx: i32 = r.x + 8
 			local by: i32 = r.y + (r.h - bh) / 2
 			draw_btn(fb, bx, by, bw, bh, COL_BTN_CRIMSON)
-			local tx: i32 = bx + (bw - 108) / 2
-			if tx < bx + 4 then
-				tx = bx + 4
-			end
-			ui_text_bold(fb, bank, tx, by + (bh - th) / 2, "Click here to logout", COL_TEXT_WHITE)
+			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(bw, bh), "Click here to logout", COL_TEXT_WHITE)
 		when 11 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Options", COL_TEXT_ORANGE)
 			local muted: u8 = 0
@@ -711,17 +711,16 @@ region text
 				abg = COL_BTN_BG
 			end
 			draw_btn(fb, r.x + 4, r.y + 20, r.w - 8, 24, abg)
-			local aty: i32 = r.y + 20 + (24 - th) / 2
 			if muted ~= 0 then
-				ui_text(fb, bank, r.x + 10, aty, "Audio: Muted", COL_TEXT_RED)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 20), assets.assets_pack_wh(r.w - 8, 24), "Audio: Muted", COL_TEXT_RED)
 			else
-				ui_text(fb, bank, r.x + 10, aty, "Audio: On", COL_TEXT_GREEN)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 20), assets.assets_pack_wh(r.w - 8, 24), "Audio: On", COL_TEXT_GREEN)
 			end
 			draw_btn(fb, r.x + 4, r.y + 50, r.w - 8, 24, COL_BTN_CYAN)
-			ui_text(fb, bank, r.x + 10, r.y + 50 + (24 - th) / 2, "Change Look (C)", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 82, "F6-F9: Region", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 98, "B: Bank", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 4, r.y + 114, "G: Grand Exchange", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 50), assets.assets_pack_wh(r.w - 8, 24), "Change Look (C)", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 84, "F6-F9: Region", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 4, r.y + 100, "B: Bank", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 4, r.y + 116, "G: Grand Exchange", COL_TEXT_WHITE)
 		when 12 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Emotes", COL_TEXT_ORANGE)
 			local last_em: u8 = 0
@@ -732,33 +731,32 @@ region text
 			local bh: i32 = clamp_i32((r.h - 46) / 3, 18, 28)
 			local col_w: i32 = (r.w - 12) / 2
 			if col_w < 24 then col_w = 24 end
-			local ty_off: i32 = (bh - th) / 2
 			local c0x: i32 = r.x + 4
 			local c1x: i32 = r.x + 8 + col_w
 
 			local b1: u32 = COL_BTN_BG; if last_em == 1 then b1 = COL_BTN_ACTIVE end
 			draw_btn(fb, c0x, ey0, col_w, bh, b1)
-			ui_text(fb, bank, c0x + 6, ey0 + ty_off, "Wave", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0), assets.assets_pack_wh(col_w, bh), "Wave", COL_TEXT_WHITE)
 
 			local b2: u32 = COL_BTN_BG; if last_em == 2 then b2 = COL_BTN_ACTIVE end
 			draw_btn(fb, c1x, ey0, col_w, bh, b2)
-			ui_text(fb, bank, c1x + 6, ey0 + ty_off, "Dance", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0), assets.assets_pack_wh(col_w, bh), "Dance", COL_TEXT_WHITE)
 
 			local b3: u32 = COL_BTN_BG; if last_em == 3 then b3 = COL_BTN_ACTIVE end
 			draw_btn(fb, c0x, ey0 + (bh + 6), col_w, bh, b3)
-			ui_text(fb, bank, c0x + 6, ey0 + (bh + 6) + ty_off, "Bow", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0 + (bh + 6)), assets.assets_pack_wh(col_w, bh), "Bow", COL_TEXT_WHITE)
 
 			local b4: u32 = COL_BTN_BG; if last_em == 4 then b4 = COL_BTN_ACTIVE end
 			draw_btn(fb, c1x, ey0 + (bh + 6), col_w, bh, b4)
-			ui_text(fb, bank, c1x + 6, ey0 + (bh + 6) + ty_off, "Cheer", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0 + (bh + 6)), assets.assets_pack_wh(col_w, bh), "Cheer", COL_TEXT_WHITE)
 
 			local b5: u32 = COL_BTN_BG; if last_em == 5 then b5 = COL_BTN_ACTIVE end
 			draw_btn(fb, c0x, ey0 + (bh + 6) * 2, col_w, bh, b5)
-			ui_text(fb, bank, c0x + 6, ey0 + (bh + 6) * 2 + ty_off, "Yes", COL_TEXT_WHITE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0 + (bh + 6) * 2), assets.assets_pack_wh(col_w, bh), "Yes", COL_TEXT_WHITE)
 
 			local b6: u32 = COL_BTN_BG; if last_em == 6 then b6 = COL_BTN_ACTIVE end
 			draw_btn(fb, c1x, ey0 + (bh + 6) * 2, col_w, bh, b6)
-			ui_text(fb, bank, c1x + 6, ey0 + (bh + 6) * 2 + ty_off, "Slash", COL_TEXT_GOLD)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0 + (bh + 6) * 2), assets.assets_pack_wh(col_w, bh), "Slash", COL_TEXT_GOLD)
 		when 13 then
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Music Player", COL_TEXT_ORANGE)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
@@ -1098,40 +1096,82 @@ region text
 
 	// ---- Interactive Modals (NPC Dialogue, Bank of Gielinor, Grand Exchange) ----
 
-	function draw_modal_dialogue(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		if hud.chat_w < 64 or hud.chat_h < 48 then
-			return
+	export function ui_dialogue_rect(hud: *const swfb.HudLayout, out_r: *Rect): bool
+		if hud == nil or out_r == nil or hud.chat_w < 64 or hud.chat_h < 48 then
+			return false
 		end
 		local cx: i32 = hud.chat_x as i32
-		local cy: i32 = hud.chat_y as i32
 		local cw: i32 = hud.chat_w as i32
+		local bot: i32 = (hud.chat_y as i32) + (hud.chat_h as i32)
 		local ch: i32 = hud.chat_h as i32
-		local th: i32 = text_line_h(bank)
+		// Expand dialogue box upward slightly on full viewports so the 3D talking head is prominent & large
+		if (hud.viewport_h as i32) >= 520 and ch < 172 then
+			ch = 172
+		end
+		local cy: i32 = bot - ch
+		if cy < 4 then
+			cy = 4
+			ch = bot - cy
+		end
+		out_r.x = cx
+		out_r.y = cy
+		out_r.w = cw
+		out_r.h = ch
+		return true
+	end
+
+	function draw_modal_dialogue(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
+		local dr: Rect
+		if not ui_dialogue_rect(hud, &dr) then
+			return
+		end
+		local cx: i32 = dr.x
+		local cy: i32 = dr.y
+		local cw: i32 = dr.w
+		local ch: i32 = dr.h
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
 
 		swfb.draw_rect_filled(fb, cx, cy, cw, ch, COL_PARCHMENT)
 		swfb.draw_rect_outline(fb, cx, cy, cw, ch, COL_PARCH_DARK)
 		swfb.draw_rect_outline(fb, cx + 1, cy + 1, cw - 2, ch - 2, COL_PARCH_DARK)
 		swfb.draw_rect_outline(fb, cx + 3, cy + 3, cw - 6, ch - 6, COL_BORDER_HI)
 
-		// Close [X] button
-		draw_btn(fb, cx + cw - 24, cy + 5, 18, 16, COL_BTN_CRIMSON)
-		ui_text_bold(fb, bank, cx + cw - 18, cy + 5 + (16 - th) / 2, "X", COL_TEXT_WHITE)
+		// Close [X] button (pixel-exact centered)
+		draw_btn(fb, cx + cw - 24, cy + 6, 18, 16, COL_BTN_CRIMSON)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(cx + cw - 24, cy + 6), assets.assets_pack_wh(18, 16), "X", COL_TEXT_WHITE)
 
-		ui_text_bold(fb, bank, cx + 16, cy + 12, "LUMBRIDGE COOK", COL_TEXT_RED)
+		// Reserve left column for the BIG 3D Talking Head portrait when width permits
+		local port_w: i32 = 0
+		if cw >= 320 then
+			port_w = ch - 12
+			if port_w > 156 then port_w = 156 end
+			if port_w < 84 then port_w = 84 end
+		end
+		local tx0: i32 = cx + 10 + port_w
+		local tw: i32  = (cx + cw - 26) - tx0
+		if tw < 80 then
+			tx0 = cx + 12
+			tw = cw - 40
+		end
+
+		// Crisp shadowless RS2 parchment typography, centered cleanly in the dialogue text column
+		assets.assets_draw_text_plain_centered(fb, fb_f, assets.assets_pack_xy(tx0, cy + 14), assets.assets_pack_wh(tw, 22), "Lumbridge Cook", 0xFF880000)
 
 		local stage: u32 = 0
 		if nc ~= nil then
 			stage = nc.cook_stage
 		end
+		local body_y: i32 = cy + (ch / 2) - 10
 		if stage == 0 then
-			ui_text(fb, bank, cx + 16, cy + 42, "PLEASE HELP ME BAKE THE DUKE'S CAKE!", COL_PARCH_INK)
+			assets.assets_draw_text_plain_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, 22), "Please help me bake the Duke's birthday cake!", COL_PARCH_INK)
 		elseif stage == 1 then
-			ui_text(fb, bank, cx + 16, cy + 42, "BRING ME AN EGG, MILK AND FLOUR!", COL_PARCH_INK)
+			assets.assets_draw_text_plain_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, 22), "Bring me an egg, a bucket of milk and flour!", COL_PARCH_INK)
 		else
-			ui_text(fb, bank, cx + 16, cy + 42, "THANK YOU FOR SAVING THE FEAST!", COL_PARCH_INK)
+			assets.assets_draw_text_plain_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, 22), "Thank you for saving the Duke's feast!", COL_PARCH_INK)
 		end
 
-		ui_text_bold(fb, bank, cx + 16, cy + ch - 22, "CLICK HERE TO CONTINUE", COL_TEXT_BLUE)
+		assets.assets_draw_text_plain_centered(fb, fb_f, assets.assets_pack_xy(tx0, cy + ch - 30), assets.assets_pack_wh(tw, 22), "Click here to continue", COL_TEXT_BLUE)
 	end
 
 	function draw_modal_bank(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
@@ -1139,16 +1179,15 @@ region text
 		if not centered_modal_rect(hud, 460, 300, &r) then
 			return
 		end
-		local th: i32 = text_line_h(bank)
 		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
 		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
 		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
 		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
-		ui_text_bold(fb, bank, r.x + 12, r.y + 2 + (24 - th) / 2, "BANK OF GIELINOR", COL_TEXT_GOLD)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 28, r.y + 2), assets.assets_pack_wh(r.w - 56, 24), "Bank of Gielinor", COL_TEXT_GOLD)
 
 		// Close [X] button
 		draw_btn(fb, r.x + r.w - 26, r.y + 5, 20, 18, COL_BTN_CRIMSON)
-		ui_text_bold(fb, bank, r.x + r.w - 19, r.y + 5 + (18 - th) / 2, "X", COL_TEXT_WHITE)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
 
 		// 8x4 grid of 32 bank slots
 		local gx: i32 = r.x + 12
@@ -1178,16 +1217,15 @@ region text
 			end
 		end
 
-		// Bottom action buttons
+		// Bottom action buttons (centered)
 		local btn_y: i32 = r.y + r.h - 36
 		local btn_h: i32 = 26
 		local btn_w: i32 = (r.w - 36) / 2
-		local bty: i32 = btn_y + (btn_h - th) / 2
 		draw_btn(fb, r.x + 12, btn_y, btn_w, btn_h, COL_BTN_BG)
-		ui_text(fb, bank, r.x + 20, bty, "DEPOSIT 100 COINS", COL_TEXT_GOLD)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 12, btn_y), assets.assets_pack_wh(btn_w, btn_h), "Deposit 100 Coins", COL_TEXT_GOLD)
 
 		draw_btn(fb, r.x + 24 + btn_w, btn_y, btn_w, btn_h, COL_BTN_ACTIVE)
-		ui_text(fb, bank, r.x + 32 + btn_w, bty, "WITHDRAW 100 COINS", COL_TEXT_WHITE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 24 + btn_w, btn_y), assets.assets_pack_wh(btn_w, btn_h), "Withdraw 100 Coins", COL_TEXT_WHITE)
 	end
 
 	function draw_modal_ge(fb: *swfb.SwFb, hud: *const swfb.HudLayout, bank: *const assets.Rs578AssetBank, ui: *const UiState)
@@ -1195,41 +1233,42 @@ region text
 		if not centered_modal_rect(hud, 460, 260, &r) then
 			return
 		end
-		local th: i32 = text_line_h(bank)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
 		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
 		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
 		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
 		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
-		ui_text_bold(fb, bank, r.x + 12, r.y + 2 + (24 - th) / 2, "GRAND EXCHANGE", COL_TEXT_GOLD)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 28, r.y + 2), assets.assets_pack_wh(r.w - 56, 24), "Grand Exchange", COL_TEXT_GOLD)
 
 		// Close [X] button
 		draw_btn(fb, r.x + r.w - 26, r.y + 5, 20, 18, COL_BTN_CRIMSON)
-		ui_text_bold(fb, bank, r.x + r.w - 19, r.y + 5 + (18 - th) / 2, "X", COL_TEXT_WHITE)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
 
 		local bx: i32 = r.x + 16
 		local bw: i32 = r.w - 32
 		local bh: i32 = 44
 		local by0: i32 = r.y + 42
-		local bty_off: i32 = (bh - th) / 2
 
 		draw_btn(fb, bx, by0, bw, bh, COL_BTN_BG)
 		draw_item_in_slot(fb, bank, 1321, bx + 6, by0 + 8, assets.assets_pack_wh(32, 28))
-		ui_text(fb, bank, bx + 46, by0 + bty_off, "BUY BRONZE SCIMITAR (32 GP)", COL_TEXT_GREEN)
+		ui_text(fb, bank, bx + 48, assets.assets_center_y(fp, by0, bh), "Buy Bronze Scimitar (32 gp)", COL_TEXT_GREEN)
 
 		draw_btn(fb, bx, by0 + 56, bw, bh, COL_BTN_BG)
 		draw_item_in_slot(fb, bank, 1321, bx + 6, by0 + 64, assets.assets_pack_wh(32, 28))
-		ui_text(fb, bank, bx + 46, by0 + 56 + bty_off, "SELL BRONZE SCIMITAR (32 GP)", COL_TEXT_ORANGE)
+		ui_text(fb, bank, bx + 48, assets.assets_center_y(fp, by0 + 56, bh), "Sell Bronze Scimitar (32 gp)", COL_TEXT_ORANGE)
 
 		draw_btn(fb, bx, by0 + 112, bw, bh, COL_BTN_ACTIVE)
 		draw_item_in_slot(fb, bank, 1333, bx + 6, by0 + 120, assets.assets_pack_wh(32, 28))
-		ui_text(fb, bank, bx + 46, by0 + 112 + bty_off, "BUY RUNE SCIMITAR (25000 GP)", COL_TEXT_CYAN)
+		ui_text(fb, bank, bx + 48, assets.assets_center_y(fp, by0 + 112, bh), "Buy Rune Scimitar (25,000 gp)", COL_TEXT_CYAN)
 
 		local offers: u32 = 0
 		if ui ~= nil then
 			offers = ui.ge_status
 		end
-		ui_text(fb, bank, bx, r.y + r.h - 20, "OFFERS SENT:", COL_TEXT_MUTED)
-		ui_u32(fb, bank, bx + 84, r.y + r.h - 20, offers, COL_TEXT_GOLD)
+		local fy: i32 = assets.assets_center_y(fp, r.y + r.h - 24, 20)
+		local ol_w: i32 = assets.assets_measure_text(fp, "Offers sent: ")
+		ui_text(fb, bank, bx, fy, "Offers sent: ", COL_TEXT_MUTED)
+		ui_u32(fb, bank, bx + ol_w, fy, offers, COL_TEXT_GOLD)
 	end
 
 	export function ui_draw_modal(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
@@ -1257,16 +1296,22 @@ region text
 
 		match ui.modal_kind
 		when MODAL_DIALOGUE then
-			local cx: i32 = hud.chat_x as i32
-			local cy: i32 = hud.chat_y as i32
-			local cw: i32 = hud.chat_w as i32
-			local ch: i32 = hud.chat_h as i32
-			if not pt_in_rect(mx, my, cx, cy, cw, ch) or pt_in_rect(mx, my, cx + cw - 24, cy + 5, 18, 16) then
+			local dr: Rect
+			if not ui_dialogue_rect(hud, &dr) then
 				ui.modal_kind = MODAL_NONE
 				ui.dialogue_step = 0
 				return true
 			end
-			if pt_in_rect(mx, my, cx + 8, cy + ch - 30, cw - 16, 26) then
+			local cx: i32 = dr.x
+			local cy: i32 = dr.y
+			local cw: i32 = dr.w
+			local ch: i32 = dr.h
+			if not pt_in_rect(mx, my, cx, cy, cw, ch) or pt_in_rect(mx, my, cx + cw - 24, cy + 6, 18, 16) then
+				ui.modal_kind = MODAL_NONE
+				ui.dialogue_step = 0
+				return true
+			end
+			if pt_in_rect(mx, my, cx + 8, cy + ch - 34, cw - 16, 30) then
 				if is_online(nc) then
 					netc.net_client_send_interact_npc(nc, ui.dialogue_npc_id, 0)
 				end

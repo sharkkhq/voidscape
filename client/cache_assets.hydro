@@ -689,14 +689,20 @@ region text
 		end
 	end
 
-	// Internal single-pass proportional bitmap text rasterizer (caller validates fb and font).
-	function draw_text_pass(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+	// Internal single-pass proportional bitmap text rasterizer with optional right-edge clip max_x.
+	function draw_text_pass_ex(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy_max: u64, s: *const u8, rgba: u32, max_x: i32)
 		local fbw: i64 = fb.w as i64
+		if (max_x as i64) < fbw then
+			fbw = max_x as i64
+		end
+		if fbw <= 0 then
+			return
+		end
 		local fbh: i64 = fb.h as i64
 		local pixels: *u32 = fb.pixels
 		local stride: usize = fb.stride_px as usize
-		local pen_x: i64 = x as i64
-		local base_y: i64 = y as i64
+		local pen_x: i64 = ((xy_max & 0xFFFFFFFF) as i32) as i64
+		local base_y: i64 = (((xy_max >> 32) & 0xFFFFFFFF) as i32) as i64
 
 		local i: usize = 0
 		while s[i] ~= 0 do
@@ -743,12 +749,72 @@ region text
 					end
 				end
 				pen_x += step as i64
-				if pen_x > fbw + 128 then
+				if pen_x >= fbw + 16 then
 					break
 				end
 			end
 			i += 1
 		end
+	end
+
+	export function assets_pack_xy(x: i32, y: i32): u64
+		return ((x as u32) as u64) | (((y as u32) as u64) << 32)
+	end
+
+	export function assets_measure_text(font: *const rs578.Rs578Font, s: *const u8): i32
+		if s == nil then
+			return 0
+		end
+		if font == nil or font.loaded == 0 then
+			local n: i32 = 0
+			while s[n as usize] ~= 0 do
+				n += 1
+			end
+			if n == 0 then return 0 end
+			return n * 6 - 1
+		end
+		local w: i32 = 0
+		local i: usize = 0
+		while s[i] ~= 0 do
+			local ch: u8 = s[i]
+			if ch >= 32 and ch <= 127 then
+				local g: usize = (ch - 32) as usize
+				local step: i32 = font.adv[g] as i32
+				if step == 0 then
+					step = (font.gw[g] as i32) + 1
+					if step < 3 then step = 3 end
+				end
+				w += step
+			end
+			i += 1
+		end
+		return w
+	end
+
+	export function assets_font_cap_top(font: *const rs578.Rs578Font): i32
+		if font == nil or font.loaded == 0 then
+			return 0
+		end
+		local g: usize = (72 - 32) as usize // 'H'
+		return font.gy[g] as i32
+	end
+
+	export function assets_font_cap_h(font: *const rs578.Rs578Font): i32
+		if font == nil or font.loaded == 0 then
+			return 7
+		end
+		local g: usize = (72 - 32) as usize // 'H'
+		local h: i32 = font.gh[g] as i32
+		if h <= 0 then
+			return 10
+		end
+		return h
+	end
+
+	export function assets_center_y(font: *const rs578.Rs578Font, ry: i32, rh: i32): i32
+		local cap_h: i32 = assets_font_cap_h(font)
+		local cap_t: i32 = assets_font_cap_top(font)
+		return ry + ((rh - cap_h) / 2) - cap_t
 	end
 
 	// Bounds-checked proportional bitmap text blitter with clean 2-pass 1px black drop-shadow (falls back to 5x7 font).
@@ -763,25 +829,100 @@ region text
 		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
 			return
 		end
-		// Pass 1: 1px black drop-shadow across whole string
-		draw_text_pass(fb, font, x + 1, y + 1, s, 0xFF000000)
-		// Pass 2: foreground ink across whole string (never clobbered by subsequent shadow pixels)
-		draw_text_pass(fb, font, x, y, s, rgba)
+		local max_x: i32 = fb.w as i32
+		draw_text_pass_ex(fb, font, assets_pack_xy(x + 1, y + 1), s, 0xFF000000, max_x)
+		draw_text_pass_ex(fb, font, assets_pack_xy(x, y), s, rgba, max_x)
 	end
 
-	// Bounds-checked proportional bitmap text blitter without drop-shadow (for parchment chatbox; falls back to 5x7 font).
-	export function assets_draw_text_plain(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+	export function assets_draw_text_clipped(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, max_x: i32, s: *const u8, rgba: u32)
 		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
 			return
 		end
+		local x: i32 = (xy & 0xFFFFFFFF) as i32
+		local y: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
 		if font == nil or font.loaded == 0 then
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
+			local cx: i32 = x
+			local i: usize = 0
+			while s[i] ~= 0 and cx + 5 <= max_x do
+				swfb.draw_char_5x7(fb, cx + 1, y + 1, s[i], 0xFF000000)
+				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+				cx += 6
+				i += 1
+			end
 			return
 		end
 		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
 			return
 		end
-		draw_text_pass(fb, font, x, y, s, rgba)
+		draw_text_pass_ex(fb, font, assets_pack_xy(x + 1, y + 1), s, 0xFF000000, max_x)
+		draw_text_pass_ex(fb, font, assets_pack_xy(x, y), s, rgba, max_x)
+	end
+
+	// Bounds-checked proportional bitmap text blitter without drop-shadow (for parchment; falls back cleanly to plain 5x7).
+	export function assets_draw_text_plain(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		if font == nil or font.loaded == 0 then
+			local cx: i32 = x
+			local i: usize = 0
+			while s[i] ~= 0 do
+				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+				cx += 6
+				i += 1
+			end
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		draw_text_pass_ex(fb, font, assets_pack_xy(x, y), s, rgba, fb.w as i32)
+	end
+
+	export function assets_draw_text_plain_clipped(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, max_x: i32, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		local x: i32 = (xy & 0xFFFFFFFF) as i32
+		local y: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
+		if font == nil or font.loaded == 0 then
+			local cx: i32 = x
+			local i: usize = 0
+			while s[i] ~= 0 and cx + 5 <= max_x do
+				swfb.draw_char_5x7(fb, cx, y, s[i], rgba)
+				cx += 6
+				i += 1
+			end
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		draw_text_pass_ex(fb, font, assets_pack_xy(x, y), s, rgba, max_x)
+	end
+
+	export function assets_draw_text_centered(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		local rx: i32 = (xy & 0xFFFFFFFF) as i32
+		local ry: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
+		local rw: i32 = (wh & 0xFFFFFFFF) as i32
+		local rh: i32 = ((wh >> 32) & 0xFFFFFFFF) as i32
+		local tw: i32 = assets_measure_text(font, s)
+		local tx: i32 = rx + (rw - tw) / 2
+		if tx < rx + 2 then tx = rx + 2 end
+		local ty: i32 = assets_center_y(font, ry, rh)
+		assets_draw_text_clipped(fb, font, assets_pack_xy(tx, ty), rx + rw - 1, s, rgba)
+	end
+
+	export function assets_draw_text_plain_centered(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		local rx: i32 = (xy & 0xFFFFFFFF) as i32
+		local ry: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
+		local rw: i32 = (wh & 0xFFFFFFFF) as i32
+		local rh: i32 = ((wh >> 32) & 0xFFFFFFFF) as i32
+		local tw: i32 = assets_measure_text(font, s)
+		local tx: i32 = rx + (rw - tw) / 2
+		if tx < rx + 2 then tx = rx + 2 end
+		local ty: i32 = assets_center_y(font, ry, rh)
+		assets_draw_text_plain_clipped(fb, font, assets_pack_xy(tx, ty), rx + rw - 1, s, rgba)
 	end
 
 	function format_u32_decimal(val: u32, buf: *u8)
@@ -806,6 +947,12 @@ region text
 		end
 	end
 
+	export function assets_measure_u32(font: *const rs578.Rs578Font, val: u32): i32
+		local buf: [16]u8
+		format_u32_decimal(val, &buf[0])
+		return assets_measure_text(font, &buf[0])
+	end
+
 	export function assets_draw_u32(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)
 		if fb == nil then
 			return
@@ -813,6 +960,15 @@ region text
 		local buf: [16]u8
 		format_u32_decimal(val, &buf[0])
 		assets_draw_text(fb, font, x, y, &buf[0], rgba)
+	end
+
+	export function assets_draw_u32_centered(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, wh: u64, val: u32, rgba: u32)
+		if fb == nil then
+			return
+		end
+		local buf: [16]u8
+		format_u32_decimal(val, &buf[0])
+		assets_draw_text_centered(fb, font, xy, wh, &buf[0], rgba)
 	end
 
 	export function assets_draw_u32_plain(fb: *swfb.SwFb, font: *const rs578.Rs578Font, x: i32, y: i32, val: u32, rgba: u32)

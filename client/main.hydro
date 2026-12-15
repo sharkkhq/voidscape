@@ -32,6 +32,7 @@ import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
@@ -577,28 +578,30 @@ region text
         end
     end
 
-    function hud_text(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+    function hud_font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
         if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-            assets.assets_draw_text(sfb, &bank.font_p12, x, y, s, rgba)
-        else
-            fb.draw_text_5x7(sfb, x, y, s, rgba)
+            return &bank.font_p12
         end
+        return nil
+    end
+
+    function hud_font_b12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+            return &bank.font_b12
+        end
+        return nil
+    end
+
+    function hud_text(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+        assets.assets_draw_text(sfb, hud_font_p12(bank), x, y, s, rgba)
     end
 
     function hud_text_bold(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
-        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-            assets.assets_draw_text(sfb, &bank.font_b12, x, y, s, rgba)
-        else
-            fb.draw_text_5x7(sfb, x, y, s, rgba)
-        end
+        assets.assets_draw_text(sfb, hud_font_b12(bank), x, y, s, rgba)
     end
 
     function hud_u32(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
-        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-            assets.assets_draw_u32(sfb, &bank.font_p12, x, y, val, rgba)
-        else
-            fb.draw_u32_5x7(sfb, x, y, val, rgba)
-        end
+        assets.assets_draw_u32(sfb, hud_font_p12(bank), x, y, val, rgba)
     end
 
     function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ox: i32, oy: i32, oi: u32, val: u32)
@@ -624,65 +627,137 @@ region text
         elseif oi == 2 then
             col = 0xFFFFE060
         end
-        local tx: i32 = bg_x + 7
-        if val >= 100 then
-            tx = bg_x + 4
-        elseif val < 10 then
-            tx = bg_x + 11
-        end
-        hud_u32(sfb, bank, tx, bg_y + 12, val, col)
+        local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
+        assets.assets_draw_u32_centered(sfb, f_p12, assets.assets_pack_xy(bg_x + 2, bg_y + 7), assets.assets_pack_wh(26, 20), val, col)
     end
 
-    function draw_item_menu_label(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ent: *const inp.ContextMenuEntry, x: i32, y: i32)
-        local iid: u32 = ent.target_id
-        local verb: *const u8 = "Use"
-        local col: u32 = 0xFF60F080
+    function format_menu_entry(ent: *const inp.ContextMenuEntry, vsc: *const vpak_scene.VpakScene, out_verb: *u8, out_target: *u8, out_tcol: *u32)
+        out_verb[0] = 0
+        out_target[0] = 0
+        out_tcol[0] = 0xFFFFFFFF
         local act: u16 = ent.action_code
-        local lid: u32 = ent.label_id
-        if act == inp.ACT_EXAMINE then
-            verb = "Examine"
-            col = 0xFF80E0FF
-        elseif act == inp.ACT_USE_WITH then
-            verb = "Use"
-            col = 0xFF60F080
-        elseif lid == 1 then
-            verb = examine_mod.item_primary_verb(iid)
-            col = 0xFF60F080
-        elseif lid == 2 then
-            verb = "Drop"
-            col = 0xFFFFB060
-        elseif lid == 3 then
-            verb = "Remove"
-            col = 0xFF60F080
-        elseif lid == 4 then
-            verb = "Deposit 1"
-            col = 0xFF60F080
-        elseif lid == 5 then
-            verb = "Deposit All"
-            col = 0xFFFFE040
-        elseif lid == 6 then
-            verb = "Withdraw 1"
-            col = 0xFF60F080
-        elseif lid == 7 then
-            verb = "Withdraw All"
-            col = 0xFFFFE040
+        local verb_s: *const u8 = "Cancel"
+        local tgt_s: *const u8 = 0 as *const u8
+        local tcol: u32 = 0xFFFFFFFF
+
+        if ent.target_kind == inp.TARGET_ITEM then
+            local iid: u32 = ent.target_id
+            local lid: u32 = ent.label_id
+            if act == inp.ACT_EXAMINE then
+                verb_s = "Examine"
+            elseif act == inp.ACT_USE_WITH then
+                verb_s = "Use"
+            elseif lid == 1 then
+                verb_s = examine_mod.item_primary_verb(iid)
+            elseif lid == 2 then
+                verb_s = "Drop"
+            elseif lid == 3 then
+                verb_s = "Remove"
+            elseif lid == 4 then
+                verb_s = "Deposit 1"
+            elseif lid == 5 then
+                verb_s = "Deposit All"
+            elseif lid == 6 then
+                verb_s = "Withdraw 1"
+            elseif lid == 7 then
+                verb_s = "Withdraw All"
+            else
+                verb_s = "Use"
+            end
+            tgt_s = examine_mod.item_name(iid)
+            tcol = 0xFFFF9040
+        elseif act == inp.ACT_ATTACK then
+            verb_s = "Attack"
+            tgt_s = "Goblin"
+            tcol = 0xFFFFFF00
+        elseif act == inp.ACT_INTERACT then
+            if ent.target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                local li_m: usize = 0xFFFFFFFF
+                local oid_m: u32 = resolve_loc_target(vsc, ent.target_id, ent.target_sub, &li_m)
+                local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_m)
+                if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                    local act_ptr: *const u8 = &def.action0[0] as *const u8
+                    if li_m < vsc.loc_count and vpak_scene.vpak_scene_loc_is_toggled(vsc, li_m) then
+                        if action_eq_open(act_ptr) then
+                            act_ptr = "Close"
+                        elseif action_eq_close(act_ptr) then
+                            act_ptr = "Open"
+                        end
+                    end
+                    if act_ptr[0] ~= 0 then
+                        verb_s = act_ptr
+                    else
+                        verb_s = "Use"
+                    end
+                    tgt_s = &def.name[0] as *const u8
+                    tcol = 0xFF00FFFF
+                else
+                    verb_s = "Use"
+                end
+            else
+                verb_s = "Talk-to"
+                tgt_s = "Cook"
+                tcol = 0xFFFFFF00
+            end
+        elseif act == inp.ACT_WALK_HERE then
+            verb_s = "Walk here"
+        elseif act == inp.ACT_EXAMINE then
+            verb_s = "Examine"
+            if ent.target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                local li_e: usize = 0xFFFFFFFF
+                local oid_e: u32 = resolve_loc_target(vsc, ent.target_id, ent.target_sub, &li_e)
+                local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_e)
+                if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
+                    tgt_s = &def.name[0] as *const u8
+                    tcol = 0xFF00FFFF
+                end
+            elseif ent.target_kind == inp.TARGET_NPC then
+                tcol = 0xFFFFFF00
+            end
+        else
+            verb_s = "Cancel"
         end
-        local nm: *const u8 = examine_mod.item_name(iid)
-        local buf: [64]u8
-        local pos: usize = 0
+
         local vi: usize = 0
-        while verb[vi] ~= 0 and pos < 30 do
-            buf[pos] = verb[vi]; pos += 1; vi += 1
+        while verb_s[vi] ~= 0 and vi < 30 do
+            out_verb[vi] = verb_s[vi]
+            vi += 1
         end
-        if pos < 60 then
-            buf[pos] = 32; pos += 1
+        out_verb[vi] = 0
+        if tgt_s ~= (0 as *const u8) and tgt_s[0] ~= 0 then
+            local ti: usize = 0
+            while tgt_s[ti] ~= 0 and ti < 34 do
+                out_target[ti] = tgt_s[ti]
+                ti += 1
+            end
+            out_target[ti] = 0
         end
-        local ni: usize = 0
-        while nm[ni] ~= 0 and pos < 63 do
-            buf[pos] = nm[ni]; pos += 1; ni += 1
+        out_tcol[0] = tcol
+    end
+
+    function measure_context_menu_width(router: *const inp.InputRouter, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene): i32
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(bank)
+        local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
+        local best_w: i32 = assets.assets_measure_text(f_b12, "Choose Option") + 16
+        local sp_w: i32 = assets.assets_measure_text(f_p12, " ")
+        local count: u32 = router.menu_count
+        if count > inp.CTX_MENU_MAX then count = inp.CTX_MENU_MAX end
+        local i: u32 = 0
+        while i < count do
+            local vb: [32]u8
+            local tb: [36]u8
+            local tc: u32 = 0
+            format_menu_entry(&router.menu[i], vsc, &vb[0], &tb[0], &tc)
+            local rw: i32 = assets.assets_measure_text(f_p12, &vb[0])
+            if tb[0] ~= 0 then
+                rw = rw + sp_w + assets.assets_measure_text(f_p12, &tb[0])
+            end
+            if rw + 18 > best_w then
+                best_w = rw + 18
+            end
+            i += 1
         end
-        buf[pos] = 0
-        hud_text(sfb, bank, x, y, &buf[0] as *const u8, col)
+        return best_w
     end
 
     function resolve_loc_target(vsc: *const vpak_scene.VpakScene, target_id: u32, target_sub: u8, out_idx: *usize): u32
@@ -768,9 +843,11 @@ region text
         end
         local inner_bottom: i32 = my + mh - 1
 
-        // Header strip ("Choose Option"), clipped strictly inside menu border
+        // Header strip ("Choose Option"), pixel-exact vertically centered & clipped inside menu border
         local sfb: fb.SwFb
         rt_to_swfb(rt, &sfb)
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(bank)
+        local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
         local hdr_h: i32 = inp.CTX_MENU_HDR_H - 2
         if (my + 1 + hdr_h) > inner_bottom then
             hdr_h = inner_bottom - (my + 1)
@@ -778,8 +855,9 @@ region text
         if hdr_h > 0 then
             fill_rect_rt(rt, mx + 1, my + 1, mw - 2, hdr_h, 0xFF1E1913)
         end
-        if mw > 80 and (my + 14) <= inner_bottom then
-            hud_text_bold(&sfb, bank, mx + 5, my + 5, "CHOOSE OPTION", 0xFFD9A638)
+        if mw > 40 and hdr_h >= 12 then
+            local hty: i32 = assets.assets_center_y(f_b12, my + 1, hdr_h)
+            assets.assets_draw_text_clipped(&sfb, f_b12, assets.assets_pack_xy(mx + 8, hty), mx + mw - 4, "Choose Option", 0xFFD9A638)
         elseif mw > 8 and (my + 10) <= inner_bottom then
             fill_rect_rt(rt, mx + 4, my + 8, mw - 8, 2, 0xFFD9A638)
         end
@@ -789,6 +867,8 @@ region text
             count = inp.CTX_MENU_MAX
         end
         local hov: i32 = inp.ctx_menu_hit_row(router, router.cursor_x, router.cursor_y)
+        local sp_w: i32 = assets.assets_measure_text(f_p12, " ")
+        local clip_r: i32 = mx + mw - 5
         local i: u32 = 0
         while i < count do
             local ry: i32 = my + inp.CTX_MENU_HDR_H + (i as i32) * inp.CTX_MENU_ROW_H
@@ -796,102 +876,35 @@ region text
                 break
             end
             local row_avail_h: i32 = inner_bottom - ry
-            if (i as i32) == hov and mw > 4 then
-                local hh: i32 = inp.CTX_MENU_ROW_H - 1
-                if hh > row_avail_h then
-                    hh = row_avail_h
-                end
+            local hh: i32 = inp.CTX_MENU_ROW_H - 1
+            if hh > row_avail_h then
+                hh = row_avail_h
+            end
+            if (i as i32) == hov and mw > 4 and hh > 0 then
                 fill_rect_rt(rt, mx + 2, ry, mw - 4, hh, 0xFF4A3F31)
             end
-            local pip_col: u32 = 0xFFB8ADA0
-            local act: u16 = router.menu[i].action_code
-            if act == inp.ACT_ATTACK then
-                pip_col = 0xFFD63838
-            elseif act == inp.ACT_INTERACT then
-                pip_col = 0xFF40E060
-            elseif act == inp.ACT_WALK_HERE then
-                pip_col = 0xFFE8C84A
-            elseif act == inp.ACT_EXAMINE then
-                pip_col = 0xFF4AC8E8
-            end
-            if mw >= 14 and row_avail_h >= 10 then
-                fill_rect_rt(rt, mx + 6, ry + 4, 6, 6, pip_col)
-            end
-            if mw > 64 and row_avail_h >= 11 then
-                if router.menu[i].target_kind == inp.TARGET_ITEM then
-                    draw_item_menu_label(&sfb, bank, &router.menu[i], mx + 16, ry + 3)
-                elseif act == inp.ACT_ATTACK then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "Attack", 0xFFFFE040)
-                elseif act == inp.ACT_INTERACT then
-                    if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                        local li_m: usize = 0xFFFFFFFF
-                        local oid_m: u32 = resolve_loc_target(vsc, router.menu[i].target_id, router.menu[i].target_sub, &li_m)
-                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_m)
-                        if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
-                            local lbl: [64]u8
-                            local pos: usize = 0
-                            local act_ptr: *const u8 = &def.action0[0] as *const u8
-                            if li_m < vsc.loc_count and vpak_scene.vpak_scene_loc_is_toggled(vsc, li_m) then
-                                if action_eq_open(act_ptr) then
-                                    act_ptr = "Close"
-                                elseif action_eq_close(act_ptr) then
-                                    act_ptr = "Open"
-                                end
-                            end
-                            if act_ptr[0] ~= 0 then
-                                local ai: usize = 0
-                                while ai < 20 and act_ptr[ai] ~= 0 and pos < 60 do
-                                    lbl[pos] = act_ptr[ai]
-                                    pos += 1
-                                    ai += 1
-                                end
-                                lbl[pos] = 32
-                                pos += 1
-                            end
-                            local ni: usize = 0
-                            while ni < 32 and def.name[ni] ~= 0 and pos < 63 do
-                                lbl[pos] = def.name[ni]
-                                pos += 1
-                                ni += 1
-                            end
-                            lbl[pos] = 0
-                            hud_text(&sfb, bank, mx + 16, ry + 3, &lbl[0] as *const u8, 0xFF60F080)
-                        else
-                            hud_text(&sfb, bank, mx + 16, ry + 3, "Use", 0xFF60F080)
-                        end
-                    else
-                        hud_text(&sfb, bank, mx + 16, ry + 3, "Talk-to", 0xFF60F080)
-                    end
-                elseif act == inp.ACT_WALK_HERE then
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "Walk here", 0xFFFFFFFF)
-                elseif act == inp.ACT_EXAMINE then
-                    if router.menu[i].target_kind == inp.TARGET_LOC and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                        local li_e: usize = 0xFFFFFFFF
-                        local oid_e: u32 = resolve_loc_target(vsc, router.menu[i].target_id, router.menu[i].target_sub, &li_e)
-                        local def: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, oid_e)
-                        if def ~= (0 as *const vpak.VpakLocDef) and def.name[0] ~= 0 then
-                            local elbl: [48]u8
-                            elbl[0] = 69; elbl[1] = 120; elbl[2] = 97; elbl[3] = 109; elbl[4] = 105; elbl[5] = 110; elbl[6] = 101; elbl[7] = 32
-                            local pos: usize = 8
-                            local ni: usize = 0
-                            while ni < 32 and def.name[ni] ~= 0 and pos < 47 do
-                                elbl[pos] = def.name[ni]
-                                pos += 1
-                                ni += 1
-                            end
-                            elbl[pos] = 0
-                            hud_text(&sfb, bank, mx + 16, ry + 3, &elbl[0] as *const u8, 0xFF80E0FF)
-                        else
-                            hud_text(&sfb, bank, mx + 16, ry + 3, "Examine", 0xFF80E0FF)
-                        end
-                    else
-                        hud_text(&sfb, bank, mx + 16, ry + 3, "Examine", 0xFF80E0FF)
-                    end
-                else
-                    hud_text(&sfb, bank, mx + 16, ry + 3, "Cancel", 0xFFD0C8B8)
+            // Clean list rows — NO bullet dots/pips; authentic RS2 white verb + colored target
+            if mw > 24 and row_avail_h >= 12 then
+                local vb: [32]u8
+                local tb: [36]u8
+                local tcol: u32 = 0xFFFFFFFF
+                format_menu_entry(&router.menu[i], vsc, &vb[0], &tb[0], &tcol)
+                local vcol: u32 = 0xFFFFFFFF
+                if (i as i32) == hov then
+                    vcol = 0xFFFFFF80
+                elseif router.menu[i].action_code == inp.ACT_CANCEL then
+                    vcol = 0xFFD0C8B8
                 end
-            elseif mw > 24 and row_avail_h >= 8 then
-                fill_rect_rt(rt, mx + 16, ry + 6, mw - 24, 2, 0xFF8C7A5B)
+                local ty: i32 = assets.assets_center_y(f_p12, ry, inp.CTX_MENU_ROW_H)
+                local lx: i32 = mx + 8
+                assets.assets_draw_text_clipped(&sfb, f_p12, assets.assets_pack_xy(lx, ty), clip_r, &vb[0], vcol)
+                if tb[0] ~= 0 then
+                    local vw: i32 = assets.assets_measure_text(f_p12, &vb[0])
+                    local tx_t: i32 = lx + vw + sp_w
+                    if tx_t < clip_r then
+                        assets.assets_draw_text_clipped(&sfb, f_p12, assets.assets_pack_xy(tx_t, ty), clip_r, &tb[0], tcol)
+                    end
+                end
             end
             i = i + 1
         end
@@ -947,8 +960,10 @@ region text
             vpak_scene.vpak_blit_big_scaled(sfb, tr_xy, tr_wh, &vsc.sp_chat_tray)
         end
 
-        // Authentic mixed-case RS2 text using crisp shadowless dark ink on parchment
+        // Authentic mixed-case RS2 text using crisp shadowless dark ink on parchment (clipped cleanly)
         local tx: i32 = cx + 12
+        local chat_max_x: i32 = cx + cw - 10
+        local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
         local clog: *const examine_mod.ChatLog = 0 as *const examine_mod.ChatLog
         if ws ~= (0 as *const WorldState) then
             clog = ws.chat_log
@@ -970,32 +985,32 @@ region text
                 local age: u32 = (show_n - 1) - row
                 local ent: *const examine_mod.ChatLogEntry = examine_mod.chat_log_get_recent(clog, age)
                 if ent ~= (0 as *const examine_mod.ChatLogEntry) and ent.len > 0 then
-                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 10 + ((row as i32) * 15), &ent.text[0] as *const u8, ent.color)
+                    assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 10 + ((row as i32) * 15)), chat_max_x, &ent.text[0] as *const u8, ent.color)
                 end
                 row = row + 1
             end
         else
-            assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 12, "Welcome to Voidscape.", 0xFF000000)
+            assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 10), chat_max_x, "Welcome to Voidscape.", 0xFF000000)
             if online_ready then
-                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
+                assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 25), chat_max_x, "Connected to Voidscape Build 1 (Lumbridge)", 0xFF005000)
             else
-                assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 28, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
+                assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 25), chat_max_x, "Offline mode - Lumbridge Castle Courtyard", 0xFF3A2814)
             end
             if ch > 64 then
                 if cook_stage == 0 then
-                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Not started", 0xFF800000)
+                    assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 40), chat_max_x, "Cook's Assistant: Not started", 0xFF800000)
                 elseif cook_stage == 1 then
-                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: In progress", 0xFF800000)
+                    assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 40), chat_max_x, "Cook's Assistant: In progress", 0xFF800000)
                 else
-                    assets.assets_draw_text_plain(sfb, &bank.font_p12, tx, cy + 44, "Cook's Assistant: Complete!", 0xFF005000)
+                    assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 40), chat_max_x, "Cook's Assistant: Complete!", 0xFF005000)
                 end
             end
         end
 
-        // Bottom bar: 6 real chat tab buttons (1019) + 1 Report Abuse button (1024)
+        // Bottom bar: 6 real chat tab buttons (1019) + 1 Report Abuse button (1024), pixel-exact centered
         local rep_w: i32 = (cw * 22) / 100
-        if rep_w < 72 then
-            rep_w = 72
+        if rep_w < 82 then
+            rep_w = 82
         end
         local ct_w: i32 = (cw - rep_w) / 6
         if ct_w < 16 then
@@ -1004,34 +1019,25 @@ region text
         local bi: i32 = 0
         while bi < 6 do
             local bx: i32 = cx + bi * ct_w
-            local b_xy: u64 = ((bx as u32) as u64) | (((bar_y as u32) as u64) << 32)
-            local b_wh: u64 = ((ct_w as u32) as u64) | ((22 as u64) << 32)
+            local b_xy: u64 = assets.assets_pack_xy(bx, bar_y)
+            local b_wh: u64 = assets.assets_pack_wh(ct_w, 22)
             vpak_scene.vpak_blit_big_scaled(sfb, b_xy, b_wh, &vsc.sp_chat_tab)
             local lbl: *const u8 = chat_tab_label(bi)
-            local llen: i32 = cstr_len(lbl) as i32
-            local lx: i32 = bx + ((ct_w - (llen * 6)) / 2)
-            if lx < bx + 3 then
-                lx = bx + 3
-            end
             local col: u32 = 0xFFFFE8A0
             if bi == 0 then
                 col = 0xFFFFFFFF
             end
-            assets.assets_draw_text(sfb, &bank.font_p12, lx, bar_y + 5, lbl, col)
+            assets.assets_draw_text_centered(sfb, f_p12, b_xy, b_wh, lbl, col)
             bi = bi + 1
         end
 
         local rx: i32 = cx + 6 * ct_w
         local rw: i32 = cw - 6 * ct_w
         if rw > 8 then
-            local r_xy: u64 = ((rx as u32) as u64) | (((bar_y as u32) as u64) << 32)
-            local r_wh: u64 = ((rw as u32) as u64) | ((22 as u64) << 32)
+            local r_xy: u64 = assets.assets_pack_xy(rx, bar_y)
+            local r_wh: u64 = assets.assets_pack_wh(rw, 22)
             vpak_scene.vpak_blit_big_scaled(sfb, r_xy, r_wh, &vsc.sp_report_btn)
-            local rlx: i32 = rx + ((rw - 72) / 2)
-            if rlx < rx + 4 then
-                rlx = rx + 4
-            end
-            assets.assets_draw_text(sfb, &bank.font_p12, rlx, bar_y + 5, "Report Abuse", 0xFFFFFFFF)
+            assets.assets_draw_text_centered(sfb, f_p12, r_xy, r_wh, "Report Abuse", 0xFFFFFFFF)
         end
     end
 
@@ -1233,19 +1239,19 @@ region text
                 local cy: i32 = (hud.chat_y as i32) + 8
                 hud_text_bold(&sfb, bank, cx, cy, "VOIDSCAPE BUILD 1", 0xFFFFD700)
                 if online_ready then
-                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: ONLINE", 0xFF50E870)
+                    hud_text(&sfb, bank, cx, cy + 16, "Status: Online", 0xFF50E870)
                 elseif online then
-                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: CONNECTING", 0xFFFFE040)
+                    hud_text(&sfb, bank, cx, cy + 16, "Status: Connecting", 0xFFFFE040)
                 else
-                    hud_text(&sfb, bank, cx, cy + 12, "STATUS: OFFLINE", 0xFFB8ADA0)
+                    hud_text(&sfb, bank, cx, cy + 16, "Status: Offline", 0xFFB8ADA0)
                 end
                 if hud.chat_h > 64 then
                     if cook_stage == 0 then
-                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: NOT STARTED", 0xFFE86858)
+                        hud_text(&sfb, bank, cx, cy + 32, "Cook's Assistant: Not started", 0xFFE86858)
                     elseif cook_stage == 1 then
-                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: IN PROGRESS", 0xFFFFE040)
+                        hud_text(&sfb, bank, cx, cy + 32, "Cook's Assistant: In progress", 0xFFFFE040)
                     else
-                        hud_text(&sfb, bank, cx, cy + 24, "COOKS ASSISTANT: COMPLETE", 0xFF50E870)
+                        hud_text(&sfb, bank, cx, cy + 32, "Cook's Assistant: Complete", 0xFF50E870)
                     end
                 end
             end
@@ -1315,7 +1321,11 @@ region text
                     local xpy: i32 = mm_cy + mm_r + 6
                     if xpx >= 2 and xpy + 20 < (sfb.h as i32) then
                         vpak_scene.vpak_blit_big(&sfb, xpx, xpy, &vsc.sp_xp_pill)
-                        hud_text(&sfb, bank, xpx + 20, xpy + 4, "XP", 0xFFFFE8A0)
+                        local pw_xp: i32 = vsc.sp_xp_pill.w as i32
+                        local ph_xp: i32 = vsc.sp_xp_pill.h as i32
+                        if pw_xp < 32 then pw_xp = 52 end
+                        if ph_xp < 14 then ph_xp = 20 end
+                        assets.assets_draw_text_centered(&sfb, hud_font_p12(bank), assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), "XP", 0xFFFFE8A0)
                     end
                 end
             elseif has_hud_sprites then
@@ -1336,13 +1346,14 @@ region text
                 draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_val)
                 draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, sum_val)
             else
-                local tx_orb: i32 = orb_x - orb_r - 22
+                local tx_orb: i32 = orb_x - orb_r - 24
                 if tx_orb < 2 then
                     tx_orb = 2
                 end
-                hud_u32(&sfb, bank, tx_orb, base_oy - 3, hp_val, 0xFFFF8080)
-                hud_u32(&sfb, bank, tx_orb - 4, base_oy + step_y - 3, pry_val, 0xFF70F0FF)
-                hud_u32(&sfb, bank, tx_orb - 4, base_oy + step_y * 2 - 3, run_val, 0xFFFFE060)
+                local fp: *const rs578.Rs578Font = hud_font_p12(bank)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb, base_oy - 8), assets.assets_pack_wh(24, 16), hp_val, 0xFFFF8080)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb - 4, base_oy + step_y - 8), assets.assets_pack_wh(24, 16), pry_val, 0xFF70F0FF)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb - 4, base_oy + step_y * 2 - 8), assets.assets_pack_wh(24, 16), run_val, 0xFFFFE060)
             end
         end
 
@@ -1454,10 +1465,9 @@ region text
                         end
                         fb.draw_rect_filled(&sfb, tx, py + 4, tab_w - 2, tab_h, top_col)
                         fb.draw_rect_outline(&sfb, tx, py + 4, tab_w - 2, tab_h, 0xFF6B5D4A)
-                        local lx: i32 = tx + ((tab_w - 7) / 2)
-                        local ly_top: i32 = py + 4 + ((tab_h - 7) / 2)
-                        fb.draw_char_5x7(&sfb, lx + 1, ly_top + 1, tab_glyph_char(ti as u32), 0xFF000000)
-                        fb.draw_char_5x7(&sfb, lx, ly_top, tab_glyph_char(ti as u32), 0xFFF0E0C0)
+                        local gch: [2]u8
+                        gch[0] = tab_glyph_char(ti as u32); gch[1] = 0
+                        assets.assets_draw_text_centered(&sfb, hud_font_b12(bank), assets.assets_pack_xy(tx, py + 4), assets.assets_pack_wh(tab_w - 2, tab_h), &gch[0], 0xFFF0E0C0)
 
                         // Bottom 7 tabs (7..13)
                         local bot_col: u32 = 0xFF4A3F31
@@ -1466,9 +1476,8 @@ region text
                         end
                         fb.draw_rect_filled(&sfb, tx, by, tab_w - 2, tab_h, bot_col)
                         fb.draw_rect_outline(&sfb, tx, by, tab_w - 2, tab_h, 0xFF6B5D4A)
-                        local ly_bot: i32 = by + ((tab_h - 7) / 2)
-                        fb.draw_char_5x7(&sfb, lx + 1, ly_bot + 1, tab_glyph_char(bot_idx), 0xFF000000)
-                        fb.draw_char_5x7(&sfb, lx, ly_bot, tab_glyph_char(bot_idx), 0xFFF0E0C0)
+                        gch[0] = tab_glyph_char(bot_idx)
+                        assets.assets_draw_text_centered(&sfb, hud_font_b12(bank), assets.assets_pack_xy(tx, by), assets.assets_pack_wh(tab_w - 2, tab_h), &gch[0], 0xFFF0E0C0)
                     end
                     ti = ti + 1
                 end
@@ -1542,34 +1551,25 @@ region text
         end
         fb.draw_rect_outline(&sfb, bar_x - 1, bar_y - 1, bar_w + 2, 7, 0xFF101010)
 
-        // Floating Hitsplat badge (red if dmg > 0, blue if dmg == 0)
+        // Floating Hitsplat badge (red if dmg > 0, blue if dmg == 0), pixel-exact centered
         local has_sprites: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0 and ws.assets.has_hud_sprites ~= 0
+        local dmg_val: u32 = nc.hitsplat_dmg as u32
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(ws.assets)
         if has_sprites then
             if nc.hitsplat_dmg > 0 then
                 assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_red)
             else
                 assets.assets_blit_sprite_centered(&sfb, sx, sy, &ws.assets.sp_hitsplat_blue)
             end
-            local dmg_val: u32 = nc.hitsplat_dmg as u32
-            local dmg_x: i32 = sx - 4
-            if dmg_val >= 100 then
-                dmg_x = sx - 11
-            elseif dmg_val >= 10 then
-                dmg_x = sx - 8
-            end
-            if ws.assets.has_fonts ~= 0 then
-                assets.assets_draw_u32(&sfb, &ws.assets.font_b12, dmg_x, sy - 7, dmg_val, 0xFFFFFFFF)
-            else
-                fb.draw_u32_5x7(&sfb, dmg_x, sy - 4, dmg_val, 0xFFFFFFFF)
-            end
+            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 10), assets.assets_pack_wh(24, 20), dmg_val, 0xFFFFFFFF)
         else
             local splat_col: u32 = 0xFF2060C8
             if nc.hitsplat_dmg > 0 then
                 splat_col = 0xFFC82020
             end
-            fb.draw_rect_filled(&sfb, sx - 10, sy - 8, 20, 14, splat_col)
-            fb.draw_rect_outline(&sfb, sx - 10, sy - 8, 20, 14, 0xFF101010)
-            fb.draw_u32_5x7(&sfb, sx - 4, sy - 4, nc.hitsplat_dmg as u32, 0xFFFFFFFF)
+            fb.draw_rect_filled(&sfb, sx - 12, sy - 9, 24, 18, splat_col)
+            fb.draw_rect_outline(&sfb, sx - 12, sy - 9, 24, 18, 0xFF101010)
+            assets.assets_draw_u32_centered(&sfb, f_b12, assets.assets_pack_xy(sx - 12, sy - 9), assets.assets_pack_wh(24, 18), dmg_val, 0xFFFFFFFF)
         end
     end
 
@@ -1595,19 +1595,24 @@ region text
         fb.draw_rect_outline(&sfb, mx, my, mw, mh, 0xFFD9A638)
         fb.draw_rect_outline(&sfb, mx + 2, my + 2, mw - 4, mh - 4, 0xFF6B5D4A)
 
-        // Title bar with active Dec 2009 region name
-        fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 20, 0xFF1E1913)
+        // Title bar with active Dec 2009 region name (pixel-exact centered)
+        local f_b12: *const rs578.Rs578Font = hud_font_b12(ws.assets)
+        local f_p12: *const rs578.Rs578Font = hud_font_p12(ws.assets)
+        fb.draw_rect_filled(&sfb, mx + 4, my + 4, mw - 8, 22, 0xFF1E1913)
+        local tty: i32 = assets.assets_center_y(f_b12, my + 4, 22)
         if rkind == 1 then
-            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - DRAYNOR", 0xFFFFD700)
+            assets.assets_draw_text(&sfb, f_b12, mx + 10, tty, "World Map - Draynor", 0xFFFFD700)
         elseif rkind == 2 then
-            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - AL KHARID", 0xFFFFD700)
+            assets.assets_draw_text(&sfb, f_b12, mx + 10, tty, "World Map - Al Kharid", 0xFFFFD700)
         elseif rkind == 3 then
-            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - VARROCK", 0xFFFFD700)
+            assets.assets_draw_text(&sfb, f_b12, mx + 10, tty, "World Map - Varrock", 0xFFFFD700)
         else
-            hud_text_bold(&sfb, ws.assets, mx + 10, my + 10, "WORLD MAP - LUMBRIDGE", 0xFFFFD700)
+            assets.assets_draw_text(&sfb, f_b12, mx + 10, tty, "World Map - Lumbridge", 0xFFFFD700)
         end
         if mw > 360 then
-            hud_text(&sfb, ws.assets, mx + mw - 130, my + 10, "M:CLOSE +/-:ZOOM", 0xFFD0C8B8)
+            local hint_s: *const u8 = "M: Close  +/-: Zoom"
+            local hint_w: i32 = assets.assets_measure_text(f_p12, hint_s)
+            assets.assets_draw_text(&sfb, f_p12, mx + mw - hint_w - 10, assets.assets_center_y(f_p12, my + 4, 22), hint_s, 0xFFD0C8B8)
         end
 
         // 4-Region Parchment Map Canvas
@@ -1634,7 +1639,7 @@ region text
             local v_bdr: u32 = 0xFF5A5246
             if rkind == 3 then v_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, vx, vy, vw, vh, v_bdr)
-            hud_text_bold(&sfb, ws.assets, vx + 4, vy + 4, "VARROCK", 0xFFFFFFFF)
+            hud_text_bold(&sfb, ws.assets, vx + 6, vy + 4, "Varrock", 0xFFFFFFFF)
 
             // 2. DRAYNOR (west marsh, left column)
             local dx: i32 = cx0 + 4
@@ -1646,7 +1651,7 @@ region text
             local d_bdr: u32 = 0xFF264024
             if rkind == 1 then d_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, dx, dy, dw, dh, d_bdr)
-            hud_text_bold(&sfb, ws.assets, dx + 4, dy + 4, "DRAYNOR", 0xFFE8F0D8)
+            hud_text_bold(&sfb, ws.assets, dx + 6, dy + 4, "Draynor", 0xFFE8F0D8)
 
             // 3. LUMBRIDGE (center castle + River Lum, middle column)
             local lx: i32 = cx0 + 6 + col_w
@@ -1665,7 +1670,7 @@ region text
             local l_bdr: u32 = 0xFF2E5424
             if rkind == 0 then l_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, lx, ly, lw, lh, l_bdr)
-            hud_text_bold(&sfb, ws.assets, lx + 4, ly + 4, "LUMBRIDGE", 0xFFFFFFFF)
+            hud_text_bold(&sfb, ws.assets, lx + 6, ly + 4, "Lumbridge", 0xFFFFFFFF)
 
             // 4. AL KHARID (east golden desert, right column)
             local ax: i32 = cx0 + 6 + col_w * 2
@@ -1680,7 +1685,7 @@ region text
             local a_bdr: u32 = 0xFF8C7A52
             if rkind == 2 then a_bdr = 0xFFFFD700 end
             fb.draw_rect_outline(&sfb, ax, ay, aw, ah, a_bdr)
-            hud_text_bold(&sfb, ws.assets, ax + 4, ay + 4, "AL KHARID", 0xFF2B241C)
+            assets.assets_draw_text_plain(&sfb, f_b12, ax + 6, ay + 4, "Al Kharid", 0xFF2B241C)
 
             // Player dot inside active region box
             local bx: i32 = lx
@@ -1728,13 +1733,13 @@ region text
                 end
                 fb.draw_rect_outline(&sfb, bx, by, bw, bh, 0xFFFFD700)
                 if rkind == 1 then
-                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "DRAYNOR", 0xFFE8F0D8)
+                    hud_text_bold(&sfb, ws.assets, bx + 6, by + 4, "Draynor", 0xFFE8F0D8)
                 elseif rkind == 2 then
-                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "AL KHARID", 0xFF2B241C)
+                    assets.assets_draw_text_plain(&sfb, f_b12, bx + 6, by + 4, "Al Kharid", 0xFF2B241C)
                 elseif rkind == 3 then
-                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "VARROCK", 0xFFFFFFFF)
+                    hud_text_bold(&sfb, ws.assets, bx + 6, by + 4, "Varrock", 0xFFFFFFFF)
                 else
-                    hud_text_bold(&sfb, ws.assets, bx + 4, by + 4, "LUMBRIDGE", 0xFFFFFFFF)
+                    hud_text_bold(&sfb, ws.assets, bx + 6, by + 4, "Lumbridge", 0xFFFFFFFF)
                 end
             end
             local px_i: i32 = (ws.player_x as i32) & 63
@@ -1753,31 +1758,39 @@ region text
             end
             fb.draw_rect_filled(&sfb, dot_x - 3, dot_y - 3, 7, 7, 0xFFFFFFFF)
             fb.draw_rect_outline(&sfb, dot_x - 4, dot_y - 4, 9, 9, 0xFFFF3030)
+            local you_w: i32 = assets.assets_measure_text(f_b12, "You")
             local lbl_x: i32 = dot_x + 7
-            if dot_x + 26 > bx + bw - 2 then
-                lbl_x = dot_x - 24
+            if dot_x + 7 + you_w > bx + bw - 2 then
+                lbl_x = dot_x - you_w - 7
             end
-            hud_text_bold(&sfb, ws.assets, lbl_x, dot_y - 3, "YOU", 0xFFFFFFFF)
+            assets.assets_draw_text(&sfb, f_b12, lbl_x, assets.assets_center_y(f_b12, dot_y - 6, 12), "You", 0xFFFFFFFF)
         end
 
-        // Footer coordinates, zoom percentage & region streaming hint
-        local fy: i32 = my + mh - 18
-        hud_text(&sfb, ws.assets, mx + 10, fy, "ZOOM:", 0xFFB8ADA0)
-        hud_u32(&sfb, ws.assets, mx + 44, fy, (wm.zoom_q8 * 100) / 256, 0xFFFFE040)
+        // Footer coordinates, zoom percentage & region streaming hint (measured non-overlapping layout)
+        local fy: i32 = assets.assets_center_y(f_p12, my + mh - 22, 20)
+        local fx: i32 = mx + 10
+        local zoom_pct: u32 = (wm.zoom_q8 * 100) / 256
+        assets.assets_draw_text(&sfb, f_p12, fx, fy, "Zoom: ", 0xFFB8ADA0)
+        fx += assets.assets_measure_text(f_p12, "Zoom: ")
+        assets.assets_draw_u32(&sfb, f_p12, fx, fy, zoom_pct, 0xFFFFE040)
+        fx += assets.assets_measure_u32(f_p12, zoom_pct)
+        assets.assets_draw_text(&sfb, f_p12, fx, fy, "%   Tile: ", 0xFFB8ADA0)
+        fx += assets.assets_measure_text(f_p12, "%   Tile: ")
         local px_clamped: f32 = ws.player_x
-        if px_clamped < 0.0 then
-            px_clamped = 0.0
-        end
+        if px_clamped < 0.0 then px_clamped = 0.0 end
         local pz_clamped: f32 = ws.player_z
-        if pz_clamped < 0.0 then
-            pz_clamped = 0.0
-        end
-        hud_text(&sfb, ws.assets, mx + 72, fy, "%  TILE:", 0xFFB8ADA0)
-        hud_u32(&sfb, ws.assets, mx + 124, fy, (px_clamped as u32), 0xFF80F080)
-        hud_text(&sfb, ws.assets, mx + 144, fy, "/", 0xFFB8ADA0)
-        hud_u32(&sfb, ws.assets, mx + 152, fy, (pz_clamped as u32), 0xFF80F080)
+        if pz_clamped < 0.0 then pz_clamped = 0.0 end
+        local px_u: u32 = px_clamped as u32
+        local pz_u: u32 = pz_clamped as u32
+        assets.assets_draw_u32(&sfb, f_p12, fx, fy, px_u, 0xFF80F080)
+        fx += assets.assets_measure_u32(f_p12, px_u)
+        assets.assets_draw_text(&sfb, f_p12, fx, fy, ", ", 0xFFB8ADA0)
+        fx += assets.assets_measure_text(f_p12, ", ")
+        assets.assets_draw_u32(&sfb, f_p12, fx, fy, pz_u, 0xFF80F080)
         if mw > 320 then
-            hud_text(&sfb, ws.assets, mx + mw - 110, fy, "F6-F9:REGION", 0xFFD9A638)
+            local rh_s: *const u8 = "F6-F9: Region"
+            local rh_w: i32 = assets.assets_measure_text(f_p12, rh_s)
+            assets.assets_draw_text(&sfb, f_p12, mx + mw - rh_w - 10, fy, rh_s, 0xFFD9A638)
         end
     end
 
@@ -4128,6 +4141,7 @@ region text
         if (vfx_mem as u64) ~= 0 then
             vfx_st = vfx_mem as *vfx.VfxState
             vfx.vfx_init(vfx_st)
+            vfx.vfx_set_assets(vfx_st, bank as *const assets.Rs578AssetBank)
         end
 
         local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
@@ -4244,6 +4258,7 @@ region text
                         last_net_ry = nc.region_y
                         if vfx_st ~= nil then
                             vfx.vfx_init(vfx_st)
+                            vfx.vfx_set_assets(vfx_st, bank as *const assets.Rs578AssetBank)
                         end
                         if audio_host ~= (0 as *audio_mod.AudioHost) then
                             if rstream.region_kind == 1 then
@@ -4623,6 +4638,8 @@ region text
                             inp.ctx_menu_push(&router, &e_cancel)
 
                             inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
+                            local want_mw: i32 = measure_context_menu_width(&router, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene)
+                            inp.ctx_menu_set_width(&router, ev.a, want_mw, cur_w as i32)
                         end
                     elseif ev.c == wabi.BTN_LEFT and is_press then
                         if router.menu_open ~= 0 then

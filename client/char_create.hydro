@@ -839,28 +839,38 @@ region text
 		swfb.draw_rect_outline(fb, x, y, w, h, COL_BORDER_HI)
 	end
 
-	function ui_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+	function ui_font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
 		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_text(fb, &bank.font_p12, x, y, s, rgba)
-		else
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
+			return &bank.font_p12
 		end
+		return nil
+	end
+
+	function ui_font_b12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+			return &bank.font_b12
+		end
+		return nil
+	end
+
+	function ui_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		assets.assets_draw_text(fb, ui_font_p12(bank), x, y, s, rgba)
 	end
 
 	function ui_text_bold(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
-		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_text(fb, &bank.font_b12, x, y, s, rgba)
-		else
-			swfb.draw_text_5x7(fb, x, y, s, rgba)
-		end
+		assets.assets_draw_text(fb, ui_font_b12(bank), x, y, s, rgba)
+	end
+
+	function ui_text_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_centered(fb, ui_font_p12(bank), xy, wh, s, rgba)
+	end
+
+	function ui_text_bold_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_centered(fb, ui_font_b12(bank), xy, wh, s, rgba)
 	end
 
 	function ui_u32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
-		if bank ~= nil and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
-			assets.assets_draw_u32(fb, &bank.font_p12, x, y, val, rgba)
-		else
-			swfb.draw_u32_5x7(fb, x, y, val, rgba)
-		end
+		assets.assets_draw_u32(fb, ui_font_p12(bank), x, y, val, rgba)
 	end
 
 	function blit_preview(fb: *swfb.SwFb, pv: *const CharPreviewBuf, dx: i32, dy: i32)
@@ -975,49 +985,57 @@ region text
 		if disabled then
 			lbl_col = COL_TEXT_MUTED
 		end
-		ui_text(sfb, bank, sx, ry + 6, style_label(row), lbl_col)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		ui_text(sfb, bank, sx, assets.assets_center_y(fp, ry, 24), style_label(row), lbl_col)
 
 		local btn_col: u32 = COL_BTN_BG
 		if disabled then
 			btn_col = COL_SLOT_BG
 		end
 		draw_btn(sfb, sx + 54, ry, 24, 24, btn_col)
-		ui_text_bold(sfb, bank, sx + 62, ry + 6, "<", lbl_col)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(sx + 54, ry), assets.assets_pack_wh(24, 24), "<", lbl_col)
 
 		swfb.draw_rect_filled(sfb, sx + 80, ry, 54, 24, COL_SLOT_BG)
 		swfb.draw_rect_outline(sfb, sx + 80, ry, 54, 24, COL_BORDER)
 		if disabled then
-			ui_text(sfb, bank, sx + 104, ry + 6, "-", COL_TEXT_MUTED)
+			ui_text_centered(sfb, bank, assets.assets_pack_xy(sx + 80, ry), assets.assets_pack_wh(54, 24), "-", COL_TEXT_MUTED)
 		else
 			local cur: u32 = (style_value(app, row) as u32) + 1
 			local cnt: u32 = style_count(app.gender, row) as u32
-			ui_u32(sfb, bank, sx + 92, ry + 6, cur, COL_TEXT_GOLD)
-			ui_text(sfb, bank, sx + 104, ry + 6, "/", COL_TEXT_MUTED)
-			ui_u32(sfb, bank, sx + 114, ry + 6, cnt, COL_TEXT_WHITE)
+			local w1: i32 = assets.assets_measure_u32(fp, cur)
+			local ws: i32 = assets.assets_measure_text(fp, " / ")
+			local w2: i32 = assets.assets_measure_u32(fp, cnt)
+			local tot: i32 = w1 + ws + w2
+			local bx0: i32 = sx + 80 + (54 - tot) / 2
+			local bty: i32 = assets.assets_center_y(fp, ry, 24)
+			ui_u32(sfb, bank, bx0, bty, cur, COL_TEXT_GOLD)
+			ui_text(sfb, bank, bx0 + w1, bty, " / ", COL_TEXT_MUTED)
+			ui_u32(sfb, bank, bx0 + w1 + ws, bty, cnt, COL_TEXT_WHITE)
 		end
 
 		draw_btn(sfb, sx + 136, ry, 24, 24, btn_col)
-		ui_text_bold(sfb, bank, sx + 144, ry + 6, ">", lbl_col)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(sx + 136, ry), assets.assets_pack_wh(24, 24), ">", lbl_col)
 	end
 
 	function draw_color_row(sfb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, app: *const CharAppearance, cx: i32, ry: i32, row: u32)
-		ui_text(sfb, bank, cx, ry + 6, color_label(row), COL_TEXT_WHITE)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		ui_text(sfb, bank, cx, assets.assets_center_y(fp, ry, 24), color_label(row), COL_TEXT_WHITE)
 		draw_btn(sfb, cx + 46, ry, 24, 24, COL_BTN_BG)
-		ui_text_bold(sfb, bank, cx + 54, ry + 6, "<", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(cx + 46, ry), assets.assets_pack_wh(24, 24), "<", COL_TEXT_WHITE)
 
 		local cidx: u8 = color_value(app, row)
 		local sw: u32 = color_swatch(row, cidx)
 		if sw == 0 then
 			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, COL_SLOT_BG)
 			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER)
-			ui_text(sfb, bank, cx + 82, ry + 6, "Orig", COL_TEXT_MUTED)
+			ui_text_centered(sfb, bank, assets.assets_pack_xy(cx + 72, ry), assets.assets_pack_wh(48, 24), "Orig", COL_TEXT_MUTED)
 		else
 			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, sw)
 			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER_HI)
 		end
 
 		draw_btn(sfb, cx + 122, ry, 24, 24, COL_BTN_BG)
-		ui_text_bold(sfb, bank, cx + 130, ry + 6, ">", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(cx + 122, ry), assets.assets_pack_wh(24, 24), ">", COL_TEXT_WHITE)
 	end
 
 	// ---- 5. Build 578 Character Creation Modal Draw & Click ----
@@ -1034,14 +1052,14 @@ region text
 		swfb.draw_rect_outline(sfb, mx0, my0, MODAL_W, MODAL_H, COL_TEXT_GOLD)
 		swfb.draw_rect_outline(sfb, mx0 + 1, my0 + 1, MODAL_W - 2, MODAL_H - 2, COL_BORDER)
 
-		// Title bar
+		// Title bar (centered)
 		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 2, MODAL_W - 4, 26, COL_PANEL_MID)
 		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 28, MODAL_W - 4, 1, COL_BORDER_HI)
-		ui_text_bold(sfb, bank, mx0 + 16, my0 + 8, "CHARACTER DESIGN", COL_TEXT_GOLD)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 28, my0 + 2), assets.assets_pack_wh(MODAL_W - 56, 26), "Character Design", COL_TEXT_GOLD)
 
 		// Close [X]
-		draw_btn(sfb, mx0 + MODAL_W - 26, my0 + 4, 22, 20, COL_BTN_CRIMSON)
-		ui_text_bold(sfb, bank, mx0 + MODAL_W - 19, my0 + 8, "X", COL_TEXT_WHITE)
+		draw_btn(sfb, mx0 + MODAL_W - 26, my0 + 5, 22, 20, COL_BTN_CRIMSON)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + MODAL_W - 26, my0 + 5), assets.assets_pack_wh(22, 20), "X", COL_TEXT_WHITE)
 
 		// Left column: 192x240 3D preview viewport
 		swfb.draw_rect_outline(sfb, mx0 + 15, my0 + 35, (CHAR_PREV_W as i32) + 2, (CHAR_PREV_H as i32) + 2, COL_BORDER_HI)
@@ -1051,13 +1069,13 @@ region text
 			swfb.draw_rect_filled(sfb, mx0 + 16, my0 + 36, CHAR_PREV_W as i32, CHAR_PREV_H as i32, COL_PREV_BG)
 		end
 
-		// Preview controls: [ < ] [ Wave ] [ > ]
+		// Preview controls: [ < ] [ Wave ] [ > ] (pixel-exact centered)
 		draw_btn(sfb, mx0 + 16, my0 + 284, 52, 24, COL_BTN_BG)
-		ui_text_bold(sfb, bank, mx0 + 38, my0 + 290, "<", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 16, my0 + 284), assets.assets_pack_wh(52, 24), "<", COL_TEXT_WHITE)
 		draw_btn(sfb, mx0 + 74, my0 + 284, 76, 24, COL_BTN_BG)
-		ui_text_bold(sfb, bank, mx0 + 96, my0 + 290, "Wave", COL_TEXT_GOLD)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 74, my0 + 284), assets.assets_pack_wh(76, 24), "Wave", COL_TEXT_GOLD)
 		draw_btn(sfb, mx0 + 156, my0 + 284, 52, 24, COL_BTN_BG)
-		ui_text_bold(sfb, bank, mx0 + 178, my0 + 290, ">", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 156, my0 + 284), assets.assets_pack_wh(52, 24), ">", COL_TEXT_WHITE)
 
 		// Right column: Gender toggle
 		local male_bg: u32 = COL_BTN_BG
@@ -1068,15 +1086,15 @@ region text
 			fem_bg = COL_BTN_ACTIVE
 		end
 		draw_btn(sfb, mx0 + 224, my0 + 36, 156, 26, male_bg)
-		ui_text_bold(sfb, bank, mx0 + 286, my0 + 43, "Male", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 224, my0 + 36), assets.assets_pack_wh(156, 26), "Male", COL_TEXT_WHITE)
 		draw_btn(sfb, mx0 + 388, my0 + 36, 156, 26, fem_bg)
-		ui_text_bold(sfb, bank, mx0 + 444, my0 + 43, "Female", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 388, my0 + 36), assets.assets_pack_wh(156, 26), "Female", COL_TEXT_WHITE)
 
 		// Sub-columns: Styles (left) + Colors (right)
 		local sx: i32 = mx0 + 224
 		local cx: i32 = mx0 + 396
-		ui_text_bold(sfb, bank, sx, my0 + 72, "STYLES", COL_TEXT_GOLD)
-		ui_text_bold(sfb, bank, cx, my0 + 72, "COLORS", COL_TEXT_GOLD)
+		ui_text_bold(sfb, bank, sx, my0 + 70, "Styles", COL_TEXT_GOLD)
+		ui_text_bold(sfb, bank, cx, my0 + 70, "Colors", COL_TEXT_GOLD)
 
 		local srow: u32 = 0
 		while srow < 7 do
@@ -1090,13 +1108,13 @@ region text
 			crow += 1
 		end
 
-		// Bottom bar divider & actions
+		// Bottom bar divider & actions (centered)
 		swfb.draw_rect_filled(sfb, mx0 + 16, my0 + 315, MODAL_W - 32, 1, COL_BORDER)
 		draw_btn(sfb, mx0 + 16, my0 + 324, 192, 30, COL_BTN_CYAN)
-		ui_text_bold(sfb, bank, mx0 + 74, my0 + 333, "Randomize", COL_TEXT_WHITE)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 16, my0 + 324), assets.assets_pack_wh(192, 30), "Randomize", COL_TEXT_WHITE)
 
 		draw_btn(sfb, mx0 + 224, my0 + 324, 320, 30, COL_BTN_CRIMSON)
-		ui_text_bold(sfb, bank, mx0 + 336, my0 + 333, "Confirm Look", COL_TEXT_GOLD)
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 224, my0 + 324), assets.assets_pack_wh(320, 30), "Confirm Look", COL_TEXT_GOLD)
 	end
 
 	export function char_create_click(hud: *const swfb.HudLayout, mouse_xy: u64, pv: *CharPreviewBuf, app: *CharAppearance, now_ns: u64): u32

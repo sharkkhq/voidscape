@@ -54,9 +54,9 @@ export const KEY_F5:  u32 = 63
 // ---- Context Menu & Drag Constants ----
 
 export const CTX_MENU_MAX:             u32 = 16
-export const CTX_MENU_HDR_H:           i32 = 19
-export const CTX_MENU_ROW_H:           i32 = 15
-export const CTX_MENU_MIN_W:           i32 = 184
+export const CTX_MENU_HDR_H:           i32 = 20
+export const CTX_MENU_ROW_H:           i32 = 17
+export const CTX_MENU_MIN_W:           i32 = 160
 export const CTX_MENU_PAD:             i32 = 4
 export const DRAG_DEFAULT_DEADZONE_PX: u32 = 4
 
@@ -337,6 +337,23 @@ region text
 		else
 			r.menu_open = 0
 		end
+	end
+
+	// Adjusts an open context menu's width to fit measured proportional text cleanly, re-centering & clamping inside [0..vp_w].
+	export function ctx_menu_set_width(r: *InputRouter, click_x: i32, desired_w: i32, vp_w: i32)
+		if r == (0 as *InputRouter) or r.menu_open == 0 or vp_w <= 0 then
+			return
+		end
+		local w: i32 = desired_w
+		if w < CTX_MENU_MIN_W then w = CTX_MENU_MIN_W end
+		if w > vp_w then w = vp_w end
+		local mx64: i64 = (click_x as i64) - ((w / 2) as i64)
+		local max_x: i64 = (vp_w as i64) - (w as i64)
+		if max_x < 0 then max_x = 0 end
+		if mx64 > max_x then mx64 = max_x end
+		if mx64 < 0 then mx64 = 0 end
+		r.menu_x = mx64 as i32
+		r.menu_w = w
 	end
 
 	export function ctx_menu_hit_row(r: *const InputRouter, px: i32, py: i32): i32

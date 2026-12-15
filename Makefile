@@ -55,7 +55,7 @@ $(GEN_DIR)/render/raster3d.hydro.asm: render/raster_fast.asm $(GEN_DIR)/render/c
 $(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm
 $(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/client/cache_assets.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm
-$(GEN_DIR)/client/ui_views.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
+$(GEN_DIR)/client/ui_views.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
 $(GEN_DIR)/client/vfx.hydro.asm: $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm
 $(GEN_DIR)/render/skel_anim.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm
 $(GEN_DIR)/client/vpak_scene.hydro.asm: $(GEN_DIR)/common/rpak.hydro.asm $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/common/vpak_loader.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/skel_anim.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm
@@ -263,7 +263,7 @@ $(BUILD_DIR)/test_ui_m21: tests/test_ui_m21.asm $(GEN_DIR)/tests/test_ui_m21.hyd
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_ui_m21.asm -o $@
 	@chmod +x $@
 
-$(BUILD_DIR)/test_vfx_m22: tests/test_vfx_m22.asm $(GEN_DIR)/tests/test_vfx_m22.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/vfx.hydro.asm $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/client/audio_host.hydro.asm | $(BUILD_DIR)
+$(BUILD_DIR)/test_vfx_m22: tests/test_vfx_m22.asm $(GEN_DIR)/tests/test_vfx_m22.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/client/vfx.hydro.asm $(GEN_DIR)/audio/mixer.hydro.asm $(GEN_DIR)/client/audio_host.hydro.asm | $(BUILD_DIR)
 	$(SAPPHIRE) build --target $(HOST_ABI) $(SIGN_FLAGS) $(SAPPHIRE_FLAGS) tests/test_vfx_m22.asm -o $@
 	@chmod +x $@
 

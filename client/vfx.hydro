@@ -97,8 +97,9 @@ export struct VfxState
 	veng_until_ns:     u64
 	active_proj_count: u32
 	active_part_count: u32
+	bank:              *const assets.Rs578AssetBank
 end
-const assert(sizeof(VfxState) == 1128)
+const assert(sizeof(VfxState) == 1136)
 const assert(sizeof(VfxState) <= 2048)
 const assert(alignof(VfxState) == 8)
 const assert(offsetof(VfxState, projs) == 0)
@@ -667,7 +668,11 @@ region text
 			swfb.draw_rect_filled(fb, bx, by, 18, 18, 0xFF241E18)
 			swfb.draw_rect_outline(fb, bx, by, 18, 18, rim_col)
 			swfb.draw_rect_outline(fb, bx + 1, by + 1, 16, 16, 0xFF4A3F32)
-			swfb.draw_text_5x7(fb, bx + 6, by + 6, &lbl[0], glyph_col)
+			if v ~= nil and v.bank ~= nil and v.bank.has_fonts ~= 0 then
+				assets.assets_draw_text_centered(fb, &v.bank.font_b12, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(18, 18), &lbl[0], glyph_col)
+			else
+				assets.assets_draw_text_centered(fb, nil, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(18, 18), &lbl[0], glyph_col)
+			end
 
 			next_y = by - 20
 		end
@@ -685,7 +690,17 @@ region text
 			swfb.draw_rect_outline(fb, vx + 1, vy + 1, 16, 16, 0xFFD62828)
 			swfb.draw_rect_filled(fb, vx + 4, vy + 2, 2, 2, 0xFFEDE2C8)
 			swfb.draw_rect_filled(fb, vx + 12, vy + 2, 2, 2, 0xFFEDE2C8)
-			swfb.draw_text_5x7(fb, vx + 6, vy + 6, &vlbl[0], 0xFFFFF4DC)
+			if v.bank ~= nil and v.bank.has_fonts ~= 0 then
+				assets.assets_draw_text_centered(fb, &v.bank.font_b12, assets.assets_pack_xy(vx, vy), assets.assets_pack_wh(18, 18), &vlbl[0], 0xFFFFF4DC)
+			else
+				assets.assets_draw_text_centered(fb, nil, assets.assets_pack_xy(vx, vy), assets.assets_pack_wh(18, 18), &vlbl[0], 0xFFFFF4DC)
+			end
+		end
+	end
+
+	export function vfx_set_assets(v: *VfxState, bank: *const assets.Rs578AssetBank)
+		if v ~= nil then
+			v.bank = bank
 		end
 	end
 
