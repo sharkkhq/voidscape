@@ -28,12 +28,14 @@ export const VFX_BURST_BLOOD: u8  = 6
 export const VFX_BURST_SPLASH: u8 = 7
 export const VFX_BURST_TELE: u8   = 8
 export const VFX_BURST_HEAL: u8   = 9
-export const VFX_BURST_SPEC: u8   = 10
-export const VFX_BURST_BIND: u8   = 11
+export const VFX_BURST_SPEC: u8    = 10
+export const VFX_BURST_BIND: u8    = 11
+export const VFX_BURST_LEVELUP: u8 = 12
 
 const PROJ_DUR_NS: u64       = 450000000
 const ARROW_DUR_NS: u64      = 300000000
 const PART_DUR_NS: u64       = 650000000
+const LEVELUP_PART_DUR_NS: u64 = 950000000
 const ICE_DUR_NS: u64        = 3500000000
 const VENG_DUR_NS: u64       = 5000000000
 const SPOT_SPLASH_NS: u64    = 450000000
@@ -296,6 +298,10 @@ region text
 			if variant == 0 then return 0xFF18D050 end
 			if variant == 1 then return 0xFF70FF98 end
 			return 0xFF109838
+		elseif kind == VFX_BURST_LEVELUP then
+			if variant == 0 then return 0xFFFFE040 end
+			if variant == 1 then return 0xFFFFFFFF end
+			return 0xFF60F0FF
 		end
 		return 0xFFE8E8E8
 	end
@@ -492,18 +498,41 @@ region text
 		local py: f32 = clamp_coord_f32(pos.y)
 		local pz: f32 = clamp_coord_f32(pos.z)
 
-		local dir_x: [6]f32
-		local dir_z: [6]f32
-		local up_v:  [6]f32
-		dir_x[0] =  0.85; dir_z[0] =  0.00; up_v[0] = 1.65
-		dir_x[1] =  0.42; dir_z[1] =  0.74; up_v[1] = 1.35
-		dir_x[2] = -0.45; dir_z[2] =  0.72; up_v[2] = 1.80
-		dir_x[3] = -0.82; dir_z[3] = -0.05; up_v[3] = 1.45
-		dir_x[4] = -0.38; dir_z[4] = -0.76; up_v[4] = 1.70
-		dir_x[5] =  0.44; dir_z[5] = -0.70; up_v[5] = 1.25
+		local dir_x: [12]f32
+		local dir_z: [12]f32
+		local up_v:  [12]f32
+		local count: usize = 6
+		local start_y: f32 = py
+		local dur_ns: u64 = PART_DUR_NS
+
+		if kind == VFX_BURST_LEVELUP then
+			// Generous 12-spark radial firework fountain launching above the player's head
+			count = 12
+			start_y = py + 0.90
+			dur_ns = LEVELUP_PART_DUR_NS
+			dir_x[0]  =  1.05; dir_z[0]  =  0.00; up_v[0]  = 3.40
+			dir_x[1]  =  0.91; dir_z[1]  =  0.52; up_v[1]  = 2.85
+			dir_x[2]  =  0.52; dir_z[2]  =  0.91; up_v[2]  = 3.75
+			dir_x[3]  =  0.00; dir_z[3]  =  1.05; up_v[3]  = 3.10
+			dir_x[4]  = -0.52; dir_z[4]  =  0.91; up_v[4]  = 3.95
+			dir_x[5]  = -0.91; dir_z[5]  =  0.52; up_v[5]  = 2.70
+			dir_x[6]  = -1.05; dir_z[6]  =  0.00; up_v[6]  = 3.55
+			dir_x[7]  = -0.91; dir_z[7]  = -0.52; up_v[7]  = 2.95
+			dir_x[8]  = -0.52; dir_z[8]  = -0.91; up_v[8]  = 3.85
+			dir_x[9]  =  0.00; dir_z[9]  = -1.05; up_v[9]  = 2.60
+			dir_x[10] =  0.52; dir_z[10] = -0.91; up_v[10] = 4.00
+			dir_x[11] =  0.91; dir_z[11] = -0.52; up_v[11] = 3.25
+		else
+			dir_x[0] =  0.85; dir_z[0] =  0.00; up_v[0] = 1.65
+			dir_x[1] =  0.42; dir_z[1] =  0.74; up_v[1] = 1.35
+			dir_x[2] = -0.45; dir_z[2] =  0.72; up_v[2] = 1.80
+			dir_x[3] = -0.82; dir_z[3] = -0.05; up_v[3] = 1.45
+			dir_x[4] = -0.38; dir_z[4] = -0.76; up_v[4] = 1.70
+			dir_x[5] =  0.44; dir_z[5] = -0.70; up_v[5] = 1.25
+		end
 
 		local k: usize = 0
-		while k < 6 do
+		while k < count do
 			// Prefer inactive or expired slot; otherwise evict oldest start_ns
 			local slot: usize = 0
 			local found: bool = false
@@ -540,14 +569,14 @@ region text
 			v.parts[slot].kind = kind
 			v.parts[slot]._pad = 0
 			v.parts[slot].wx = px
-			v.parts[slot].wy = py
+			v.parts[slot].wy = start_y
 			v.parts[slot].wz = pz
 			v.parts[slot].vx = dir_x[k]
 			v.parts[slot].vy = up_v[k]
 			v.parts[slot].vz = dir_z[k]
 			v.parts[slot].col = burst_color(kind, k)
 			v.parts[slot].start_ns = now_ns
-			v.parts[slot].dur_ns = PART_DUR_NS
+			v.parts[slot].dur_ns = dur_ns
 			k += 1
 		end
 
