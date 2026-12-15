@@ -1321,6 +1321,16 @@ region text
 		local cz: f32 = ((((center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local has_heights: bool = sc.heights_raw ~= (0 as *i16)
 
+		local under_roof: bool = false
+		if sc.flags_raw ~= (0 as *u8) and active_plane < 4 then
+			local ptx: i32 = cx as i32
+			local ptz: i32 = cz as i32
+			if ptx < 0 then ptx = 0 elseif ptx > 63 then ptx = 63 end
+			if ptz < 0 then ptz = 0 elseif ptz > 63 then ptz = 63 end
+			local fidx: usize = ((active_plane as usize) << 12) | (((ptz as usize) << 6) | (ptx as usize))
+			under_roof = (sc.flags_raw[fidx] & 4) ~= 0
+		end
+
 		local xf: rast.RsModelXform
 		xf.scale = 1.0
 		xf.tint_rgb = 0
@@ -1339,10 +1349,10 @@ region text
 			local ltype: u32 = ((fl >> 2) & 31) as u32
 
 			local visible: bool = false
-			if active_plane == 0 then
-				visible = (pl == 0) or (pl == 1 and (ltype <= 11 or ltype == 22))
+			if not under_roof then
+				visible = (pl <= 3)
 			else
-				visible = (pl <= active_plane)
+				visible = (pl <= active_plane) and not (ltype >= 12 and ltype <= 21)
 			end
 
 			if visible then
@@ -1356,9 +1366,9 @@ region text
 						local wz: f32 = (loc.y as f32) + (eff_sy as f32) * 0.5
 						local dx: f32 = wx - cx
 						local dz: f32 = wz - cz
-						local max_dist_sq: f32 = 400.0
+						local max_dist_sq: f32 = 1024.0
 						if pl == 0 and ltype == 22 then
-							max_dist_sq = 144.0
+							max_dist_sq = 400.0
 						end
 						if dx * dx + dz * dz <= max_dist_sq then
 							xf.wx = wx

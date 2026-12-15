@@ -97,7 +97,7 @@ const assert(offsetof(RsModelXform, two_sided) == 28)
 const assert(offsetof(RsModelXform, _pad) == 29)
 
 const FOG_HORIZON_RGBA: u32 = 0xFFB8CFE0
-const TERRAIN_VIEW_RADIUS: i32 = 24
+const TERRAIN_VIEW_RADIUS: i32 = 36
 
 region text
 
@@ -401,9 +401,9 @@ region text
 		local fcz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
 		local dist_sq: f32 = fcx * fcx + fcy * fcy + fcz * fcz
 		local final_col: u32 = rgba
-		if dist_sq > 324.0 and 1.0e15 >= dist_sq then
+		if dist_sq > 676.0 and 1.0e15 >= dist_sq then
 			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-			local fog_f: f32 = (dist - 18.0) * 0.02941176 // 1 / 34.0
+			local fog_f: f32 = (dist - 26.0) * 0.03846154 // 1 / 26.0
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -527,9 +527,9 @@ region text
 						local fdz: f32 = tcz_w - eye_z
 						local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
 						local final_col: u32 = lit_col
-						if fdist_sq > 324.0 and 1.0e15 >= fdist_sq then
+						if fdist_sq > 676.0 and 1.0e15 >= fdist_sq then
 							local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
-							local fog_f: f32 = (fdist - 18.0) * 0.02941176
+							local fog_f: f32 = (fdist - 26.0) * 0.03846154
 							if fog_f > 1.0 then
 								fog_f = 1.0
 							end
@@ -832,9 +832,9 @@ region text
 						local fdz: f32 = tcz_w - eye_z
 						local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
 						local final_col: u32 = lit_col
-						if fdist_sq > 324.0 and 1.0e15 >= fdist_sq then
+						if fdist_sq > 676.0 and 1.0e15 >= fdist_sq then
 							local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
-							local fog_f: f32 = (fdist - 18.0) * 0.02941176
+							local fog_f: f32 = (fdist - 26.0) * 0.03846154
 							if fog_f > 1.0 then
 								fog_f = 1.0
 							end
@@ -998,11 +998,11 @@ region text
 		local wy: f32 = xf.wy
 		local wz: f32 = xf.wz
 
-		// Early distance cull & fog from target distance (cull > 30.0 tiles)
+		// Early distance cull & fog from target distance (cull > 40.0 tiles)
 		local tdx: f32 = wx - cam.target_x
 		local tdz: f32 = wz - cam.target_z
 		local tdist_sq: f32 = tdx * tdx + tdz * tdz
-		if not (tdist_sq <= 900.0) then
+		if not (tdist_sq <= 1600.0) then
 			return
 		end
 
@@ -1019,9 +1019,9 @@ region text
 		end
 
 		local fog_q8: u32 = 0
-		if tdist_sq > 256.0 then
+		if tdist_sq > 576.0 then
 			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 16.0) * 0.05
+			local fog_f: f32 = (tdist - 24.0) * 0.05
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -1369,11 +1369,11 @@ region text
 		local wy: f32 = xf.wy
 		local wz: f32 = xf.wz
 
-		// Early distance cull & fog from target distance (cull > 30.0 tiles)
+		// Early distance cull & fog from target distance (cull > 40.0 tiles)
 		local tdx: f32 = wx - cam.target_x
 		local tdz: f32 = wz - cam.target_z
 		local tdist_sq: f32 = tdx * tdx + tdz * tdz
-		if not (tdist_sq <= 900.0) then
+		if not (tdist_sq <= 1600.0) then
 			return
 		end
 
@@ -1393,9 +1393,9 @@ region text
 		end
 
 		local fog_q8: u32 = 0
-		if tdist_sq > 256.0 then
+		if tdist_sq > 576.0 then
 			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 16.0) * 0.05
+			local fog_f: f32 = (tdist - 24.0) * 0.05
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end

@@ -1520,8 +1520,8 @@ def decode_model_parts(
     flip_winding = False
     if mirror:
         for vi in range(vc):
-            v = -vx[vi]
-            vx[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+            v = -vz[vi]
+            vz[vi] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
         flip_winding = not flip_winding
 
     sx, sy, sz = scale
