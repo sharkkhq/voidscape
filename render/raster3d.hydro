@@ -48,6 +48,45 @@ const assert(offsetof(XformVertsArgs, vc) == 64)
 const assert(offsetof(XformVertsArgs, half_wf) == 68)
 const assert(offsetof(XformVertsArgs, half_hf) == 72)
 
+struct ModelFacesArgs
+	rt:         *RenderTarget3D
+	csx:        *const f32
+	csy:        *const f32
+	csz:        *const f32
+	ccode:      *const u8
+	fa:         *const u16
+	fb:         *const u16
+	fc_idx:     *const u16
+	face_rgb:   *const u32
+	face_ndotl: *const u32
+	vc:         u32
+	face_count: u32
+	pick_id:    u32
+	two_sided:  u32
+	rot_shift:  u32
+	fog_q8:     u32
+	fog_rgba:   u32
+	_pad:       u32
+end
+const assert(sizeof(ModelFacesArgs) == 112)
+const assert(offsetof(ModelFacesArgs, rt) == 0)
+const assert(offsetof(ModelFacesArgs, csx) == 8)
+const assert(offsetof(ModelFacesArgs, csy) == 16)
+const assert(offsetof(ModelFacesArgs, csz) == 24)
+const assert(offsetof(ModelFacesArgs, ccode) == 32)
+const assert(offsetof(ModelFacesArgs, fa) == 40)
+const assert(offsetof(ModelFacesArgs, fb) == 48)
+const assert(offsetof(ModelFacesArgs, fc_idx) == 56)
+const assert(offsetof(ModelFacesArgs, face_rgb) == 64)
+const assert(offsetof(ModelFacesArgs, face_ndotl) == 72)
+const assert(offsetof(ModelFacesArgs, vc) == 80)
+const assert(offsetof(ModelFacesArgs, face_count) == 84)
+const assert(offsetof(ModelFacesArgs, pick_id) == 88)
+const assert(offsetof(ModelFacesArgs, two_sided) == 92)
+const assert(offsetof(ModelFacesArgs, rot_shift) == 96)
+const assert(offsetof(ModelFacesArgs, fog_q8) == 100)
+const assert(offsetof(ModelFacesArgs, fog_rgba) == 104)
+
 struct ClearRowArgs
 	color:   *u32
 	depth:   *f32
@@ -1488,6 +1527,79 @@ region text
 			return
 		end
 
+		if use_pre_light then
+			local mfa: ModelFacesArgs
+			mfa.rt         = rt
+			mfa.csx        = csx
+			mfa.csy        = csy
+			mfa.csz        = csz
+			mfa.ccode      = ccode
+			mfa.fa         = &model.fa[0]
+			mfa.fb         = &model.fb[0]
+			mfa.fc_idx     = &model.fc[0]
+			mfa.face_rgb   = &model.face_rgb[0]
+			mfa.face_ndotl = face_ndotl
+			mfa.vc         = vc
+			mfa.face_count = fc
+			mfa.pick_id    = pick_id
+			mfa.two_sided  = two_sided as u32
+			mfa.rot_shift  = rot_shift
+			mfa.fog_q8     = fog_q8
+			mfa.fog_rgba   = FOG_HORIZON_RGBA
+			mfa._pad       = 0
+			if rfast.raster_model_faces_fast(&mfa as *const u8) == 0 then
+				return
+			end
+			// Rare: near-plane straddling triangles exist; clip & draw only those straddlers
+			local in_c: [12]f32
+			local fi: u32 = 0
+			while fi < fc do
+				local base_col: u32 = model.face_rgb[fi as usize]
+				if (base_col >> 24) ~= 0 then
+					local ia: u32 = model.fa[fi as usize] as u32
+					local ib: u32 = model.fb[fi as usize] as u32
+					local ic: u32 = model.fc[fi as usize] as u32
+					if ia < vc and ib < vc and ic < vc then
+						local ca: u8 = ccode[ia as usize]
+						local cc: u8 = ccode[ic as usize]
+						local cb: u8 = ccode[ib as usize]
+						if (ca & cc & cb) == 0 and ((ca | cc | cb) & 16) ~= 0 then
+							local vax: f32 = model.vx[ia as usize] as f32
+							local vay: f32 = model.vy[ia as usize] as f32
+							local vaz: f32 = model.vz[ia as usize] as f32
+							in_c[0] = mvp[0] * vax + mvp[4] * vay + mvp[8] * vaz + mvp[12]
+							in_c[1] = mvp[1] * vax + mvp[5] * vay + mvp[9] * vaz + mvp[13]
+							in_c[2] = mvp[2] * vax + mvp[6] * vay + mvp[10] * vaz + mvp[14]
+							in_c[3] = mvp[3] * vax + mvp[7] * vay + mvp[11] * vaz + mvp[15]
+
+							local vcx: f32 = model.vx[ic as usize] as f32
+							local vcy: f32 = model.vy[ic as usize] as f32
+							local vcz: f32 = model.vz[ic as usize] as f32
+							in_c[4] = mvp[0] * vcx + mvp[4] * vcy + mvp[8] * vcz + mvp[12]
+							in_c[5] = mvp[1] * vcx + mvp[5] * vcy + mvp[9] * vcz + mvp[13]
+							in_c[6] = mvp[2] * vcx + mvp[6] * vcy + mvp[10] * vcz + mvp[14]
+							in_c[7] = mvp[3] * vcx + mvp[7] * vcy + mvp[11] * vcz + mvp[15]
+
+							local vbx: f32 = model.vx[ib as usize] as f32
+							local vby: f32 = model.vy[ib as usize] as f32
+							local vbz: f32 = model.vz[ib as usize] as f32
+							in_c[8] = mvp[0] * vbx + mvp[4] * vby + mvp[8] * vbz + mvp[12]
+							in_c[9] = mvp[1] * vbx + mvp[5] * vby + mvp[9] * vbz + mvp[13]
+							in_c[10] = mvp[2] * vbx + mvp[6] * vby + mvp[10] * vbz + mvp[14]
+							in_c[11] = mvp[3] * vbx + mvp[7] * vby + mvp[11] * vbz + mvp[15]
+
+							if clip_finite(in_c[0]) and clip_finite(in_c[1]) and clip_finite(in_c[2]) and clip_finite(in_c[3]) and clip_finite(in_c[4]) and clip_finite(in_c[5]) and clip_finite(in_c[6]) and clip_finite(in_c[7]) and clip_finite(in_c[8]) and clip_finite(in_c[9]) and clip_finite(in_c[10]) and clip_finite(in_c[11]) then
+								local final_col: u32 = model_face_color(model, fi, &lsun[0], xf, fog_q8)
+								clip_raster_homog_tri(rt, &in_c[0], final_col, pick_id, two_sided)
+							end
+						end
+					end
+				end
+				fi += 1
+			end
+			return
+		end
+
 		local in_c: [12]f32
 		local s9: [9]f32
 		local targs: TriFastArgs
@@ -1514,33 +1626,8 @@ region text
 							s9[0] = csx[ia as usize]; s9[1] = csy[ia as usize]; s9[2] = csz[ia as usize]
 							s9[3] = csx[ic as usize]; s9[4] = csy[ic as usize]; s9[5] = csz[ic as usize]
 							s9[6] = csx[ib as usize]; s9[7] = csy[ib as usize]; s9[8] = csz[ib as usize]
-							if use_pre_light then
-								// O(1) precomputed integer face lighting (zero float ops, zero cross product, zero division!)
-								local nd: i32 = ((face_ndotl[fi as usize] >> rot_shift) as i8) as i32
-								if nd < 0 then
-									if two_sided ~= 0 then
-										nd = -nd
-									else
-										nd = 0
-									end
-								end
-								local light_q8: u32 = (108 + ((nd * 148) >> 7)) as u32
-								local r_c: u32 = (((base_col >> 16) & 0xFF) * light_q8) >> 8
-								local g_c: u32 = (((base_col >> 8) & 0xFF) * light_q8) >> 8
-								local b_c: u32 = ((base_col & 0xFF) * light_q8) >> 8
-								if r_c > 255 then r_c = 255 end
-								if g_c > 255 then g_c = 255 end
-								if b_c > 255 then b_c = 255 end
-								local final_col: u32 = 0xFF000000 | (r_c << 16) | (g_c << 8) | b_c
-								if fog_q8 > 0 then
-									final_col = lerp_rgba(final_col, FOG_HORIZON_RGBA, fog_q8)
-								end
-								targs.final_col = final_col
-								rfast.raster_tri_fast(&targs as *const u8)
-							else
-								targs.final_col = model_face_color(model, fi, &lsun[0], xf, fog_q8)
-								rfast.raster_tri_fast(&targs as *const u8)
-							end
+							targs.final_col = model_face_color(model, fi, &lsun[0], xf, fog_q8)
+							rfast.raster_tri_fast(&targs as *const u8)
 						else
 							// Near-plane straddling triangle: clip in homogeneous space using mvp
 							local vax: f32 = model.vx[ia as usize] as f32

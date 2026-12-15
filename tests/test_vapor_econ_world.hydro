@@ -882,7 +882,11 @@ region text
 		local in_count: u32 = ps.in_count
 
 		local res: vt.VaporResult
+		local t0_ep: u64 = ostime.clock_monotonic_ns()
 		local rc: i32 = veng.engine_run_steps(&ws.eng, ps.seed, ps.steps, in_moves as *const vt.VaporMove, in_count, &res)
+		local t1_ep: u64 = ostime.clock_monotonic_ns()
+		local ep_us: u64 = 0
+		if t1_ep > t0_ep then ep_us = (t1_ep - t0_ep) / 1000 end
 		if rc ~= vt.VAPOR_OK then
 			out_cstr("[ERROR] ")
 			out_cstr(ps.label)
@@ -901,6 +905,8 @@ region text
 			out_u64(in_count as u64)
 			out_cstr("->")
 			out_u64(in_count as u64)
+			out_cstr(" us=")
+			out_u64(ep_us)
 			out_cstr(" trace=")
 			out_hex64(res.trace_hash)
 			out_bytes("\n", 1)
@@ -1270,6 +1276,9 @@ region text
 		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
 		vm.free(ws_mem, HARNESS_ALLOC)
 
+		if caught_total ~= 0 then
+			return 1
+		end
 		return 0
 	end
 

@@ -697,14 +697,22 @@ region text
 		elseif ctx.probe_id == PROBE_GE_DUPE then
 			if mv.kind == vt.MOVE_TRICK_ROOM and mv.param_u32 == 1 and ctx.p3_crashed == 0 then
 				// B sells 1 bronze scimitar at 32 GP, A buys 1 bronze scimitar at 32 GP
+				// Mirror reactor.handle_ge_offer: atomically persist both counterparties with crash-safe escrow folding
 				local s_slot: i32 = gameplay.sim_handle_ge_offer(ctx.sim, 2, 1, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1)
 				local b_slot: i32 = gameplay.sim_handle_ge_offer(ctx.sim, 1, 0, gameplay.ITEM_BRONZE_SCIMITAR, 32, 1)
 				if s_slot >= 0 and b_slot >= 0 then
 					ctx.p3_traded = 1
+					if gameplay.sim_player_export_blob_crashsafe(ctx.sim, ctx.w, 1, &ctx.blob_a) then
+						persist.persist_save_blob_nosync(ctx.ps, 101, &ctx.blob_a)
+					end
+					if gameplay.sim_player_export_blob_crashsafe(ctx.sim, ctx.w, 2, &ctx.blob_b) then
+						persist.persist_save_blob_nosync(ctx.ps, 102, &ctx.blob_b)
+					end
+					persist.persist_sync_if_dirty(ctx.ps)
 				end
 			elseif mv.kind == vt.MOVE_REFRESH and mv.param_u32 == 2 and ctx.p3_crashed == 0 then
 				// Player A logs out cleanly -> persists A's post-trade state
-				if gameplay.sim_player_export_blob(ctx.sim, ctx.w, 1, &ctx.blob_a) then
+				if gameplay.sim_player_export_blob_crashsafe(ctx.sim, ctx.w, 1, &ctx.blob_a) then
 					if persist.persist_save_blob(ctx.ps, 101, &ctx.blob_a) then
 						ctx.p3_a_saved = 1
 					end
@@ -767,14 +775,28 @@ region text
 				end
 			end
 		elseif ctx.probe_id == PROBE_AUTH_RESURRECT then
+			local tick_path: *const u8 = "/tmp/opencode/vapor_auth_tick.kkv"
 			if mv.kind == vt.MOVE_THUNDER_WAVE and mv.param_u32 == 1 then
 				ctx.p5_cur_tick = 10
+				if ctx.ps.opened ~= 0 then persist.persist_close(ctx.ps) end
+				osfs.unlink(tick_path)
+				if persist.persist_open(ctx.ps, tick_path) then
+					persist.persist_save_world_tick(ctx.ps, ctx.p5_cur_tick, true)
+					persist.persist_close(ctx.ps)
+				end
 				if not auth.auth_verify_token(&ctx.p5_tok, ctx.p5_cur_tick, &ctx.p5_pub32[0]) then
 					ctx.p5_ever_expired = 1
 				end
 			elseif mv.kind == vt.MOVE_PERISH_SONG and mv.param_u32 == 2 then
-				// Server restart resets tick counter to 0
+				// Server restart reloads monotonic world.tick_count from PersistStore (like reactor_attach_services)
 				ctx.p5_cur_tick = 0
+				if persist.persist_open(ctx.ps, tick_path) then
+					local saved_tick: u64 = persist.persist_load_world_tick(ctx.ps)
+					if saved_tick > ctx.p5_cur_tick then
+						ctx.p5_cur_tick = saved_tick
+					end
+					persist.persist_close(ctx.ps)
+				end
 			end
 		elseif ctx.probe_id == PROBE_AUTH_FOOTGUN then
 			if mv.kind == vt.MOVE_DISABLE and mv.param_u32 == 1 then
