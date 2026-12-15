@@ -425,3 +425,22 @@ test: test-m0 test-m1 test-m2 test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 te
 
 clean:
 	rm -rf build
+
+# ---- Build 578 Content Conversion Pipeline ----
+CACHE_DIR    ?= /tmp/opencode/rs578/cache
+XTEAS_JSON   ?= /tmp/opencode/rs578/xteas.json
+PRESET       ?= starter-3x3
+PIPELINE_CFG ?= content/pipeline.toml
+JOBS         ?= 4
+DEFS_OUT_DIR ?= build/defs
+
+.PHONY: cache-inventory assets export-defs
+
+cache-inventory:
+	python3 tools/convert_cache.py --inventory --config $(PIPELINE_CFG) --cache $(CACHE_DIR) --xteas $(XTEAS_JSON)
+
+assets:
+	python3 tools/convert_cache.py --config $(PIPELINE_CFG) --preset $(PRESET) --cache $(CACHE_DIR) --xteas $(XTEAS_JSON) --jobs $(JOBS)
+
+export-defs:
+	python3 tools/convert_cache.py --config $(PIPELINE_CFG) --preset $(PRESET) --cache $(CACHE_DIR) --xteas $(XTEAS_JSON) --export-defs $(DEFS_OUT_DIR)

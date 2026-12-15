@@ -215,7 +215,7 @@ region text
 		cam.dist = 14.0
 		cam.fov_y_rad = 0.78539816
 		cam.near_z = 0.25
-		cam.far_z = 160.0
+		cam.far_z = 280.0
 		cam.aspect = 1.3333334
 		cam._pad0 = 0
 		camera_update(cam, 640, 480)

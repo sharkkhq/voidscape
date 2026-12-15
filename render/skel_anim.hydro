@@ -714,12 +714,22 @@ region text
 			end
 		end
 
-		// Copy topology/colors from rest into dst, then write clamped i16 vertices
-		if (ctx.dst as usize) ~= (ctx.rest as usize) then
-			smem.copy(ctx.dst as *u8, ctx.rest as *const u8, sizeof(rs578.Rs578Model))
+		// Copy only active topology/color slices from rest into dst (skips vx/vy/vz & unused slots: 5-15x less memcpy)
+		local dst: *rs578.Rs578Model = ctx.dst
+		if (dst as usize) ~= (ctx.rest as usize) then
+			local fc: usize = ctx.rest.face_count as usize
+			if fc > rs578.RS578_MAX_FACES then fc = rs578.RS578_MAX_FACES end
+			dst.vert_count = ctx.rest.vert_count
+			dst.face_count = fc as u16
+			dst.model_id   = ctx.rest.model_id
+			if fc > 0 then
+				smem.copy(&dst.fa[0] as *u8, &ctx.rest.fa[0] as *const u8, fc * 2)
+				smem.copy(&dst.fb[0] as *u8, &ctx.rest.fb[0] as *const u8, fc * 2)
+				smem.copy(&dst.fc[0] as *u8, &ctx.rest.fc[0] as *const u8, fc * 2)
+				smem.copy(&dst.face_rgb[0] as *u8, &ctx.rest.face_rgb[0] as *const u8, fc * 4)
+			end
 		end
 
-		local dst: *rs578.Rs578Model = ctx.dst
 		local wi: usize = 0
 		while wi < vc do
 			dst.vx[wi] = clamp_i16(p0[wi])

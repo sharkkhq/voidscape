@@ -10,6 +10,8 @@ import "std/compress/lz4.asm" as lz4
 export const RPAK_MAGIC: u32 = 0x4B415052
 export const RPAK_VERSION: u16 = 1
 export const RPAK_FLAG_LZ4: u16 = 1
+export const RPAK_FLAG_SORTED_TOC: u16 = 2
+const RPAK_KNOWN_FLAGS: u16 = 3
 
 export const RPAK_HEADER_SIZE: usize = 64
 export const RPAK_TOC_ENTRY_SIZE: usize = 48
@@ -35,6 +37,7 @@ export const RPAK_TYPE_LOC_DEFS: u16      = 27
 export const RPAK_TYPE_ANIM: u16          = 28
 export const RPAK_TYPE_ANIM_BASE: u16     = 29
 export const RPAK_TYPE_VSKIN: u16         = 30
+export const RPAK_TYPE_LOC_ANIMS: u16     = 31
 
 export struct RpakHeader
 	magic: u32
@@ -107,7 +110,7 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 	if hdr.version ~= RPAK_VERSION then
 		return -3
 	end
-	if (hdr.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 then
+	if (hdr.flags & (RPAK_KNOWN_FLAGS ^ 0xFFFF)) ~= 0 then
 		return -3
 	end
 	if hdr.total_bytes ~= (len as u64) then
@@ -146,41 +149,45 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		return 0
 	end
 
-	// O(N) open-addressed u64 hash table for duplicate (chunk_type, chunk_id) detection.
-	// Stack-backed [128]u64 for chunk_count <= 64 (0 syscalls, Win64-safe);
-	// dynamically allocated via vm.alloc_rw (rounded to 16 KiB) for larger archives.
+	local is_sorted: bool = (hdr.flags & RPAK_FLAG_SORTED_TOC) ~= 0
+
+	// When RPAK_FLAG_SORTED_TOC is set, strict ascending key > prev_key verifies both sort order
+	// and uniqueness in O(N) with zero allocation. Otherwise use O(N) open-addressed u64 hash table.
 	local stack_tbl: [128]u64
 	local tbl: *u64 = &stack_tbl[0]
 	local tbl_alloc_ptr: *u8 = 0 as *u8
 	local tbl_alloc_bytes: usize = 0
 	local cap: u64 = 128
 
-	if chunk_count <= 64 then
-		local _ = smem.zero(&stack_tbl[0] as *u8, 128 * 8)
-	else
-		local target_cap: u64 = chunk_count * 2
-		cap = 256
-		while cap < target_cap do
-			if cap > 0x4000000000000000 then
+	if not is_sorted then
+		if chunk_count <= 64 then
+			local _ = smem.zero(&stack_tbl[0] as *u8, 128 * 8)
+		else
+			local target_cap: u64 = chunk_count * 2
+			cap = 256
+			while cap < target_cap do
+				if cap > 0x4000000000000000 then
+					return -11
+				end
+				cap = cap << 1
+			end
+			local raw_bytes: u64 = cap * 8
+			if raw_bytes > 0x7FFFFFFFFFFFC000 then
 				return -11
 			end
-			cap = cap << 1
+			tbl_alloc_bytes = ((raw_bytes + 16383) & 0xFFFFFFFFFFFFC000) as usize
+			tbl_alloc_ptr = vm.alloc_rw(tbl_alloc_bytes)
+			if tbl_alloc_ptr == (0 as *u8) then
+				return -11
+			end
+			tbl = tbl_alloc_ptr as *u64
 		end
-		local raw_bytes: u64 = cap * 8
-		if raw_bytes > 0x7FFFFFFFFFFFC000 then
-			return -11
-		end
-		tbl_alloc_bytes = ((raw_bytes + 16383) & 0xFFFFFFFFFFFFC000) as usize
-		tbl_alloc_ptr = vm.alloc_rw(tbl_alloc_bytes)
-		if tbl_alloc_ptr == (0 as *u8) then
-			return -11
-		end
-		tbl = tbl_alloc_ptr as *u64
 	end
 	local mask: u64 = cap - 1
 
 	// Verify every TOC entry's byte bounds, CRC32C, LZ4 bound, and uniqueness
 	local err: i32 = 0
+	local prev_key: u64 = 0
 	local idx: u64 = 0
 	while idx < chunk_count do
 		local entry_addr: u64 = base + toc_off + (idx * 48)
@@ -233,22 +240,30 @@ export function rpak_validate_archive(buf: *const u8, len: usize): i32
 		end
 
 		local key: u64 = (((entry.chunk_type as u64) << 32) | (entry.chunk_id as u64)) + 1
-		local h: u64 = key * 0x9E3779B97F4A7C15
-		local slot: u64 = (h ^ (h >> 32)) & mask
-		while true do
-			local cur: u64 = tbl[slot as usize]
-			if cur == 0 then
-				tbl[slot as usize] = key
-				break
-			end
-			if cur == key then
+		if is_sorted then
+			if key <= prev_key then
 				err = -10
 				break
 			end
-			slot = (slot + 1) & mask
-		end
-		if err ~= 0 then
-			break
+			prev_key = key
+		else
+			local h: u64 = key * 0x9E3779B97F4A7C15
+			local slot: u64 = (h ^ (h >> 32)) & mask
+			while true do
+				local cur: u64 = tbl[slot as usize]
+				if cur == 0 then
+					tbl[slot as usize] = key
+					break
+				end
+				if cur == key then
+					err = -10
+					break
+				end
+				slot = (slot + 1) & mask
+			end
+			if err ~= 0 then
+				break
+			end
 		end
 
 		idx += 1
@@ -271,7 +286,7 @@ export function rpak_find_chunk(buf: *const u8, len: usize, chunk_type: u16, chu
 	if hdr.magic ~= RPAK_MAGIC or hdr.version ~= RPAK_VERSION then
 		return false
 	end
-	if (hdr.flags & (RPAK_FLAG_LZ4 ^ 0xFFFF)) ~= 0 or hdr.total_bytes ~= (len as u64) then
+	if (hdr.flags & (RPAK_KNOWN_FLAGS ^ 0xFFFF)) ~= 0 or hdr.total_bytes ~= (len as u64) then
 		return false
 	end
 
@@ -288,6 +303,27 @@ export function rpak_find_chunk(buf: *const u8, len: usize, chunk_type: u16, chu
 	end
 
 	local base: u64 = buf as u64
+	if (hdr.flags & RPAK_FLAG_SORTED_TOC) ~= 0 and chunk_count > 0 then
+		local want_key: u64 = ((chunk_type as u64) << 32) | (chunk_id as u64)
+		local lo: u64 = 0
+		local hi: u64 = chunk_count
+		while lo < hi do
+			local mid: u64 = lo + ((hi - lo) >> 1)
+			local entry_addr: u64 = base + toc_off + (mid * 48)
+			local entry: *const RpakTocEntry = entry_addr as *const RpakTocEntry
+			local cur_key: u64 = ((entry.chunk_type as u64) << 32) | (entry.chunk_id as u64)
+			if cur_key == want_key then
+				local _ = smem.copy(out_entry as *u8, entry as *const u8, RPAK_TOC_ENTRY_SIZE)
+				return true
+			elseif cur_key < want_key then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return false
+	end
+
 	local idx: u64 = 0
 	while idx < chunk_count do
 		local entry_addr: u64 = base + toc_off + (idx * 48)

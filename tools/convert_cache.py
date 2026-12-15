@@ -12,19 +12,23 @@ Python 3 standard library ONLY — zero external pip dependencies.
 
 import argparse
 import bz2
+import concurrent.futures
 import gzip
+import hashlib
 import json
 import os
 import struct
 import sys
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+import tomllib
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # ---- Voidscape .rpak Format Constants (common/rpak.hydro) ----
 
 RPAK_MAGIC = 0x4B415052  # "RPAK" little-endian
 RPAK_VERSION = 1
 RPAK_FLAG_LZ4 = 1
+RPAK_FLAG_SORTED_TOC = 2
 RPAK_HEADER_SIZE = 64
 RPAK_TOC_ENTRY_SIZE = 48
 
@@ -39,11 +43,14 @@ RPAK_TYPE_LOC_DEFS = 27
 RPAK_TYPE_ANIM = 28
 RPAK_TYPE_ANIM_BASE = 29
 RPAK_TYPE_VSKIN = 30
+RPAK_TYPE_LOC_ANIMS = 31
 
 RPAK_ANIM_MAGIC_SKEL = 0x534B454C  # "SKEL" little-endian
 
 RS578_MAX_VERTS = 4096
 RS578_MAX_FACES = 4096
+LOC_ANIM_MAX_VERTS = 1024
+PIPELINE_SCHEMA_VER = "b578-v1-sorted-locanims"
 
 PLAYER_PART_IDS = (230, 249, 292, 151, 176, 40250, 181)
 GOBLIN_PART_IDS = (24458, 24482, 24431, 24472, 24441, 24448)
@@ -1003,7 +1010,7 @@ class LocDef:
         "obj_id", "name", "size_x", "size_y", "clip_type", "blocks_proj",
         "models_by_type", "models_default", "actions", "recol", "retex",
         "mirror", "scale_x", "scale_y", "scale_z", "off_x", "off_y", "off_z",
-        "decor_offset", "contour_ground", "morph_default",
+        "decor_offset", "contour_ground", "morph_default", "anim_id",
     )
 
     def __init__(self, obj_id: int):
@@ -1028,6 +1035,7 @@ class LocDef:
         self.decor_offset: int = 16
         self.contour_ground: int = 0
         self.morph_default: int = -1
+        self.anim_id: int = -1
 
 
 def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
@@ -1072,6 +1080,10 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
             d.blocks_proj = False
         elif op == 21:
             d.contour_ground = 1
+        elif op == 24:
+            aid = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+            d.anim_id = -1 if aid == 0xFFFF else aid
         elif op == 27:
             d.clip_type = 1
         elif op == 28:
@@ -1125,7 +1137,7 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
             pos += 1
         elif op in (22, 23, 64, 73, 74, 82, 88, 89, 90, 91, 94, 95, 96, 97, 98, 103, 105, 168, 169, 177):
             pass
-        elif op in (24, 60, 102, 107, 164, 165, 166, 167, 170, 171):
+        elif op in (60, 102, 107, 164, 165, 166, 167, 170, 171):
             pos += 2
         elif op == 77 or op == 92:
             pos += 4  # varbit, varp
@@ -1752,13 +1764,29 @@ def decode_model_raw(
 
 # ---- Skeletal Animation Decoder (idx 20 SeqType, idx 0 AnimFrame, idx 1 AnimBase) ----
 
-def parse_seq_type(cache_dir: str, fids20: Dict[int, List[int]], seq_id: int) -> Tuple[List[int], List[int]]:
+def parse_seq_type(
+    cache_dir: str,
+    fids20: Dict[int, List[int]],
+    seq_id: int,
+    seq_arch_cache: Optional[Dict[int, Dict[int, bytes]]] = None,
+) -> Tuple[List[int], List[int]]:
     """Parse Build 578 idx 20 SeqType -> (frame_ids, delays)."""
     aid = seq_id >> 7
     fid = seq_id & 0x7F
-    dec = js5_decompress(open(os.path.join(cache_dir, "20", f"{aid}.dat"), "rb").read())
-    files = unpack_js5_archive(dec, fids20[aid])
-    buf = files[fid]
+    files: Optional[Dict[int, bytes]] = None
+    if seq_arch_cache is not None:
+        files = seq_arch_cache.get(aid)
+    if files is None:
+        path = os.path.join(cache_dir, "20", f"{aid}.dat")
+        if aid not in fids20 or not os.path.exists(path):
+            return [], []
+        dec = js5_decompress(open(path, "rb").read())
+        files = unpack_js5_archive(dec, fids20[aid])
+        if seq_arch_cache is not None:
+            seq_arch_cache[aid] = files
+    buf = files.get(fid)
+    if buf is None:
+        return [], []
     pos = 0
     n = len(buf)
     frames: List[int] = []
@@ -1969,6 +1997,120 @@ def pack_anim_skel_chunk(
     return blob, frame_count, total_ops, total_ms
 
 
+def resolve_scenery_anim(
+    cache_dir: str,
+    fids20: Dict[int, List[int]],
+    fids0: Dict[int, List[int]],
+    anim_id: int,
+    seq_arch_cache: Dict[int, Dict[int, bytes]],
+    frame_arch_cache: Dict[int, Dict[int, bytes]],
+    base_cache: Dict[int, Tuple[List[int], List[List[int]]]],
+    result_cache: Dict[int, Optional[Tuple[int, bytes, int, int, int]]],
+) -> Optional[Tuple[int, bytes, int, int, int]]:
+    """
+    Validate & pack a scenery SeqType if it has >= 1 geometric op (ttype in (1, 2, 3)).
+    Returns (base_id, skel_blob, frame_count, total_ops, total_ms) or None.
+    """
+    if anim_id in result_cache:
+        return result_cache[anim_id]
+    try:
+        frames, delays = parse_seq_type(cache_dir, fids20, anim_id, seq_arch_cache)
+        if not frames:
+            result_cache[anim_id] = None
+            return None
+
+        base_id = -1
+        btypes: List[int] = []
+        bgroups: List[List[int]] = []
+        bone_count = 0
+        frame_table_parts: List[bytes] = []
+        op_parts: List[bytes] = []
+        total_ops = 0
+        total_ms = 0
+        geom_ops = 0
+
+        for fidx, fid_full in enumerate(frames):
+            aid = fid_full >> 16
+            fid = fid_full & 0xFFFF
+            arch = frame_arch_cache.get(aid)
+            if arch is None:
+                fpath = os.path.join(cache_dir, "0", f"{aid}.dat")
+                if aid not in fids0 or not os.path.exists(fpath):
+                    result_cache[anim_id] = None
+                    return None
+                dec = js5_decompress(open(fpath, "rb").read())
+                arch = unpack_js5_archive(dec, fids0[aid])
+                frame_arch_cache[aid] = arch
+            fraw = arch.get(fid)
+            if fraw is None or len(fraw) < 3:
+                result_cache[anim_id] = None
+                return None
+            frame_base_id = struct.unpack_from(">H", fraw, 0)[0]
+            if base_id < 0:
+                base_id = frame_base_id
+                base = base_cache.get(base_id)
+                if base is None:
+                    bpath = os.path.join(cache_dir, "1", f"{base_id}.dat")
+                    if not os.path.exists(bpath):
+                        result_cache[anim_id] = None
+                        return None
+                    base = parse_anim_base(cache_dir, base_id)
+                    base_cache[base_id] = base
+                btypes, bgroups = base
+                bone_count = len(bgroups)
+                # Validate packable AnimBase limits
+                tot_refs = sum(len(gl) for gl in bgroups)
+                if tot_refs > 65535 or any(any(g < 0 or g > 255 for g in gl) for gl in bgroups):
+                    result_cache[anim_id] = None
+                    return None
+            elif frame_base_id != base_id:
+                result_cache[anim_id] = None
+                return None
+
+            raw_ops = parse_anim_frame(fraw, btypes)
+            op_offset = total_ops
+            op_count = 0
+            for bone_idx, ttype, dx, dy, dz in raw_ops:
+                if ttype not in (0, 1, 2, 3):
+                    continue
+                if not (0 <= bone_idx < bone_count):
+                    result_cache[anim_id] = None
+                    return None
+                if ttype in (1, 2, 3):
+                    geom_ops += 1
+                cx = -32768 if dx < -32768 else (32767 if dx > 32767 else dx)
+                cy = -32768 if dy < -32768 else (32767 if dy > 32767 else dy)
+                cz = -32768 if dz < -32768 else (32767 if dz > 32767 else dz)
+                op_parts.append(struct.pack("<BBhhh", bone_idx & 0xFF, ttype & 0xFF, cx, cy, cz))
+                op_count += 1
+            d_ms = max(20, delays[fidx] * 20)
+            total_ms += d_ms
+            frame_table_parts.append(struct.pack("<HHI", d_ms, op_count, op_offset))
+            total_ops += op_count
+
+        if geom_ops == 0 or total_ops > 65535 or base_id < 0:
+            result_cache[anim_id] = None
+            return None
+
+        frame_count = len(frames)
+        header = struct.pack(
+            "<HHHHII",
+            anim_id & 0xFFFF,
+            frame_count,
+            base_id & 0xFFFF,
+            total_ops,
+            total_ms,
+            RPAK_ANIM_MAGIC_SKEL,
+        )
+        blob = header + b"".join(frame_table_parts) + b"".join(op_parts)
+        res = (base_id, blob, frame_count, total_ops, total_ms)
+        result_cache[anim_id] = res
+        return res
+    except Exception:
+        result_cache[anim_id] = None
+        return None
+
+
 # ---- Sprite Decoder (idx 8) ----
 
 def decode_sprite_chunk(raw: bytes, frame_idx: int) -> bytes:
@@ -2177,7 +2319,7 @@ class RpakBuilder:
             "<IHHIIQQ32s",
             RPAK_MAGIC,
             RPAK_VERSION,
-            RPAK_FLAG_LZ4,
+            RPAK_FLAG_LZ4 | RPAK_FLAG_SORTED_TOC,
             n,
             toc_offset,
             total_bytes,
@@ -2236,7 +2378,633 @@ def emit_kahlua_scaffold(
 
 
 # ============================================================================
-# 5. Main Conversion Pipeline
+# 5. Build 578 ObjType (idx 19), NpcType (idx 18), Inventory & Def Exporter
+# ============================================================================
+
+def _toml_escape(s: str) -> str:
+    out: List[str] = []
+    for ch in s:
+        o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o < 0x20 or o == 0x7F:
+            out.append(f"\\u{o:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _toml_str_array(items: Sequence[str]) -> str:
+    return "[" + ", ".join(f'"{_toml_escape(x)}"' for x in items) + "]"
+
+
+def _load_xteas(xteas_path: str) -> Dict[int, List[int]]:
+    xteas: Dict[int, List[int]] = {}
+    if xteas_path and os.path.exists(xteas_path):
+        with open(xteas_path, "r", encoding="utf-8") as f:
+            for entry in json.load(f):
+                ms = entry.get("mapsquare")
+                key = entry.get("key")
+                if ms is not None and isinstance(key, list) and len(key) == 4:
+                    xteas[int(ms)] = [int(w) for w in key]
+    return xteas
+
+
+def discover_all_regions(names5: Dict[int, int]) -> List[int]:
+    """Discover all m<rx>_<ry> region IDs present in idx 5, sorted ascending."""
+    out: List[int] = []
+    for rx in range(128):
+        for ry in range(256):
+            if rs578_djb2(f"m{rx}_{ry}") in names5:
+                out.append((rx << 8) | ry)
+    return out
+
+
+def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
+    """Parse Build 578 idx 19 ObjType (Item) definition."""
+    pos = 0
+    n = len(buf)
+    name = ""
+    inv_model = 0
+    value = 1
+    stackable = False
+    members = False
+    tradeable = False
+    actions = ["", "", "", "", ""]
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            inv_model = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 2:
+            end = buf.index(0, pos)
+            name = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op in (4, 5, 6, 7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 95, 97, 98, 110, 111, 112, 121, 122):
+            pos += 2
+        elif op == 11:
+            stackable = True
+        elif op == 12:
+            value = struct.unpack_from(">i", buf, pos)[0]
+            pos += 4
+        elif op == 16:
+            members = True
+        elif op in (96, 113, 114, 115):
+            pos += 1
+        elif 30 <= op < 35:
+            pos = buf.index(0, pos) + 1
+        elif 35 <= op < 40:
+            end = buf.index(0, pos)
+            actions[op - 35] = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op in (40, 41):
+            cnt = buf[pos]
+            pos += 1 + cnt * 4
+        elif op == 42:
+            cnt = buf[pos]
+            pos += 1 + cnt
+        elif op == 65:
+            tradeable = True
+        elif 100 <= op < 110:
+            pos += 4
+        elif op in (125, 126, 127, 128, 129, 130):
+            pos += 3
+        elif op == 132:
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op == 249:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                is_str = buf[pos]
+                pos += 4
+                if is_str == 1:
+                    pos = buf.index(0, pos) + 1
+                else:
+                    pos += 4
+        else:
+            raise ValueError(f"unknown Build 578 ObjType op {op} in item {item_id}")
+    val_clamped = max(0, value)
+    return {
+        "id": item_id,
+        "name": name,
+        "value": value,
+        "low_alch": (val_clamped * 2) // 5,
+        "high_alch": (val_clamped * 3) // 5,
+        "stackable": stackable,
+        "members": members,
+        "tradeable": tradeable,
+        "inv_model": inv_model,
+        "actions": actions,
+    }
+
+
+def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
+    """Parse Build 578 idx 18 NpcType definition."""
+    pos = 0
+    n = len(buf)
+    name = ""
+    size = 1
+    combat_level = 0
+    actions = ["", "", "", "", ""]
+    while pos < n:
+        op = buf[pos]
+        pos += 1
+        if op == 0:
+            break
+        elif op == 1:
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op == 2:
+            end = buf.index(0, pos)
+            name = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op == 12:
+            size = buf[pos]
+            pos += 1
+        elif 30 <= op < 35:
+            end = buf.index(0, pos)
+            actions[op - 30] = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif 150 <= op < 155:
+            end = buf.index(0, pos)
+            actions[op - 150] = buf[pos:end].decode("latin1")
+            pos = end + 1
+        elif op in (40, 41):
+            cnt = buf[pos]
+            pos += 1 + cnt * 4
+        elif op == 42:
+            cnt = buf[pos]
+            pos += 1 + cnt
+        elif op == 60:
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op in (93, 99, 107, 109, 111, 141, 143):
+            pass
+        elif op == 95:
+            combat_level = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op in (97, 98, 102, 103, 114, 115, 122, 123, 127, 137, 138, 139, 142):
+            pos += 2
+        elif op in (100, 101, 119, 125, 128, 140):
+            pos += 1
+        elif op == 113:
+            pos += 4
+        elif op in (106, 118):
+            pos += 4
+            if op == 118:
+                pos += 2
+            cnt = buf[pos]
+            pos += 1 + (cnt + 1) * 2
+        elif op == 121:
+            cnt = buf[pos]
+            pos += 1 + cnt * 4
+        elif op == 134:
+            pos += 9
+        elif op in (135, 136):
+            pos += 3
+        elif op == 160:
+            cnt = buf[pos]
+            pos += 1 + cnt * 2
+        elif op == 249:
+            cnt = buf[pos]
+            pos += 1
+            for _ in range(cnt):
+                is_str = buf[pos]
+                pos += 4
+                if is_str == 1:
+                    pos = buf.index(0, pos) + 1
+                else:
+                    pos += 4
+        else:
+            raise ValueError(f"unknown Build 578 NpcType op {op} in npc {npc_id}")
+    return {
+        "id": npc_id,
+        "name": name,
+        "combat_level": combat_level,
+        "size": size,
+        "actions": actions,
+    }
+
+
+INVENTORY_INDICES: Tuple[Tuple[int, str], ...] = (
+    (0, "AnimFrames"),
+    (1, "AnimBases"),
+    (2, "Config"),
+    (4, "SoundEffects"),
+    (5, "Maps/Landscapes"),
+    (6, "Music"),
+    (7, "Models"),
+    (8, "Sprites"),
+    (11, "Music2"),
+    (13, "FontMetrics"),
+    (14, "Synths/MidiSFX"),
+    (16, "LocTypes"),
+    (18, "NpcTypes"),
+    (19, "ObjTypes"),
+    (20, "SeqTypes"),
+    (21, "SpotAnims"),
+    (22, "Structs"),
+    (23, "WorldMap"),
+    (26, "Materials"),
+)
+
+
+def run_inventory(cache_dir: str, xteas_path: str, json_out: Optional[str] = None) -> Dict[str, Any]:
+    """Audit Build 578 cache indices + xteas.json and print clean coverage summary."""
+    t0 = time.monotonic()
+    xteas = _load_xteas(xteas_path)
+
+    idx_summary: Dict[str, Any] = {}
+    for idx, label in INVENTORY_INDICES:
+        ref_path = os.path.join(cache_dir, "255", f"{idx}.dat")
+        if not os.path.exists(ref_path):
+            idx_summary[str(idx)] = {"label": label, "present": False, "archives": 0, "files": 0, "disk_bytes": 0}
+            continue
+        ref = js5_decompress(open(ref_path, "rb").read())
+        aids, _, fids = parse_ref_table(ref)
+        total_files = sum(len(fl) for fl in fids.values())
+        idx_dir = os.path.join(cache_dir, str(idx))
+        disk_bytes = 0
+        disk_files = 0
+        if os.path.isdir(idx_dir):
+            for entry in os.scandir(idx_dir):
+                if entry.name.endswith(".dat") and entry.is_file():
+                    disk_files += 1
+                    disk_bytes += entry.stat().st_size
+        idx_summary[str(idx)] = {
+            "label": label,
+            "present": True,
+            "archives": len(aids),
+            "files": total_files,
+            "disk_files": disk_files,
+            "disk_bytes": disk_bytes,
+        }
+
+    # Regions & XTEA decrypt audit (idx 5)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+    all_regions = discover_all_regions(names5)
+    l_present = 0
+    xtea_matched = 0
+    xtea_decrypt_ok = 0
+    unencrypted_ok = 0
+    for rid in all_regions:
+        rx, ry = rid >> 8, rid & 255
+        l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
+        if l_aid is None:
+            continue
+        l_present += 1
+        l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
+        if not os.path.exists(l_path):
+            continue
+        l_raw = open(l_path, "rb").read()
+        key4 = xteas.get(rid)
+        if key4 is not None:
+            xtea_matched += 1
+            try:
+                js5_decompress(xtea_decrypt_js5(l_raw, key4))
+                xtea_decrypt_ok += 1
+            except Exception:
+                pass
+        else:
+            try:
+                js5_decompress(l_raw)
+                unencrypted_ok += 1
+            except Exception:
+                pass
+
+    # LocTypes audit (idx 16)
+    ref16 = js5_decompress(open(os.path.join(cache_dir, "255", "16.dat"), "rb").read())
+    aids16, _, fids16 = parse_ref_table(ref16)
+    loc_total = 0
+    loc_animated = 0
+    loc_named = 0
+    for aid in aids16:
+        p = os.path.join(cache_dir, "16", f"{aid}.dat")
+        if not os.path.exists(p):
+            continue
+        dec = js5_decompress(open(p, "rb").read())
+        for fid, buf in unpack_js5_archive(dec, fids16[aid]).items():
+            d = parse_loc_def((aid << 8) | fid, buf)
+            loc_total += 1
+            if d.anim_id >= 0:
+                loc_animated += 1
+            if d.name:
+                loc_named += 1
+
+    # NpcTypes audit (idx 18)
+    ref18 = js5_decompress(open(os.path.join(cache_dir, "255", "18.dat"), "rb").read())
+    aids18, _, fids18 = parse_ref_table(ref18)
+    npc_total = 0
+    npc_named = 0
+    npc_combat = 0
+    for aid in aids18:
+        p = os.path.join(cache_dir, "18", f"{aid}.dat")
+        if not os.path.exists(p):
+            continue
+        dec = js5_decompress(open(p, "rb").read())
+        for fid, buf in unpack_js5_archive(dec, fids18[aid]).items():
+            nd = parse_npc_def((aid << 7) | fid, buf)
+            npc_total += 1
+            if nd["name"]:
+                npc_named += 1
+            if nd["combat_level"] > 0:
+                npc_combat += 1
+
+    # ObjTypes / Items audit (idx 19)
+    ref19 = js5_decompress(open(os.path.join(cache_dir, "255", "19.dat"), "rb").read())
+    aids19, _, fids19 = parse_ref_table(ref19)
+    obj_total = 0
+    obj_named = 0
+    obj_tradeable = 0
+    for aid in aids19:
+        p = os.path.join(cache_dir, "19", f"{aid}.dat")
+        if not os.path.exists(p):
+            continue
+        dec = js5_decompress(open(p, "rb").read())
+        for fid, buf in unpack_js5_archive(dec, fids19[aid]).items():
+            od = parse_obj_def((aid << 8) | fid, buf)
+            obj_total += 1
+            if od["name"]:
+                obj_named += 1
+            if od["tradeable"]:
+                obj_tradeable += 1
+
+    mat_hsl, _, _ = load_materials(cache_dir)
+    audio_archives = sum(idx_summary[str(i)]["archives"] for i in (4, 6, 11, 14) if str(i) in idx_summary)
+    audio_files = sum(idx_summary[str(i)]["files"] for i in (4, 6, 11, 14) if str(i) in idx_summary)
+
+    report: Dict[str, Any] = {
+        "build": 578,
+        "cache_dir": cache_dir,
+        "xteas_path": xteas_path,
+        "indices": idx_summary,
+        "regions": {
+            "maps": len(all_regions),
+            "landscapes": l_present,
+            "xteas_loaded": len(xteas),
+            "xtea_matched": xtea_matched,
+            "xtea_decrypt_ok": xtea_decrypt_ok,
+            "unencrypted_ok": unencrypted_ok,
+            "total_readable_landscapes": xtea_decrypt_ok + unencrypted_ok,
+        },
+        "defs": {
+            "loc_types": loc_total,
+            "loc_animated": loc_animated,
+            "loc_named": loc_named,
+            "npc_types": npc_total,
+            "npc_named": npc_named,
+            "npc_combat": npc_combat,
+            "obj_types": obj_total,
+            "obj_named": obj_named,
+            "obj_tradeable": obj_tradeable,
+            "seq_types": idx_summary["20"]["files"],
+            "models": idx_summary["7"]["archives"],
+            "sprites": idx_summary["8"]["archives"],
+            "audio_archives": audio_archives,
+            "audio_files": audio_files,
+            "materials": len(mat_hsl),
+        },
+        "elapsed_s": round(time.monotonic() - t0, 3),
+    }
+
+    print(f"=== RS2 Build 578 Cache Inventory ({cache_dir}) ===")
+    print(f"{'Idx':>4s}  {'Name':<16s}  {'Archives':>9s}  {'Files':>9s}  {'Disk MiB':>9s}")
+    print("-" * 55)
+    for idx, label in INVENTORY_INDICES:
+        info = idx_summary[str(idx)]
+        mib = info["disk_bytes"] / (1024 * 1024)
+        print(f"{idx:4d}  {label:<16s}  {info['archives']:9,d}  {info['files']:9,d}  {mib:9.2f}")
+    print("-" * 55)
+    print(
+        f"Regions   : {len(all_regions):,} maps | {l_present:,} landscapes | "
+        f"XTEAs={len(xteas):,} | decrypt_ok={xtea_decrypt_ok:,}/{xtea_matched:,} (+{unencrypted_ok:,} unencrypted)"
+    )
+    print(f"LocTypes  : {loc_total:,} total | {loc_named:,} named | {loc_animated:,} animated (op 24)")
+    print(f"NpcTypes  : {npc_total:,} total | {npc_named:,} named | {npc_combat:,} combat")
+    print(f"ObjTypes  : {obj_total:,} total | {obj_named:,} named | {obj_tradeable:,} tradeable")
+    print(
+        f"Assets    : SeqTypes={idx_summary['20']['files']:,} | Models={idx_summary['7']['archives']:,} | "
+        f"Sprites={idx_summary['8']['archives']:,} | Audio={audio_archives:,} arch ({audio_files:,} files) | "
+        f"Materials={len(mat_hsl):,}"
+    )
+    print(f"[ok] inventory completed in {report['elapsed_s']:.2f}s")
+
+    if json_out:
+        parent = os.path.dirname(os.path.abspath(json_out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(json_out, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(f"[ok] wrote inventory JSON -> {json_out}")
+
+    return report
+
+
+def _classify_interactive_loc(name: str, actions: Sequence[str]) -> str:
+    nl = name.lower()
+    acts_l = [a.lower() for a in actions if a]
+    if any(k in nl for k in ("door", "gate", "stile", "portcullis", "trapdoor")) or any(
+        a in ("open", "close", "pick-lock") for a in acts_l
+    ):
+        return "doors"
+    if any(k in nl for k in ("stair", "ladder", "steps", "ramp")) or any(
+        a.startswith("climb") for a in acts_l
+    ):
+        return "stairs"
+    if any(k in nl for k in ("bank", "deposit box")) or any(
+        a in ("bank", "collect", "deposit") for a in acts_l
+    ):
+        return "banks"
+    if any(k in nl for k in ("altar", "obelisk")) or any(
+        a in ("pray", "pray-at", "recharge", "craft-rune") for a in acts_l
+    ):
+        return "altars"
+    if any(a == "chop down" for a in acts_l) or any(
+        k in nl for k in ("tree", "oak", "willow", "maple", "yew", "teak", "mahogany")
+    ):
+        return "trees"
+    if any(a == "mine" for a in acts_l) or any(k in nl for k in ("rocks", "ore", "vein")):
+        return "rocks"
+    if any(a in ("cook", "smelt", "smith", "spin") for a in acts_l) or any(
+        k in nl for k in ("range", "stove", "furnace", "anvil", "fireplace", "spinning wheel", "loom", "potter")
+    ):
+        return "ranges"
+    return "other"
+
+
+def export_defs(
+    cache_dir: str,
+    xteas_path: str,
+    out_dir: str,
+    region_ids: Sequence[int],
+) -> None:
+    """Export deterministic Build 578 items_578.toml, npcs_578.toml, and grouped region loc Lua tables."""
+    t0 = time.monotonic()
+    os.makedirs(out_dir, exist_ok=True)
+
+    # 1. items_578.toml (idx 19)
+    ref19 = js5_decompress(open(os.path.join(cache_dir, "255", "19.dat"), "rb").read())
+    aids19, _, fids19 = parse_ref_table(ref19)
+    items: List[Dict[str, Any]] = []
+    for aid in sorted(aids19):
+        p = os.path.join(cache_dir, "19", f"{aid}.dat")
+        if not os.path.exists(p):
+            continue
+        dec = js5_decompress(open(p, "rb").read())
+        files = unpack_js5_archive(dec, fids19[aid])
+        for fid in sorted(files.keys()):
+            items.append(parse_obj_def((aid << 8) | fid, files[fid]))
+    items.sort(key=lambda x: x["id"])
+
+    items_path = os.path.join(out_dir, "items_578.toml")
+    with open(items_path, "w", encoding="utf-8") as f:
+        f.write("# Auto-generated by tools/convert_cache.py from RS2 Build 578 idx 19 (ObjType)\n\n")
+        f.write("[meta]\n")
+        f.write("build = 578\n")
+        f.write(f"count = {len(items)}\n\n")
+        for it in items:
+            f.write("[[item]]\n")
+            f.write(f"id = {it['id']}\n")
+            f.write(f'name = "{_toml_escape(it["name"])}"\n')
+            f.write(f"value = {it['value']}\n")
+            f.write(f"low_alch = {it['low_alch']}\n")
+            f.write(f"high_alch = {it['high_alch']}\n")
+            f.write(f"stackable = {'true' if it['stackable'] else 'false'}\n")
+            f.write(f"members = {'true' if it['members'] else 'false'}\n")
+            f.write(f"tradeable = {'true' if it['tradeable'] else 'false'}\n")
+            f.write(f"inv_model = {it['inv_model']}\n")
+            f.write(f"actions = {_toml_str_array(it['actions'])}\n\n")
+
+    # 2. npcs_578.toml (idx 18)
+    ref18 = js5_decompress(open(os.path.join(cache_dir, "255", "18.dat"), "rb").read())
+    aids18, _, fids18 = parse_ref_table(ref18)
+    npcs: List[Dict[str, Any]] = []
+    for aid in sorted(aids18):
+        p = os.path.join(cache_dir, "18", f"{aid}.dat")
+        if not os.path.exists(p):
+            continue
+        dec = js5_decompress(open(p, "rb").read())
+        files = unpack_js5_archive(dec, fids18[aid])
+        for fid in sorted(files.keys()):
+            npcs.append(parse_npc_def((aid << 7) | fid, files[fid]))
+    npcs.sort(key=lambda x: x["id"])
+
+    npcs_path = os.path.join(out_dir, "npcs_578.toml")
+    with open(npcs_path, "w", encoding="utf-8") as f:
+        f.write("# Auto-generated by tools/convert_cache.py from RS2 Build 578 idx 18 (NpcType)\n\n")
+        f.write("[meta]\n")
+        f.write("build = 578\n")
+        f.write(f"count = {len(npcs)}\n\n")
+        for nd in npcs:
+            f.write("[[npc]]\n")
+            f.write(f"id = {nd['id']}\n")
+            f.write(f'name = "{_toml_escape(nd["name"])}"\n')
+            f.write(f"combat_level = {nd['combat_level']}\n")
+            f.write(f"size = {nd['size']}\n")
+            f.write(f"actions = {_toml_str_array(nd['actions'])}\n\n")
+
+    # 3. regions/r_<rx>_<ry>_locs.lua (grouped Kahlua Lua 5.5 interactive loc tables)
+    regions_dir = os.path.join(out_dir, "regions")
+    os.makedirs(regions_dir, exist_ok=True)
+    xteas = _load_xteas(xteas_path)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+    loc_cache = LocCache(cache_dir)
+
+    categories = ("doors", "stairs", "banks", "altars", "trees", "rocks", "ranges", "other")
+    lua_written = 0
+    for rid in sorted(set(region_ids)):
+        rx, ry = rid >> 8, rid & 255
+        l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
+        if l_aid is None:
+            continue
+        l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
+        if not os.path.exists(l_path):
+            continue
+        l_file = open(l_path, "rb").read()
+        key4 = xteas.get(rid)
+        if key4 is not None:
+            l_file = xtea_decrypt_js5(l_file, key4)
+        try:
+            locs = decode_landscape_locs(js5_decompress(l_file))
+        except Exception:
+            continue
+
+        grouped: Dict[str, Dict[int, Dict[str, Any]]] = {c: {} for c in categories}
+        for obj_id, lx, ly, plane, _ltype, _rot in locs:
+            d = loc_cache.resolve_effective(obj_id)
+            if d is None:
+                continue
+            act0 = next((a for a in d.actions if a), "")
+            if not d.name and not act0 and d.anim_id < 0:
+                continue
+            cat = _classify_interactive_loc(d.name, d.actions)
+            bucket = grouped[cat]
+            entry = bucket.get(obj_id)
+            if entry is None:
+                bucket[obj_id] = {
+                    "obj_id": obj_id,
+                    "name": d.name,
+                    "actions": [a for a in d.actions if a],
+                    "anim_id": d.anim_id,
+                    "count": 1,
+                    "sample": (lx, ly, plane),
+                }
+            else:
+                entry["count"] += 1
+
+        lua_path = os.path.join(regions_dir, f"r_{rx}_{ry}_locs.lua")
+        lines = [
+            f"-- Auto-generated by tools/convert_cache.py — Region {rid} ({rx}_{ry}) interactive locs",
+            "local RegionLocs = {",
+            f"  region_id = {rid},",
+            f"  rx = {rx},",
+            f"  ry = {ry},",
+        ]
+        for cat in categories:
+            bucket = grouped[cat]
+            lines.append(f"  {cat} = {{ -- {len(bucket)} loc types")
+            for obj_id in sorted(bucket.keys()):
+                e = bucket[obj_id]
+                sx, sy, sp = e["sample"]
+                acts_lua = "{" + ", ".join(f'"{_lua_escape(a)}"' for a in e["actions"]) + "}"
+                lines.append(
+                    f'    [{obj_id}] = {{ obj_id = {obj_id}, name = "{_lua_escape(e["name"])}", '
+                    f'actions = {acts_lua}, anim_id = {e["anim_id"]}, count = {e["count"]}, '
+                    f'sample = {{ x = {sx}, y = {sy}, plane = {sp} }} }},'
+                )
+            lines.append("  },")
+        lines.append("}")
+        lines.append("")
+        lines.append("return RegionLocs")
+        lines.append("")
+        with open(lua_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        lua_written += 1
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"[ok] exported defs in {elapsed:.2f}s -> {items_path} ({len(items):,} items), "
+        f"{npcs_path} ({len(npcs):,} npcs), {lua_written} region Lua tables in {regions_dir}"
+    )
+
+
+# ============================================================================
+# 6. Main Conversion Pipeline (Single-Pack & Sharded World-All)
 # ============================================================================
 
 def pack_loc_defs_chunk(used_loc_defs: Dict[int, Tuple[LocDef, int]]) -> bytes:
@@ -2265,40 +3033,76 @@ def pack_loc_defs_chunk(used_loc_defs: Dict[int, Tuple[LocDef, int]]) -> bytes:
     return b"".join(parts)
 
 
-def convert_cache(
-    cache_dir: str,
-    xteas_path: str,
-    out_path: str,
-    region_ids: Sequence[int],
-    emit_kahlua_path: Optional[str] = None,
-) -> None:
-    t0 = time.monotonic()
+def pack_loc_anims_chunk(loc_anims: Dict[int, Tuple[int, int]]) -> bytes:
+    """Pack RPAK_TYPE_LOC_ANIMS (31): <I count> + sorted records of <IHH (obj_id, anim_id, base_id)."""
+    sorted_ids = sorted(loc_anims.keys())
+    parts = [struct.pack("<I", len(sorted_ids))]
+    for obj_id in sorted_ids:
+        anim_id, base_id = loc_anims[obj_id]
+        parts.append(struct.pack("<IHH", obj_id, anim_id & 0xFFFF, base_id & 0xFFFF))
+    return b"".join(parts)
 
-    # Load XTEAs indexed by mapsquare (region_id)
-    xteas: Dict[int, List[int]] = {}
-    if xteas_path and os.path.exists(xteas_path):
-        with open(xteas_path, "r", encoding="utf-8") as f:
-            for entry in json.load(f):
-                ms = entry.get("mapsquare")
-                key = entry.get("key")
-                if ms is not None and isinstance(key, list) and len(key) == 4:
-                    xteas[int(ms)] = [int(w) for w in key]
 
-    # Parse index 5 reference table (maps & landscapes)
-    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
-    _, names5, _ = parse_ref_table(ref5)
+def _worker_decode_region(
+    args: Tuple[str, int, int, Optional[int], Optional[List[int]]],
+) -> Tuple[int, bytes, bytes, bool, List[Tuple[int, int, int, int, int, int]], Optional[int]]:
+    """Top-level picklable worker: decode m<rx>_<ry>, optional l<rx>_<ry>, and bake collision."""
+    cache_dir, region_id, m_aid, l_aid, key4 = args
+    m_raw = js5_decompress(open(os.path.join(cache_dir, "5", f"{m_aid}.dat"), "rb").read())
+    heights, underlays, overlays, shapes, rots, tile_flags = decode_map_4planes(m_raw)
+    map_blob = pack_region_map_chunk(heights, underlays, overlays, shapes, rots, tile_flags)
+
+    locs: List[Tuple[int, int, int, int, int, int]] = []
+    has_landscape = False
+    if l_aid is not None:
+        l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
+        if os.path.exists(l_path):
+            l_file = open(l_path, "rb").read()
+            if key4 is not None:
+                l_file = xtea_decrypt_js5(l_file, key4)
+            try:
+                l_dec = js5_decompress(l_file)
+                locs = decode_landscape_locs(l_dec)
+                has_landscape = True
+            except Exception:
+                has_landscape = False
+
     loc_cache = LocCache(cache_dir)
-    mat_hsl, mat_alpha, mat_low_detail = load_materials(cache_dir)
-    print(f"[ok] loaded {len(mat_hsl)} RS2 materials from 26/0.dat")
+    coll = bake_region_collision(tile_flags, locs if has_landscape else (), loc_cache)
+    coll_blob = pack_collision_chunk(coll)
+    spawn_flags = coll[0][(22 << 6) | 18] if region_id == 12850 else None
+    return region_id, map_blob, coll_blob, has_landscape, locs, spawn_flags
 
-    pak = RpakBuilder()
 
-    # 1. Palette (RPAK_TYPE_PALETTE = 20, id = 0)
-    pal_blob = build_palette_chunk(cache_dir)
-    pak.add_chunk(RPAK_TYPE_PALETTE, 0, pal_blob, "palette")
+def _pack_regions_and_scenery(
+    cache_dir: str,
+    xteas: Dict[int, List[int]],
+    names5: Dict[int, int],
+    region_ids: Sequence[int],
+    pak: RpakBuilder,
+    include_core_assets: bool,
+    jobs: int = 1,
+    quiet: bool = False,
+) -> Tuple[
+    Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]],
+    int,
+    int,
+    int,
+]:
+    """
+    Pack regions (21/22/23), LocDefs (27), Models (24), VSKIN (30),
+    AnimBase (29), Anim (28), LocAnims (31), and optionally core Build 1 assets.
+    Returns (kahlua_summaries, packed_models, skipped_models, packed_loc_anims).
+    """
+    loc_cache = LocCache(cache_dir)
+    mat_hsl, _mat_alpha, mat_low_detail = load_materials(cache_dir)
+    if not quiet:
+        print(f"[ok] loaded {len(mat_hsl)} RS2 materials from 26/0.dat")
 
-    # Track models to pack:
-    # vmodel_id -> (base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror)
+    if include_core_assets:
+        pal_blob = build_palette_chunk(cache_dir)
+        pak.add_chunk(RPAK_TYPE_PALETTE, 0, pal_blob, "palette")
+
     ModelSpec = Tuple[
         Tuple[int, ...],
         Tuple[Tuple[int, int], ...],
@@ -2309,7 +3113,6 @@ def convert_cache(
         bool,
     ]
     models_to_pack: Dict[int, ModelSpec] = {}
-    # Deduplication map for modified or multi-part models -> 0x100000 + unique_idx (zero collisions)
     synth_key_to_vid: Dict[ModelSpec, int] = {}
 
     def get_or_register_model(
@@ -2343,29 +3146,26 @@ def convert_cache(
             models_to_pack[vid] = spec
         return vid
 
-    # Seed core Build 1 models
-    for mid in CORE_MODEL_IDS:
-        recol = tuple(CORE_MODEL_RECOLORS.get(mid, ()))
-        models_to_pack[mid] = ((mid,), recol, (), False, (128, 128, 128), (0, 0, 0), False)
-
-    # Seed merged skeletal base models (900001 = 7-part Player, 900002 = 6-part Goblin)
-    models_to_pack[MERGED_PLAYER_MODEL_ID] = (PLAYER_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
-    models_to_pack[MERGED_GOBLIN_MODEL_ID] = (GOBLIN_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
-
-    # Seed curated Build 578 Character Creation IdentiKit models (skipping duplicates already in CORE_MODEL_IDS)
-    for mid in IDENTIKIT_SINGLE_MODEL_IDS:
-        if mid not in models_to_pack:
-            models_to_pack[mid] = ((mid,), (), (), False, (128, 128, 128), (0, 0, 0), False)
-    for merged_id, part_ids in IDENTIKIT_MERGED_MODELS.items():
-        models_to_pack[merged_id] = (part_ids, (), (), False, (128, 128, 128), (0, 0, 0), False)
-
-    vskin_model_ids = (
-        set(CORE_VSKIN_MODEL_IDS)
-        | set(IDENTIKIT_SINGLE_MODEL_IDS)
-        | set(IDENTIKIT_MERGED_MODELS.keys())
-    )
+    vskin_model_ids: Set[int] = set()
+    if include_core_assets:
+        for mid in CORE_MODEL_IDS:
+            recol = tuple(CORE_MODEL_RECOLORS.get(mid, ()))
+            models_to_pack[mid] = ((mid,), recol, (), False, (128, 128, 128), (0, 0, 0), False)
+        models_to_pack[MERGED_PLAYER_MODEL_ID] = (PLAYER_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
+        models_to_pack[MERGED_GOBLIN_MODEL_ID] = (GOBLIN_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False)
+        for mid in IDENTIKIT_SINGLE_MODEL_IDS:
+            if mid not in models_to_pack:
+                models_to_pack[mid] = ((mid,), (), (), False, (128, 128, 128), (0, 0, 0), False)
+        for merged_id, part_ids in IDENTIKIT_MERGED_MODELS.items():
+            models_to_pack[merged_id] = (part_ids, (), (), False, (128, 128, 128), (0, 0, 0), False)
+        vskin_model_ids = (
+            set(CORE_VSKIN_MODEL_IDS)
+            | set(IDENTIKIT_SINGLE_MODEL_IDS)
+            | set(IDENTIKIT_MERGED_MODELS.keys())
+        )
 
     used_loc_defs: Dict[int, Tuple[LocDef, int]] = {}
+    candidate_loc_anims: Dict[int, List[Tuple[int, int]]] = {}
     kahlua_summaries: Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]] = {}
     raw_model_cache: Dict[int, Optional[bytes]] = {}
     valid_base_model: Dict[int, bool] = {}
@@ -2396,53 +3196,32 @@ def convert_cache(
         valid_base_model[mid] = ok
         return ok
 
-    # 2. Regions: Terrain Map (21), Collision (22), Landscape Locs (23)
-    l2_corners_expanded = 0
-    l5_decor_shifted = 0
+    # Decode regions (parallelized via ProcessPoolExecutor when jobs > 1 and len > 1)
+    region_tasks: List[Tuple[str, int, int, Optional[int], Optional[List[int]]]] = []
     for region_id in region_ids:
         rx, ry = region_id >> 8, region_id & 255
         m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
         if m_aid is None:
-            print(f"[warn] region {region_id} (m{rx}_{ry}) not found in idx 5, skipping", file=sys.stderr)
+            if not quiet:
+                print(f"[warn] region {region_id} (m{rx}_{ry}) not found in idx 5, skipping", file=sys.stderr)
             continue
-
-        m_raw = js5_decompress(open(os.path.join(cache_dir, "5", f"{m_aid}.dat"), "rb").read())
-        heights, underlays, overlays, shapes, rots, tile_flags = decode_map_4planes(m_raw)
-        pak.add_chunk(
-            RPAK_TYPE_REGION_MAP,
-            region_id,
-            pack_region_map_chunk(heights, underlays, overlays, shapes, rots, tile_flags),
-            f"m{rx}_{ry}",
-        )
-
-        # Try loading l<rx>_<ry> (using XTEA key if present, or unencrypted fallback)
         l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
-        locs: List[Tuple[int, int, int, int, int, int]] = []
-        has_landscape = False
-        if l_aid is not None:
-            l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
-            l_file = open(l_path, "rb").read()
-            key4 = xteas.get(region_id)
-            if key4 is not None:
-                l_file = xtea_decrypt_js5(l_file, key4)
-            try:
-                l_dec = js5_decompress(l_file)
-                locs = decode_landscape_locs(l_dec)
-                has_landscape = True
-            except Exception:
-                has_landscape = False
+        region_tasks.append((cache_dir, region_id, m_aid, l_aid, xteas.get(region_id)))
 
-        # Bake collision grid whenever we have landscape OR XTEA key (and terrain-only fallback otherwise)
-        coll = bake_region_collision(tile_flags, locs if has_landscape else (), loc_cache)
-        pak.add_chunk(
-            RPAK_TYPE_REGION_COLL,
-            region_id,
-            pack_collision_chunk(coll),
-            f"coll_{rx}_{ry}",
-        )
+    if jobs > 1 and len(region_tasks) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(region_tasks))) as pool:
+            decoded_regions = list(pool.map(_worker_decode_region, region_tasks))
+    else:
+        decoded_regions = [_worker_decode_region(t) for t in region_tasks]
 
-        if region_id == 12850:
-            spawn_flags = coll[0][(22 << 6) | 18]
+    l2_corners_expanded = 0
+    l5_decor_shifted = 0
+    for region_id, map_blob, coll_blob, has_landscape, locs, spawn_flags in decoded_regions:
+        rx, ry = region_id >> 8, region_id & 255
+        pak.add_chunk(RPAK_TYPE_REGION_MAP, region_id, map_blob, f"m{rx}_{ry}")
+        pak.add_chunk(RPAK_TYPE_REGION_COLL, region_id, coll_blob, f"coll_{rx}_{ry}")
+
+        if region_id == 12850 and spawn_flags is not None and not quiet:
             spawn_walkable = (spawn_flags & CLIP_WALK_BLOCKED) == 0
             print(
                 f"[check] Lumbridge 12850 spawn tile (3222, 3218) = local (22, 18) p0: "
@@ -2454,9 +3233,8 @@ def convert_cache(
             plane_counts = [0, 0, 0, 0]
             reg_kahlua: Dict[int, Tuple[str, str, int, Tuple[int, int, int]]] = {}
 
-            # Pre-index wall decor_offset (op 28) per (lx, ly, plane) for ltype == 5 wall decorations
             wall_decor_by_tile: Dict[Tuple[int, int, int], int] = {}
-            for obj_id, lx, ly, plane, ltype, rot in locs:
+            for obj_id, lx, ly, plane, ltype, _rot in locs:
                 if ltype in (0, 1, 2, 3):
                     wd = loc_cache.resolve_effective(obj_id)
                     if wd is not None:
@@ -2475,7 +3253,6 @@ def convert_cache(
                 scale_t = (d.scale_x, d.scale_y, d.scale_z)
                 off_x, off_y, off_z = d.off_x, d.off_y, d.off_z
                 if ltype == 5:
-                    # Displaced wall decoration: shift inward (+X in local model space) by host wall's decor_offset
                     w_off = wall_decor_by_tile.get((lx, ly, plane), 16)
                     if w_off != 0:
                         off_x += w_off
@@ -2490,9 +3267,13 @@ def convert_cache(
                 loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id, lx, ly, plane, flags_byte))
                 plane_counts[plane & 3] += 1
 
+                if d.anim_id >= 0:
+                    cand_list = candidate_loc_anims.setdefault(vmodel_id, [])
+                    pair = (obj_id, d.anim_id)
+                    if pair not in cand_list:
+                        cand_list.append(pair)
+
                 if ltype == 2:
-                    # RS2 WALL_CORNER (ltype == 2): idx 7 stores a single mitered wall half along X=-64.
-                    # Emit the second half (Z-mirrored at (rot + 1) & 3) so both walls meet seamlessly on the 45 deg miter.
                     vmodel_id_2 = get_or_register_model(
                         valid_mids, recol_t, retex_t, d.mirror, scale_t, offset_t, True
                     )
@@ -2500,6 +3281,11 @@ def convert_cache(
                     loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id_2, lx, ly, plane, flags_byte_2))
                     plane_counts[plane & 3] += 1
                     l2_corners_expanded += 1
+                    if d.anim_id >= 0:
+                        cand_list2 = candidate_loc_anims.setdefault(vmodel_id_2, [])
+                        pair = (obj_id, d.anim_id)
+                        if pair not in cand_list2:
+                            cand_list2.append(pair)
 
                 if obj_id not in used_loc_defs:
                     used_loc_defs[obj_id] = (d, vmodel_id)
@@ -2515,22 +3301,38 @@ def convert_cache(
             locs_blob = struct.pack("<I", len(loc_records)) + b"".join(loc_records)
             pak.add_chunk(RPAK_TYPE_REGION_LOCS, region_id, locs_blob, f"l{rx}_{ry}")
             kahlua_summaries[region_id] = reg_kahlua
-            print(
-                f"[region] {region_id} ({rx}_{ry}): placements={len(loc_records)} "
-                f"(p0={plane_counts[0]}, p1={plane_counts[1]}, p2={plane_counts[2]}, p3={plane_counts[3]})"
-            )
-        else:
+            if not quiet:
+                print(
+                    f"[region] {region_id} ({rx}_{ry}): placements={len(loc_records)} "
+                    f"(p0={plane_counts[0]}, p1={plane_counts[1]}, p2={plane_counts[2]}, p3={plane_counts[3]})"
+                )
+        elif not quiet:
             print(f"[region] {region_id} ({rx}_{ry}): terrain+coll only (l{rx}_{ry} encrypted without key)")
 
     # 3. LocDefs (RPAK_TYPE_LOC_DEFS = 27, id = 0)
     pak.add_chunk(RPAK_TYPE_LOC_DEFS, 0, pack_loc_defs_chunk(used_loc_defs), "loc_defs")
 
+    # Prepare skeletal animation caches for scenery animation validation & core anims
+    ref20 = js5_decompress(open(os.path.join(cache_dir, "255", "20.dat"), "rb").read())
+    _, _, fids20 = parse_ref_table(ref20)
+    ref0 = js5_decompress(open(os.path.join(cache_dir, "255", "0.dat"), "rb").read())
+    _, _, fids0 = parse_ref_table(ref0)
+    seq_arch_cache: Dict[int, Dict[int, bytes]] = {}
+    frame_arch_cache: Dict[int, Dict[int, bytes]] = {}
+    base_cache: Dict[int, Tuple[List[int], List[List[int]]]] = {}
+    scenery_anim_res_cache: Dict[int, Optional[Tuple[int, bytes, int, int, int]]] = {}
+
+    scenery_bases_needed: Set[int] = set()
+    scenery_anims_needed: Dict[int, Tuple[int, bytes, int, int, int]] = {}
+    loc_anims: Dict[int, Tuple[int, int]] = {}
+
     # 4. Models (RPAK_TYPE_MODEL = 24) & Vertex Skins (RPAK_TYPE_VSKIN = 30)
     packed_models = 0
-    packed_vskins = set()
+    packed_vskins: Set[int] = set()
     skipped_models = 0
     model_stats: Dict[str, int] = {}
     mod_counts = {"mirror": 0, "scale": 0, "offset": 0, "retex": 0, "recol": 0, "z_mirror": 0, "merged": 0}
+
     for vmodel_id in sorted(models_to_pack.keys()):
         base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = models_to_pack[vmodel_id]
         decoded_parts = []
@@ -2565,6 +3367,7 @@ def convert_cache(
                 mod_counts["merged"] += 1
         else:
             vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
+
         mesh_blob = pack_model_parts(vmodel_id, vx, vy, vz, fa, fb, fc_arr, face_argb)
         if mirror:
             mod_counts["mirror"] += 1
@@ -2580,6 +3383,25 @@ def convert_cache(
             mod_counts["z_mirror"] += 1
         pak.add_chunk(RPAK_TYPE_MODEL, vmodel_id, mesh_blob, f"model_{vmodel_id}")
         packed_models += 1
+
+        # Auto-register scenery animation if geometric ops >= 1 AND vc <= 1024 AND skinned_v > 0
+        cands = candidate_loc_anims.get(vmodel_id)
+        if cands and len(vx) <= LOC_ANIM_MAX_VERTS:
+            skinned_v = sum(1 for g in vgroups if 0 <= g <= 254)
+            if skinned_v > 0:
+                for obj_id, anim_id in cands:
+                    anim_res = resolve_scenery_anim(
+                        cache_dir, fids20, fids0, anim_id,
+                        seq_arch_cache, frame_arch_cache, base_cache, scenery_anim_res_cache,
+                    )
+                    if anim_res is not None:
+                        base_id = anim_res[0]
+                        vskin_model_ids.add(vmodel_id)
+                        scenery_bases_needed.add(base_id)
+                        scenery_anims_needed[anim_id] = anim_res
+                        if obj_id not in loc_anims:
+                            loc_anims[obj_id] = (anim_id, base_id)
+
         if vmodel_id in vskin_model_ids:
             vskin_blob = pack_vskin_chunk(vgroups)
             assert len(vskin_blob) == 4 + len(vx)
@@ -2590,61 +3412,104 @@ def convert_cache(
     if missing_vskins:
         raise ValueError(f"failed to pack required VSKIN models: {missing_vskins}")
 
-    print(
-        f"[ok] model fixes: restored_tex_faces={model_stats.get('restored_tex_faces', 0)} "
-        f"skipped_hidden_type_faces={model_stats.get('skipped_hidden_type_faces', 0)} "
-        f"restored_black_faces={model_stats.get('restored_black_faces', 0)} "
-        f"alpha255_skipped={model_stats.get('alpha_skipped', 0)} | "
-        f"baked mirror={mod_counts['mirror']} scale={mod_counts['scale']} "
-        f"offset={mod_counts['offset']} retex={mod_counts['retex']} recol={mod_counts['recol']} "
-        f"merged={mod_counts['merged']} "
-        f"l2_zmirror={mod_counts['z_mirror']} (l2_expanded={l2_corners_expanded}, l5_shifted={l5_decor_shifted})"
+    if not quiet:
+        print(
+            f"[ok] model fixes: restored_tex_faces={model_stats.get('restored_tex_faces', 0)} "
+            f"skipped_hidden_type_faces={model_stats.get('skipped_hidden_type_faces', 0)} "
+            f"restored_black_faces={model_stats.get('restored_black_faces', 0)} "
+            f"alpha255_skipped={model_stats.get('alpha_skipped', 0)} | "
+            f"baked mirror={mod_counts['mirror']} scale={mod_counts['scale']} "
+            f"offset={mod_counts['offset']} retex={mod_counts['retex']} recol={mod_counts['recol']} "
+            f"merged={mod_counts['merged']} "
+            f"l2_zmirror={mod_counts['z_mirror']} (l2_expanded={l2_corners_expanded}, l5_shifted={l5_decor_shifted})"
+        )
+
+    # 5 & 6. Core UI Sprites (25) & Bitmap Fonts (26)
+    if include_core_assets:
+        sprite_raw_cache: Dict[int, bytes] = {}
+        for sid, fidx in BUILD1_SPRITES:
+            sraw = sprite_raw_cache.get(sid)
+            if sraw is None:
+                sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
+                sprite_raw_cache[sid] = sraw
+            sblob = decode_sprite_chunk(sraw, fidx)
+            pak.add_chunk(RPAK_TYPE_SPRITE, (sid << 8) | fidx, sblob, f"sprite_{sid}_{fidx}")
+
+        for fid in BUILD1_FONTS:
+            fblob = decode_font_chunk(cache_dir, fid)
+            pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
+
+    # 7. Skeletal AnimBase (29), Compact SKEL Op-Streams (28), and LocAnims (31)
+    packed_bases: Set[int] = set()
+    packed_anims: Set[int] = set()
+
+    if include_core_assets:
+        for base_id in ANIM_BASE_IDS:
+            btypes, bgroups = parse_anim_base(cache_dir, base_id)
+            base_cache[base_id] = (btypes, bgroups)
+            base_blob, bone_cnt, ref_cnt = pack_anim_base_chunk(base_id, bgroups)
+            pak.add_chunk(RPAK_TYPE_ANIM_BASE, base_id, base_blob, f"anim_base_{base_id}")
+            packed_bases.add(base_id)
+            if not quiet:
+                print(
+                    f"[anim_base] {base_id:4d}: bones={bone_cnt}, group_refs={ref_cnt}, bytes={len(base_blob)}"
+                )
+
+        for anim_id, expected_base_id, label in BUILD578_ANIM_SPECS:
+            ablob, fcnt, tot_ops, tot_ms = pack_anim_skel_chunk(
+                cache_dir, fids20, fids0, anim_id, expected_base_id,
+                frame_arch_cache, base_cache,
+            )
+            pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_{label}")
+            packed_anims.add(anim_id)
+            if not quiet:
+                print(
+                    f"[anim] {anim_id:4d} ({label:17s}): base={expected_base_id:4d}, "
+                    f"frames={fcnt:2d}, ops={tot_ops:4d}, total_ms={tot_ms:4d}, bytes={len(ablob)}"
+                )
+
+    for base_id in sorted(scenery_bases_needed - packed_bases):
+        btypes, bgroups = base_cache[base_id]
+        base_blob, _bone_cnt, _ref_cnt = pack_anim_base_chunk(base_id, bgroups)
+        pak.add_chunk(RPAK_TYPE_ANIM_BASE, base_id, base_blob, f"anim_base_{base_id}")
+        packed_bases.add(base_id)
+
+    for anim_id in sorted(scenery_anims_needed.keys()):
+        if anim_id in packed_anims:
+            continue
+        _base_id, ablob, _fcnt, _tot_ops, _tot_ms = scenery_anims_needed[anim_id]
+        pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_scenery")
+        packed_anims.add(anim_id)
+
+    pak.add_chunk(RPAK_TYPE_LOC_ANIMS, 0, pack_loc_anims_chunk(loc_anims), "loc_anims")
+    if not quiet:
+        print(
+            f"[ok] scenery animations: loc_anims={len(loc_anims)}, "
+            f"scenery_seqs={len(scenery_anims_needed)}, scenery_bases={len(scenery_bases_needed)}"
+        )
+
+    return kahlua_summaries, packed_models, skipped_models, len(loc_anims)
+
+
+def convert_cache(
+    cache_dir: str,
+    xteas_path: str,
+    out_path: str,
+    region_ids: Sequence[int],
+    emit_kahlua_path: Optional[str] = None,
+    jobs: int = 1,
+) -> None:
+    t0 = time.monotonic()
+    xteas = _load_xteas(xteas_path)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+
+    pak = RpakBuilder()
+    kahlua_summaries, packed_models, skipped_models, _n_loc_anims = _pack_regions_and_scenery(
+        cache_dir, xteas, names5, region_ids, pak,
+        include_core_assets=True, jobs=jobs, quiet=False,
     )
 
-    # 5. Build 1 UI Sprites (RPAK_TYPE_SPRITE = 25, id = (sprite_id << 8) | frame_idx)
-    sprite_raw_cache: Dict[int, bytes] = {}
-    for sid, fidx in BUILD1_SPRITES:
-        sraw = sprite_raw_cache.get(sid)
-        if sraw is None:
-            sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
-            sprite_raw_cache[sid] = sraw
-        sblob = decode_sprite_chunk(sraw, fidx)
-        pak.add_chunk(RPAK_TYPE_SPRITE, (sid << 8) | fidx, sblob, f"sprite_{sid}_{fidx}")
-
-    # 6. Build 1 Bitmap Fonts (RPAK_TYPE_FONT = 26, id = font_id)
-    for fid in BUILD1_FONTS:
-        fblob = decode_font_chunk(cache_dir, fid)
-        pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
-
-    # 7. Skeletal AnimBase (RPAK_TYPE_ANIM_BASE = 29) & Compact SKEL Op-Streams (RPAK_TYPE_ANIM = 28)
-    ref20 = js5_decompress(open(os.path.join(cache_dir, "255", "20.dat"), "rb").read())
-    _, _, fids20 = parse_ref_table(ref20)
-    ref0 = js5_decompress(open(os.path.join(cache_dir, "255", "0.dat"), "rb").read())
-    _, _, fids0 = parse_ref_table(ref0)
-    frame_arch_cache: Dict[int, Dict[int, bytes]] = {}
-    base_cache: Dict[int, Tuple[List[int], List[List[int]]]] = {}
-
-    for base_id in ANIM_BASE_IDS:
-        btypes, bgroups = parse_anim_base(cache_dir, base_id)
-        base_cache[base_id] = (btypes, bgroups)
-        base_blob, bone_cnt, ref_cnt = pack_anim_base_chunk(base_id, bgroups)
-        pak.add_chunk(RPAK_TYPE_ANIM_BASE, base_id, base_blob, f"anim_base_{base_id}")
-        print(
-            f"[anim_base] {base_id:4d}: bones={bone_cnt}, group_refs={ref_cnt}, bytes={len(base_blob)}"
-        )
-
-    for anim_id, expected_base_id, label in BUILD578_ANIM_SPECS:
-        ablob, fcnt, tot_ops, tot_ms = pack_anim_skel_chunk(
-            cache_dir, fids20, fids0, anim_id, expected_base_id,
-            frame_arch_cache, base_cache,
-        )
-        pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_{label}")
-        print(
-            f"[anim] {anim_id:4d} ({label:17s}): base={expected_base_id:4d}, "
-            f"frames={fcnt:2d}, ops={tot_ops:4d}, total_ms={tot_ms:4d}, bytes={len(ablob)}"
-        )
-
-    # 8. Finalize & write .rpak
     archive = pak.build()
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
@@ -2671,6 +3536,7 @@ def convert_cache(
         RPAK_TYPE_ANIM: "ANIM(28)",
         RPAK_TYPE_ANIM_BASE: "ANIM_BASE(29)",
         RPAK_TYPE_VSKIN: "VSKIN(30)",
+        RPAK_TYPE_LOC_ANIMS: "LOC_ANIMS(31)",
     }
     for t in sorted(counts.keys()):
         print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")
@@ -2678,23 +3544,317 @@ def convert_cache(
         print(f"[ok] emitted Kahlua scaffold -> {emit_kahlua_path}")
 
 
+# ---- Sharded World-All Builder (core.rpak + zone_<zx>_<zy>.rpak + incremental manifest.toml) ----
+
+def _file_stat_sig(path: str) -> str:
+    if not os.path.exists(path):
+        return "missing"
+    st = os.stat(path)
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def _compute_core_input_digest(cache_dir: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"{PIPELINE_SCHEMA_VER}|core\n".encode("utf-8"))
+    for rel in ("255/2.dat", "2/1.dat", "2/4.dat", "26/0.dat", "255/20.dat", "255/0.dat", "255/7.dat", "255/8.dat"):
+        h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
+    h.update(f"core_models={CORE_MODEL_IDS}|identikit={IDENTIKIT_SINGLE_MODEL_IDS}|anims={BUILD578_ANIM_SPECS}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _compute_shard_input_digest(
+    cache_dir: str,
+    names5: Dict[int, int],
+    xteas: Dict[int, List[int]],
+    zx: int,
+    zy: int,
+    region_ids: Sequence[int],
+) -> str:
+    h = hashlib.sha256()
+    h.update(f"{PIPELINE_SCHEMA_VER}|zone_{zx}_{zy}\n".encode("utf-8"))
+    for rel in ("255/5.dat", "255/16.dat", "26/0.dat", "255/20.dat", "255/0.dat"):
+        h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
+    for rid in sorted(region_ids):
+        rx, ry = rid >> 8, rid & 255
+        m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
+        l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
+        m_sig = _file_stat_sig(os.path.join(cache_dir, "5", f"{m_aid}.dat")) if m_aid is not None else "none"
+        l_sig = _file_stat_sig(os.path.join(cache_dir, "5", f"{l_aid}.dat")) if l_aid is not None else "none"
+        key = xteas.get(rid)
+        h.update(f"r={rid}|m={m_sig}|l={l_sig}|k={key}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def build_core_rpak(cache_dir: str, out_path: str) -> Tuple[int, int, str]:
+    """Build core.rpak containing shared palette, core/identikit models, sprites, fonts, core anims."""
+    pak = RpakBuilder()
+    _pack_regions_and_scenery(
+        cache_dir, {}, {}, (), pak,
+        include_core_assets=True, jobs=1, quiet=True,
+    )
+    archive = pak.build()
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(archive)
+    counts = pak.chunk_counts_by_type()
+    return sum(counts.values()), len(archive), archive[32:64].hex()
+
+
+def _worker_build_shard(
+    args: Tuple[str, str, int, int, List[int], str, str],
+) -> Dict[str, Any]:
+    """Top-level picklable worker: build a single zone_<zx>_<zy>.rpak shard."""
+    cache_dir, xteas_path, zx, zy, region_ids, out_path, input_digest = args
+    xteas = _load_xteas(xteas_path)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+
+    pak = RpakBuilder()
+    _kahlua, packed_models, _skipped, packed_loc_anims = _pack_regions_and_scenery(
+        cache_dir, xteas, names5, region_ids, pak,
+        include_core_assets=False, jobs=1, quiet=True,
+    )
+    archive = pak.build()
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(archive)
+    counts = pak.chunk_counts_by_type()
+    return {
+        "name": f"zone_{zx}_{zy}",
+        "file": os.path.basename(out_path),
+        "zx": zx,
+        "zy": zy,
+        "regions": sorted(region_ids),
+        "chunks": sum(counts.values()),
+        "models": packed_models,
+        "loc_anims": packed_loc_anims,
+        "bytes": len(archive),
+        "input_digest": input_digest,
+        "blake3": archive[32:64].hex(),
+    }
+
+
+def convert_world_sharded(
+    cache_dir: str,
+    xteas_path: str,
+    out_dir: str,
+    shard_size: int = 8,
+    jobs: int = 1,
+    core_name: str = "core.rpak",
+    manifest_name: str = "manifest.toml",
+) -> None:
+    """Build full world-all sharded into shard_size x shard_size super-sectors with incremental manifest."""
+    t0 = time.monotonic()
+    os.makedirs(out_dir, exist_ok=True)
+
+    xteas = _load_xteas(xteas_path)
+    ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+    _, names5, _ = parse_ref_table(ref5)
+    all_regions = discover_all_regions(names5)
+
+    sectors: Dict[Tuple[int, int], List[int]] = {}
+    for rid in all_regions:
+        rx, ry = rid >> 8, rid & 255
+        key = (rx // shard_size, ry // shard_size)
+        sectors.setdefault(key, []).append(rid)
+
+    manifest_path = os.path.join(out_dir, manifest_name)
+    prev_core: Dict[str, Any] = {}
+    prev_shards: Dict[str, Dict[str, Any]] = {}
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "rb") as f:
+                prev = tomllib.load(f)
+            prev_core = prev.get("core", {})
+            for sh in prev.get("shard", []):
+                if "name" in sh:
+                    prev_shards[sh["name"]] = sh
+        except Exception:
+            prev_core = {}
+            prev_shards = {}
+
+    # 1. Core pack (incremental check)
+    core_path = os.path.join(out_dir, core_name)
+    core_digest = _compute_core_input_digest(cache_dir)
+    if (
+        os.path.exists(core_path)
+        and prev_core.get("input_digest") == core_digest
+        and prev_core.get("file") == core_name
+    ):
+        core_meta = prev_core
+        core_rebuilt = False
+    else:
+        c_chunks, c_bytes, c_b3 = build_core_rpak(cache_dir, core_path)
+        core_meta = {
+            "file": core_name,
+            "chunks": c_chunks,
+            "bytes": c_bytes,
+            "input_digest": core_digest,
+            "blake3": c_b3,
+        }
+        core_rebuilt = True
+
+    # 2. Zone shards (incremental check + parallel ProcessPoolExecutor)
+    shard_metas: Dict[str, Dict[str, Any]] = {}
+    tasks: List[Tuple[str, str, int, int, List[int], str, str]] = []
+    skipped_shards = 0
+    for zx, zy in sorted(sectors.keys()):
+        sname = f"zone_{zx}_{zy}"
+        fname = f"{sname}.rpak"
+        spath = os.path.join(out_dir, fname)
+        rids = sorted(sectors[(zx, zy)])
+        sdigest = _compute_shard_input_digest(cache_dir, names5, xteas, zx, zy, rids)
+        prev_entry = prev_shards.get(sname)
+        if (
+            os.path.exists(spath)
+            and prev_entry is not None
+            and prev_entry.get("input_digest") == sdigest
+            and prev_entry.get("file") == fname
+        ):
+            shard_metas[sname] = prev_entry
+            skipped_shards += 1
+        else:
+            tasks.append((cache_dir, xteas_path, zx, zy, rids, spath, sdigest))
+
+    rebuilt_shards = len(tasks)
+    if tasks:
+        if jobs > 1 and len(tasks) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+                for res in pool.map(_worker_build_shard, tasks):
+                    shard_metas[res["name"]] = res
+        else:
+            for t in tasks:
+                res = _worker_build_shard(t)
+                shard_metas[res["name"]] = res
+
+    # 3. Emit deterministic sorted manifest.toml
+    ordered_shards = [shard_metas[k] for k in sorted(shard_metas.keys())]
+    total_chunks = core_meta["chunks"] + sum(s["chunks"] for s in ordered_shards)
+    total_bytes = core_meta["bytes"] + sum(s["bytes"] for s in ordered_shards)
+    total_loc_anims = sum(s.get("loc_anims", 0) for s in ordered_shards)
+
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write("# Auto-generated by tools/convert_cache.py — Sharded Build 578 World Manifest\n\n")
+        f.write("[meta]\n")
+        f.write("build = 578\n")
+        f.write(f'schema = "{PIPELINE_SCHEMA_VER}"\n')
+        f.write(f"shard_size = {shard_size}\n")
+        f.write(f"total_regions = {len(all_regions)}\n")
+        f.write(f"total_shards = {len(ordered_shards)}\n")
+        f.write(f"total_chunks = {total_chunks}\n")
+        f.write(f"total_bytes = {total_bytes}\n\n")
+        f.write("[core]\n")
+        f.write(f'file = "{_toml_escape(core_meta["file"])}"\n')
+        f.write(f"chunks = {core_meta['chunks']}\n")
+        f.write(f"bytes = {core_meta['bytes']}\n")
+        f.write(f'input_digest = "{core_meta["input_digest"]}"\n')
+        f.write(f'blake3 = "{core_meta["blake3"]}"\n\n')
+        for s in ordered_shards:
+            f.write("[[shard]]\n")
+            f.write(f'name = "{_toml_escape(s["name"])}"\n')
+            f.write(f'file = "{_toml_escape(s["file"])}"\n')
+            f.write(f"zx = {s['zx']}\n")
+            f.write(f"zy = {s['zy']}\n")
+            f.write(f"regions = {s['regions']}\n")
+            f.write(f"chunks = {s['chunks']}\n")
+            f.write(f"models = {s.get('models', 0)}\n")
+            f.write(f"loc_anims = {s.get('loc_anims', 0)}\n")
+            f.write(f"bytes = {s['bytes']}\n")
+            f.write(f'input_digest = "{s["input_digest"]}"\n')
+            f.write(f'blake3 = "{s["blake3"]}"\n\n')
+
+    elapsed = time.monotonic() - t0
+    print(
+        f"[ok] world-all sharded into {out_dir} in {elapsed:.2f}s | "
+        f"regions={len(all_regions)} shards={len(ordered_shards)} "
+        f"(rebuilt={rebuilt_shards}, skipped={skipped_shards}, core_rebuilt={core_rebuilt})"
+    )
+    print(
+        f"[ok] total chunks={total_chunks:,} | total size={total_bytes:,} bytes "
+        f"({total_bytes / (1024 * 1024):.2f} MiB) | loc_anims={total_loc_anims:,} | manifest={manifest_path}"
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Convert RS2 Build 578 flat cache + xteas.json into Voidscape .rpak archive."
+        description="Convert RS2 Build 578 flat cache + xteas.json into Voidscape .rpak archives."
     )
-    ap.add_argument("--cache", required=True, help="Path to Build 578 flat cache directory")
-    ap.add_argument("--xteas", required=True, help="Path to OpenRS2 xteas.json")
-    ap.add_argument("--out", default="build/voidscape-assets.rpak", help="Output .rpak path")
-    ap.add_argument(
-        "--regions",
-        default="12850,12338,13105,13106,12853",
-        help="Comma-separated region IDs (default: 12850,12338,13105,13106,12853)",
-    )
+    ap.add_argument("--config", default=None, help="Path to TOML pipeline config (e.g. content/pipeline.toml)")
+    ap.add_argument("--preset", default=None, help="Preset name defined under [presets.<name>] in --config")
+    ap.add_argument("--cache", default=None, help="Path to Build 578 flat cache directory")
+    ap.add_argument("--xteas", default=None, help="Path to OpenRS2 xteas.json")
+    ap.add_argument("--out", default=None, help="Output .rpak path (single-pack mode)")
+    ap.add_argument("--out-dir", default=None, help="Output directory override (sharded world-all mode)")
+    ap.add_argument("--regions", default=None, help="Comma-separated region IDs")
+    ap.add_argument("--jobs", type=int, default=1, help="Parallel worker processes (default: 1)")
     ap.add_argument("--emit-kahlua", default=None, help="Optional output path for Kahlua Lua 5.5 region scaffold")
+    ap.add_argument("--inventory", action="store_true", help="Audit cache indices + XTEAs and print inventory summary")
+    ap.add_argument("--inventory-json", default=None, help="Optional JSON output path for --inventory")
+    ap.add_argument("--export-defs", default=None, help="Export Build 578 items_578.toml, npcs_578.toml & region Lua tables")
     args = ap.parse_args(argv)
 
-    region_ids = [int(x.strip()) for x in args.regions.split(",") if x.strip()]
-    convert_cache(args.cache, args.xteas, args.out, region_ids, args.emit_kahlua)
+    cfg: Dict[str, Any] = {}
+    if args.config:
+        with open(args.config, "rb") as f:
+            cfg = tomllib.load(f)
+
+    cache_cfg = cfg.get("cache", {})
+    cache_dir = args.cache or cache_cfg.get("cache_dir") or "/tmp/opencode/rs578/cache"
+    xteas_path = args.xteas or cache_cfg.get("xteas_path") or "/tmp/opencode/rs578/xteas.json"
+    jobs = max(1, args.jobs)
+
+    # 1. --inventory mode
+    if args.inventory:
+        run_inventory(cache_dir, xteas_path, args.inventory_json)
+        return 0
+
+    # Resolve preset if specified
+    preset_cfg: Dict[str, Any] = {}
+    if args.preset:
+        presets = cfg.get("presets", {})
+        if args.preset not in presets:
+            avail = ", ".join(sorted(presets.keys()))
+            ap.error(f"unknown preset '{args.preset}' (available: {avail})")
+        preset_cfg = presets[args.preset]
+
+    mode = preset_cfg.get("mode", "single")
+
+    # Resolve region_ids for single mode or --export-defs
+    if args.regions is not None:
+        region_ids = [int(x.strip()) for x in args.regions.split(",") if x.strip()]
+    elif "regions" in preset_cfg:
+        region_ids = [int(x) for x in preset_cfg["regions"]]
+    elif mode == "sharded":
+        ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
+        _, names5, _ = parse_ref_table(ref5)
+        region_ids = discover_all_regions(names5)
+    else:
+        region_ids = [12850, 12338, 13105, 13106, 12853]
+
+    # 2. --export-defs mode
+    if args.export_defs:
+        export_defs(cache_dir, xteas_path, args.export_defs, region_ids)
+        if args.out is None and args.out_dir is None:
+            return 0
+
+    # 3. Sharded world-all mode vs single-pack mode
+    if mode == "sharded":
+        out_dir = args.out_dir or preset_cfg.get("out_dir", "build/world")
+        shard_size = int(preset_cfg.get("shard_size", 8))
+        core_name = str(preset_cfg.get("core_out", "core.rpak"))
+        manifest_name = str(preset_cfg.get("manifest", "manifest.toml"))
+        convert_world_sharded(
+            cache_dir, xteas_path, out_dir,
+            shard_size=shard_size, jobs=jobs,
+            core_name=core_name, manifest_name=manifest_name,
+        )
+    else:
+        out_path = args.out or preset_cfg.get("out") or "build/voidscape-assets.rpak"
+        convert_cache(cache_dir, xteas_path, out_path, region_ids, args.emit_kahlua, jobs=jobs)
     return 0
 
 

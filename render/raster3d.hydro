@@ -135,8 +135,50 @@ const assert(offsetof(RsModelXform, tint_rgb) == 24)
 const assert(offsetof(RsModelXform, two_sided) == 28)
 const assert(offsetof(RsModelXform, _pad) == 29)
 
+struct TerrainRowBuf
+	sx: *f32
+	sy: *f32
+	sz: *f32
+	h:  *f32
+	ok: *u8
+end
+
+struct TerrainRowCtx
+	vz:         u32
+	vx0:        u32
+	vx1:        u32
+	_pad:       u32
+	half_wf:    f32
+	half_hf:    f32
+	wave_phase: f32
+	_pad2:      f32
+end
+
+struct ShapedTileArgs
+	px:     *const f32
+	py:     *const f32
+	pz:     *const f32
+	ul_col: u32
+	ov_col: u32
+	pid:    u32
+	shape:  u8
+	rot:    u8
+	_pad:   [2]u8
+end
+
+export struct RsModelWindCtx
+	vscratch:    *u8
+	face_ndotl:  *const u32
+	wind_packed: u32
+	_pad:        u32
+end
+const assert(sizeof(RsModelWindCtx) == 24)
+const assert(offsetof(RsModelWindCtx, vscratch) == 0)
+const assert(offsetof(RsModelWindCtx, face_ndotl) == 8)
+const assert(offsetof(RsModelWindCtx, wind_packed) == 16)
+
 const FOG_HORIZON_RGBA: u32 = 0xFFB8CFE0
-const TERRAIN_VIEW_RADIUS: i32 = 36
+const TERRAIN_VIEW_RADIUS: i32 = 64
 
 region text
 
@@ -440,9 +482,9 @@ region text
 		local fcz: f32 = (verts_xyz[2] + verts_xyz[5] + verts_xyz[8]) * 0.33333334 - cam.eye_z
 		local dist_sq: f32 = fcx * fcx + fcy * fcy + fcz * fcz
 		local final_col: u32 = rgba
-		if dist_sq > 676.0 and 1.0e15 >= dist_sq then
+		if dist_sq > 1600.0 and 1.0e15 >= dist_sq then
 			local dist: f32 = cam_mod.sqrt_f32(dist_sq)
-			local fog_f: f32 = (dist - 26.0) * 0.03846154 // 1 / 26.0
+			local fog_f: f32 = (dist - 40.0) * 0.02777778 // 1 / 36.0 (40..76 tiles)
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -566,9 +608,9 @@ region text
 						local fdz: f32 = tcz_w - eye_z
 						local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
 						local final_col: u32 = lit_col
-						if fdist_sq > 676.0 and 1.0e15 >= fdist_sq then
+						if fdist_sq > 1600.0 and 1.0e15 >= fdist_sq then
 							local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
-							local fog_f: f32 = (fdist - 26.0) * 0.03846154
+							local fog_f: f32 = (fdist - 40.0) * 0.02777778
 							if fog_f > 1.0 then
 								fog_f = 1.0
 							end
@@ -747,7 +789,334 @@ region text
 		draw_quad_3d(rt, cam, &q[0], col_left, pick_id)
 	end
 
-	export function render_terrain_visible_pal(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tick: u32)
+	function is_tile_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tx: u32, tz: u32): bool
+		local idx: usize = ((tz as usize) << 6) | (tx as usize)
+		local flags: u8 = chunk.tiles[idx].flags
+		if (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+			return false
+		end
+		local ov: u8 = chunk.tiles[idx].overlay_id
+		if ov == 112 or (flags & terr_mod.TILE_FLAG_WATER) ~= 0 then
+			return true
+		end
+		if chunk.tiles[idx].height_q8 == 0 then
+			local col: u32 = 0
+			if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+				col = pal.overlay_rgb[ov as usize]
+			else
+				local ul: u8 = chunk.tiles[idx].underlay_id
+				if ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 then
+					col = pal.underlay_rgb[ul as usize]
+				end
+			end
+			if col ~= 0 then
+				local br: u32 = (col >> 16) & 0xFF
+				local bb: u32 = col & 0xFF
+				if bb > br + 24 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	function is_tile_dry_land(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tx: u32, tz: u32): bool
+		local idx: usize = ((tz as usize) << 6) | (tx as usize)
+		if (chunk.tiles[idx].flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+			return false
+		end
+		return not is_tile_water(chunk, pal, tx, tz)
+	end
+
+	function is_vertex_interior_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, vx: u32, vz: u32): bool
+		local tx0: u32 = vx
+		if tx0 > 0 then tx0 -= 1 end
+		local tx1: u32 = vx
+		if tx1 > 62 then tx1 = 62 end
+		local tz0: u32 = vz
+		if tz0 > 0 then tz0 -= 1 end
+		local tz1: u32 = vz
+		if tz1 > 62 then tz1 = 62 end
+		if not is_tile_water(chunk, pal, tx0, tz0) then
+			return false
+		end
+		if tx1 ~= tx0 and not is_tile_water(chunk, pal, tx1, tz0) then
+			return false
+		end
+		if tz1 ~= tz0 then
+			if not is_tile_water(chunk, pal, tx0, tz1) then
+				return false
+			end
+			if tx1 ~= tx0 and not is_tile_water(chunk, pal, tx1, tz1) then
+				return false
+			end
+		end
+		return true
+	end
+
+	function sample_underlay_3x3(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32): u32
+		local sr: u32 = 0
+		local sg: u32 = 0
+		local sb: u32 = 0
+		local cnt: u32 = 0
+		local dz: i32 = -1
+		while dz <= 1 do
+			local nz: i32 = (utz as i32) + dz
+			if nz >= 0 and nz < 64 then
+				local row: usize = (nz as usize) << 6
+				local dx: i32 = -1
+				while dx <= 1 do
+					local nx: i32 = (utx as i32) + dx
+					if nx >= 0 and nx < 64 then
+						local ul: u8 = chunk.tiles[row | (nx as usize)].underlay_id
+						if ul > 0 then
+							local c: u32 = pal.underlay_rgb[ul as usize]
+							if c ~= 0 then
+								sr += (c >> 16) & 0xFF
+								sg += (c >> 8) & 0xFF
+								sb += c & 0xFF
+								cnt += 1
+							end
+						end
+					end
+					dx += 1
+				end
+			end
+			dz += 1
+		end
+		if cnt == 0 then
+			return 0xFF3E6A30
+		end
+		return 0xFF000000 | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
+	end
+
+	function apply_water_fx(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32, base_col: u32, wave_phase: f32): u32
+		local fx: f32 = utx as f32
+		local fz: f32 = utz as f32
+		local s1: f32 = cam_mod.sin_f32(wave_phase * 1.15 + fx * 0.72 + fz * 0.58)
+		local s2: f32 = cam_mod.cos_f32(wave_phase * 1.65 - fx * 0.48 + fz * 0.88)
+		local wave_v: f32 = 0.6 * s1 + 0.4 * s2
+		local glint: f32 = 0.0
+		if wave_v > 0.65 then
+			glint = (wave_v - 0.65) * 48.0
+		end
+		local wr: i32 = (((base_col >> 16) & 0xFF) as i32) + ((wave_v * 6.0 + glint * 0.9) as i32)
+		local wg: i32 = (((base_col >> 8) & 0xFF) as i32) + ((wave_v * 11.0 + glint * 1.1) as i32)
+		local wb: i32 = ((base_col & 0xFF) as i32) + ((wave_v * 14.0 + glint * 1.2) as i32)
+		if wr < 0 then wr = 0 elseif wr > 255 then wr = 255 end
+		if wg < 0 then wg = 0 elseif wg > 255 then wg = 255 end
+		if wb < 0 then wb = 0 elseif wb > 255 then wb = 255 end
+		local w_col: u32 = 0xFF000000 | ((wr as u32) << 16) | ((wg as u32) << 8) | (wb as u32)
+
+		// Shoreline foam pulse (~18-28%) when any cardinal neighbor is dry land
+		local near_shore: bool = false
+		if utx > 0 and is_tile_dry_land(chunk, pal, utx - 1, utz) then
+			near_shore = true
+		elseif utx < 62 and is_tile_dry_land(chunk, pal, utx + 1, utz) then
+			near_shore = true
+		elseif utz > 0 and is_tile_dry_land(chunk, pal, utx, utz - 1) then
+			near_shore = true
+		elseif utz < 62 and is_tile_dry_land(chunk, pal, utx, utz + 1) then
+			near_shore = true
+		end
+		if near_shore then
+			local pulse: f32 = 0.5 + 0.5 * cam_mod.sin_f32(wave_phase * 1.4 + fx * 0.9 - fz * 0.7)
+			local foam_q8: u32 = (46.0 + pulse * 26.0) as u32
+			w_col = lerp_rgba(w_col, 0xFFB8E8EC, foam_q8)
+		end
+		return w_col
+	end
+
+	function project_terrain_row(cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, ctx: *const TerrainRowCtx, dst: *TerrainRowBuf)
+		local vz: u32 = ctx.vz
+		local vx0: u32 = ctx.vx0
+		local vx1: u32 = ctx.vx1
+		local half_wf: f32 = ctx.half_wf
+		local half_hf: f32 = ctx.half_hf
+		local wave_phase: f32 = ctx.wave_phase
+
+		local fz: f32 = vz as f32
+		local vp0: f32 = cam.view_proj[0]
+		local vp1: f32 = cam.view_proj[1]
+		local vp2: f32 = cam.view_proj[2]
+		local vp3: f32 = cam.view_proj[3]
+		local vp4: f32 = cam.view_proj[4]
+		local vp5: f32 = cam.view_proj[5]
+		local vp6: f32 = cam.view_proj[6]
+		local vp7: f32 = cam.view_proj[7]
+		local bx: f32 = cam.view_proj[8] * fz + cam.view_proj[12]
+		local by: f32 = cam.view_proj[9] * fz + cam.view_proj[13]
+		local bz: f32 = cam.view_proj[10] * fz + cam.view_proj[14]
+		local bw: f32 = cam.view_proj[11] * fz + cam.view_proj[15]
+		local z_row: usize = (vz as usize) << 6
+
+		local out_sx: *f32 = dst.sx
+		local out_sy: *f32 = dst.sy
+		local out_sz: *f32 = dst.sz
+		local out_h: *f32 = dst.h
+		local out_ok: *u8 = dst.ok
+
+		local vx: u32 = vx0
+		while vx <= vx1 do
+			local idx: usize = z_row | (vx as usize)
+			local h: f32 = ((chunk.tiles[idx].height_q8 as i32) as f32) * 0.00390625
+			local fx: f32 = vx as f32
+			if is_vertex_interior_water(chunk, pal, vx, vz) then
+				h += 0.036 * cam_mod.sin_f32(wave_phase + fx * 0.85 + fz * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 1.35 - fx * 0.55 + fz * 0.95)
+			end
+			out_h[vx as usize] = h
+
+			local cx: f32 = vp0 * fx + vp4 * h + bx
+			local cy: f32 = vp1 * fx + vp5 * h + by
+			local cz: f32 = vp2 * fx + vp6 * h + bz
+			local cw: f32 = vp3 * fx + vp7 * h + bw
+
+			if cw > 0.0001 and cz >= 0.0 and 1.0e15 >= cw then
+				local oc: u8 = 0
+				if cx < -cw then oc |= 1 end
+				if cx > cw then oc |= 2 end
+				if cy < -cw then oc |= 4 end
+				if cy > cw then oc |= 8 end
+				local inv_w: f32 = 1.0 / cw
+				out_sx[vx as usize] = (cx * inv_w + 1.0) * half_wf
+				out_sy[vx as usize] = (1.0 - cy * inv_w) * half_hf
+				out_sz[vx as usize] = cz * inv_w
+				out_ok[vx as usize] = oc
+			else
+				out_sx[vx as usize] = 0.0
+				out_sy[vx as usize] = 0.0
+				out_sz[vx as usize] = 0.0
+				out_ok[vx as usize] = 16
+			end
+			vx += 1
+		end
+	end
+
+	function raster_shaped_tile(rt: *RenderTarget3D, sa: *const ShapedTileArgs)
+		local px: *const f32 = sa.px
+		local py: *const f32 = sa.py
+		local pz: *const f32 = sa.pz
+		local shape: u8 = sa.shape
+		local rot: u8 = sa.rot
+		local ul_col: u32 = sa.ul_col
+		local ov_col: u32 = sa.ov_col
+		local pid: u32 = sa.pid
+
+		local r0: usize = (rot & 3) as usize
+		local r1: usize = (r0 + 1) & 3
+		local r2: usize = (r0 + 2) & 3
+		local r3: usize = (r0 + 3) & 3
+
+		local x0: f32 = px[r0]; local y0: f32 = py[r0]; local z0: f32 = pz[r0]
+		local x1: f32 = px[r1]; local y1: f32 = py[r1]; local z1: f32 = pz[r1]
+		local x2: f32 = px[r2]; local y2: f32 = py[r2]; local z2: f32 = pz[r2]
+		local x3: f32 = px[r3]; local y3: f32 = py[r3]; local z3: f32 = pz[r3]
+
+		local s9: [9]f32
+		local targs: TriFastArgs
+		targs.rt        = rt
+		targs.s9        = &s9[0]
+		targs.pick_id   = pid
+		targs.two_sided = 0
+		targs._pad      = 0
+
+		if shape == 3 or shape == 4 then
+			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
+			local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
+			local corner_col: u32 = ov_col
+			local rest_col: u32 = ul_col
+			if shape == 4 then
+				corner_col = ul_col
+				rest_col = ov_col
+			end
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
+			s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
+			targs.final_col = corner_col
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = rest_col
+			s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = x2; s9[7] = y2; s9[8] = z2
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = x2; s9[4] = y2; s9[5] = z2
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = x3; s9[4] = y3; s9[5] = z3
+			s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
+			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
+
+		if shape == 5 then
+			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
+			local m23x: f32 = (x2 + x3) * 0.5; local m23y: f32 = (y2 + y3) * 0.5; local m23z: f32 = (z2 + z3) * 0.5
+
+			targs.final_col = ov_col
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
+			s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = m23x; s9[4] = m23y; s9[5] = m23z
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = ul_col
+			s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = x2; s9[7] = y2; s9[8] = z2
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = x2; s9[4] = y2; s9[5] = z2
+			s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
+			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
+
+		if shape == 6 or shape == 7 then
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local big_col: u32 = ov_col
+			local small_col: u32 = ul_col
+			if shape == 7 then
+				big_col = ul_col
+				small_col = ov_col
+			end
+			targs.final_col = big_col
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = small_col
+			s9[0] = m12x; s9[1] = m12y; s9[2] = m12z
+			s9[3] = x2; s9[4] = y2; s9[5] = z2
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
+
+		// shape == 2 or shape >= 8: diagonal half split
+		targs.final_col = ov_col
+		s9[0] = x0; s9[1] = y0; s9[2] = z0
+		s9[3] = x1; s9[4] = y1; s9[5] = z1
+		s9[6] = x2; s9[7] = y2; s9[8] = z2
+		rfast.raster_tri_fast(&targs as *const u8)
+
+		targs.final_col = ul_col
+		s9[3] = x2; s9[4] = y2; s9[5] = z2
+		s9[6] = x3; s9[7] = y3; s9[8] = z3
+		rfast.raster_tri_fast(&targs as *const u8)
+	end
+
+	export function render_terrain_visible_pal_anim(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, anim_ms: u32, blended_underlay: *const u32)
 		if (rt as u64) == 0 or (rt.color as u64) == 0 or (rt.depth as u64) == 0 or (rt.pick as u64) == 0 then
 			return
 		end
@@ -758,7 +1127,7 @@ region text
 			return
 		end
 		if (pal as u64) == 0 or pal.loaded == 0 then
-			render_terrain_visible(rt, cam, chunk, tick)
+			render_terrain_visible(rt, cam, chunk, anim_ms / 600)
 			return
 		end
 
@@ -779,179 +1148,266 @@ region text
 		if tz0 < 0 then tz0 = 0 end
 		if tx1 > 62 then tx1 = 62 end
 		if tz1 > 62 then tz1 = 62 end
+		if tx0 > tx1 or tz0 > tz1 then
+			return
+		end
 
 		local rad_sq: i32 = TERRAIN_VIEW_RADIUS * TERRAIN_VIEW_RADIUS
 		local eye_x: f32 = cam.eye_x
 		local eye_y: f32 = cam.eye_y
 		local eye_z: f32 = cam.eye_z
-		local wf: f32 = rt.width as f32
-		local hf: f32 = rt.height as f32
+		local wave_phase: f32 = ((anim_ms % 62832) as f32) * 0.0025
+
+		// 2-row rolling projected vertex buffers (2,176 B total; Win64 4 KB guard safe)
+		local row0_sx: [64]f32
+		local row0_sy: [64]f32
+		local row0_sz: [64]f32
+		local row0_h:  [64]f32
+		local row0_ok: [64]u8
+
+		local row1_sx: [64]f32
+		local row1_sy: [64]f32
+		local row1_sz: [64]f32
+		local row1_h:  [64]f32
+		local row1_ok: [64]u8
+
+		local prev_buf: TerrainRowBuf
+		prev_buf.sx = &row0_sx[0]
+		prev_buf.sy = &row0_sy[0]
+		prev_buf.sz = &row0_sz[0]
+		prev_buf.h  = &row0_h[0]
+		prev_buf.ok = &row0_ok[0]
+
+		local curr_buf: TerrainRowBuf
+		curr_buf.sx = &row1_sx[0]
+		curr_buf.sy = &row1_sy[0]
+		curr_buf.sz = &row1_sz[0]
+		curr_buf.h  = &row1_h[0]
+		curr_buf.ok = &row1_ok[0]
+
+		local rctx: TerrainRowCtx
+		rctx.vz         = tz0 as u32
+		rctx.vx0        = tx0 as u32
+		rctx.vx1        = (tx1 + 1) as u32
+		rctx._pad       = 0
+		rctx.half_wf    = (rt.width as f32) * 0.5
+		rctx.half_hf    = (rt.height as f32) * 0.5
+		rctx.wave_phase = wave_phase
+		rctx._pad2      = 0.0
+
+		project_terrain_row(cam, chunk, pal, &rctx, &prev_buf)
+
 		local tri: [9]f32
+		local targs: TriFastArgs
+		targs.rt        = rt
+		targs.s9        = &tri[0]
+		targs.two_sided = 0
+		targs._pad      = 0
+
+		local px4: [4]f32
+		local py4: [4]f32
+		local pz4: [4]f32
+		local has_blended: bool = (blended_underlay as u64) ~= 0
 
 		local tz: i32 = tz0
 		while tz <= tz1 do
+			local utz: u32 = tz as u32
+			rctx.vz = utz + 1
+			project_terrain_row(cam, chunk, pal, &rctx, &curr_buf)
+
 			local dz: i32 = tz - cz
 			local dz2: i32 = dz * dz
-			local utz: u32 = tz as u32
 			local fz0: f32 = utz as f32
 			local fz1: f32 = (utz + 1) as f32
 			local tcz_w: f32 = fz0 + 0.5
+			local z_row: usize = (utz as usize) << 6
+			local zm: usize = 0
+			if utz > 0 then zm = (utz - 1) as usize end
+			local zp: usize = (utz + 1) as usize
+			local zm_row: usize = zm << 6
+			local zp_row: usize = zp << 6
+
+			local psx: *f32 = prev_buf.sx
+			local psy: *f32 = prev_buf.sy
+			local psz: *f32 = prev_buf.sz
+			local ph:  *f32 = prev_buf.h
+			local pok: *u8  = prev_buf.ok
+			local csx: *f32 = curr_buf.sx
+			local csy: *f32 = curr_buf.sy
+			local csz: *f32 = curr_buf.sz
+			local ch:  *f32 = curr_buf.h
+			local cok: *u8  = curr_buf.ok
+
 			local tx: i32 = tx0
 			while tx <= tx1 do
 				local dx: i32 = tx - cx
 				if dx * dx + dz2 <= rad_sq then
 					local utx: u32 = tx as u32
-					local fx0: f32 = utx as f32
-					local h00: f32 = terr_mod.terrain_height_at(chunk, utx, utz)
+					local ix0: usize = utx as usize
+					local ix1: usize = ix0 + 1
+					local ok00: u8 = pok[ix0]
+					local ok10: u8 = pok[ix1]
+					local ok01: u8 = cok[ix0]
+					local ok11: u8 = cok[ix1]
 
-					// Coarse per-tile view-frustum cull
-					local tcx_w: f32 = fx0 + 0.5
-					local c_x: f32 = cam.view_proj[0] * tcx_w + cam.view_proj[4] * h00 + cam.view_proj[8] * tcz_w + cam.view_proj[12]
-					local c_y: f32 = cam.view_proj[1] * tcx_w + cam.view_proj[5] * h00 + cam.view_proj[9] * tcz_w + cam.view_proj[13]
-					local c_z: f32 = cam.view_proj[2] * tcx_w + cam.view_proj[6] * h00 + cam.view_proj[10] * tcz_w + cam.view_proj[14]
-					local c_w: f32 = cam.view_proj[3] * tcx_w + cam.view_proj[7] * h00 + cam.view_proj[11] * tcz_w + cam.view_proj[15]
-					local w_pad: f32 = c_w + 2.5
-					if c_z >= -2.5 and c_w >= -2.5 and c_x >= -w_pad and w_pad >= c_x and c_y >= -w_pad and w_pad >= c_y then
-						local h10: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz)
-						local h01: f32 = terr_mod.terrain_height_at(chunk, utx, utz + 1)
-						local h11: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz + 1)
-
-						// Fast L1 normal normalization (zero sqrt_f32)
-						local nx: f32 = h00 - h10
-						local nz: f32 = h00 - h01
+					// Trivial frustum reject across all 4 corners (0 mat4 muls!)
+					if (ok00 & ok10 & ok01 & ok11) == 0 then
+						// Smooth central-difference shared terrain normal
+						local xm: usize = 0
+						if utx > 0 then xm = ix0 - 1 end
+						local h_xm: i32 = chunk.tiles[z_row | xm].height_q8 as i32
+						local h_xp: i32 = chunk.tiles[z_row | ix1].height_q8 as i32
+						local h_zm: i32 = chunk.tiles[zm_row | ix0].height_q8 as i32
+						local h_zp: i32 = chunk.tiles[zp_row | ix0].height_q8 as i32
+						local nx: f32 = ((h_xm - h_xp) as f32) * 0.00390625
+						local nz: f32 = ((h_zm - h_zp) as f32) * 0.00390625
 						local anx: f32 = nx
 						if anx < 0.0 then anx = -anx end
 						local anz: f32 = nz
 						if anz < 0.0 then anz = -anz end
-						local inv_n: f32 = 1.0 / (anx + 1.0 + anz)
-						local light: u32 = sun_light_q8(nx * inv_n, inv_n, nz * inv_n)
+						local inv_n: f32 = 1.0 / (anx + 2.0 + anz)
+						local light: u32 = sun_light_q8(nx * inv_n, 2.0 * inv_n, nz * inv_n)
 
-						local tile_idx: usize = ((utz as usize) << 6) | (utx as usize)
+						local tile_idx: usize = z_row | ix0
 						local ov: u8 = chunk.tiles[tile_idx].overlay_id
-						local ul: u8 = chunk.tiles[tile_idx].underlay_id
-						local flags: u8 = chunk.tiles[tile_idx].flags
-						local base_col: u32 = 0xFF3E6A30
-						if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
-							base_col = pal.overlay_rgb[ov as usize]
-						elseif ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 then
-							base_col = pal.underlay_rgb[ul as usize]
-						end
-
-						local br: u32 = (base_col >> 16) & 0xFF
-						local bg: u32 = (base_col >> 8) & 0xFF
-						local bb: u32 = base_col & 0xFF
-						local is_bridge: bool = (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0
-						local is_water: bool = (not is_bridge) and (ov == 112 or ((flags & terr_mod.TILE_FLAG_WATER) ~= 0) or (bb > br + 24 and chunk.tiles[tile_idx].height_q8 == 0))
-
-						if is_water then
-							local phase: u32 = (tick + ((utx * 7 + utz * 13) & 7)) & 7
-							local delta: u32 = phase
-							if delta > 4 then
-								delta = 8 - delta
-							end
-							local wr: u32 = br + delta * 2
-							local wg: u32 = bg + delta * 4
-							local wb: u32 = bb + delta * 5
-							if wr > 255 then wr = 255 end
-							if wg > 255 then wg = 255 end
-							if wb > 255 then wb = 255 end
-							base_col = 0xFF000000 | (wr << 16) | (wg << 8) | wb
-						else
-							if ((utx + utz) & 1) == 1 then
-								light = (light * 246) >> 8
-							end
-						end
-
-						local lit_col: u32 = shade_rgba(base_col, light)
+						local shape: u8 = chunk.tiles[tile_idx].shape
+						local rot: u8 = chunk.tiles[tile_idx].rot & 3
+						local has_ov: bool = ov > 0 and pal.overlay_rgb[ov as usize] ~= 0
+						local is_water: bool = is_tile_water(chunk, pal, utx, utz)
 						local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
 
-						// Distance fog computed ONCE per tile from tile center
-						local fdx: f32 = tcx_w - eye_x
+						// Unified smooth horizon fog (40.0 .. 76.0 tiles)
+						local fx0: f32 = utx as f32
+						local h00: f32 = ph[ix0]
+						local fdx: f32 = (fx0 + 0.5) - eye_x
 						local fdy: f32 = h00 - eye_y
 						local fdz: f32 = tcz_w - eye_z
 						local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
-						local final_col: u32 = lit_col
-						if fdist_sq > 676.0 and 1.0e15 >= fdist_sq then
+						local fog_q8: u32 = 0
+						if fdist_sq > 1600.0 and 1.0e15 >= fdist_sq then
 							local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
-							local fog_f: f32 = (fdist - 26.0) * 0.03846154
+							local fog_f: f32 = (fdist - 40.0) * 0.02777778
 							if fog_f > 1.0 then
 								fog_f = 1.0
 							end
 							if fog_f > 0.0 then
-								final_col = lerp_rgba(lit_col, FOG_HORIZON_RGBA, (fog_f * 256.0) as u32)
+								fog_q8 = (fog_f * 256.0) as u32
 							end
 						end
 
-						local fx1: f32 = (utx + 1) as f32
+						local all_front: bool = ((ok00 | ok10 | ok01 | ok11) & 16) == 0
 
-						// Project 4 tile corners once when all strictly in front of near plane
-						local cx00: f32 = cam.view_proj[0] * fx0 + cam.view_proj[4] * h00 + cam.view_proj[8] * fz0 + cam.view_proj[12]
-						local cy00: f32 = cam.view_proj[1] * fx0 + cam.view_proj[5] * h00 + cam.view_proj[9] * fz0 + cam.view_proj[13]
-						local cz00: f32 = cam.view_proj[2] * fx0 + cam.view_proj[6] * h00 + cam.view_proj[10] * fz0 + cam.view_proj[14]
-						local cw00: f32 = cam.view_proj[3] * fx0 + cam.view_proj[7] * h00 + cam.view_proj[11] * fz0 + cam.view_proj[15]
+						if has_ov and shape >= 2 then
+							local ul_col: u32 = 0
+							if has_blended then
+								ul_col = blended_underlay[tile_idx]
+							end
+							if ul_col == 0 then
+								ul_col = sample_underlay_3x3(chunk, pal, utx, utz)
+							end
+							local ul_final: u32 = shade_rgba(ul_col, light)
+							local ov_col: u32 = pal.overlay_rgb[ov as usize]
+							if is_water then
+								ov_col = apply_water_fx(chunk, pal, utx, utz, ov_col, wave_phase)
+							end
+							local ov_final: u32 = shade_rgba(ov_col, light)
+							if fog_q8 > 0 then
+								ul_final = lerp_rgba(ul_final, FOG_HORIZON_RGBA, fog_q8)
+								ov_final = lerp_rgba(ov_final, FOG_HORIZON_RGBA, fog_q8)
+							end
 
-						local cx01: f32 = cam.view_proj[0] * fx0 + cam.view_proj[4] * h01 + cam.view_proj[8] * fz1 + cam.view_proj[12]
-						local cy01: f32 = cam.view_proj[1] * fx0 + cam.view_proj[5] * h01 + cam.view_proj[9] * fz1 + cam.view_proj[13]
-						local cz01: f32 = cam.view_proj[2] * fx0 + cam.view_proj[6] * h01 + cam.view_proj[10] * fz1 + cam.view_proj[14]
-						local cw01: f32 = cam.view_proj[3] * fx0 + cam.view_proj[7] * h01 + cam.view_proj[11] * fz1 + cam.view_proj[15]
+							if all_front then
+								// Cyclic front-facing corner order: p00 -> p01 -> p11 -> p10
+								px4[0] = psx[ix0]; py4[0] = psy[ix0]; pz4[0] = psz[ix0]
+								px4[1] = csx[ix0]; py4[1] = csy[ix0]; pz4[1] = csz[ix0]
+								px4[2] = csx[ix1]; py4[2] = csy[ix1]; pz4[2] = csz[ix1]
+								px4[3] = psx[ix1]; py4[3] = psy[ix1]; pz4[3] = psz[ix1]
+								local sargs: ShapedTileArgs
+								sargs.px     = &px4[0]
+								sargs.py     = &py4[0]
+								sargs.pz     = &pz4[0]
+								sargs.ul_col = ul_final
+								sargs.ov_col = ov_final
+								sargs.pid    = pid
+								sargs.shape  = shape
+								sargs.rot    = rot
+								sargs._pad[0] = 0
+								sargs._pad[1] = 0
+								raster_shaped_tile(rt, &sargs)
+							else
+								local fx1: f32 = (utx + 1) as f32
+								tri[0] = fx0; tri[1] = h00;     tri[2] = fz0
+								tri[3] = fx0; tri[4] = ch[ix0]; tri[5] = fz1
+								tri[6] = fx1; tri[7] = ch[ix1]; tri[8] = fz1
+								project_clip_raster_tri(rt, cam, &tri[0], ov_final, pid)
 
-						local cx10: f32 = cam.view_proj[0] * fx1 + cam.view_proj[4] * h10 + cam.view_proj[8] * fz0 + cam.view_proj[12]
-						local cy10: f32 = cam.view_proj[1] * fx1 + cam.view_proj[5] * h10 + cam.view_proj[9] * fz0 + cam.view_proj[13]
-						local cz10: f32 = cam.view_proj[2] * fx1 + cam.view_proj[6] * h10 + cam.view_proj[10] * fz0 + cam.view_proj[14]
-						local cw10: f32 = cam.view_proj[3] * fx1 + cam.view_proj[7] * h10 + cam.view_proj[11] * fz0 + cam.view_proj[15]
-
-						local cx11: f32 = cam.view_proj[0] * fx1 + cam.view_proj[4] * h11 + cam.view_proj[8] * fz1 + cam.view_proj[12]
-						local cy11: f32 = cam.view_proj[1] * fx1 + cam.view_proj[5] * h11 + cam.view_proj[9] * fz1 + cam.view_proj[13]
-						local cz11: f32 = cam.view_proj[2] * fx1 + cam.view_proj[6] * h11 + cam.view_proj[10] * fz1 + cam.view_proj[14]
-						local cw11: f32 = cam.view_proj[3] * fx1 + cam.view_proj[7] * h11 + cam.view_proj[11] * fz1 + cam.view_proj[15]
-
-						if cw00 > 0.0001 and cz00 >= 0.0 and 1.0e15 >= cw00 and cw01 > 0.0001 and cz01 >= 0.0 and 1.0e15 >= cw01 and cw10 > 0.0001 and cz10 >= 0.0 and 1.0e15 >= cw10 and cw11 > 0.0001 and cz11 >= 0.0 and 1.0e15 >= cw11 then
-							local iw00: f32 = 1.0 / cw00
-							local sx00: f32 = (cx00 * iw00 * 0.5 + 0.5) * wf
-							local sy00: f32 = (0.5 - cy00 * iw00 * 0.5) * hf
-							local sz00: f32 = cz00 * iw00
-
-							local iw01: f32 = 1.0 / cw01
-							local sx01: f32 = (cx01 * iw01 * 0.5 + 0.5) * wf
-							local sy01: f32 = (0.5 - cy01 * iw01 * 0.5) * hf
-							local sz01: f32 = cz01 * iw01
-
-							local iw10: f32 = 1.0 / cw10
-							local sx10: f32 = (cx10 * iw10 * 0.5 + 0.5) * wf
-							local sy10: f32 = (0.5 - cy10 * iw10 * 0.5) * hf
-							local sz10: f32 = cz10 * iw10
-
-							local iw11: f32 = 1.0 / cw11
-							local sx11: f32 = (cx11 * iw11 * 0.5 + 0.5) * wf
-							local sy11: f32 = (0.5 - cy11 * iw11 * 0.5) * hf
-							local sz11: f32 = cz11 * iw11
-
-							tri[0] = sx00; tri[1] = sy00; tri[2] = sz00
-							tri[3] = sx01; tri[4] = sy01; tri[5] = sz01
-							tri[6] = sx10; tri[7] = sy10; tri[8] = sz10
-							raster_screen_tri_ex(rt, &tri[0], final_col, pid, 0)
-
-							tri[0] = sx10; tri[1] = sy10; tri[2] = sz10
-							tri[6] = sx11; tri[7] = sy11; tri[8] = sz11
-							raster_screen_tri_ex(rt, &tri[0], final_col, pid, 0)
+								tri[3] = fx1; tri[4] = ch[ix1]; tri[5] = fz1
+								tri[6] = fx1; tri[7] = ph[ix1]; tri[8] = fz0
+								project_clip_raster_tri(rt, cam, &tri[0], ul_final, pid)
+							end
 						else
-							// Near-plane straddling fallback
-							tri[0] = fx0; tri[1] = h00; tri[2] = fz0
-							tri[3] = fx0; tri[4] = h01; tri[5] = fz1
-							tri[6] = fx1; tri[7] = h10; tri[8] = fz0
-							project_clip_raster_tri(rt, cam, &tri[0], final_col, pid)
+							local base_col: u32 = 0
+							if has_ov then
+								base_col = pal.overlay_rgb[ov as usize]
+							else
+								if has_blended then
+									base_col = blended_underlay[tile_idx]
+								end
+								if base_col == 0 then
+									base_col = sample_underlay_3x3(chunk, pal, utx, utz)
+								end
+							end
+							if is_water then
+								base_col = apply_water_fx(chunk, pal, utx, utz, base_col, wave_phase)
+							end
+							local final_col: u32 = shade_rgba(base_col, light)
+							if fog_q8 > 0 then
+								final_col = lerp_rgba(final_col, FOG_HORIZON_RGBA, fog_q8)
+							end
 
-							tri[0] = fx1; tri[1] = h10; tri[2] = fz0
-							tri[3] = fx0; tri[4] = h01; tri[5] = fz1
-							tri[6] = fx1; tri[7] = h11; tri[8] = fz1
-							project_clip_raster_tri(rt, cam, &tri[0], final_col, pid)
+							if all_front then
+								targs.final_col = final_col
+								targs.pick_id   = pid
+								tri[0] = psx[ix0]; tri[1] = psy[ix0]; tri[2] = psz[ix0]
+								tri[3] = csx[ix0]; tri[4] = csy[ix0]; tri[5] = csz[ix0]
+								tri[6] = psx[ix1]; tri[7] = psy[ix1]; tri[8] = psz[ix1]
+								rfast.raster_tri_fast(&targs as *const u8)
+
+								tri[0] = psx[ix1]; tri[1] = psy[ix1]; tri[2] = psz[ix1]
+								tri[6] = csx[ix1]; tri[7] = csy[ix1]; tri[8] = csz[ix1]
+								rfast.raster_tri_fast(&targs as *const u8)
+							else
+								local fx1: f32 = (utx + 1) as f32
+								tri[0] = fx0; tri[1] = h00;     tri[2] = fz0
+								tri[3] = fx0; tri[4] = ch[ix0]; tri[5] = fz1
+								tri[6] = fx1; tri[7] = ph[ix1]; tri[8] = fz0
+								project_clip_raster_tri(rt, cam, &tri[0], final_col, pid)
+
+								tri[0] = fx1; tri[1] = ph[ix1]; tri[2] = fz0
+								tri[3] = fx0; tri[4] = ch[ix0]; tri[5] = fz1
+								tri[6] = fx1; tri[7] = ch[ix1]; tri[8] = fz1
+								project_clip_raster_tri(rt, cam, &tri[0], final_col, pid)
+							end
 						end
 					end
 				end
 				tx += 1
 			end
+
+			// Swap rolling row buffers (zero copy)
+			local tmp_buf: TerrainRowBuf = prev_buf
+			prev_buf = curr_buf
+			curr_buf = tmp_buf
 			tz += 1
 		end
+	end
+
+	export function render_terrain_visible_pal(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tick: u32)
+		if (pal as u64) == 0 or pal.loaded == 0 then
+			render_terrain_visible(rt, cam, chunk, tick)
+			return
+		end
+		render_terrain_visible_pal_anim(rt, cam, chunk, pal, tick * 600, 0 as *const u32)
 	end
 
 	function model_face_color(model: *const rs578.Rs578Model, fi: u32, lsun: *const f32, xf: *const RsModelXform, fog_q8: u32): u32
@@ -1037,11 +1493,11 @@ region text
 		local wy: f32 = xf.wy
 		local wz: f32 = xf.wz
 
-		// Early distance cull & fog from target distance (cull > 40.0 tiles)
+		// Early distance cull & fog from target distance (cull > 60.0 tiles)
 		local tdx: f32 = wx - cam.target_x
 		local tdz: f32 = wz - cam.target_z
 		local tdist_sq: f32 = tdx * tdx + tdz * tdz
-		if not (tdist_sq <= 1600.0) then
+		if not (tdist_sq <= 3600.0) then
 			return
 		end
 
@@ -1058,9 +1514,9 @@ region text
 		end
 
 		local fog_q8: u32 = 0
-		if tdist_sq > 576.0 then
+		if tdist_sq > 1600.0 then
 			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 24.0) * 0.05
+			local fog_f: f32 = (tdist - 40.0) * 0.02777778
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -1380,7 +1836,14 @@ region text
 		return br_q4 as u8
 	end
 
-	export function render_rs578_model_fast(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform, vscratch: *u8, face_ndotl: *const u32)
+	export function render_rs578_model_wind(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform, wctx: *const RsModelWindCtx)
+		if (wctx as u64) == 0 then
+			render_rs578_model(rt, cam, model, xf)
+			return
+		end
+		local vscratch: *u8 = wctx.vscratch
+		local face_ndotl: *const u32 = wctx.face_ndotl
+		local wind_packed: u32 = wctx.wind_packed
 		if (vscratch as u64) == 0 then
 			render_rs578_model(rt, cam, model, xf)
 			return
@@ -1414,11 +1877,11 @@ region text
 		local wy: f32 = xf.wy
 		local wz: f32 = xf.wz
 
-		// Early distance cull & fog from target distance (cull > 40.0 tiles)
+		// Early distance cull & fog from target distance (cull > 60.0 tiles)
 		local tdx: f32 = wx - cam.target_x
 		local tdz: f32 = wz - cam.target_z
 		local tdist_sq: f32 = tdx * tdx + tdz * tdz
-		if not (tdist_sq <= 1600.0) then
+		if not (tdist_sq <= 3600.0) then
 			return
 		end
 
@@ -1438,9 +1901,9 @@ region text
 		end
 
 		local fog_q8: u32 = 0
-		if tdist_sq > 576.0 then
+		if tdist_sq > 1600.0 then
 			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 24.0) * 0.05
+			local fog_f: f32 = (tdist - 40.0) * 0.02777778
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -1482,6 +1945,16 @@ region text
 		local sh_vx: f32 = cos_y * slx - sin_y * slz
 		local sh_vz: f32 = sin_y * slx + cos_y * slz
 
+		// 4-FLOP canopy wind sway shear encoded as signed i8 (wind_x, wind_z) in wind_packed
+		local wx_sh: f32 = 0.0
+		local wz_sh: f32 = 0.0
+		if wind_packed ~= 0 then
+			local wx_b: u8 = (wind_packed & 0xFF) as u8
+			local wz_b: u8 = ((wind_packed >> 8) & 0xFF) as u8
+			wx_sh = ((wx_b as i8) as f32) * 0.002
+			wz_sh = ((wz_b as i8) as f32) * 0.002
+		end
+
 		// Combined model-to-clip 4x4 matrix (column-major) computed ONCE per model
 		local mvp: [16]f32
 		local r: usize = 0
@@ -1491,7 +1964,7 @@ region text
 			local vp8: f32 = cam.view_proj[8 + r]
 			local vp12: f32 = cam.view_proj[12 + r]
 			mvp[0 + r] = (vp0 * cos_y + vp4 * sh_vx - vp8 * sin_y) * s
-			mvp[4 + r] = vp4 * neg_s
+			mvp[4 + r] = (vp4 + vp0 * wx_sh + vp8 * wz_sh) * neg_s
 			mvp[8 + r] = (vp0 * sin_y + vp4 * sh_vz + vp8 * cos_y) * s
 			mvp[12 + r] = vp0 * wx + vp4 * wy + vp8 * wz + vp12
 			r += 1
@@ -1664,6 +2137,15 @@ region text
 			end
 			fi += 1
 		end
+	end
+
+	export function render_rs578_model_fast(rt: *RenderTarget3D, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const RsModelXform, vscratch: *u8, face_ndotl: *const u32)
+		local wctx: RsModelWindCtx
+		wctx.vscratch    = vscratch
+		wctx.face_ndotl  = face_ndotl
+		wctx.wind_packed = 0
+		wctx._pad        = 0
+		render_rs578_model_wind(rt, cam, model, xf, &wctx)
 	end
 
 	export function render_rs578_icon(model: *const rs578.Rs578Model, dst_argb: *u32, icon_w: u32, icon_h: u32, yaw_rad: f32, pitch_rad: f32): bool

@@ -1,0 +1,57 @@
+# Voidscape Build 578 Content Conversion Pipeline Configuration (TOML v1.0)
+# Used by tools/convert_cache.py (--config content/pipeline.toml --preset <name>)
+
+[cache]
+build = 578
+cache_dir = "/tmp/opencode/rs578/cache"
+xteas_path = "/tmp/opencode/rs578/xteas.json"
+defs_out_dir = "build/defs"
+
+[presets.lumbridge]
+description = "Single-region Lumbridge spawn (50_50)"
+mode = "single"
+out = "build/voidscape-lumbridge.rpak"
+regions = [12850]
+
+[presets.starter-3x3]
+description = "9-region Lumbridge/Draynor/Al Kharid starter 3x3 (49_49..51_51)"
+mode = "single"
+out = "build/voidscape-assets.rpak"
+regions = [
+  12593, 12594, 12595,
+  12849, 12850, 12851,
+  13105, 13106, 13107,
+]
+
+[presets.f2p]
+description = "58 canonical F2P regions (Misthalin, Asgarnia, Al Kharid, Karamja, Crandor, South Wilderness)"
+mode = "single"
+out = "build/voidscape-f2p.rpak"
+regions = [
+  # rx = 44 (Karamja Volcano / Crandor)
+  11313, 11314, 11315,
+  # rx = 45 (Musa Point / Rimmington W / Falador W / Ice Mountain W)
+  11569, 11570, 11571, 11572, 11573,
+  # rx = 46 (Mudskipper / Rimmington / Falador / Dwarven Mine / Wilderness)
+  11825, 11826, 11827, 11828, 11829, 11830, 11831,
+  # rx = 47 (Port Sarim / Falador E / Monastery / Edgeville W / Wilderness)
+  12081, 12082, 12083, 12084, 12085, 12086, 12087,
+  # rx = 48 (Wizards' Tower / Draynor / Barbarian Village / Edgeville / Wilderness)
+  12337, 12338, 12339, 12340, 12341, 12342, 12343,
+  # rx = 49 (Lumbridge Swamp W / Lumbridge W / Varrock SW / Grand Exchange / Wilderness)
+  12593, 12594, 12595, 12596, 12597, 12598, 12599,
+  # rx = 50 (Lumbridge Swamp / Lumbridge / Varrock S / Varrock / Wilderness)
+  12849, 12850, 12851, 12852, 12853, 12854, 12855,
+  # rx = 51 (Al Kharid S / Al Kharid / Varrock SE / Varrock E / Lumber Yard / Wilderness)
+  13105, 13106, 13107, 13108, 13109, 13110, 13111,
+  # rx = 52 (Al Kharid Mine / Duel Arena / Exam Centre / Digsite / Wilderness)
+  13360, 13361, 13362, 13363, 13364, 13365, 13366, 13367,
+]
+
+[presets.world-all]
+description = "Full Build 578 world sharded into 8x8 region super-sectors with incremental manifest"
+mode = "sharded"
+out_dir = "build/world"
+core_out = "core.rpak"
+manifest = "manifest.toml"
+shard_size = 8
