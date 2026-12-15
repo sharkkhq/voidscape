@@ -2726,6 +2726,37 @@ region text
 				wi_r += 1
 			end
 
+			// Guard attacking players from stepping onto or running past a moving target NPC
+			if r.sim ~= (0 as *gameplay.SimWorld) then
+				local ap_i: u32 = 1
+				while ap_i < gameplay.SIM_MAX_PLAYERS do
+					if r.sim.players[ap_i as usize].active ~= 0 and r.sim.players[ap_i as usize].target_npc > 0 and r.world.players[ap_i as usize].active ~= 0 then
+						local tn_i: u32 = (r.sim.players[ap_i as usize].target_npc - 1) as u32
+						if tn_i < world.MAX_NPCS and r.world.npcs[tn_i as usize].active ~= 0 and r.world.players[ap_i as usize].plane == r.world.npcs[tn_i as usize].plane then
+							if world.world_can_interact_npc(r.world, ap_i, tn_i) then
+								r.world.players[ap_i as usize].steps.count = 0
+								r.world.players[ap_i as usize].steps.head  = 0
+							else
+								local sh: u32 = r.world.players[ap_i as usize].steps.head
+								local sc_p: u32 = r.world.players[ap_i as usize].steps.count
+								local nx_t: u16 = r.world.npcs[tn_i as usize].x
+								local ny_t: u16 = r.world.npcs[tn_i as usize].y
+								local hits_npc: bool = false
+								if sh < sc_p and r.world.players[ap_i as usize].steps.xs[sh as usize] == nx_t and r.world.players[ap_i as usize].steps.ys[sh as usize] == ny_t then
+									hits_npc = true
+								elseif sh + 1 < sc_p and r.world.players[ap_i as usize].steps.xs[(sh + 1) as usize] == nx_t and r.world.players[ap_i as usize].steps.ys[(sh + 1) as usize] == ny_t then
+									hits_npc = true
+								end
+								if hits_npc then
+									world.world_queue_walk_to_npc(r.world, ap_i, tn_i)
+								end
+							end
+						end
+					end
+					ap_i += 1
+				end
+			end
+
 			world.world_step_tick(r.world)
 
 			// Promote staged sequence numbers only AFTER world_step_tick so S2C_GPI_SYNC + S2C_ORBS_UPDATE are atomically paired

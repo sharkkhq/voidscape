@@ -1275,12 +1275,6 @@ region text
 		s.players[pid].target_npc = npc_idx + 1
 
 		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
-			if w.npcs[nidx].target_player == 0 then
-				w.npcs[nidx].target_player = pid as u16
-				if s.npcs[nidx].attack_cd == 0 then
-					s.npcs[nidx].attack_cd = 2
-				end
-			end
 			if world.world_can_interact_npc(w, pid, nidx) then
 				w.players[pid].steps.count = 0
 				w.players[pid].steps.head  = 0
@@ -2221,7 +2215,10 @@ region text
 							local in_range: bool = true
 							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
 								in_range = world.world_can_interact_npc(w, pid, nidx)
-								if not in_range and w.players[pid].steps.head >= w.players[pid].steps.count then
+								if in_range then
+									w.players[pid].steps.count = 0
+									w.players[pid].steps.head  = 0
+								elseif w.players[pid].steps.head >= w.players[pid].steps.count then
 									if not world.world_queue_walk_to_npc(w, pid, nidx) then
 										p.target_npc = 0
 									end

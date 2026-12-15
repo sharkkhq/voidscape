@@ -669,7 +669,23 @@ region text
         elseif act == inp.ACT_ATTACK then
             verb_s = "Attack"
             tgt_s = "Goblin"
+            if ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                local nd_a: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
+                if nd_a ~= (0 as *const vpak.VpakNpcDef) and nd_a.name[0] ~= 0 then
+                    tgt_s = &nd_a.name[0] as *const u8
+                end
+            end
             tcol = 0xFFFFFF00
+        elseif act == inp.ACT_TAKE and ent.target_kind == inp.TARGET_TILE then
+            verb_s = "Take"
+            tgt_s = examine_mod.item_name(ent.label_id)
+            if ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                local idf_g: *const vpak.VpakItemDef = vpak_scene.vpak_scene_find_item_def(vsc, ent.label_id)
+                if idf_g ~= (0 as *const vpak.VpakItemDef) and idf_g.name[0] ~= 0 then
+                    tgt_s = &idf_g.name[0] as *const u8
+                end
+            end
+            tcol = 0xFFFF9040
         elseif act == inp.ACT_INTERACT then
             if ent.target_kind == inp.TARGET_LOC then
                 if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
@@ -2488,6 +2504,9 @@ region text
                 if b_q8 == 0 then
                     save_p = 1
                 end
+                if slot >= (vpak_scene.VPAK_ANIM_PLAYER_SLASH as u32) then
+                    save_p = save_p | 2 // non-looping clamp_end=1 for 1.0x attack/skilling/emote playback
+                end
                 local body_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, b_q8, save_p, t_ms)
                 vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
                 return
@@ -2598,7 +2617,7 @@ region text
                 if nc.local_player.active ~= 0 and (nc.local_player.prev_x ~= nc.local_player.curr_x or nc.local_player.prev_y ~= nc.local_player.curr_y) then
                     p_moving = true
                 end
-                if nc.hitsplat_active ~= 0 and nc.hitsplat_kind == 1 and ws.now_ns < nc.hitsplat_until_ns then
+                if nc.local_player.anim_kind == 1 and ws.now_ns >= nc.local_player.anim_start_ns and ws.now_ns < nc.local_player.anim_start_ns + 700_000_000 then
                     p_attacking = true
                 end
             end
@@ -2634,9 +2653,7 @@ region text
                 vpak_scene.vpak_render_player_death(rt, cam, ws.vsc, d_ms, &dxf)
             elseif has_assets and ws.assets.has_player ~= 0 then
                 local p_slot_anim: u32 = ws.player_anim_slot as u32
-                if p_attacking then
-                    p_slot_anim = vpak_scene.VPAK_ANIM_PLAYER_SLASH
-                elseif p_slot_anim == vpak_scene.VPAK_ANIM_PLAYER_STAND and p_moving then
+                if p_slot_anim == vpak_scene.VPAK_ANIM_PLAYER_STAND and p_moving then
                     p_slot_anim = vpak_scene.VPAK_ANIM_PLAYER_WALK
                 end
                 draw_rs578_player(rt, cam, ws, &ad, p_slot_anim)
@@ -3807,6 +3824,161 @@ region text
         return ntype ~= NPC_TYPE_COOK
     end
 
+    function push_ground_item_ctx_entries(router: *inp.InputRouter, nc: *const netc.NetClient, walk_tid: u32)
+        if router == (0 as *inp.InputRouter) or nc == (0 as *const netc.NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+            return
+        end
+        local tx: u8 = ((walk_tid >> 6) & 63) as u8
+        local ty: u8 = (walk_tid & 63) as u8
+        local pl: u8 = nc.local_player.plane & 3
+        local gi: u32 = 0
+        while gi < netc.MAX_NET_GROUND_ITEMS do
+            if nc.ground_items[gi as usize].active ~= 0 and nc.ground_items[gi as usize].plane == pl
+                and nc.ground_items[gi as usize].x == tx and nc.ground_items[gi as usize].y == ty then
+                local e_take: inp.ContextMenuEntry
+                e_take.action_code = inp.ACT_TAKE
+                e_take.priority    = inp.PRIO_TAKE
+                e_take.target_kind = inp.TARGET_TILE
+                e_take.target_sub  = 0
+                e_take._pad        = 0
+                e_take.target_id   = gi
+                e_take.label_id    = nc.ground_items[gi as usize].item_id
+                if not inp.ctx_menu_push(router, &e_take) then
+                    break
+                end
+            end
+            gi += 1
+        end
+    end
+
+    function build_world_context_menu(router: *inp.InputRouter, nc: *const netc.NetClient, vsc: *const vpak_scene.VpakScene, rpid: u32, default_walk_tid: u32)
+        local walk_tid: u32 = default_walk_tid
+        local picked_npc: bool = false
+        local npc_id: u32 = 42
+        local picked_loc: bool = false
+        local loc_id: u32 = 0
+        local loc_sub: u8 = 0
+        local have_walk: bool = false
+        if rpid ~= 0 then
+            local rkind: u32 = rpid >> 29
+            local reid: u32 = (rpid >> 12) & 0x1FFFF
+            local rsub: u32 = rpid & 0xFFF
+            if rkind == terr_mod.PICK_TILE then
+                walk_tid = reid
+                have_walk = true
+            elseif rkind == terr_mod.PICK_GROUND_ITEM then
+                if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and reid < netc.MAX_NET_GROUND_ITEMS and nc.ground_items[reid as usize].active ~= 0 then
+                    walk_tid = (((nc.ground_items[reid as usize].x as u32) & 63) << 6) | ((nc.ground_items[reid as usize].y as u32) & 63)
+                    have_walk = true
+                end
+            elseif rkind == terr_mod.PICK_LOC then
+                picked_loc = true
+                loc_id = reid
+                loc_sub = (rsub & 0xFF) as u8
+                if loc_sub == 1 and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.locs ~= (0 as *vpak.VpakLocPlacement) and loc_id >= 1 and ((loc_id - 1) as usize) < vsc.loc_count then
+                    local lp_rc: *const vpak.VpakLocPlacement = &vsc.locs[(loc_id - 1) as usize]
+                    walk_tid = (((lp_rc.x as u32) & 63) << 6) | ((lp_rc.y as u32) & 63)
+                    have_walk = true
+                    local ldef_rc: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, lp_rc.obj_id)
+                    if ldef_rc == (0 as *const vpak.VpakLocDef) or ldef_rc.name[0] == 0 then
+                        picked_loc = false // unnamed ground decor (grass/pebbles) acts as ground tile!
+                    end
+                end
+            elseif rkind == terr_mod.PICK_NPC then
+                picked_npc = true
+                npc_id = reid
+                local ex: u32 = 35
+                local ez: u32 = 30
+                if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
+                    walk_tid = ((ex & 63) << 6) | (ez & 63)
+                else
+                    walk_tid = (35 << 6) | 30
+                end
+                have_walk = true
+            elseif rkind == terr_mod.PICK_PLAYER then
+                local ex: u32 = 0
+                local ez: u32 = 0
+                if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
+                    walk_tid = ((ex & 63) << 6) | (ez & 63)
+                    have_walk = true
+                end
+            end
+        end
+        local resolved_loc_oid: u32 = resolve_loc_target(vsc, loc_id, loc_sub, 0 as *usize)
+        if picked_loc and loc_has_primary_action(vsc, resolved_loc_oid) then
+            local e_loc: inp.ContextMenuEntry
+            e_loc.action_code = inp.ACT_INTERACT
+            e_loc.priority = inp.PRIO_INTERACT
+            e_loc.target_kind = inp.TARGET_LOC
+            e_loc.target_sub = loc_sub
+            e_loc._pad = 0
+            e_loc.target_id = loc_id
+            e_loc.label_id = 0
+            inp.ctx_menu_push(router, &e_loc)
+        end
+        if picked_npc then
+            local ntype: u16 = find_online_npc_type(nc, npc_id)
+            if not npc_is_attackable(vsc, ntype) then
+                local e_talk: inp.ContextMenuEntry
+                e_talk.action_code = inp.ACT_INTERACT
+                e_talk.priority = inp.PRIO_INTERACT
+                e_talk.target_kind = inp.TARGET_NPC
+                e_talk.target_sub = 0
+                e_talk._pad = 0
+                e_talk.target_id = npc_id
+                e_talk.label_id = ntype as u32
+                inp.ctx_menu_push(router, &e_talk)
+            else
+                if inp.ctx_menu_add_attack(router, npc_id, 5, 10) and router.menu_count > 0 then
+                    router.menu[router.menu_count - 1].label_id = ntype as u32
+                end
+            end
+        end
+        if have_walk then
+            push_ground_item_ctx_entries(router, nc, walk_tid)
+            local e_walk: inp.ContextMenuEntry
+            e_walk.action_code = inp.ACT_WALK_HERE
+            e_walk.priority = inp.PRIO_WALK_HERE
+            e_walk.target_kind = inp.TARGET_TILE
+            e_walk.target_sub = 0
+            e_walk._pad = 0
+            e_walk.target_id = walk_tid
+            e_walk.label_id = 0
+            inp.ctx_menu_push(router, &e_walk)
+        end
+        if picked_loc then
+            local e_exam_loc: inp.ContextMenuEntry
+            e_exam_loc.action_code = inp.ACT_EXAMINE
+            e_exam_loc.priority = inp.PRIO_EXAMINE
+            e_exam_loc.target_kind = inp.TARGET_LOC
+            e_exam_loc.target_sub = loc_sub
+            e_exam_loc._pad = 0
+            e_exam_loc.target_id = loc_id
+            e_exam_loc.label_id = 0
+            inp.ctx_menu_push(router, &e_exam_loc)
+        end
+        if picked_npc then
+            local e_exam: inp.ContextMenuEntry
+            e_exam.action_code = inp.ACT_EXAMINE
+            e_exam.priority = inp.PRIO_EXAMINE
+            e_exam.target_kind = inp.TARGET_NPC
+            e_exam.target_sub = 0
+            e_exam._pad = 0
+            e_exam.target_id = npc_id
+            e_exam.label_id = find_online_npc_type(nc, npc_id) as u32
+            inp.ctx_menu_push(router, &e_exam)
+        end
+        local e_cancel: inp.ContextMenuEntry
+        e_cancel.action_code = inp.ACT_CANCEL
+        e_cancel.priority = inp.PRIO_CANCEL
+        e_cancel.target_kind = inp.TARGET_NONE
+        e_cancel.target_sub = 0
+        e_cancel._pad = 0
+        e_cancel.target_id = 0
+        e_cancel.label_id = 0
+        inp.ctx_menu_push(router, &e_cancel)
+    end
+
     // gi_slot_run = (gi_slot & 0xFFFF) | ((run_mode & 1) << 16)
     function begin_online_take_ground_item(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, gi_slot_run: u32, now_ns: u64)
         local gi_idx: u32 = gi_slot_run & 0xFFFF
@@ -4004,22 +4176,21 @@ region text
         local move_sq: f32 = move_dx * move_dx + move_dz * move_dz
         if move_sq > 0.000001 and move_sq <= 16.0 then
             pm.target_yaw = yaw_from_delta(move_dx, move_dz)
-        elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.hitsplat_active ~= 0 and nc.hitsplat_kind == 1 and now_ns < nc.hitsplat_until_ns then
-            local tx: f32 = nc.hitsplat_x
-            local tz: f32 = nc.hitsplat_z
+        elseif nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.combat_target_npc > 0 then
+            local tid_c: u16 = nc.combat_target_npc - 1
             local fi: u32 = 0
             while fi < netc.MAX_NET_NPCS do
-                if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == (nc.hitsplat_npc as u16) then
-                    tx = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_x, nc.npcs[fi as usize].curr_x, nc.npcs[fi as usize].step_tick_ns, now_ns)
-                    tz = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_y, nc.npcs[fi as usize].curr_y, nc.npcs[fi as usize].step_tick_ns, now_ns)
+                if nc.npcs[fi as usize].active ~= 0 and nc.npcs[fi as usize].entity_id == tid_c then
+                    local tx: f32 = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_x, nc.npcs[fi as usize].curr_x, nc.npcs[fi as usize].step_tick_ns, now_ns)
+                    local tz: f32 = netc.net_client_interp_f32(nc.npcs[fi as usize].prev_y, nc.npcs[fi as usize].curr_y, nc.npcs[fi as usize].step_tick_ns, now_ns)
+                    local fdx: f32 = tx - pm.x
+                    local fdz: f32 = tz - pm.z
+                    if fdx * fdx + fdz * fdz > 0.0001 and fdx * fdx + fdz * fdz < 144.0 then
+                        pm.target_yaw = yaw_from_delta(fdx, fdz)
+                    end
                     break
                 end
                 fi += 1
-            end
-            local fdx: f32 = tx - pm.x
-            local fdz: f32 = tz - pm.z
-            if fdx * fdx + fdz * fdz > 0.0001 and fdx * fdx + fdz * fdz < 144.0 then
-                pm.target_yaw = yaw_from_delta(fdx, fdz)
             end
         end
         pm.yaw = step_yaw_smooth(pm.yaw, pm.target_yaw, dt_s)
@@ -4117,8 +4288,10 @@ region text
         local slot: u8 = base_slot
         local t_ms: u32 = ((now_ns / 1000000) & 0xFFFFFFFF) as u32
         if moving ~= 0 then
-            // Moving cancels any active emote/action cleanly just like RS2
-            pa.oneshot_until = 0
+            // Moving cancels emotes/skilling cleanly like RS2; keep combat slash if arrival slide overlaps first swing
+            if pa.oneshot_slot ~= (vpak_scene.VPAK_ANIM_PLAYER_SLASH as u8) then
+                pa.oneshot_until = 0
+            end
             if pa.run_mode ~= 0 then
                 slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
             else
@@ -4705,8 +4878,10 @@ region text
         end
 
         local last_hit_count: u32 = 0
+        local last_local_atk_seq: u32 = 0
         if nc ~= (0 as *netc.NetClient) then
             last_hit_count = nc.hit_count
+            last_local_atk_seq = nc.local_atk_seq
         end
 
         local mesh_cache_mem: *u8 = vm.alloc_rw(MESH_CACHE_ALLOC_BYTES)
@@ -4794,6 +4969,12 @@ region text
                     end
                 end
                 drain_net_events(nc, &net_drain)
+                if nc.local_atk_seq ~= last_local_atk_seq then
+                    last_local_atk_seq = nc.local_atk_seq
+                    local slash_ms: u32 = vpak_scene.vpak_anim_duration_ms(vsc as *const vpak_scene.VpakScene, vpak_scene.VPAK_ANIM_PLAYER_SLASH)
+                    if slash_ms < 300 then slash_ms = 300 elseif slash_ms > 900 then slash_ms = 900 end
+                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_SLASH, slash_ms, now_ns)
+                end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
                     local hx: f32 = nc.hitsplat_x
@@ -5019,116 +5200,12 @@ region text
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             local ev_xy: u64 = fb.pack_cursor(ev.a, ev.b)
                             local picked_item: bool = build_item_context_menu(&router, &hud, ev_xy, hud_state as *const hud_mod.HudState, &ui_st as *const uiviews.UiState, nc as *const netc.NetClient)
-                            local walk_tid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
-                            local picked_npc: bool = false
-                            local npc_id: u32 = 42
-                            local picked_loc: bool = false
-                            local loc_id: u32 = 0
-                            local loc_sub: u8 = 0
-                            local have_walk: bool = false
+                            local rpid: u32 = 0
                             if not picked_item and ui_st.modal_kind == uiviews.MODAL_NONE and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
-                                local rpid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
-                                local rkind: u32 = rpid >> 29
-                                local reid: u32 = (rpid >> 12) & 0x1FFFF
-                                local rsub: u32 = rpid & 0xFFF
-                                if rkind == terr_mod.PICK_TILE then
-                                    walk_tid = reid
-                                    have_walk = true
-                                elseif rkind == terr_mod.PICK_LOC then
-                                    picked_loc = true
-                                    loc_id = reid
-                                    loc_sub = (rsub & 0xFF) as u8
-                                elseif rkind == terr_mod.PICK_NPC then
-                                    picked_npc = true
-                                    npc_id = reid
-                                    local ex: u32 = 35
-                                    local ez: u32 = 30
-                                    if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
-                                        walk_tid = ((ex & 63) << 6) | (ez & 63)
-                                    else
-                                        walk_tid = (35 << 6) | 30
-                                    end
-                                    have_walk = true
-                                elseif rkind == terr_mod.PICK_PLAYER then
-                                    local ex: u32 = 0
-                                    local ez: u32 = 0
-                                    if resolve_online_entity_tile(nc, rkind, reid, &ex, &ez) then
-                                        walk_tid = ((ex & 63) << 6) | (ez & 63)
-                                        have_walk = true
-                                    end
-                                end
+                                rpid = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
                             end
-                            local resolved_loc_oid: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, loc_id, loc_sub, 0 as *usize)
-                            if picked_loc and loc_has_primary_action(vsc as *const vpak_scene.VpakScene, resolved_loc_oid) then
-                                local e_loc: inp.ContextMenuEntry
-                                e_loc.action_code = inp.ACT_INTERACT
-                                e_loc.priority = inp.PRIO_INTERACT
-                                e_loc.target_kind = inp.TARGET_LOC
-                                e_loc.target_sub = loc_sub
-                                e_loc._pad = 0
-                                e_loc.target_id = loc_id
-                                e_loc.label_id = 0
-                                inp.ctx_menu_push(&router, &e_loc)
-                            end
-                            if picked_npc then
-                                local ntype: u16 = find_online_npc_type(nc, npc_id)
-                                if not npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype) then
-                                    local e_talk: inp.ContextMenuEntry
-                                    e_talk.action_code = inp.ACT_INTERACT
-                                    e_talk.priority = inp.PRIO_INTERACT
-                                    e_talk.target_kind = inp.TARGET_NPC
-                                    e_talk.target_sub = 0
-                                    e_talk._pad = 0
-                                    e_talk.target_id = npc_id
-                                    e_talk.label_id = ntype as u32
-                                    inp.ctx_menu_push(&router, &e_talk)
-                                else
-                                    inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
-                                end
-                            end
-                            if have_walk then
-                                local e_walk: inp.ContextMenuEntry
-                                e_walk.action_code = inp.ACT_WALK_HERE
-                                e_walk.priority = inp.PRIO_WALK_HERE
-                                e_walk.target_kind = inp.TARGET_TILE
-                                e_walk.target_sub = 0
-                                e_walk._pad = 0
-                                e_walk.target_id = walk_tid
-                                e_walk.label_id = 0
-                                inp.ctx_menu_push(&router, &e_walk)
-                            end
-                            if picked_loc then
-                                local e_exam_loc: inp.ContextMenuEntry
-                                e_exam_loc.action_code = inp.ACT_EXAMINE
-                                e_exam_loc.priority = inp.PRIO_EXAMINE
-                                e_exam_loc.target_kind = inp.TARGET_LOC
-                                e_exam_loc.target_sub = loc_sub
-                                e_exam_loc._pad = 0
-                                e_exam_loc.target_id = loc_id
-                                e_exam_loc.label_id = 0
-                                inp.ctx_menu_push(&router, &e_exam_loc)
-                            end
-                            if picked_npc then
-                                local e_exam: inp.ContextMenuEntry
-                                e_exam.action_code = inp.ACT_EXAMINE
-                                e_exam.priority = inp.PRIO_EXAMINE
-                                e_exam.target_kind = inp.TARGET_NPC
-                                e_exam.target_sub = 0
-                                e_exam._pad = 0
-                                e_exam.target_id = npc_id
-                                e_exam.label_id = find_online_npc_type(nc, npc_id) as u32
-                                inp.ctx_menu_push(&router, &e_exam)
-                            end
-
-                            local e_cancel: inp.ContextMenuEntry
-                            e_cancel.action_code = inp.ACT_CANCEL
-                            e_cancel.priority = inp.PRIO_CANCEL
-                            e_cancel.target_kind = inp.TARGET_NONE
-                            e_cancel.target_sub = 0
-                            e_cancel._pad = 0
-                            e_cancel.target_id = 0
-                            e_cancel.label_id = 0
-                            inp.ctx_menu_push(&router, &e_cancel)
+                            local def_wtid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
+                            build_world_context_menu(&router, nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, rpid, def_wtid)
 
                             inp.ctx_menu_sort_and_open(&router, ev.a, ev.b, cur_w as i32, cur_h as i32)
                             local want_mw: i32 = measure_context_menu_width(&router, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene)
@@ -5142,6 +5219,13 @@ region text
                                 local act: u16 = router.menu[ridx].action_code
                                 if router.menu[ridx].target_kind == inp.TARGET_ITEM and act ~= inp.ACT_EXAMINE then
                                     exec_item_menu_action(&router.menu[ridx], nc, &ui_st, &anim_ctrl, now_ns, chat_log)
+                                elseif act == inp.ACT_TAKE and router.menu[ridx].target_kind == inp.TARGET_TILE then
+                                    click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                                        local gpk: u32 = (router.menu[ridx].target_id & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16)
+                                        begin_online_take_ground_item(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, gpk, now_ns)
+                                        player_target_yaw = pm.target_yaw
+                                    end
                                 elseif act == inp.ACT_WALK_HERE and router.menu[ridx].target_kind == inp.TARGET_TILE then
                                     local pt: u32 = router.menu[ridx].target_id
                                     local wtx: u32 = (pt >> 6) & 63
