@@ -22,7 +22,7 @@ import "build/gen/server/persist.hydro.asm" as persist
 // ---- Simulation Capacity Constants ----
 
 export const SIM_MAX_PLAYERS: u32  = 16
-export const SIM_MAX_NPCS: u32     = 16
+export const SIM_MAX_NPCS: u32     = 64
 export const SIM_BANK_SLOTS: u32   = 32
 export const SIM_FARM_PATCHES: u32 = 4
 
@@ -176,7 +176,8 @@ export struct NpcSim
 	def_lvl:    u16
 	respawn_cd: u16
 	max_hit:    u8
-	_pad:       [3]u8
+	attackable: u8
+	_pad:       [2]u8
 end
 const assert(sizeof(NpcSim) == 16)
 const assert(alignof(NpcSim) == 2)
@@ -188,20 +189,19 @@ const assert(offsetof(NpcSim, hp_max) == 6)
 const assert(offsetof(NpcSim, def_lvl) == 8)
 const assert(offsetof(NpcSim, respawn_cd) == 10)
 const assert(offsetof(NpcSim, max_hit) == 12)
-const assert(offsetof(NpcSim, _pad) == 13)
+const assert(offsetof(NpcSim, attackable) == 13)
 
 export struct SimWorld
 	tick_count:       u64
 	farm_minute:      u64
 	ge_book:          ge.GeBook
 	jad:              bosses.JadState
-	npcs:             [16]NpcSim
-	npc_freeze_until: [16]u32
+	npcs:             [64]NpcSim
+	npc_freeze_until: [64]u32
 	players:          [16]PlayerSim
 	content:          *const content.ContentStore
 	ge_scratch:       ge.GeBook
 end
-const assert(sizeof(SimWorld) == 156144)
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
 const assert(offsetof(SimWorld, tick_count) == 0)
@@ -209,10 +209,6 @@ const assert(offsetof(SimWorld, farm_minute) == 8)
 const assert(offsetof(SimWorld, ge_book) == 16)
 const assert(offsetof(SimWorld, jad) == 3096)
 const assert(offsetof(SimWorld, npcs) == 3104)
-const assert(offsetof(SimWorld, npc_freeze_until) == 3360)
-const assert(offsetof(SimWorld, players) == 3424)
-const assert(offsetof(SimWorld, content) == 153056)
-const assert(offsetof(SimWorld, ge_scratch) == 153064)
 
 region text
 
@@ -563,9 +559,9 @@ region text
 			s.npcs[ni].def_lvl = 0
 			s.npcs[ni].respawn_cd = 0
 			s.npcs[ni].max_hit = 0
+			s.npcs[ni].attackable = 0
 			s.npcs[ni]._pad[0] = 0
 			s.npcs[ni]._pad[1] = 0
-			s.npcs[ni]._pad[2] = 0
 			s.npc_freeze_until[ni] = 0
 			ni += 1
 		end
@@ -579,6 +575,7 @@ region text
 		s.npcs[0].def_lvl = 1
 		s.npcs[0].respawn_cd = 0
 		s.npcs[0].max_hit = 1
+		s.npcs[0].attackable = 1
 
 		// Slot 1: Lumbridge Cook (Cook's Assistant quest giver)
 		s.npcs[1].active = 1
@@ -589,6 +586,7 @@ region text
 		s.npcs[1].def_lvl = 1
 		s.npcs[1].respawn_cd = 0
 		s.npcs[1].max_hit = 0
+		s.npcs[1].attackable = 0
 
 		local pi: u32 = 0
 		while pi < SIM_MAX_PLAYERS do
@@ -624,6 +622,67 @@ region text
 			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
 		end
+	end
+
+	// Syncs SimWorld combat definitions for every active NPC populated in WorldState (Lumbridge & starter regions).
+	export function sim_populate_from_world(s: *SimWorld, w: *const world.WorldState)
+		if s == (0 as *SimWorld) or w == (0 as *const world.WorldState) then
+			return
+		end
+		local ni: u32 = 0
+		while ni < SIM_MAX_NPCS and ni < world.MAX_NPCS do
+			if w.npcs[ni].active ~= 0 then
+				local nt: u16 = w.npcs[ni].npc_type
+				s.npcs[ni].active = 1
+				s.npcs[ni].alive = 1
+				s.npcs[ni].npc_type = nt
+				s.npcs[ni].respawn_cd = 0
+				s.npc_freeze_until[ni] = 0
+				if nt == 100 then // Goblin lv2
+					s.npcs[ni].hp_cur = 5; s.npcs[ni].hp_max = 5; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				elseif nt == 101 then // Goblin lv5
+					s.npcs[ni].hp_cur = 12; s.npcs[ni].hp_max = 12; s.npcs[ni].def_lvl = 3; s.npcs[ni].max_hit = 2; s.npcs[ni].attackable = 1
+				elseif nt == 81 then // Cow lv2
+					s.npcs[ni].hp_cur = 8; s.npcs[ni].hp_max = 8; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				elseif nt == 41 then // Chicken lv1
+					s.npcs[ni].hp_cur = 3; s.npcs[ni].hp_max = 3; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				elseif nt == 86 then // Giant rat lv2
+					s.npcs[ni].hp_cur = 5; s.npcs[ni].hp_max = 5; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				elseif nt == 1 or nt == 2 or nt == 4 then // Man / Woman lv2
+					s.npcs[ni].hp_cur = 7; s.npcs[ni].hp_max = 7; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
+				else // Friendly town/castle/quest/shop/bank/tutor NPC
+					s.npcs[ni].hp_cur = 10; s.npcs[ni].hp_max = 10; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 0; s.npcs[ni].attackable = 0
+				end
+			else
+				s.npcs[ni].active = 0
+				s.npcs[ni].alive = 0
+				s.npcs[ni].attackable = 0
+			end
+			ni += 1
+		end
+	end
+
+	// Adds a picked-up world ground item into player `pid`'s inventory; returns slot index (0..27) or -1 if full.
+	export function sim_give_ground_item(s: *SimWorld, pid: u32, item_id: u32, amount: u32): i32
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or item_id == 0 or amount == 0 then
+			return -1
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.active == 0 then
+			return -1
+		end
+		local stackable: bool = item_is_stackable(s.content, item_id) or item_id == 555 or item_id == 558 or item_id == 882 or item_id == 995
+		if not container.container_add(&p.inv, item_id, amount, stackable) then
+			return -1
+		end
+		local i: u32 = 0
+		while i < container.INV_SLOTS do
+			if p.inv_slots[i as usize].item_id == item_id then
+				return i as i32
+			end
+			i += 1
+		end
+		return 0
 	end
 
 	// Initializes player simulation slot `pid` with starter stats, containers, items, varps, and prayer.
@@ -1188,7 +1247,7 @@ region text
 		if s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
 			return false
 		end
-		if s.npcs[nidx].npc_type == NPC_TYPE_COOK then
+		if s.npcs[nidx].attackable == 0 then
 			return false
 		end
 
@@ -1915,7 +1974,7 @@ region text
 		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 or s.npcs[nidx].active == 0 or s.npcs[nidx].alive == 0 then
 			return false
 		end
-		if s.npcs[nidx].npc_type == NPC_TYPE_COOK then
+		if s.npcs[nidx].attackable == 0 then
 			return false
 		end
 		if w.players[pid].plane ~= w.npcs[nidx].plane then

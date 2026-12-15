@@ -65,7 +65,7 @@ export struct ConnSlot
 	state:             u8
 	bank_open:         u8
 	known_players:     u16
-	known_npcs:        u16
+	_old_nmask_pad:    u16
 	dirty_appearances: u16
 	hs:                noise.NoiseState
 	tx:                noise.NoiseCipher
@@ -92,8 +92,9 @@ export struct ConnSlot
 	latched_meta:      u32
 	pend_loc_xy_pl:    u32
 	_latch_pad:        u32
+	known_npcs:        u64
 end
-const assert(sizeof(ConnSlot) == 9320)
+const assert(sizeof(ConnSlot) == 9328)
 const assert(alignof(ConnSlot) == 8)
 const assert(offsetof(ConnSlot, fd) == 0)
 const assert(offsetof(ConnSlot, deadline_ns) == 8)
@@ -102,7 +103,6 @@ const assert(offsetof(ConnSlot, pid) == 24)
 const assert(offsetof(ConnSlot, rx_len) == 28)
 const assert(offsetof(ConnSlot, state) == 32)
 const assert(offsetof(ConnSlot, known_players) == 34)
-const assert(offsetof(ConnSlot, known_npcs) == 36)
 const assert(offsetof(ConnSlot, hs) == 40)
 const assert(offsetof(ConnSlot, tx) == 368)
 const assert(offsetof(ConnSlot, rx) == 416)
@@ -136,7 +136,7 @@ export struct Reactor
 	sig_fd:             i64
 	hot_lua_buf:        [4096]u8
 end
-const assert(sizeof(Reactor) == 146088)
+const assert(sizeof(Reactor) == 146208)
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
@@ -369,6 +369,87 @@ region text
 		elseif run_ov == proto.RUN_OVERRIDE_RUN then
 			w.players[pid].run_enabled = 1
 		end
+	end
+
+	function send_ground_item_one(r: *Reactor, slot: *ConnSlot, slot_idx: u32, gi_idx: u32): bool
+		if r.world == (0 as *world.WorldState) or gi_idx >= world.MAX_GROUND_ITEMS then
+			return true
+		end
+		local g: *const world.GroundItemSlot = &r.world.ground_items[gi_idx as usize]
+		local buf: [12]u8
+		buf[0]  = (gi_idx & 0xFF) as u8
+		buf[1]  = ((gi_idx >> 8) & 0xFF) as u8
+		buf[2]  = g.x
+		buf[3]  = g.y
+		buf[4]  = g.plane
+		buf[5]  = g.active
+		local amt16: u16 = g.amount as u16
+		if g.amount > 65535 then amt16 = 65535 end
+		buf[6]  = (amt16 & 0xFF) as u8
+		buf[7]  = ((amt16 >> 8) & 0xFF) as u8
+		buf[8]  = (g.item_id & 0xFF) as u8
+		buf[9]  = ((g.item_id >> 8) & 0xFF) as u8
+		buf[10] = ((g.item_id >> 16) & 0xFF) as u8
+		buf[11] = ((g.item_id >> 24) & 0xFF) as u8
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_GROUND_ITEMS, &buf[0], 12)
+	end
+
+	function send_ground_items_snapshot(r: *Reactor, slot: *ConnSlot, slot_idx: u32): bool
+		if r.world == (0 as *world.WorldState) or r.world.ground_item_count == 0 then
+			return true
+		end
+		local buf: [480]u8
+		local blen: usize = 0
+		local gi: u32 = 0
+		while gi < r.world.ground_item_count and gi < world.MAX_GROUND_ITEMS do
+			local g: *const world.GroundItemSlot = &r.world.ground_items[gi as usize]
+			if g.active ~= 0 and g.item_id ~= 0 then
+				if blen + 12 > 480 then
+					if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GROUND_ITEMS, &buf[0], blen) then
+						return false
+					end
+					blen = 0
+				end
+				buf[blen + 0]  = (gi & 0xFF) as u8
+				buf[blen + 1]  = ((gi >> 8) & 0xFF) as u8
+				buf[blen + 2]  = g.x
+				buf[blen + 3]  = g.y
+				buf[blen + 4]  = g.plane
+				buf[blen + 5]  = g.active
+				local amt16: u16 = g.amount as u16
+				if g.amount > 65535 then amt16 = 65535 end
+				buf[blen + 6]  = (amt16 & 0xFF) as u8
+				buf[blen + 7]  = ((amt16 >> 8) & 0xFF) as u8
+				buf[blen + 8]  = (g.item_id & 0xFF) as u8
+				buf[blen + 9]  = ((g.item_id >> 8) & 0xFF) as u8
+				buf[blen + 10] = ((g.item_id >> 16) & 0xFF) as u8
+				buf[blen + 11] = ((g.item_id >> 24) & 0xFF) as u8
+				blen += 12
+			end
+			gi += 1
+		end
+		if blen > 0 then
+			return send_noise_pkt(r, slot, slot_idx, proto.S2C_GROUND_ITEMS, &buf[0], blen)
+		end
+		return true
+	end
+
+	function broadcast_ground_item(r: *Reactor, gi_idx: u32, skip_err_idx: u32): i32
+		local ci: u32 = 0
+		while ci < MAX_CONNS do
+			if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+				local cslot: *ConnSlot = &r.conns[ci as usize]
+				if not send_ground_item_one(r, cslot, ci, gi_idx) then
+					if ci == skip_err_idx then
+						return -1
+					else
+						conn_close(r, ci)
+					end
+				end
+			end
+			ci += 1
+		end
+		return 1
 	end
 
 	function send_player_orbs(r: *Reactor, slot: *ConnSlot, slot_idx: u32, w: *const world.WorldState, pid: u32): bool
@@ -899,10 +980,10 @@ region text
 			end
 		end
 
-		local sync_buf: [256]u8
+		local sync_buf: [480]u8
 		local new_pmask: u16 = 0
 		if burst_ok then
-			local glen: usize = world.world_build_gpi_masked(w, pid, 0, &new_pmask, &sync_buf[0], 256)
+			local glen: usize = world.world_build_gpi_masked(w, pid, 0, &new_pmask, &sync_buf[0], 480)
 			if glen > 0 then
 				if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
 					burst_ok = false
@@ -910,9 +991,9 @@ region text
 			end
 		end
 
-		local new_nmask: u16 = 0
+		local new_nmask: u64 = 0
 		if burst_ok then
-			local nlen: usize = world.world_build_gni_masked(w, pid, 0, &new_nmask, &sync_buf[0], 256)
+			local nlen: usize = world.world_build_gni_masked(w, pid, 0, &new_nmask, &sync_buf[0], 480)
 			if nlen > 0 then
 				if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
 					burst_ok = false
@@ -957,6 +1038,11 @@ region text
 				di += 1
 			end
 		end
+		if burst_ok then
+			if not send_ground_items_snapshot(r, slot, slot_idx) then
+				burst_ok = false
+			end
+		end
 
 		if not burst_ok then
 			if r.sim ~= (0 as *gameplay.SimWorld) then
@@ -989,14 +1075,32 @@ region text
 	end
 
 	function execute_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, op: u8): i32
-		if op == 1 then
-			// Approach/open dialogue without advancing quest stage
+		local ntype: u16 = 0
+		if r.world ~= (0 as *world.WorldState) and (npc_idx as u32) < world.MAX_NPCS then
+			ntype = r.world.npcs[npc_idx as usize].npc_type
+		end
+		if op == 1 and ntype == world.NPC_TYPE_COOK then
+			// Approach/open Cook's Assistant dialogue without advancing quest stage
 			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_DIALOGUE) then
 				return -1
 			end
 			return 1
 		end
-		if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 then
+		if ntype == 5913 then
+			// Lumbridge Castle Banker opens Bank modal
+			slot.bank_open = 1
+			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_BANK) then
+				return -1
+			end
+			return 1
+		end
+		if ntype == 43 then
+			if not send_chat_msg(r, slot, slot_idx, "Baa! The sheep happily grazes in the Lumbridge pen.") then
+				return -1
+			end
+			return 1
+		end
+		if r.sim ~= (0 as *gameplay.SimWorld) and r.qvm ~= (0 as *qvm_mod.QuestVm) and npc_idx == 1 and ntype == world.NPC_TYPE_COOK then
 			local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 			local cur_stage: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_COOKS_ASSISTANT)
 			local has_egg: bool = cont.container_count(&ps.inv, gameplay.ITEM_EGG) >= 1
@@ -1054,6 +1158,98 @@ region text
 					end
 				end
 			end
+		elseif ntype ~= world.NPC_TYPE_COOK then
+			// Friendly Lumbridge NPC dialogue (Kahlua region_vm first, then authentic fallback greetings)
+			local said: bool = false
+			if r.rvm ~= (0 as *region_vm.RegionVm) and r.world ~= (0 as *world.WorldState) then
+				local p_t: *const world.PlayerSlot = &r.world.players[slot.pid as usize]
+				local pos_pk: u64 = region_vm.region_pack_pos(3200 + (p_t.x as u32), 3200 + (p_t.y as u32), p_t.plane as u32)
+				local nres: region_vm.RegionActionResult
+				if region_vm.region_vm_on_npc_talk(r.rvm, ntype as u32, pos_pk, &nres) and nres.msg[0] ~= 0 then
+					if not send_chat_msg(r, slot, slot_idx, &nres.msg[0]) then return -1 end
+					said = true
+				end
+			end
+			if not said then
+				local line: *const u8 = "Hello there, adventurer! Welcome to Lumbridge."
+				if ntype == 0 then
+					line = "Hans: Hello! I've been patrolling Lumbridge Castle courtyard for years."
+				elseif ntype == 741 then
+					line = "Duke Horacio: Greetings! Lumbridge is under my protection."
+				elseif ntype == 456 then
+					line = "Father Aereck: Welcome to the church of Saradomin."
+				elseif ntype == 519 then
+					line = "Bob: Welcome to Bob's Brilliant Axes! Best hatchets in Misthalin."
+				elseif ntype == 520 or ntype == 521 then
+					line = "Shopkeeper: Welcome to the Lumbridge General Store!"
+				elseif ntype == 2244 then
+					line = "Lumbridge Sage: The Castle Bank is upstairs, and goblins roam east of the river."
+				elseif ntype == 2238 then
+					line = "Donie: Beautiful day in Lumbridge Courtyard, isn't it?"
+				elseif ntype == 705 then
+					line = "Harlan: Keep your sword sharp and your shield raised, adventurer!"
+				elseif ntype == 4707 then
+					line = "Mikasi: Mind and Water runes can be found around Lumbridge Castle."
+				elseif ntype == 4906 then
+					line = "Wilfred: Grab a hatchet and chop the trees around Lumbridge!"
+				elseif ntype == 1 or ntype == 2 or ntype == 4 then
+					line = "Citizen: Good day to you, traveller!"
+				end
+				if not send_chat_msg(r, slot, slot_idx, line) then return -1 end
+			end
+		end
+		return 1
+	end
+
+	function execute_take_ground_item(r: *Reactor, slot: *ConnSlot, slot_idx: u32, gi_idx: u32): i32
+		if r.world == (0 as *world.WorldState) or r.sim == (0 as *gameplay.SimWorld) or gi_idx >= world.MAX_GROUND_ITEMS then
+			return 1
+		end
+		local g: *world.GroundItemSlot = &r.world.ground_items[gi_idx as usize]
+		if g.active == 0 or g.item_id == 0 then
+			return 1
+		end
+		local inv_slot: i32 = gameplay.sim_give_ground_item(r.sim, slot.pid, g.item_id, g.amount)
+		if inv_slot < 0 then
+			if not send_chat_msg(r, slot, slot_idx, "Your inventory is too full to hold any more.") then
+				return -1
+			end
+			return 1
+		end
+		g.active = 0
+		g.respawn_cd = g.respawn_ticks
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		if not send_container_slot(r, slot_idx, gameplay.CONT_INV, inv_slot as u8, ps.inv_slots[inv_slot as usize].item_id, ps.inv_slots[inv_slot as usize].amount) then
+			return -1
+		end
+		return broadcast_ground_item(r, gi_idx, slot_idx)
+	end
+
+	function handle_take_ground_item(r: *Reactor, slot: *ConnSlot, slot_idx: u32, gi_idx: u32): i32
+		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS or gi_idx >= world.MAX_GROUND_ITEMS then
+			return 1
+		end
+		local g: *const world.GroundItemSlot = &r.world.ground_items[gi_idx as usize]
+		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+		slot.pend_kind = 0
+		if g.active == 0 or g.plane ~= p.plane then
+			return 1
+		end
+		local dx: u32 = abs_diff_u32(p.x as u32, g.x as u32)
+		local dy: u32 = abs_diff_u32(p.y as u32, g.y as u32)
+		if dx == 0 and dy == 0 then
+			p.steps.count = 0
+			p.steps.head  = 0
+			return execute_take_ground_item(r, slot, slot_idx, gi_idx)
+		end
+		if world.world_queue_walk(r.world, slot.pid, g.x as u16, g.y as u16, p.run_enabled) then
+			slot.pend_kind = 4
+			slot.pend_opt  = 0
+			slot.pend_id   = gi_idx
+			return 1
+		end
+		if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
+			return -1
 		end
 		return 1
 	end
@@ -1482,7 +1678,7 @@ region text
 					if not send_skill_update(r, slot, slot_idx, 3, ps.base_lvl[3], ps.xp[3]) then
 						return -1
 					end
-					local sync_buf: [256]u8
+					local sync_buf: [480]u8
 					local ci: u32 = 0
 					while ci < MAX_CONNS do
 						if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
@@ -1492,8 +1688,8 @@ region text
 								send_ok = false
 							end
 							if send_ok and hit.target_hp == 0 then
-								local new_nmask: u16 = 0
-								local nlen: usize = world.world_build_gni_masked(r.world, cslot.pid, cslot.known_npcs, &new_nmask, &sync_buf[0], 256)
+								local new_nmask: u64 = 0
+								local nlen: usize = world.world_build_gni_masked(r.world, cslot.pid, cslot.known_npcs, &new_nmask, &sync_buf[0], 480)
 								if nlen > 0 then
 									if not send_noise_pkt(r, cslot, ci, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
 										send_ok = false
@@ -1973,6 +2169,19 @@ region text
 				local iid: u32  = (rx_pt[poff + 4] as u32) | ((rx_pt[poff + 5] as u32) << 8) | ((rx_pt[poff + 6] as u32) << 16) | ((rx_pt[poff + 7] as u32) << 24)
 				local packed_op: u32 = (cid as u32) | ((cslot as u32) << 8) | ((act as u32) << 16)
 				return handle_item_action(r, slot, idx, packed_op, iid)
+			elseif hdr.opcode == proto.C2S_TAKE_GROUND_ITEM then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 8 then
+					return -1
+				end
+				local gi_idx: u32 = ((rx_pt[poff + 0] as u16) | ((rx_pt[poff + 1] as u16) << 8)) as u32
+				local run_ov: u8  = rx_pt[poff + 5] & 3
+				local seq: u8     = rx_pt[poff + 6]
+				if seq ~= 0 then
+					slot.staged_walk_seq = seq
+				end
+				slot.latched_kind = LATCH_NONE
+				apply_run_override(r.world, slot.pid, run_ov)
+				return handle_take_ground_item(r, slot, idx, gi_idx)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -2444,6 +2653,32 @@ region text
 								conn_close(r, pi_arr)
 							end
 						end
+					elseif aslot.pend_kind == 4 then
+						local gi_p: u32 = aslot.pend_id
+						local ap_g: *const world.PlayerSlot = &r.world.players[apid]
+						if gi_p >= world.MAX_GROUND_ITEMS or r.world.ground_items[gi_p as usize].active == 0 or r.world.ground_items[gi_p as usize].plane ~= ap_g.plane then
+							aslot.pend_kind = 0
+						else
+							local gx_p: u32 = r.world.ground_items[gi_p as usize].x as u32
+							local gy_p: u32 = r.world.ground_items[gi_p as usize].y as u32
+							local gdx: u32 = abs_diff_u32(ap_g.x as u32, gx_p)
+							local gdy: u32 = abs_diff_u32(ap_g.y as u32, gy_p)
+							if gdx == 0 and gdy == 0 then
+								aslot.pend_kind = 0
+								if execute_take_ground_item(r, aslot, pi_arr, gi_p) < 0 then
+									conn_close(r, pi_arr)
+								end
+							elseif ap_g.steps.head >= ap_g.steps.count then
+								aslot.pend_kind = 0
+								if gdx + gdy == 1 then
+									if execute_take_ground_item(r, aslot, pi_arr, gi_p) < 0 then
+										conn_close(r, pi_arr)
+									end
+								elseif not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
+									conn_close(r, pi_arr)
+								end
+							end
+						end
 					end
 				end
 				pi_arr += 1
@@ -2471,7 +2706,9 @@ region text
 				r.next_tick_ns = now_ns + r.tick_ns
 			end
 
-			local sync_buf: [256]u8
+			local sync_buf: [480]u8
+			local gi_dirty: u64 = r.world.ground_dirty_mask
+			r.world.ground_dirty_mask = 0
 			i = 0
 			while i < MAX_CONNS do
 				if r.conns[i as usize].state == CONN_IN_WORLD and r.conns[i as usize].pid ~= 0 then
@@ -2479,7 +2716,7 @@ region text
 					local ok: bool = true
 
 					local new_pmask: u16 = 0
-					local glen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pmask, &sync_buf[0], 256)
+					local glen: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pmask, &sync_buf[0], 480)
 					if glen > 0 then
 						if not send_noise_pkt(r, slot, i, proto.S2C_GPI_SYNC, &sync_buf[0], glen) then
 							ok = false
@@ -2488,8 +2725,8 @@ region text
 
 					if ok then
 						slot.known_players = new_pmask
-						local new_nmask: u16 = 0
-						local nlen: usize = world.world_build_gni_masked(r.world, slot.pid, slot.known_npcs, &new_nmask, &sync_buf[0], 256)
+						local new_nmask: u64 = 0
+						local nlen: usize = world.world_build_gni_masked(r.world, slot.pid, slot.known_npcs, &new_nmask, &sync_buf[0], 480)
 						if nlen > 0 then
 							if not send_noise_pkt(r, slot, i, proto.S2C_GNI_SYNC, &sync_buf[0], nlen) then
 								ok = false
@@ -2497,6 +2734,18 @@ region text
 						end
 						if ok then
 							slot.known_npcs = new_nmask
+						end
+					end
+
+					if ok and gi_dirty ~= 0 then
+						local gbi: u32 = 0
+						while gbi < world.MAX_GROUND_ITEMS and ok do
+							if (gi_dirty & ((1 as u64) << (gbi as u64))) ~= 0 then
+								if not send_ground_item_one(r, slot, i, gbi) then
+									ok = false
+								end
+							end
+							gbi += 1
 						end
 					end
 

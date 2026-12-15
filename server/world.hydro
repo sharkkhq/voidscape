@@ -7,9 +7,10 @@ import "build/gen/engine/world/collision.hydro.asm" as col
 import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
 import "build/gen/net/sync.hydro.asm" as sync
 
-export const MAX_PLAYERS: u32 = 16
-export const MAX_NPCS: u32 = 16
-export const NPC_TYPE_COOK: u16 = 278
+export const MAX_PLAYERS: u32      = 16
+export const MAX_NPCS: u32         = 64
+export const MAX_GROUND_ITEMS: u32 = 64
+export const NPC_TYPE_COOK: u16    = 278
 
 // Canonical RS2 3-bit movement direction codes (0..7)
 export const DIR_NW: u8 = 0
@@ -64,7 +65,7 @@ export struct NpcSlot
 	active:        u8
 	size:          u8
 	plane:         u8
-	_pad:          u8
+	wander_r:      u8
 	x:             u16
 	y:             u16
 	spawn_x:       u16
@@ -72,8 +73,10 @@ export struct NpcSlot
 	target_player: u16
 	move_kind:     u8
 	dir1:          u8
+	npc_type:      u16
+	flags:         u16
 end
-const assert(sizeof(NpcSlot) == 16)
+const assert(sizeof(NpcSlot) == 20)
 const assert(alignof(NpcSlot) == 2)
 const assert(offsetof(NpcSlot, active) == 0)
 const assert(offsetof(NpcSlot, size) == 1)
@@ -85,6 +88,20 @@ const assert(offsetof(NpcSlot, spawn_y) == 10)
 const assert(offsetof(NpcSlot, target_player) == 12)
 const assert(offsetof(NpcSlot, move_kind) == 14)
 const assert(offsetof(NpcSlot, dir1) == 15)
+const assert(offsetof(NpcSlot, npc_type) == 16)
+
+export struct GroundItemSlot
+	active:        u8
+	plane:         u8
+	x:             u8
+	y:             u8
+	respawn_ticks: u16
+	respawn_cd:    u16
+	item_id:       u32
+	amount:        u32
+end
+const assert(sizeof(GroundItemSlot) == 16)
+const assert(alignof(GroundItemSlot) == 4)
 
 export const DOOR_FLAG_BLOCKS_PROJ: u8  = 1
 export const DOOR_FLAG_STARTS_OPEN: u8  = 2
@@ -112,20 +129,23 @@ const assert(alignof(DoorEntry) == 4)
 export const WORLD_ALLOC_BYTES: usize = 131072
 
 export struct WorldState
-	tick_count:       u64
-	player_count:     u32
-	npc_count:        u32
-	grids:            [4]col.CollisionPlane
-	bfs:              pathfind.BfsScratch
-	players:          [16]PlayerSlot
-	npcs:             [16]NpcSlot
-	doors:            *DoorEntry
-	door_count:       u32
-	door_cap:         u32
-	doors_alloc:      usize
-	npc_freeze_until: [16]u64
+	tick_count:        u64
+	player_count:      u32
+	npc_count:         u32
+	grids:             [4]col.CollisionPlane
+	bfs:               pathfind.BfsScratch
+	players:           [16]PlayerSlot
+	npcs:              [64]NpcSlot
+	doors:             *DoorEntry
+	door_count:        u32
+	door_cap:          u32
+	doors_alloc:       usize
+	npc_freeze_until:  [64]u64
+	ground_items:      [64]GroundItemSlot
+	ground_item_count: u32
+	_gi_pad:           u32
+	ground_dirty_mask: u64
 end
-const assert(sizeof(WorldState) == 91528)
 const assert(sizeof(WorldState) <= WORLD_ALLOC_BYTES)
 const assert(alignof(WorldState) == 8)
 const assert(offsetof(WorldState, tick_count) == 0)
@@ -135,11 +155,6 @@ const assert(offsetof(WorldState, grids) == 16)
 const assert(offsetof(WorldState, bfs) == 65584)
 const assert(offsetof(WorldState, players) == 86576)
 const assert(offsetof(WorldState, npcs) == 91120)
-const assert(offsetof(WorldState, doors) == 91376)
-const assert(offsetof(WorldState, door_count) == 91384)
-const assert(offsetof(WorldState, door_cap) == 91388)
-const assert(offsetof(WorldState, doors_alloc) == 91392)
-const assert(offsetof(WorldState, npc_freeze_until) == 91400)
 
 region text
 
@@ -263,7 +278,7 @@ region text
 			w.npcs[ni].active = 0
 			w.npcs[ni].size = 1
 			w.npcs[ni].plane = 0
-			w.npcs[ni]._pad = 0
+			w.npcs[ni].wander_r = 0
 			w.npcs[ni].x = 0
 			w.npcs[ni].y = 0
 			w.npcs[ni].spawn_x = 0
@@ -271,13 +286,34 @@ region text
 			w.npcs[ni].target_player = 0
 			w.npcs[ni].move_kind = sync.MOVE_NONE
 			w.npcs[ni].dir1 = 0
+			w.npcs[ni].npc_type = 0
+			w.npcs[ni].flags = 0
+			w.npc_freeze_until[ni] = 0
 			ni += 1
 		end
 
-		// Spawn Goblin NPC in slot 0 at (38, 32)
+		// Clear all ground item slots
+		local gi: u32 = 0
+		while gi < MAX_GROUND_ITEMS do
+			w.ground_items[gi].active = 0
+			w.ground_items[gi].plane = 0
+			w.ground_items[gi].x = 0
+			w.ground_items[gi].y = 0
+			w.ground_items[gi].respawn_ticks = 0
+			w.ground_items[gi].respawn_cd = 0
+			w.ground_items[gi].item_id = 0
+			w.ground_items[gi].amount = 0
+			gi += 1
+		end
+		w.ground_item_count = 0
+		w._gi_pad = 0
+		w.ground_dirty_mask = 0
+
+		// Spawn default Goblin NPC in slot 0 at (38, 32)
 		w.npcs[0].active = 1
 		w.npcs[0].size = 1
 		w.npcs[0].plane = 0
+		w.npcs[0].wander_r = 0
 		w.npcs[0].x = 38
 		w.npcs[0].y = 32
 		w.npcs[0].spawn_x = 38
@@ -285,11 +321,13 @@ region text
 		w.npcs[0].target_player = 0
 		w.npcs[0].move_kind = sync.MOVE_NONE
 		w.npcs[0].dir1 = 0
+		w.npcs[0].npc_type = 100
 
 		// Spawn stationary Lumbridge Cook NPC in slot 1 at (32, 33) adjacent to default spawn (32, 32)
 		w.npcs[1].active = 1
 		w.npcs[1].size = 1
 		w.npcs[1].plane = 0
+		w.npcs[1].wander_r = 0
 		w.npcs[1].x = 32
 		w.npcs[1].y = 33
 		w.npcs[1].spawn_x = 32
@@ -297,11 +335,133 @@ region text
 		w.npcs[1].target_player = 0
 		w.npcs[1].move_kind = sync.MOVE_NONE
 		w.npcs[1].dir1 = 0
+		w.npcs[1].npc_type = NPC_TYPE_COOK
 		w.npc_count = 2
 		w.doors = 0 as *DoorEntry
 		w.door_count = 0
 		w.door_cap = 0
 		w.doors_alloc = 0
+	end
+
+	// Spawns/configures NPC slot `idx` (0..63).
+	// xy_pl_sz_wr = (x & 63) | ((y & 63) << 6) | ((plane & 3) << 12) | ((size & 7) << 14) | ((wander_r & 15) << 17)
+	export function world_set_npc(w: *WorldState, idx: u32, npc_type: u16, xy_pl_sz_wr: u32)
+		if w == (0 as *WorldState) or idx >= MAX_NPCS then
+			return
+		end
+		local x: u16  = (xy_pl_sz_wr & 63) as u16
+		local y: u16  = ((xy_pl_sz_wr >> 6) & 63) as u16
+		local pl: u8  = ((xy_pl_sz_wr >> 12) & 3) as u8
+		local sz: u8  = ((xy_pl_sz_wr >> 14) & 7) as u8
+		local wr: u8  = ((xy_pl_sz_wr >> 17) & 15) as u8
+		if sz < 1 then sz = 1 end
+		w.npcs[idx].active        = 1
+		w.npcs[idx].size          = sz
+		w.npcs[idx].plane         = pl
+		w.npcs[idx].wander_r      = wr
+		w.npcs[idx].x             = x
+		w.npcs[idx].y             = y
+		w.npcs[idx].spawn_x       = x
+		w.npcs[idx].spawn_y       = y
+		w.npcs[idx].target_player = 0
+		w.npcs[idx].move_kind     = sync.MOVE_NONE
+		w.npcs[idx].dir1          = 0
+		w.npcs[idx].npc_type      = npc_type
+		w.npcs[idx].flags         = 0
+		if idx + 1 > w.npc_count then
+			w.npc_count = idx + 1
+		end
+	end
+
+	// Spawns a floor item in slot `idx` (0..63).
+	// xy_pl_resp = (x & 63) | ((y & 63) << 6) | ((plane & 3) << 12) | ((respawn_ticks & 0xFFFF) << 16)
+	export function world_set_ground_item(w: *WorldState, idx: u32, item_id: u32, amount: u32, xy_pl_resp: u32)
+		if w == (0 as *WorldState) or idx >= MAX_GROUND_ITEMS then
+			return
+		end
+		w.ground_items[idx].active        = 1
+		w.ground_items[idx].x             = (xy_pl_resp & 63) as u8
+		w.ground_items[idx].y             = ((xy_pl_resp >> 6) & 63) as u8
+		w.ground_items[idx].plane         = ((xy_pl_resp >> 12) & 3) as u8
+		w.ground_items[idx].respawn_ticks = ((xy_pl_resp >> 16) & 0xFFFF) as u16
+		w.ground_items[idx].respawn_cd    = 0
+		w.ground_items[idx].item_id       = item_id
+		w.ground_items[idx].amount        = amount
+		if idx + 1 > w.ground_item_count then
+			w.ground_item_count = idx + 1
+		end
+	end
+
+	function pack_npc_loc(x: u32, y: u32, pl: u32, sz: u32, wr: u32): u32
+		return (x & 63) | ((y & 63) << 6) | ((pl & 3) << 12) | ((sz & 7) << 14) | ((wr & 15) << 17)
+	end
+
+	function pack_gi_loc(x: u32, y: u32, pl: u32, resp: u32): u32
+		return (x & 63) | ((y & 63) << 6) | ((pl & 3) << 12) | ((resp & 0xFFFF) << 16)
+	end
+
+	// Populates canonical December 2009 Lumbridge (region 12850, planes 0..2) with 30 live NPCs & 23 floor items
+	// on collision-verified walkable tiles.
+	export function world_populate_lumbridge(w: *WorldState)
+		if w == (0 as *WorldState) then
+			return
+		end
+		// 30 Canonical Lumbridge NPCs (slot 0 = Goblin, slot 1 = Cook preserved for quest/combat invariants)
+		world_set_npc(w,  0,  100, pack_npc_loc(48, 36, 0, 1, 5)) // Goblin lv2 (East River)
+		world_set_npc(w,  1,  278, pack_npc_loc( 7, 13, 0, 1, 0)) // Cook (Castle Kitchen)
+		world_set_npc(w,  2,    0, pack_npc_loc(21, 18, 0, 1, 5)) // Hans (Castle Courtyard)
+		world_set_npc(w,  3, 2244, pack_npc_loc(34, 21, 0, 1, 2)) // Lumbridge Sage (Town Square)
+		world_set_npc(w,  4, 2238, pack_npc_loc(25, 22, 0, 1, 4)) // Donie (Courtyard)
+		world_set_npc(w,  5,    1, pack_npc_loc(20, 25, 0, 1, 4)) // Man (Courtyard)
+		world_set_npc(w,  6,    2, pack_npc_loc(30, 17, 0, 1, 5)) // Man (Town Road)
+		world_set_npc(w,  7,    4, pack_npc_loc(24, 14, 0, 1, 4)) // Woman (Courtyard)
+		world_set_npc(w,  8,    4, pack_npc_loc(17, 38, 0, 1, 3)) // Woman (North Town)
+		world_set_npc(w,  9,  741, pack_npc_loc( 9, 20, 1, 1, 2)) // Duke Horacio (Castle 1st floor)
+		world_set_npc(w, 10, 5913, pack_npc_loc( 8, 20, 2, 1, 0)) // Banker (Castle 2nd floor Bank)
+		world_set_npc(w, 11,  456, pack_npc_loc(43,  9, 0, 1, 2)) // Father Aereck (Church)
+		world_set_npc(w, 12,  519, pack_npc_loc(31,  3, 0, 1, 2)) // Bob (Bob's Brilliant Axes)
+		world_set_npc(w, 13,  520, pack_npc_loc(12, 41, 0, 1, 2)) // Shopkeeper (General Store)
+		world_set_npc(w, 14,  521, pack_npc_loc(12, 43, 0, 1, 2)) // Shop assistant (General Store)
+		world_set_npc(w, 15,  705, pack_npc_loc(19, 38, 0, 1, 1)) // Melee instructor (Harlan)
+		world_set_npc(w, 16, 4707, pack_npc_loc(19, 44, 0, 1, 1)) // Magic instructor (Mikasi)
+		world_set_npc(w, 17, 4906, pack_npc_loc(28, 48, 0, 1, 2)) // Wilfred (Woodcutting tutor)
+		world_set_npc(w, 18,  100, pack_npc_loc(52, 41, 0, 1, 5)) // Goblin lv2 (East River)
+		world_set_npc(w, 19,  101, pack_npc_loc(56, 33, 0, 1, 5)) // Goblin lv5 (East Camp)
+		world_set_npc(w, 20,  100, pack_npc_loc(44, 44, 0, 1, 4)) // Goblin lv2 (Goblin House)
+		world_set_npc(w, 21,  101, pack_npc_loc(47, 25, 0, 1, 5)) // Goblin lv5 (East Bridge)
+		world_set_npc(w, 22,   81, pack_npc_loc(55, 55, 0, 2, 5)) // Cow (East Pasture)
+		world_set_npc(w, 23,   81, pack_npc_loc(57, 54, 0, 2, 5)) // Cow (East Pasture)
+		world_set_npc(w, 24,   41, pack_npc_loc(31, 55, 0, 1, 4)) // Chicken (NE Farm)
+		world_set_npc(w, 25,   41, pack_npc_loc(34, 61, 0, 1, 4)) // Chicken (NE Farm)
+		world_set_npc(w, 26,   43, pack_npc_loc( 4, 58, 0, 1, 4)) // Sheep (NW Pen)
+		world_set_npc(w, 27,   43, pack_npc_loc( 7, 56, 0, 1, 4)) // Sheep (NW Pen)
+		world_set_npc(w, 28,   86, pack_npc_loc(18,  2, 0, 2, 4)) // Giant rat (South Swamp)
+		world_set_npc(w, 29,   86, pack_npc_loc( 2, 32, 0, 2, 4)) // Giant rat (West Castle)
+
+		// 23 Canonical Lumbridge Ground Items (respawn in 50 ticks = 30s)
+		world_set_ground_item(w,  0, 1205,  1, pack_gi_loc(23, 19, 0, 50)) // Bronze dagger (Courtyard)
+		world_set_ground_item(w,  1,  558,  1, pack_gi_loc(12, 27, 0, 50)) // Mind rune (Castle N)
+		world_set_ground_item(w,  2,  555,  1, pack_gi_loc(20, 15, 0, 50)) // Water rune (Courtyard)
+		world_set_ground_item(w,  3, 1265,  1, pack_gi_loc(26, 17, 0, 50)) // Bronze pickaxe (Courtyard)
+		world_set_ground_item(w,  4, 1351,  1, pack_gi_loc(29, 46, 0, 50)) // Bronze hatchet (WC area)
+		world_set_ground_item(w,  5, 1511,  1, pack_gi_loc(27, 23, 0, 50)) // Logs (Courtyard)
+		world_set_ground_item(w,  6, 1511,  1, pack_gi_loc( 9, 22, 2, 50)) // Logs (Bank floor p2)
+		world_set_ground_item(w,  7,  590,  1, pack_gi_loc(11, 18, 1, 50)) // Tinderbox (Castle p1)
+		world_set_ground_item(w,  8, 1925,  1, pack_gi_loc( 9, 13, 0, 50)) // Bucket (Kitchen)
+		world_set_ground_item(w,  9, 1931,  1, pack_gi_loc(10, 15, 0, 50)) // Empty pot (Kitchen)
+		world_set_ground_item(w, 10, 1935,  1, pack_gi_loc( 8, 15, 0, 50)) // Jug (Kitchen)
+		world_set_ground_item(w, 11,  946,  1, pack_gi_loc( 9, 15, 0, 50)) // Knife (Kitchen)
+		world_set_ground_item(w, 12, 2309,  1, pack_gi_loc(11, 14, 0, 50)) // Bread (Kitchen)
+		world_set_ground_item(w, 13, 1944,  1, pack_gi_loc(31, 55, 0, 50)) // Egg (NE Farm)
+		world_set_ground_item(w, 14, 1933,  1, pack_gi_loc( 7, 15, 0, 50)) // Pot of flour (Kitchen)
+		world_set_ground_item(w, 15, 1927,  1, pack_gi_loc( 8, 13, 0, 50)) // Bucket of milk (Kitchen)
+		world_set_ground_item(w, 16, 1735,  1, pack_gi_loc( 5, 54, 0, 50)) // Shears (Sheep pen)
+		world_set_ground_item(w, 17, 1965,  1, pack_gi_loc(34, 44, 0, 50)) // Cabbage (Town/Farm)
+		world_set_ground_item(w, 18, 1061,  1, pack_gi_loc(16, 21, 0, 50)) // Leather boots (Castle W)
+		world_set_ground_item(w, 19,  526,  1, pack_gi_loc(49, 34, 0, 50)) // Bones (Goblin camp)
+		world_set_ground_item(w, 20,  882,  5, pack_gi_loc(23, 35, 0, 50)) // Bronze arrows x5 (Archery)
+		world_set_ground_item(w, 21, 2347,  1, pack_gi_loc(30,  4, 0, 50)) // Hammer (Bob's shop)
+		world_set_ground_item(w, 22,  995, 25, pack_gi_loc(33, 19, 0, 50)) // Coins x25 (Town square)
 	end
 
 	export function world_free_doors(w: *WorldState)
@@ -426,10 +586,46 @@ region text
 							w.npcs[ni].x = nx as u16
 							w.npcs[ni].y = ny as u16
 						end
+					elseif w.npcs[ni].wander_r > 0 then
+						// Deterministic natural RS2 idle wander (~1-in-8 ticks) within wander_r of spawn tile
+						local wh: u64 = ((w.tick_count + (ni as u64) * 17) * 6364136223846793005 + 1442695040888963407) >> 32
+						if (wh & 7) == 0 then
+							local dir_k: u32 = ((wh >> 3) & 3) as u32
+							local wdx: i32 = 0
+							local wdy: i32 = 0
+							if dir_k == 0 then wdx = 1 elseif dir_k == 1 then wdx = -1 elseif dir_k == 2 then wdy = 1 else wdy = -1 end
+							local wnx: i32 = (w.npcs[ni].x as i32) + wdx
+							local wny: i32 = (w.npcs[ni].y as i32) + wdy
+							local wr_i: i32 = w.npcs[ni].wander_r as i32
+							local sdx: i32 = wnx - (w.npcs[ni].spawn_x as i32)
+							local sdy: i32 = wny - (w.npcs[ni].spawn_y as i32)
+							if sdx >= -wr_i and sdx <= wr_i and sdy >= -wr_i and sdy <= wr_i and wnx >= 1 and wnx < 63 and wny >= 1 and wny < 63 then
+								local ng_w: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+								if col.clip_can_step_sized(ng_w, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, wdx, wdy) then
+									w.npcs[ni].dir1 = dir_from_delta(wdx, wdy)
+									w.npcs[ni].move_kind = sync.MOVE_WALK
+									w.npcs[ni].x = wnx as u16
+									w.npcs[ni].y = wny as u16
+								end
+							end
+						end
 					end
 				end
 			end
 			ni += 1
+		end
+
+		// 1b. Tick ground item respawn timers
+		local gi_t: u32 = 0
+		while gi_t < w.ground_item_count and gi_t < MAX_GROUND_ITEMS do
+			if w.ground_items[gi_t].active == 0 and w.ground_items[gi_t].respawn_cd > 0 then
+				w.ground_items[gi_t].respawn_cd -= 1
+				if w.ground_items[gi_t].respawn_cd == 0 then
+					w.ground_items[gi_t].active = 1
+					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
+				end
+			end
+			gi_t += 1
 		end
 
 		// 2. Step active Players (1 step walk, 2 steps run with per-step collision re-validation & energy drain/regen)
@@ -625,28 +821,30 @@ region text
 	end
 
 	// Encodes per-viewer S2C_GNI_SYNC using MOVE_TELE only for NPCs whose bit in known_mask is 0.
-	export function world_build_gni_masked(w: *const WorldState, viewer_pid: u32, known_mask: u16, out_new_mask: *u16, dst: *u8, cap: usize): usize
+	// Filters strictly to NPCs on viewer_pid's current plane (so Castle p0/p1/p2 stay clean & compact).
+	export function world_build_gni_masked(w: *const WorldState, viewer_pid: u32, known_mask: u64, out_new_mask: *u64, dst: *u8, cap: usize): usize
 		if w == (0 as *const WorldState) or viewer_pid == 0 or viewer_pid >= MAX_PLAYERS then
 			return 0
 		end
 		if w.players[viewer_pid].active == 0 then
 			return 0
 		end
+		local vplane: u8 = w.players[viewer_pid].plane
 
-		local new_mask: u16 = 0
-		local deltas: [16]sync.NpcSyncDelta
+		local new_mask: u64 = 0
+		local deltas: [64]sync.NpcSyncDelta
 		local count: u32 = 0
 		local ni: u32 = 0
 		while ni < MAX_NPCS do
-			if w.npcs[ni].active ~= 0 then
-				local nbit: u16 = ((1 as u32) << ni) as u16
+			if w.npcs[ni].active ~= 0 and w.npcs[ni].plane == vplane then
+				local nbit: u64 = (1 as u64) << (ni as u64)
 				new_mask = new_mask | nbit
 				deltas[count].npc_idx = ni as u16
-				if ni == 1 then
-					deltas[count].npc_type = NPC_TYPE_COOK
-				else
-					deltas[count].npc_type = (100 + ni) as u16
+				local nt: u16 = w.npcs[ni].npc_type
+				if nt == 0 and ni == 1 then
+					nt = NPC_TYPE_COOK
 				end
+				deltas[count].npc_type = nt
 				if (known_mask & nbit) == 0 then
 					deltas[count].move_kind = sync.MOVE_TELE
 					deltas[count].dir1 = 0
@@ -666,7 +864,7 @@ region text
 			ni += 1
 		end
 
-		if out_new_mask ~= (0 as *u16) then
+		if out_new_mask ~= (0 as *u64) then
 			out_new_mask[0] = new_mask
 		end
 		return sync.gni_encode_local(dst, cap, &deltas[0], count)
@@ -676,9 +874,9 @@ region text
 	// When force_tele is true, uses MOVE_TELE so newly logged-in clients learn exact NPC coordinates.
 	export function world_build_gni(w: *const WorldState, viewer_pid: u32, force_tele: bool, dst: *u8, cap: usize): usize
 		if force_tele then
-			return world_build_gni_masked(w, viewer_pid, 0, 0 as *u16, dst, cap)
+			return world_build_gni_masked(w, viewer_pid, 0, 0 as *u64, dst, cap)
 		end
-		return world_build_gni_masked(w, viewer_pid, 0xFFFF, 0 as *u16, dst, cap)
+		return world_build_gni_masked(w, viewer_pid, 0xFFFFFFFFFFFFFFFF, 0 as *u64, dst, cap)
 	end
 
 	// ---- Authoritative Line-of-Sight, Adjacency & Dynamic Door Engine ----

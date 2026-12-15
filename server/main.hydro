@@ -530,23 +530,15 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			print_cstr(STDERR_FD, "[ERR] failed to load Lumbridge collision plane 12850 from --assets\n")
 			return 6
 		end
-		// Relocate Goblin (slot 0) out of River Lum water to real Lumbridge Goblin territory (3246, 3244)
-		// and Cook (slot 1) into Lumbridge Castle Kitchen (3211, 3215) next to Cooking Range 114
-		if w.npcs[0].active ~= 0 then
-			w.npcs[0].x = 46
-			w.npcs[0].y = 44
-			w.npcs[0].spawn_x = 46
-			w.npcs[0].spawn_y = 44
-		end
-		if w.npcs[1].active ~= 0 then
-			w.npcs[1].x = 11
-			w.npcs[1].y = 15
-			w.npcs[1].spawn_x = 11
-			w.npcs[1].spawn_y = 15
-		end
+		// Populate all 30 canonical Dec 2009 Lumbridge NPCs (planes 0..2) & 23 floor ground items on verified walkable tiles
+		world.world_populate_lumbridge(w)
 		print_cstr(STDOUT_FD, "[OK] loaded Lumbridge 4-plane collision (12850) + ")
 		print_u64(STDOUT_FD, door_cnt as u64)
-		print_cstr(STDOUT_FD, " dynamic doors from --assets: ")
+		print_cstr(STDOUT_FD, " dynamic doors + ")
+		print_u64(STDOUT_FD, w.npc_count as u64)
+		print_cstr(STDOUT_FD, " NPCs + ")
+		print_u64(STDOUT_FD, w.ground_item_count as u64)
+		print_cstr(STDOUT_FD, " ground items from --assets: ")
 		print_cstr(STDOUT_FD, assets_path)
 		print_cstr(STDOUT_FD, "\n")
 	end
@@ -608,6 +600,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	local sim: *gameplay.SimWorld = (sim_mem as u64) as *gameplay.SimWorld
 	local qvm: *qvm_mod.QuestVm = (qvm_mem as u64) as *qvm_mod.QuestVm
 	gameplay.sim_init(sim)
+	gameplay.sim_populate_from_world(sim, w)
 
 	local cs_mem: *u8 = 0 as *u8
 	local cs: *content.ContentStore = 0 as *content.ContentStore

@@ -21,6 +21,7 @@ export const C2S_SKILL_ACTION: u16 = 0x000D
 export const C2S_CAST_SPELL: u16   = 0x000E
 export const C2S_SET_APPEARANCE: u16 = 0x000F
 export const C2S_ITEM_ACTION: u16  = 0x0010
+export const C2S_TAKE_GROUND_ITEM: u16 = 0x0011
 
 // ---- C2S_ITEM_ACTION Action Kinds ----
 
@@ -48,6 +49,7 @@ export const S2C_QUEST_MSG: u16         = 0x010A
 export const S2C_COMBAT_HIT: u16        = 0x010B
 export const S2C_PLAYER_APPEARANCE: u16 = 0x010C
 export const S2C_LOC_CHANGE: u16        = 0x010D
+export const S2C_GROUND_ITEMS: u16      = 0x010E
 
 // ---- Framing & AEAD Record Limits ----
 
@@ -298,6 +300,30 @@ export struct PktVarpUpdate, packed
 	_pad:    u16
 	value:   u32
 end
+
+export struct PktTakeGroundItem, packed
+	slot_idx: u16
+	x:        u8
+	y:        u8
+	plane:    u8
+	run_ov:   u8
+	seq:      u8
+	_pad:     u8
+end
+const assert(sizeof(PktTakeGroundItem) == 8)
+const assert(alignof(PktTakeGroundItem) == 1)
+
+export struct PktGroundItem, packed
+	slot_idx: u16
+	x:        u8
+	y:        u8
+	plane:    u8
+	active:   u8
+	amount:   u16
+	item_id:  u32
+end
+const assert(sizeof(PktGroundItem) == 12)
+const assert(alignof(PktGroundItem) == 1)
 const assert(sizeof(PktVarpUpdate) == 8)
 const assert(alignof(PktVarpUpdate) == 1)
 const assert(offsetof(PktVarpUpdate, varp_id) == 0)
