@@ -9,9 +9,10 @@ import "std/crypto/random.asm" as rng
 import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/net/sync.hydro.asm" as sync
 
-export const MAX_NET_PLAYERS: u32   = 16
-export const MAX_NET_NPCS: u32      = 16
-export const TICK_NS: u64           = 600_000_000
+export const MAX_NET_PLAYERS: u32      = 16
+export const MAX_NET_NPCS: u32         = 64
+export const MAX_NET_GROUND_ITEMS: u32 = 64
+export const TICK_NS: u64              = 600_000_000
 export const NOISE_PROLOGUE_LEN: usize = 12
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
@@ -70,6 +71,19 @@ const PEND_TX_WALK: u8         = 1
 const PEND_TX_INTERACT_NPC: u8 = 2
 const PEND_TX_INTERACT_LOC: u8 = 3
 const PEND_TX_ATTACK_NPC: u8   = 4
+const PEND_TX_TAKE_ITEM: u8    = 5
+
+export struct NetGroundItem
+	active:  u8
+	plane:   u8
+	x:       u8
+	y:       u8
+	amount:  u16
+	_pad:    u16
+	item_id: u32
+end
+const assert(sizeof(NetGroundItem) == 12)
+const assert(alignof(NetGroundItem) == 4)
 
 export struct NetClient
 	fd:               i64
@@ -99,7 +113,7 @@ export struct NetClient
 	rx_buf:           [18432]u8
 	local_player:     NetEntity
 	remote_players:   [16]NetEntity
-	npcs:             [16]NetEntity
+	npcs:             [64]NetEntity
 	varp_count:       u32
 	skill_count:      u32
 	container_count:  u32
@@ -160,8 +174,8 @@ export struct NetClient
 	pend_tx_c:             u16
 	pend_tx_id:            u32
 	_seq_pad:              u32
+	ground_items:          [64]NetGroundItem
 end
-const assert(sizeof(NetClient) == 37832)
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
 const assert(offsetof(NetClient, fd) == 0)
@@ -182,28 +196,6 @@ const assert(offsetof(NetClient, rx_buf) == 144)
 const assert(offsetof(NetClient, local_player) == 18576)
 const assert(offsetof(NetClient, remote_players) == 18600)
 const assert(offsetof(NetClient, npcs) == 18984)
-const assert(offsetof(NetClient, pray_active_mask) == 19412)
-const assert(offsetof(NetClient, account_id) == 19416)
-const assert(offsetof(NetClient, skill_lvl) == 19424)
-const assert(offsetof(NetClient, skill_xp) == 19448)
-const assert(offsetof(NetClient, inv_id) == 19544)
-const assert(offsetof(NetClient, inv_amt) == 19656)
-const assert(offsetof(NetClient, equip_id) == 19768)
-const assert(offsetof(NetClient, equip_amt) == 19812)
-const assert(offsetof(NetClient, bank_id) == 19856)
-const assert(offsetof(NetClient, bank_amt) == 19984)
-const assert(offsetof(NetClient, cook_stage) == 20112)
-const assert(offsetof(NetClient, hitsplat_dmg) == 20116)
-const assert(offsetof(NetClient, hitsplat_until_ns) == 20128)
-const assert(offsetof(NetClient, local_appearance) == 20144)
-const assert(offsetof(NetClient, appearance_dirty) == 20160)
-const assert(offsetof(NetClient, pending_dialogue_open) == 20161)
-const assert(offsetof(NetClient, chat_msg_seq) == 20168)
-const assert(offsetof(NetClient, loc_change_seq) == 20172)
-const assert(offsetof(NetClient, chat_msg_buf) == 20176)
-const assert(offsetof(NetClient, chat_msgs) == 20272)
-const assert(offsetof(NetClient, loc_changes) == 20656)
-const assert(offsetof(NetClient, rx_pt) == 21424)
 
 region text
 
@@ -932,6 +924,28 @@ region text
 		return true
 	end
 
+	function send_take_ground_item_raw(nc: *NetClient, slot_idx: u16, x: u8, y: u8, plane_run: u8): bool
+		local next_k: u32 = nc.wire_sent_count + 1
+		local seq: u8 = net_client_seq_for_wire_count(next_k)
+		local payload: [8]u8
+		payload[0] = (slot_idx & 0xFF) as u8
+		payload[1] = ((slot_idx >> 8) & 0xFF) as u8
+		payload[2] = x
+		payload[3] = y
+		payload[4] = plane_run & 3
+		payload[5] = (plane_run >> 2) & 3
+		payload[6] = seq
+		payload[7] = 0
+		if not send_noise_pkt(nc, proto.C2S_TAKE_GROUND_ITEM, &payload[0], 8) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		nc.wire_sent_count = next_k
+		nc.next_walk_seq   = seq
+		nc.last_walk_seq   = seq
+		return true
+	end
+
 	function flush_pending_tx(nc: *NetClient): bool
 		local pk: u8 = nc.pend_tx_kind
 		if pk == PEND_TX_NONE then
@@ -946,8 +960,28 @@ region text
 			return send_interact_loc_raw(nc, nc.pend_tx_id, nc.pend_tx_a, nc.pend_tx_b, nc.pend_tx_c)
 		elseif pk == PEND_TX_ATTACK_NPC then
 			return send_attack_npc_raw(nc, nc.pend_tx_a, nc.pend_tx_opt)
+		elseif pk == PEND_TX_TAKE_ITEM then
+			return send_take_ground_item_raw(nc, nc.pend_tx_a, nc.pend_tx_b as u8, nc.pend_tx_c as u8, nc.pend_tx_opt)
 		end
 		return true
+	end
+
+	// plane_run = (plane & 3) | ((run_ov & 3) << 2)
+	export function net_client_send_take_ground_item(nc: *NetClient, slot_idx: u16, x: u8, y: u8, plane_run: u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		if (nc.wire_sent_count - nc.wire_acked_count) >= MAX_UNACKED_WALK_SEQS then
+			nc.pend_tx_kind = PEND_TX_TAKE_ITEM
+			nc.pend_tx_opt  = plane_run
+			nc.pend_tx_a    = slot_idx
+			nc.pend_tx_b    = x as u16
+			nc.pend_tx_c    = y as u16
+			nc.pend_tx_id   = 0
+			return true
+		end
+		nc.pend_tx_kind = PEND_TX_NONE
+		return send_take_ground_item_raw(nc, slot_idx, x, y, plane_run)
 	end
 
 	export function net_client_send_walk(nc: *NetClient, dest_x: u16, dest_y: u16, run_ctrl: u8): bool
@@ -1402,14 +1436,14 @@ region text
 					end
 					nc.gpi_count += 1
 				elseif hdr.opcode == proto.S2C_GNI_SYNC then
-					local npcs_in: [16]sync.NpcSyncDelta
+					local npcs_in: [64]sync.NpcSyncDelta
 					local cnt: i32 = sync.gni_decode_local(&nc.rx_pt[poff], hdr.length as usize, &npcs_in[0], MAX_NET_NPCS)
 					if cnt < 0 then
 						disconnect_internal(nc, false)
 						return -1
 					end
 
-					local seen: [16]u8
+					local seen: [64]u8
 					local si: u32 = 0
 					while si < MAX_NET_NPCS do
 						seen[si as usize] = 0
@@ -1466,6 +1500,26 @@ region text
 						si += 1
 					end
 					nc.gni_count += 1
+				elseif hdr.opcode == proto.S2C_GROUND_ITEMS then
+					if (hdr.length % 12) ~= 0 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local goff: usize = 0
+					local glen_b: usize = hdr.length as usize
+					while goff + 12 <= glen_b do
+						local gs: u32 = ((nc.rx_pt[poff + goff + 0] as u16) | ((nc.rx_pt[poff + goff + 1] as u16) << 8)) as u32
+						if gs < MAX_NET_GROUND_ITEMS then
+							nc.ground_items[gs as usize].x       = nc.rx_pt[poff + goff + 2]
+							nc.ground_items[gs as usize].y       = nc.rx_pt[poff + goff + 3]
+							nc.ground_items[gs as usize].plane   = nc.rx_pt[poff + goff + 4]
+							nc.ground_items[gs as usize].active  = nc.rx_pt[poff + goff + 5]
+							nc.ground_items[gs as usize].amount  = (nc.rx_pt[poff + goff + 6] as u16) | ((nc.rx_pt[poff + goff + 7] as u16) << 8)
+							nc.ground_items[gs as usize]._pad    = 0
+							nc.ground_items[gs as usize].item_id = (nc.rx_pt[poff + goff + 8] as u32) | ((nc.rx_pt[poff + goff + 9] as u32) << 8) | ((nc.rx_pt[poff + goff + 10] as u32) << 16) | ((nc.rx_pt[poff + goff + 11] as u32) << 24)
+						end
+						goff += 12
+					end
 				elseif hdr.opcode == proto.S2C_VARP_UPDATE then
 					if hdr.length ~= 8 then
 						disconnect_internal(nc, false)

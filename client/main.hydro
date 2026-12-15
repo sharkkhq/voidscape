@@ -701,7 +701,27 @@ region text
             else
                 verb_s = "Talk-to"
                 tgt_s = "Cook"
-                tcol = 0xFFFFFF00
+                if ent.target_kind == inp.TARGET_NPC and ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                    local nd: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
+                    if nd ~= (0 as *const vpak.VpakNpcDef) and nd.name[0] ~= 0 then
+                        tgt_s = &nd.name[0] as *const u8
+                        if nd.action0[0] ~= 0 then
+                            verb_s = &nd.action0[0] as *const u8
+                        end
+                    end
+                elseif ent.target_kind == inp.TARGET_ITEM and ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                    verb_s = "Take"
+                    local idf: *const vpak.VpakItemDef = vpak_scene.vpak_scene_find_item_def(vsc, ent.label_id)
+                    if idf ~= (0 as *const vpak.VpakItemDef) and idf.name[0] ~= 0 then
+                        tgt_s = &idf.name[0] as *const u8
+                    else
+                        tgt_s = "Item"
+                    end
+                    tcol = 0xFFFF9040
+                end
+                if ent.target_kind == inp.TARGET_NPC then
+                    tcol = 0xFFFFFF00
+                end
             end
         elseif act == inp.ACT_WALK_HERE then
             verb_s = "Walk here"
@@ -716,12 +736,24 @@ region text
                     tcol = 0xFF00FFFF
                 end
             elseif ent.target_kind == inp.TARGET_NPC then
-                if ent.target_id == 1 then
+                tgt_s = "NPC"
+                if ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                    local nd_e: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
+                    if nd_e ~= (0 as *const vpak.VpakNpcDef) and nd_e.name[0] ~= 0 then
+                        tgt_s = &nd_e.name[0] as *const u8
+                    end
+                elseif ent.target_id == 1 then
                     tgt_s = "Cook"
                 else
                     tgt_s = "Goblin"
                 end
                 tcol = 0xFFFFFF00
+            elseif ent.target_kind == inp.TARGET_ITEM and ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                local idf_e: *const vpak.VpakItemDef = vpak_scene.vpak_scene_find_item_def(vsc, ent.label_id)
+                if idf_e ~= (0 as *const vpak.VpakItemDef) and idf_e.name[0] ~= 0 then
+                    tgt_s = &idf_e.name[0] as *const u8
+                end
+                tcol = 0xFFFF9040
             end
         else
             verb_s = "Cancel"
@@ -2617,12 +2649,62 @@ region text
                             gxf._pad[2]   = 0
                             draw_rs578_goblin(rt, cam, ws, &gxf, n_moving)
                         else
-                            compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
-                            draw_skeletal_actor(rt, cam, &pose, &ad)
+                            local nm_m: *const rs578.Rs578Model = 0 as *const rs578.Rs578Model
+                            if ws.vsc ~= (0 as *const vpak_scene.VpakScene) then
+                                nm_m = vpak_scene.vpak_scene_npc_model(ws.vsc, nc.npcs[ni as usize].npc_type)
+                            end
+                            if nm_m ~= (0 as *const rs578.Rs578Model) then
+                                local nxf: rast.RsModelXform
+                                nxf.wx        = nx
+                                nxf.wy        = nh
+                                nxf.wz        = nz
+                                nxf.yaw_rad   = nyaw + 3.14159265
+                                nxf.scale     = 1.0
+                                nxf.pick_id   = npid
+                                nxf.tint_rgb  = 0
+                                nxf.two_sided = 1
+                                nxf._pad[0]   = 0
+                                nxf._pad[1]   = 0
+                                nxf._pad[2]   = 0
+                                rast.render_rs578_model(rt, cam, nm_m, &nxf)
+                            else
+                                compute_actor_pose(&pose, 1, n_moving, false, ws.now_ns)
+                                draw_skeletal_actor(rt, cam, &pose, &ad)
+                            end
                         end
                     end
                 end
                 ni = ni + 1
+            end
+
+            // Render active floor ground items on player's current plane using authentic Build 578 3D item models
+            if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.loaded ~= 0 then
+                local p_pl: u8 = nc.local_player.plane
+                local gi: u32 = 0
+                while gi < netc.MAX_NET_GROUND_ITEMS do
+                    if nc.ground_items[gi as usize].active ~= 0 and nc.ground_items[gi as usize].plane == p_pl then
+                        local im: *const rs578.Rs578Model = vpak_scene.vpak_scene_item_model(ws.vsc, nc.ground_items[gi as usize].item_id)
+                        if im ~= (0 as *const rs578.Rs578Model) then
+                            local gx: f32 = (nc.ground_items[gi as usize].x as f32) + 0.5
+                            local gz: f32 = (nc.ground_items[gi as usize].y as f32) + 0.5
+                            local gh: f32 = rast.terrain_surface_height(chunk, gx, gz)
+                            local ixf: rast.RsModelXform
+                            ixf.wx        = gx
+                            ixf.wy        = gh + 0.08
+                            ixf.wz        = gz
+                            ixf.yaw_rad   = ((gi & 7) as f32) * 0.785398
+                            ixf.scale     = 0.55
+                            ixf.pick_id   = rast.pick_pack(terr_mod.PICK_GROUND_ITEM, gi, 0)
+                            ixf.tint_rgb  = 0
+                            ixf.two_sided = 1
+                            ixf._pad[0]   = 0
+                            ixf._pad[1]   = 0
+                            ixf._pad[2]   = 0
+                            rast.render_rs578_model(rt, cam, im, &ixf)
+                        end
+                    end
+                    gi = gi + 1
+                end
             end
         elseif not online and rkind == 0 then
             local hg: f32 = rast.terrain_surface_height(chunk, 35.5, 30.5)
@@ -3595,6 +3677,54 @@ region text
         tz:         f32
         moving:     u32
         anim_slot:  u8
+    end
+
+    function npc_is_attackable(vsc: *const vpak_scene.VpakScene, ntype: u16): bool
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+            local nd: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ntype)
+            if nd ~= (0 as *const vpak.VpakNpcDef) then
+                return (nd.flags & vpak.VPAK_NPC_FLAG_ATTACKABLE) ~= 0
+            end
+        end
+        return ntype ~= NPC_TYPE_COOK
+    end
+
+    // gi_slot_run = (gi_slot & 0xFFFF) | ((run_mode & 1) << 16)
+    function begin_online_take_ground_item(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, gi_slot_run: u32, now_ns: u64)
+        local gi_idx: u32 = gi_slot_run & 0xFFFF
+        local rm: u8 = ((gi_slot_run >> 16) & 1) as u8
+        if gi_idx >= netc.MAX_NET_GROUND_ITEMS or nc.ground_items[gi_idx as usize].active == 0 then
+            return
+        end
+        local gx: u8 = nc.ground_items[gi_idx as usize].x
+        local gy: u8 = nc.ground_items[gi_idx as usize].y
+        local pl: u8 = nc.ground_items[gi_idx as usize].plane
+        local pr: u8 = (pl & 3) | ((run_mode_to_override(rm) & 3) << 2)
+        local _s: bool = netc.net_client_send_take_ground_item(nc, gi_idx as u16, gx, gy, pr)
+        local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+            cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
+        end
+        local dpk: u32 = ((gx as u32) & 63) | (((gy as u32) & 63) << 8) | ((rm as u32) << 16)
+        local _ok: bool = wpred.walk_pred_begin_tile(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, dpk)
+        wpred.walk_pred_set_start_ns(pred, now_ns)
+        turn_toward_pred(pred as *const wpred.WalkPredState, pm, (gx as f32) + 0.5, (gy as f32) + 0.5)
+    end
+
+    function handle_online_npc_left_click(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, npc_id_run: u32, now_ns: u64)
+        local npc_id: u32 = npc_id_run & 0xFFFF
+        local rm: u32 = (npc_id_run >> 16) & 1
+        local ntype: u16 = find_online_npc_type(nc, npc_id)
+        if ntype == NPC_TYPE_COOK then
+            local npk: u32 = (npc_id & 0xFFFF) | (1 << 16) | (rm << 22)
+            begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
+        elseif npc_is_attackable(vsc, ntype) then
+            local apk: u32 = (npc_id & 0xFFFF) | (rm << 22) | (1 << 23)
+            begin_online_interact_npc(nc, vsc, pred, pm, apk, now_ns)
+        else
+            local npk: u32 = (npc_id & 0xFFFF) | (rm << 22)
+            begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
+        end
     end
 
     function run_mode_to_override(rm: u8): u8
@@ -4759,7 +4889,7 @@ region text
                             end
                             if picked_npc then
                                 local ntype: u16 = find_online_npc_type(nc, npc_id)
-                                if ntype == NPC_TYPE_COOK then
+                                if not npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype) then
                                     local e_talk: inp.ContextMenuEntry
                                     e_talk.action_code = inp.ACT_INTERACT
                                     e_talk.priority = inp.PRIO_INTERACT
@@ -4767,7 +4897,7 @@ region text
                                     e_talk.target_sub = 0
                                     e_talk._pad = 0
                                     e_talk.target_id = npc_id
-                                    e_talk.label_id = 0
+                                    e_talk.label_id = ntype as u32
                                     inp.ctx_menu_push(&router, &e_talk)
                                 else
                                     inp.ctx_menu_add_attack(&router, npc_id, 5, 10)
@@ -4803,7 +4933,7 @@ region text
                                 e_exam.target_sub = 0
                                 e_exam._pad = 0
                                 e_exam.target_id = npc_id
-                                e_exam.label_id = 0
+                                e_exam.label_id = find_online_npc_type(nc, npc_id) as u32
                                 inp.ctx_menu_push(&router, &e_exam)
                             end
 
@@ -5123,14 +5253,11 @@ region text
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
-                                        local ntype: u16 = find_online_npc_type(nc, peid)
-                                        if ntype == NPC_TYPE_COOK then
-                                            local npk: u32 = (peid & 0xFFFF) | (1 << 16) | ((anim_ctrl.run_mode as u32) << 22)
-                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, npk, now_ns)
-                                        else
-                                            local apk: u32 = (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 22) | (1 << 23)
-                                            begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, apk, now_ns)
-                                        end
+                                        handle_online_npc_left_click(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
+                                        player_target_yaw = pm.target_yaw
+                                    elseif pkind == terr_mod.PICK_GROUND_ITEM and is_online_ready then
+                                        click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                        begin_online_take_ground_item(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
                                         player_target_yaw = pm.target_yaw
                                     else
                                         local ttx: u32 = 0

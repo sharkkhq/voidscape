@@ -174,8 +174,20 @@ export struct VpakScene
 	scenery_anim_count:    usize
 	scenery_posed:         *rs578.Rs578Model
 	scenery_posed_alloc:   usize
+	npc_defs_raw:          *u8
+	npc_defs_alloc:        usize
+	npc_defs:              *vpak.VpakNpcDef
+	npc_def_count:         usize
+	npc_models:            *rs578.Rs578Model
+	npc_models_alloc:      usize
+	item_defs_raw:         *u8
+	item_defs_alloc:       usize
+	item_defs:             *vpak.VpakItemDef
+	item_def_count:        usize
+	item_models:           *rs578.Rs578Model
+	item_models_alloc:     usize
 end
-const assert(sizeof(VpakScene) == 1648)
+const assert(sizeof(VpakScene) == 1744)
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
@@ -1136,6 +1148,7 @@ region text
 			sc.has_anims = 1
 		end
 
+		load_npc_and_item_catalogs(sc)
 		return true
 	end
 
@@ -1195,6 +1208,18 @@ region text
 		end
 		if sc.player_merged ~= (0 as *rs578.Rs578Model) then
 			vm.free(sc.player_merged as *u8, VPAK_TMP_MODEL_BYTES)
+		end
+		if sc.npc_models ~= (0 as *rs578.Rs578Model) and sc.npc_models_alloc > 0 then
+			vm.free(sc.npc_models as *u8, sc.npc_models_alloc)
+		end
+		if sc.npc_defs_raw ~= (0 as *u8) and sc.npc_defs_alloc > 0 then
+			vm.free(sc.npc_defs_raw, sc.npc_defs_alloc)
+		end
+		if sc.item_models ~= (0 as *rs578.Rs578Model) and sc.item_models_alloc > 0 then
+			vm.free(sc.item_models as *u8, sc.item_models_alloc)
+		end
+		if sc.item_defs_raw ~= (0 as *u8) and sc.item_defs_alloc > 0 then
+			vm.free(sc.item_defs_raw, sc.item_defs_alloc)
 		end
 		if sc.remote_player_merged ~= (0 as *rs578.Rs578Model) then
 			vm.free(sc.remote_player_merged as *u8, VPAK_TMP_MODEL_BYTES)
@@ -2272,12 +2297,135 @@ region text
 		vpak_scene_render_anim(sc, rt, cam, chunk, center_packed, (active_plane & 3) as u64)
 	end
 
+	function load_npc_and_item_catalogs(sc: *VpakScene)
+		local scratch: *u8 = vm.alloc_rw(VPAK_SCRATCH_BYTES)
+		if scratch == (0 as *u8) then
+			return
+		end
+
+		// 1. Load RPAK_TYPE_NPC_DEFS (32) and unpack each NPC's merged Build 578 3D model
+		local nlen: usize = 0
+		local nalloc: usize = 0
+		local nraw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_NPC_DEFS, 0, &nlen, &nalloc)
+		if nraw ~= (0 as *u8) and nlen >= 4 then
+			local ncnt: usize = rd_le32(nraw as *const u8, 0) as usize
+			local max_n: usize = (nlen - 4) / sizeof(vpak.VpakNpcDef)
+			if ncnt > max_n then ncnt = max_n end
+			if ncnt > 0 then
+				sc.npc_defs_raw   = nraw
+				sc.npc_defs_alloc = nalloc
+				sc.npc_defs       = ((nraw as u64) + 4) as *vpak.VpakNpcDef
+				sc.npc_def_count  = ncnt
+				local nm_alloc: usize = page_round_up(ncnt * sizeof(rs578.Rs578Model))
+				local nm_mem: *u8 = vm.alloc_rw(nm_alloc)
+				if nm_mem ~= (0 as *u8) then
+					smem.zero(nm_mem, nm_alloc)
+					sc.npc_models = (nm_mem as u64) as *rs578.Rs578Model
+					sc.npc_models_alloc = nm_alloc
+					local ni: usize = 0
+					while ni < ncnt do
+						local mid: u32 = sc.npc_defs[ni].model_id
+						if mid > 0 then
+							local _ok: bool = vpak_unpack_model(&sc.arc, mid, &sc.npc_models[ni], scratch, VPAK_SCRATCH_BYTES)
+						end
+						ni += 1
+					end
+				end
+			else
+				vm.free(nraw, nalloc)
+			end
+		elseif nraw ~= (0 as *u8) then
+			vm.free(nraw, nalloc)
+		end
+
+		// 2. Load RPAK_TYPE_ITEM_DEFS (33) and unpack each floor/starter Item's Build 578 3D model
+		local ilen: usize = 0
+		local ialloc: usize = 0
+		local iraw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_ITEM_DEFS, 0, &ilen, &ialloc)
+		if iraw ~= (0 as *u8) and ilen >= 4 then
+			local icnt: usize = rd_le32(iraw as *const u8, 0) as usize
+			local max_i: usize = (ilen - 4) / sizeof(vpak.VpakItemDef)
+			if icnt > max_i then icnt = max_i end
+			if icnt > 0 then
+				sc.item_defs_raw   = iraw
+				sc.item_defs_alloc = ialloc
+				sc.item_defs       = ((iraw as u64) + 4) as *vpak.VpakItemDef
+				sc.item_def_count  = icnt
+				local im_alloc: usize = page_round_up(icnt * sizeof(rs578.Rs578Model))
+				local im_mem: *u8 = vm.alloc_rw(im_alloc)
+				if im_mem ~= (0 as *u8) then
+					smem.zero(im_mem, im_alloc)
+					sc.item_models = (im_mem as u64) as *rs578.Rs578Model
+					sc.item_models_alloc = im_alloc
+					local ii: usize = 0
+					while ii < icnt do
+						local mid: u32 = sc.item_defs[ii].model_id
+						if mid > 0 then
+							local _ok: bool = vpak_unpack_model(&sc.arc, mid, &sc.item_models[ii], scratch, VPAK_SCRATCH_BYTES)
+						end
+						ii += 1
+					end
+				end
+			else
+				vm.free(iraw, ialloc)
+			end
+		elseif iraw ~= (0 as *u8) then
+			vm.free(iraw, ialloc)
+		end
+
+		vm.free(scratch, VPAK_SCRATCH_BYTES)
+	end
+
 	// Convenience wrapper for right-click context menus to look up a LocDef by obj_id.
 	export function vpak_scene_find_def(sc: *const VpakScene, obj_id: u32): *const vpak.VpakLocDef
 		if sc == (0 as *const VpakScene) or sc.loaded == 0 then
 			return 0 as *const vpak.VpakLocDef
 		end
 		return vpak.vpak_find_loc_def(sc.defs as *const vpak.VpakLocDef, sc.def_count, obj_id)
+	end
+
+	export function vpak_scene_find_npc_def(sc: *const VpakScene, npc_id: u16): *const vpak.VpakNpcDef
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.npc_defs == (0 as *vpak.VpakNpcDef) then
+			return 0 as *const vpak.VpakNpcDef
+		end
+		return vpak.vpak_find_npc_def(sc.npc_defs as *const vpak.VpakNpcDef, sc.npc_def_count, npc_id)
+	end
+
+	export function vpak_scene_npc_model(sc: *const VpakScene, npc_id: u16): *const rs578.Rs578Model
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.npc_defs == (0 as *vpak.VpakNpcDef) or sc.npc_models == (0 as *rs578.Rs578Model) then
+			return 0 as *const rs578.Rs578Model
+		end
+		local def: *const vpak.VpakNpcDef = vpak.vpak_find_npc_def(sc.npc_defs as *const vpak.VpakNpcDef, sc.npc_def_count, npc_id)
+		if def == (0 as *const vpak.VpakNpcDef) then
+			return 0 as *const rs578.Rs578Model
+		end
+		local idx: usize = (((def as u64) - (sc.npc_defs as u64)) / 64) as usize
+		if idx >= sc.npc_def_count or sc.npc_models[idx].vert_count == 0 then
+			return 0 as *const rs578.Rs578Model
+		end
+		return &sc.npc_models[idx] as *const rs578.Rs578Model
+	end
+
+	export function vpak_scene_find_item_def(sc: *const VpakScene, item_id: u32): *const vpak.VpakItemDef
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.item_defs == (0 as *vpak.VpakItemDef) then
+			return 0 as *const vpak.VpakItemDef
+		end
+		return vpak.vpak_find_item_def(sc.item_defs as *const vpak.VpakItemDef, sc.item_def_count, item_id)
+	end
+
+	export function vpak_scene_item_model(sc: *const VpakScene, item_id: u32): *const rs578.Rs578Model
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.item_defs == (0 as *vpak.VpakItemDef) or sc.item_models == (0 as *rs578.Rs578Model) then
+			return 0 as *const rs578.Rs578Model
+		end
+		local def: *const vpak.VpakItemDef = vpak.vpak_find_item_def(sc.item_defs as *const vpak.VpakItemDef, sc.item_def_count, item_id)
+		if def == (0 as *const vpak.VpakItemDef) then
+			return 0 as *const rs578.Rs578Model
+		end
+		local idx: usize = (((def as u64) - (sc.item_defs as u64)) / 64) as usize
+		if idx >= sc.item_def_count or sc.item_models[idx].vert_count == 0 then
+			return 0 as *const rs578.Rs578Model
+		end
+		return &sc.item_models[idx] as *const rs578.Rs578Model
 	end
 
 	// Bounds-checked ARGB8888 (0xAARRGGBB) full alpha-blended blitter for arbitrary-size VpakBigSprite.
