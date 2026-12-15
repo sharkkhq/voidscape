@@ -52,6 +52,11 @@ const assert(offsetof(VpakLocPlacement, plane) == 10)
 const assert(offsetof(VpakLocPlacement, flags) == 11)
 
 // Matches tools/convert_cache.py `<IIBBBB32s20s` 64-byte RPAK_TYPE_LOC_DEFS record.
+export const VPAK_LOC_FLAG_BLOCKS_PROJ: u8 = 1
+export const VPAK_LOC_FLAG_RECOL: u8       = 2
+export const VPAK_LOC_FLAG_HAS_ACTION: u8  = 4
+export const VPAK_LOC_FLAG_MIRROR: u8      = 8
+
 export struct VpakLocDef
 	obj_id:    u32
 	model_id:  u32

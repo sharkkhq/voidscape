@@ -1129,7 +1129,10 @@ region text
 
 		local is_new23: bool = (raw_len >= 23 and raw[raw_len - 2] == 255 and raw[raw_len - 1] == 255)
 		local old18_has_types: bool = false
+		local new23_has_types: bool = false
 		local f_type_off: usize = 0
+		local has_alpha: bool = false
+		local f_alpha_off: usize = 0
 		local vc: u32 = 0
 		local fc: u32 = 0
 		local v_flags_off: usize = 0
@@ -1175,6 +1178,8 @@ region text
 			off += vc_u
 			// CRITICAL: f_type BEFORE f_comp in NEW23
 			if (flags & 1) ~= 0 then
+				new23_has_types = true
+				f_type_off = off
 				off += fc_u
 			end
 			f_comp_off = off
@@ -1189,6 +1194,8 @@ region text
 				off += vc_u
 			end
 			if alpha == 1 then
+				has_alpha = true
+				f_alpha_off = off
 				off += fc_u
 			end
 			f_idx_off = off
@@ -1257,6 +1264,8 @@ region text
 				off += vc_u
 			end
 			if alpha == 1 then
+				has_alpha = true
+				f_alpha_off = off
 				off += fc_u
 			end
 			f_idx_off = off
@@ -1375,9 +1384,11 @@ region text
 
 			local hsl: u16 = rd_be16(raw, f_col_off + (fi as usize) * 2)
 			out_model.face_hsl[fi] = hsl
-			if hsl == 65535 then
+			if has_alpha and raw[f_alpha_off + (fi as usize)] == 255 then
 				out_model.face_rgb[fi] = 0
-			elseif new23_has_tex and hsl == 0 and rd_be16(raw, f_mat_off + (fi as usize) * 2) ~= 65535 then
+			elseif new23_has_types and (raw[f_type_off + (fi as usize)] & 2) ~= 0 then
+				out_model.face_rgb[fi] = 0
+			elseif hsl == 65535 then
 				out_model.face_rgb[fi] = 0
 			elseif old18_has_types and (raw[f_type_off + (fi as usize)] & 2) ~= 0 then
 				out_model.face_rgb[fi] = rs578_old18_tex_argb(hsl)

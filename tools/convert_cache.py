@@ -1389,6 +1389,7 @@ def decode_model_parts(
 
     is_new23 = (raw_len >= 23 and raw[raw_len - 2] == 255 and raw[raw_len - 1] == 255)
     old18_has_types = False
+    new23_has_types = False
     f_type_off = 0
     new23_has_tex = False
     f_mat_off = 0
@@ -1416,6 +1417,8 @@ def decode_model_parts(
         v_flags_off = off
         off += vc
         if flags & 1:
+            new23_has_types = True
+            f_type_off = off
             off += fc
         f_comp_off = off
         off += fc
@@ -1617,6 +1620,10 @@ def decode_model_parts(
             argb = 0
             if stats is not None:
                 stats["alpha_skipped"] = stats.get("alpha_skipped", 0) + 1
+        elif new23_has_types and (raw[f_type_off + fi] & 2) != 0:
+            argb = 0
+            if stats is not None:
+                stats["skipped_hidden_type_faces"] = stats.get("skipped_hidden_type_faces", 0) + 1
         elif hsl == 65535:
             argb = 0
         elif new23_has_tex:
@@ -1635,10 +1642,6 @@ def decode_model_parts(
                         stats["restored_tex_faces"] = stats.get("restored_tex_faces", 0) + 1
                 else:
                     argb = rs578_hsl_to_argb(hsl)
-            elif raw_mat == 0 and hsl == 0:
-                argb = 0
-                if stats is not None:
-                    stats["skipped_untex_zero_faces"] = stats.get("skipped_untex_zero_faces", 0) + 1
             else:
                 argb = rs578_hsl_to_argb(hsl)
                 if stats is not None and hsl == 0:
@@ -2247,7 +2250,7 @@ def pack_loc_defs_chunk(used_loc_defs: Dict[int, Tuple[LocDef, int]]) -> bytes:
         act0 = next((a for a in d.actions if a), "")
         act0_b = act0.encode("utf-8", errors="replace")[:19]
         act0_b = act0_b + b"\x00" * (20 - len(act0_b))
-        fl = (1 if d.blocks_proj else 0) | (2 if d.recol else 0) | (4 if act0 else 0)
+        fl = (1 if d.blocks_proj else 0) | (2 if d.recol else 0) | (4 if act0 else 0) | (8 if d.mirror else 0)
         parts.append(struct.pack(
             "<IIBBBB32s20s",
             obj_id,
@@ -2589,7 +2592,7 @@ def convert_cache(
 
     print(
         f"[ok] model fixes: restored_tex_faces={model_stats.get('restored_tex_faces', 0)} "
-        f"skipped_untex_zero_faces={model_stats.get('skipped_untex_zero_faces', 0)} "
+        f"skipped_hidden_type_faces={model_stats.get('skipped_hidden_type_faces', 0)} "
         f"restored_black_faces={model_stats.get('restored_black_faces', 0)} "
         f"alpha255_skipped={model_stats.get('alpha_skipped', 0)} | "
         f"baked mirror={mod_counts['mirror']} scale={mod_counts['scale']} "
