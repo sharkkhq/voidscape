@@ -2438,6 +2438,10 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
     stackable = False
     members = False
     tradeable = False
+    cert_id = -1
+    cert_template = -1
+    lent_id = -1
+    lent_template = -1
     actions = ["", "", "", "", ""]
     while pos < n:
         op = buf[pos]
@@ -2451,7 +2455,19 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
             end = buf.index(0, pos)
             name = buf[pos:end].decode("latin1")
             pos = end + 1
-        elif op in (4, 5, 6, 7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 95, 97, 98, 110, 111, 112, 121, 122):
+        elif op in (4, 5, 6, 7, 8, 18, 23, 24, 25, 26, 78, 79, 90, 91, 92, 93, 95, 110, 111, 112):
+            pos += 2
+        elif op == 97:
+            cert_id = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 98:
+            cert_template = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 121:
+            lent_id = struct.unpack_from(">H", buf, pos)[0]
+            pos += 2
+        elif op == 122:
+            lent_template = struct.unpack_from(">H", buf, pos)[0]
             pos += 2
         elif op == 11:
             stackable = True
@@ -2506,8 +2522,39 @@ def parse_obj_def(item_id: int, buf: bytes) -> Dict[str, Any]:
         "members": members,
         "tradeable": tradeable,
         "inv_model": inv_model,
+        "cert_id": cert_id,
+        "cert_template": cert_template,
+        "lent_id": lent_id,
+        "lent_template": lent_template,
         "actions": actions,
     }
+
+
+def resolve_obj_templates(objs: Dict[int, Dict[str, Any]]) -> None:
+    """Resolve bank-note (op 97/98) and lent-item (op 121/122) template inheritance in-place."""
+    for od in objs.values():
+        cert_template = od.get("cert_template", -1)
+        cert_id = od.get("cert_id", -1)
+        if cert_template >= 0 and cert_id in objs:
+            base = objs[cert_id]
+            od["name"] = base["name"]
+            od["value"] = base["value"]
+            val_clamped = max(0, base["value"])
+            od["low_alch"] = (val_clamped * 2) // 5
+            od["high_alch"] = (val_clamped * 3) // 5
+            od["members"] = base["members"]
+            od["stackable"] = True
+        lent_template = od.get("lent_template", -1)
+        lent_id = od.get("lent_id", -1)
+        if lent_template >= 0 and lent_id in objs:
+            base = objs[lent_id]
+            od["name"] = base["name"]
+            od["value"] = base["value"]
+            val_clamped = max(0, base["value"])
+            od["low_alch"] = (val_clamped * 2) // 5
+            od["high_alch"] = (val_clamped * 3) // 5
+            od["members"] = base["members"]
+            od["tradeable"] = False
 
 
 def parse_npc_def(npc_id: int, buf: bytes) -> Dict[str, Any]:
@@ -2726,21 +2773,19 @@ def run_inventory(cache_dir: str, xteas_path: str, json_out: Optional[str] = Non
     # ObjTypes / Items audit (idx 19)
     ref19 = js5_decompress(open(os.path.join(cache_dir, "255", "19.dat"), "rb").read())
     aids19, _, fids19 = parse_ref_table(ref19)
-    obj_total = 0
-    obj_named = 0
-    obj_tradeable = 0
+    objs: Dict[int, Dict[str, Any]] = {}
     for aid in aids19:
         p = os.path.join(cache_dir, "19", f"{aid}.dat")
         if not os.path.exists(p):
             continue
         dec = js5_decompress(open(p, "rb").read())
         for fid, buf in unpack_js5_archive(dec, fids19[aid]).items():
-            od = parse_obj_def((aid << 8) | fid, buf)
-            obj_total += 1
-            if od["name"]:
-                obj_named += 1
-            if od["tradeable"]:
-                obj_tradeable += 1
+            oid = (aid << 8) | fid
+            objs[oid] = parse_obj_def(oid, buf)
+    resolve_obj_templates(objs)
+    obj_total = len(objs)
+    obj_named = sum(1 for od in objs.values() if od["name"])
+    obj_tradeable = sum(1 for od in objs.values() if od["tradeable"])
 
     mat_hsl, _, _ = load_materials(cache_dir)
     audio_archives = sum(idx_summary[str(i)]["archives"] for i in (4, 6, 11, 14) if str(i) in idx_summary)
@@ -2859,7 +2904,7 @@ def export_defs(
     # 1. items_578.toml (idx 19)
     ref19 = js5_decompress(open(os.path.join(cache_dir, "255", "19.dat"), "rb").read())
     aids19, _, fids19 = parse_ref_table(ref19)
-    items: List[Dict[str, Any]] = []
+    objs: Dict[int, Dict[str, Any]] = {}
     for aid in sorted(aids19):
         p = os.path.join(cache_dir, "19", f"{aid}.dat")
         if not os.path.exists(p):
@@ -2867,8 +2912,10 @@ def export_defs(
         dec = js5_decompress(open(p, "rb").read())
         files = unpack_js5_archive(dec, fids19[aid])
         for fid in sorted(files.keys()):
-            items.append(parse_obj_def((aid << 8) | fid, files[fid]))
-    items.sort(key=lambda x: x["id"])
+            oid = (aid << 8) | fid
+            objs[oid] = parse_obj_def(oid, files[fid])
+    resolve_obj_templates(objs)
+    items: List[Dict[str, Any]] = [objs[k] for k in sorted(objs.keys())]
 
     items_path = os.path.join(out_dir, "items_578.toml")
     with open(items_path, "w", encoding="utf-8") as f:
@@ -3198,7 +3245,7 @@ def _pack_regions_and_scenery(
 
     # Decode regions (parallelized via ProcessPoolExecutor when jobs > 1 and len > 1)
     region_tasks: List[Tuple[str, int, int, Optional[int], Optional[List[int]]]] = []
-    for region_id in region_ids:
+    for region_id in dict.fromkeys(region_ids):
         rx, ry = region_id >> 8, region_id & 255
         m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
         if m_aid is None:
@@ -3267,7 +3314,12 @@ def _pack_regions_and_scenery(
                 loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id, lx, ly, plane, flags_byte))
                 plane_counts[plane & 3] += 1
 
-                if d.anim_id >= 0:
+                if (
+                    d.anim_id >= 0
+                    and not d.mirror
+                    and scale_t == (128, 128, 128)
+                    and offset_t == (0, 0, 0)
+                ):
                     cand_list = candidate_loc_anims.setdefault(vmodel_id, [])
                     pair = (obj_id, d.anim_id)
                     if pair not in cand_list:
@@ -3281,11 +3333,6 @@ def _pack_regions_and_scenery(
                     loc_records.append(struct.pack("<IIBBBB", obj_id, vmodel_id_2, lx, ly, plane, flags_byte_2))
                     plane_counts[plane & 3] += 1
                     l2_corners_expanded += 1
-                    if d.anim_id >= 0:
-                        cand_list2 = candidate_loc_anims.setdefault(vmodel_id_2, [])
-                        pair = (obj_id, d.anim_id)
-                        if pair not in cand_list2:
-                            cand_list2.append(pair)
 
                 if obj_id not in used_loc_defs:
                     used_loc_defs[obj_id] = (d, vmodel_id)
@@ -3385,8 +3432,16 @@ def _pack_regions_and_scenery(
         packed_models += 1
 
         # Auto-register scenery animation if geometric ops >= 1 AND vc <= 1024 AND skinned_v > 0
+        # AND no baked mirror/scale/offset/z_mirror transform that would distort runtime skel_eval_frame
         cands = candidate_loc_anims.get(vmodel_id)
-        if cands and len(vx) <= LOC_ANIM_MAX_VERTS:
+        if (
+            cands
+            and not mirror
+            and scale_t == (128, 128, 128)
+            and offset_t == (0, 0, 0)
+            and not z_mirror
+            and len(vx) <= LOC_ANIM_MAX_VERTS
+        ):
             skinned_v = sum(1 for g in vgroups if 0 <= g <= 254)
             if skinned_v > 0:
                 for obj_id, anim_id in cands:
@@ -3511,11 +3566,7 @@ def convert_cache(
     )
 
     archive = pak.build()
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(archive)
+    _atomic_write_bytes(out_path, archive)
 
     if emit_kahlua_path:
         emit_kahlua_scaffold(emit_kahlua_path, kahlua_summaries)
@@ -3546,6 +3597,38 @@ def convert_cache(
 
 # ---- Sharded World-All Builder (core.rpak + zone_<zx>_<zy>.rpak + incremental manifest.toml) ----
 
+_SCRIPT_SHA256_CACHE: Optional[str] = None
+
+
+def _script_sha256() -> str:
+    global _SCRIPT_SHA256_CACHE
+    if _SCRIPT_SHA256_CACHE is None:
+        h = hashlib.sha256()
+        with open(os.path.abspath(__file__), "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        _SCRIPT_SHA256_CACHE = h.hexdigest()
+    return _SCRIPT_SHA256_CACHE
+
+
+def _atomic_write_bytes(out_path: str, data: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(out_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{out_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def _file_stat_sig(path: str) -> str:
     if not os.path.exists(path):
         return "missing"
@@ -3555,7 +3638,7 @@ def _file_stat_sig(path: str) -> str:
 
 def _compute_core_input_digest(cache_dir: str) -> str:
     h = hashlib.sha256()
-    h.update(f"{PIPELINE_SCHEMA_VER}|core\n".encode("utf-8"))
+    h.update(f"{PIPELINE_SCHEMA_VER}|core|script={_script_sha256()}\n".encode("utf-8"))
     for rel in ("255/2.dat", "2/1.dat", "2/4.dat", "26/0.dat", "255/20.dat", "255/0.dat", "255/7.dat", "255/8.dat"):
         h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
     h.update(f"core_models={CORE_MODEL_IDS}|identikit={IDENTIKIT_SINGLE_MODEL_IDS}|anims={BUILD578_ANIM_SPECS}\n".encode("utf-8"))
@@ -3571,7 +3654,7 @@ def _compute_shard_input_digest(
     region_ids: Sequence[int],
 ) -> str:
     h = hashlib.sha256()
-    h.update(f"{PIPELINE_SCHEMA_VER}|zone_{zx}_{zy}\n".encode("utf-8"))
+    h.update(f"{PIPELINE_SCHEMA_VER}|zone_{zx}_{zy}|script={_script_sha256()}\n".encode("utf-8"))
     for rel in ("255/5.dat", "255/16.dat", "26/0.dat", "255/20.dat", "255/0.dat"):
         h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
     for rid in sorted(region_ids):
@@ -3593,11 +3676,7 @@ def build_core_rpak(cache_dir: str, out_path: str) -> Tuple[int, int, str]:
         include_core_assets=True, jobs=1, quiet=True,
     )
     archive = pak.build()
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(archive)
+    _atomic_write_bytes(out_path, archive)
     counts = pak.chunk_counts_by_type()
     return sum(counts.values()), len(archive), archive[32:64].hex()
 
@@ -3617,11 +3696,7 @@ def _worker_build_shard(
         include_core_assets=False, jobs=1, quiet=True,
     )
     archive = pak.build()
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(archive)
+    _atomic_write_bytes(out_path, archive)
     counts = pak.chunk_counts_by_type()
     return {
         "name": f"zone_{zx}_{zy}",
@@ -3682,6 +3757,7 @@ def convert_world_sharded(
     core_digest = _compute_core_input_digest(cache_dir)
     if (
         os.path.exists(core_path)
+        and os.path.getsize(core_path) == prev_core.get("bytes", -1)
         and prev_core.get("input_digest") == core_digest
         and prev_core.get("file") == core_name
     ):
@@ -3712,6 +3788,7 @@ def convert_world_sharded(
         if (
             os.path.exists(spath)
             and prev_entry is not None
+            and os.path.getsize(spath) == prev_entry.get("bytes", -1)
             and prev_entry.get("input_digest") == sdigest
             and prev_entry.get("file") == fname
         ):
@@ -3737,35 +3814,39 @@ def convert_world_sharded(
     total_bytes = core_meta["bytes"] + sum(s["bytes"] for s in ordered_shards)
     total_loc_anims = sum(s.get("loc_anims", 0) for s in ordered_shards)
 
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        f.write("# Auto-generated by tools/convert_cache.py — Sharded Build 578 World Manifest\n\n")
-        f.write("[meta]\n")
-        f.write("build = 578\n")
-        f.write(f'schema = "{PIPELINE_SCHEMA_VER}"\n')
-        f.write(f"shard_size = {shard_size}\n")
-        f.write(f"total_regions = {len(all_regions)}\n")
-        f.write(f"total_shards = {len(ordered_shards)}\n")
-        f.write(f"total_chunks = {total_chunks}\n")
-        f.write(f"total_bytes = {total_bytes}\n\n")
-        f.write("[core]\n")
-        f.write(f'file = "{_toml_escape(core_meta["file"])}"\n')
-        f.write(f"chunks = {core_meta['chunks']}\n")
-        f.write(f"bytes = {core_meta['bytes']}\n")
-        f.write(f'input_digest = "{core_meta["input_digest"]}"\n')
-        f.write(f'blake3 = "{core_meta["blake3"]}"\n\n')
-        for s in ordered_shards:
-            f.write("[[shard]]\n")
-            f.write(f'name = "{_toml_escape(s["name"])}"\n')
-            f.write(f'file = "{_toml_escape(s["file"])}"\n')
-            f.write(f"zx = {s['zx']}\n")
-            f.write(f"zy = {s['zy']}\n")
-            f.write(f"regions = {s['regions']}\n")
-            f.write(f"chunks = {s['chunks']}\n")
-            f.write(f"models = {s.get('models', 0)}\n")
-            f.write(f"loc_anims = {s.get('loc_anims', 0)}\n")
-            f.write(f"bytes = {s['bytes']}\n")
-            f.write(f'input_digest = "{s["input_digest"]}"\n')
-            f.write(f'blake3 = "{s["blake3"]}"\n\n')
+    manifest_lines: List[str] = [
+        "# Auto-generated by tools/convert_cache.py — Sharded Build 578 World Manifest\n\n",
+        "[meta]\n",
+        "build = 578\n",
+        f'schema = "{PIPELINE_SCHEMA_VER}"\n',
+        f"shard_size = {shard_size}\n",
+        f"total_regions = {len(all_regions)}\n",
+        f"total_shards = {len(ordered_shards)}\n",
+        f"total_chunks = {total_chunks}\n",
+        f"total_bytes = {total_bytes}\n\n",
+        "[core]\n",
+        f'file = "{_toml_escape(core_meta["file"])}"\n',
+        f"chunks = {core_meta['chunks']}\n",
+        f"bytes = {core_meta['bytes']}\n",
+        f'input_digest = "{core_meta["input_digest"]}"\n',
+        f'blake3 = "{core_meta["blake3"]}"\n\n',
+    ]
+    for s in ordered_shards:
+        manifest_lines.extend([
+            "[[shard]]\n",
+            f'name = "{_toml_escape(s["name"])}"\n',
+            f'file = "{_toml_escape(s["file"])}"\n',
+            f"zx = {s['zx']}\n",
+            f"zy = {s['zy']}\n",
+            f"regions = {s['regions']}\n",
+            f"chunks = {s['chunks']}\n",
+            f"models = {s.get('models', 0)}\n",
+            f"loc_anims = {s.get('loc_anims', 0)}\n",
+            f"bytes = {s['bytes']}\n",
+            f'input_digest = "{s["input_digest"]}"\n',
+            f'blake3 = "{s["blake3"]}"\n\n',
+        ])
+    _atomic_write_bytes(manifest_path, "".join(manifest_lines).encode("utf-8"))
 
     elapsed = time.monotonic() - t0
     print(
@@ -3834,6 +3915,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         region_ids = discover_all_regions(names5)
     else:
         region_ids = [12850, 12338, 13105, 13106, 12853]
+    region_ids = list(dict.fromkeys(region_ids))
 
     # 2. --export-defs mode
     if args.export_defs:

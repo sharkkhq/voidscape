@@ -414,8 +414,26 @@ region text
 		return c
 	end
 
+	// Matches `len` (1..8) lowercase ASCII bytes packed little-endian into `packed` at `s[pos..]`.
+	function match_ci_pk(s: *const u8, pos: usize, nlen: usize, len: usize, packed: u64): bool
+		if nlen < pos or (nlen - pos) < len then
+			return false
+		end
+		local k: usize = 0
+		local p: u64 = packed
+		while k < len do
+			if ascii_lower(s[pos + k]) ~= ((p & 0xFF) as u8) then
+				return false
+			end
+			p = p >> 8
+			k += 1
+		end
+		return true
+	end
+
 	// Case-insensitive foliage keyword check with zero rodata emission.
-	// Matches: Tree, Oak, Willow, Yew, Evergreen, Bush, Wheat, Fern, Plant, Palm, Dead tree, Cactus.
+	// First rejects indoor furniture, stumps, doors, statues, charts, etc., then matches
+	// foliage keywords at word boundaries (start of string or preceded by space).
 	function is_foliage_name(name: *const u8): bool
 		if name == (0 as *const u8) or name[0] == 0 then
 			return false
@@ -424,51 +442,103 @@ region text
 		while nlen < 32 and name[nlen] ~= 0 do
 			nlen += 1
 		end
+
+		// Pass 1: reject any name containing excluded non-foliage words.
 		local i: usize = 0
 		while i < nlen do
-			local rem: usize = nlen - i
 			local c0: u8 = ascii_lower(name[i])
-			if c0 == 116 and rem >= 4 then // "tree" (also matches "dead tree")
-				if ascii_lower(name[i + 1]) == 114 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 101 then
-					return true
-				end
-			elseif c0 == 111 and rem >= 3 then // "oak"
-				if ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 107 then
-					return true
-				end
-			elseif c0 == 119 then
-				if rem >= 6 and ascii_lower(name[i + 1]) == 105 and ascii_lower(name[i + 2]) == 108 and ascii_lower(name[i + 3]) == 108 and ascii_lower(name[i + 4]) == 111 and ascii_lower(name[i + 5]) == 119 then
-					return true // "willow"
-				end
-				if rem >= 5 and ascii_lower(name[i + 1]) == 104 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 97 and ascii_lower(name[i + 4]) == 116 then
-					return true // "wheat"
-				end
-			elseif c0 == 121 and rem >= 3 then // "yew"
-				if ascii_lower(name[i + 1]) == 101 and ascii_lower(name[i + 2]) == 119 then
-					return true
-				end
-			elseif c0 == 101 and rem >= 9 then // "evergreen"
-				if ascii_lower(name[i + 1]) == 118 and ascii_lower(name[i + 2]) == 101 and ascii_lower(name[i + 3]) == 114 and ascii_lower(name[i + 4]) == 103 and ascii_lower(name[i + 5]) == 114 and ascii_lower(name[i + 6]) == 101 and ascii_lower(name[i + 7]) == 101 and ascii_lower(name[i + 8]) == 110 then
-					return true
-				end
-			elseif c0 == 98 and rem >= 4 then // "bush"
-				if ascii_lower(name[i + 1]) == 117 and ascii_lower(name[i + 2]) == 115 and ascii_lower(name[i + 3]) == 104 then
-					return true
-				end
-			elseif c0 == 102 and rem >= 4 then // "fern"
-				if ascii_lower(name[i + 1]) == 101 and ascii_lower(name[i + 2]) == 114 and ascii_lower(name[i + 3]) == 110 then
-					return true
-				end
-			elseif c0 == 112 then
-				if rem >= 5 and ascii_lower(name[i + 1]) == 108 and ascii_lower(name[i + 2]) == 97 and ascii_lower(name[i + 3]) == 110 and ascii_lower(name[i + 4]) == 116 then
-					return true // "plant"
-				end
-				if rem >= 4 and ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 108 and ascii_lower(name[i + 3]) == 109 then
-					return true // "palm"
-				end
-			elseif c0 == 99 and rem >= 6 then // "cactus"
-				if ascii_lower(name[i + 1]) == 97 and ascii_lower(name[i + 2]) == 99 and ascii_lower(name[i + 3]) == 116 and ascii_lower(name[i + 4]) == 117 and ascii_lower(name[i + 5]) == 115 then
-					return true
+			if c0 == 97 then // altar
+				if match_ci_pk(name, i, nlen, 5, 0x7261746C61) then return false end
+			elseif c0 == 98 then // barrel, bed, bench, bookcase, box, bridge
+				if match_ci_pk(name, i, nlen, 6, 0x6C6572726162) then return false end
+				if match_ci_pk(name, i, nlen, 3, 0x646562) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x68636E6562) then return false end
+				if match_ci_pk(name, i, nlen, 8, 0x657361636B6F6F62) then return false end
+				if match_ci_pk(name, i, nlen, 3, 0x786F62) then return false end
+				if match_ci_pk(name, i, nlen, 6, 0x656764697262) then return false end
+			elseif c0 == 99 then // cabinet, cart, chair, chart, chest, crate
+				if match_ci_pk(name, i, nlen, 7, 0x74656E69626163) then return false end
+				if match_ci_pk(name, i, nlen, 4, 0x74726163) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x7269616863) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x7472616863) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x7473656863) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x6574617263) then return false end
+			elseif c0 == 100 then // door, drawer
+				if match_ci_pk(name, i, nlen, 4, 0x726F6F64) then return false end
+				if match_ci_pk(name, i, nlen, 6, 0x726577617264) then return false end
+			elseif c0 == 102 then // fence
+				if match_ci_pk(name, i, nlen, 5, 0x65636E6566) then return false end
+			elseif c0 == 103 then // gate
+				if match_ci_pk(name, i, nlen, 4, 0x65746167) then return false end
+			elseif c0 == 108 then // larder, log
+				if match_ci_pk(name, i, nlen, 6, 0x72656472616C) then return false end
+				if match_ci_pk(name, i, nlen, 3, 0x676F6C) then return false end
+			elseif c0 == 109 then // mill
+				if match_ci_pk(name, i, nlen, 4, 0x6C6C696D) then return false end
+			elseif c0 == 112 then // pillar, plank
+				if match_ci_pk(name, i, nlen, 6, 0x72616C6C6970) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x6B6E616C70) then return false end
+			elseif c0 == 114 then // rack, root
+				if match_ci_pk(name, i, nlen, 4, 0x6B636172) then return false end
+				if match_ci_pk(name, i, nlen, 4, 0x746F6F72) then return false end
+			elseif c0 == 115 then // sarcophagus, shelf, sign, stall, statue, stool, stump
+				if match_ci_pk(name, i, nlen, 6, 0x706F63726173) and match_ci_pk(name, i + 6, nlen, 5, 0x7375676168) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x666C656873) then return false end
+				if match_ci_pk(name, i, nlen, 4, 0x6E676973) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x6C6C617473) then return false end
+				if match_ci_pk(name, i, nlen, 6, 0x657574617473) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x6C6F6F7473) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x706D757473) then return false end
+			elseif c0 == 116 then // table
+				if match_ci_pk(name, i, nlen, 5, 0x656C626174) then return false end
+			elseif c0 == 119 then // wall, wardrobe, wheel
+				if match_ci_pk(name, i, nlen, 4, 0x6C6C6177) then return false end
+				if match_ci_pk(name, i, nlen, 8, 0x65626F7264726177) then return false end
+				if match_ci_pk(name, i, nlen, 5, 0x6C65656877) then return false end
+			end
+			i += 1
+		end
+
+		// Pass 2: match foliage keywords at word boundary (start of string or preceded by space).
+		i = 0
+		while i < nlen do
+			if i == 0 or name[i - 1] == 32 then
+				local c0: u8 = ascii_lower(name[i])
+				if c0 == 98 then // bush
+					if match_ci_pk(name, i, nlen, 4, 0x68737562) then return true end
+				elseif c0 == 99 then // cactus
+					if match_ci_pk(name, i, nlen, 6, 0x737574636163) then return true end
+				elseif c0 == 101 then // evergreen
+					if match_ci_pk(name, i, nlen, 5, 0x6772657665) and match_ci_pk(name, i + 5, nlen, 4, 0x6E656572) then return true end
+				elseif c0 == 102 then // fern
+					if match_ci_pk(name, i, nlen, 4, 0x6E726566) then return true end
+				elseif c0 == 103 then // grass
+					if match_ci_pk(name, i, nlen, 5, 0x7373617267) then return true end
+				elseif c0 == 104 then // hedge
+					if match_ci_pk(name, i, nlen, 5, 0x6567646568) then return true end
+				elseif c0 == 105 then // ivy
+					if match_ci_pk(name, i, nlen, 3, 0x797669) then return true end
+				elseif c0 == 109 then // maple
+					if match_ci_pk(name, i, nlen, 5, 0x656C70616D) then return true end
+				elseif c0 == 111 then // oak
+					if match_ci_pk(name, i, nlen, 3, 0x6B616F) then return true end
+				elseif c0 == 112 then // palm, plant
+					if match_ci_pk(name, i, nlen, 4, 0x6D6C6170) then return true end
+					if match_ci_pk(name, i, nlen, 5, 0x746E616C70) then return true end
+				elseif c0 == 114 then // reed
+					if match_ci_pk(name, i, nlen, 4, 0x64656572) then return true end
+				elseif c0 == 115 then // sapling, shrub
+					if match_ci_pk(name, i, nlen, 7, 0x676E696C706173) then return true end
+					if match_ci_pk(name, i, nlen, 5, 0x6275726873) then return true end
+				elseif c0 == 116 then // tree (also matches "dead tree", "magic tree", etc.)
+					if match_ci_pk(name, i, nlen, 4, 0x65657274) then return true end
+				elseif c0 == 118 then // vine
+					if match_ci_pk(name, i, nlen, 4, 0x656E6976) then return true end
+				elseif c0 == 119 then // wheat, willow
+					if match_ci_pk(name, i, nlen, 5, 0x7461656877) then return true end
+					if match_ci_pk(name, i, nlen, 6, 0x776F6C6C6977) then return true end
+				elseif c0 == 121 then // yew
+					if match_ci_pk(name, i, nlen, 3, 0x776579) then return true end
 				end
 			end
 			i += 1
@@ -1953,10 +2023,17 @@ region text
 							end
 						end
 					end
+					local old_rot: u8 = loc.flags & 3
 					loc.x = cx
 					loc.y = cy
 					loc.flags = (loc.flags & 0xFC) | (cr & 3)
 					sc.loc_toggled[li] = (prev_state & 0xFE) | tog
+					if ((cr ^ old_rot) & 1) ~= 0 and sc.loc_model_idx ~= (0 as *u32) and sc.loc_model_idx[li] ~= 0xFFFFFFFF then
+						local pm: u32 = sc.loc_model_idx[li]
+						local sx_old: u32 = (pm >> 24) & 0xF
+						local sy_old: u32 = (pm >> 28) & 0xF
+						sc.loc_model_idx[li] = (pm & 0x00FFFFFF) | (sy_old << 24) | (sx_old << 28)
+					end
 					if sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32) and sc.heights_raw ~= (0 as *i16) then
 						local eff_sx: u32 = 1
 						local eff_sy: u32 = 1
@@ -2062,7 +2139,7 @@ region text
 		local cz: f32 = ((((center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local has_heights: bool = sc.heights_raw ~= (0 as *i16)
 		local has_hoisted: bool = sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32)
-		local wphase: f32 = ((anim_ms % 62832) as f32) * 0.0018
+		local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
 
 		local under_roof: bool = false
 		if sc.flags_raw ~= (0 as *u8) and active_plane < 4 then
@@ -2174,7 +2251,7 @@ region text
 								end
 								if ((aux >> 16) & 1) ~= 0 then
 									local wx_i: i32 = (cam_mod.sin_f32(wphase + wx * 0.37 + wz * 0.53) * 14.0) as i32
-									local wz_i: i32 = (cam_mod.cos_f32(wphase * 0.8 + wx * 0.51 - wz * 0.33) * 10.0) as i32
+									local wz_i: i32 = (cam_mod.cos_f32(wphase * 2.0 + wx * 0.51 - wz * 0.33) * 10.0) as i32
 									wctx.face_ndotl = fn_ptr
 									wctx.wind_packed = ((wx_i & 0xFF) as u32) | (((wz_i & 0xFF) as u32) << 8)
 									rast.render_rs578_model_wind(rt, cam, &sc.models[mi], &xf, &wctx)

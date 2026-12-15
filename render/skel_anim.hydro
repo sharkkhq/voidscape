@@ -719,7 +719,7 @@ region text
 		if (dst as usize) ~= (ctx.rest as usize) then
 			local fc: usize = ctx.rest.face_count as usize
 			if fc > rs578.RS578_MAX_FACES then fc = rs578.RS578_MAX_FACES end
-			dst.vert_count = ctx.rest.vert_count
+			dst.vert_count = vc as u16
 			dst.face_count = fc as u16
 			dst.model_id   = ctx.rest.model_id
 			if fc > 0 then

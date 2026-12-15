@@ -789,6 +789,16 @@ region text
 		draw_quad_3d(rt, cam, &q[0], col_left, pick_id)
 	end
 
+	function is_color_water(col: u32): bool
+		if col == 0 then
+			return false
+		end
+		local br: u32 = (col >> 16) & 0xFF
+		local bg: u32 = (col >> 8) & 0xFF
+		local bb: u32 = col & 0xFF
+		return bb > br + 24 and bb > bg + 4
+	end
+
 	function is_tile_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tx: u32, tz: u32): bool
 		local idx: usize = ((tz as usize) << 6) | (tx as usize)
 		local flags: u8 = chunk.tiles[idx].flags
@@ -796,25 +806,20 @@ region text
 			return false
 		end
 		local ov: u8 = chunk.tiles[idx].overlay_id
-		if ov == 112 or (flags & terr_mod.TILE_FLAG_WATER) ~= 0 then
+		if ov == 112 then
 			return true
 		end
-		if chunk.tiles[idx].height_q8 == 0 then
-			local col: u32 = 0
-			if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
-				col = pal.overlay_rgb[ov as usize]
-			else
-				local ul: u8 = chunk.tiles[idx].underlay_id
-				if ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 then
-					col = pal.underlay_rgb[ul as usize]
-				end
+		// Note: in RS2 Build 578 maps, flags bit 0 is CLIP_GROUND (unwalkable cliffs/hills), NOT water!
+		// Detect water strictly by overlay ID 112 or blue-dominant palette color on low/flat water surfaces.
+		if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+			if is_color_water(pal.overlay_rgb[ov as usize]) then
+				return true
 			end
-			if col ~= 0 then
-				local br: u32 = (col >> 16) & 0xFF
-				local bb: u32 = col & 0xFF
-				if bb > br + 24 then
-					return true
-				end
+		end
+		local ul: u8 = chunk.tiles[idx].underlay_id
+		if ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 and chunk.tiles[idx].height_q8 <= 16 then
+			if is_color_water(pal.underlay_rgb[ul as usize]) then
+				return true
 			end
 		end
 		return false
@@ -893,8 +898,9 @@ region text
 	function apply_water_fx(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32, base_col: u32, wave_phase: f32): u32
 		local fx: f32 = utx as f32
 		local fz: f32 = utz as f32
-		local s1: f32 = cam_mod.sin_f32(wave_phase * 1.15 + fx * 0.72 + fz * 0.58)
-		local s2: f32 = cam_mod.cos_f32(wave_phase * 1.65 - fx * 0.48 + fz * 0.88)
+		// Integer harmonics (1x, 2x) over exact 2*pi period -> seamless C-infinity looping (zero wrap snap)
+		local s1: f32 = cam_mod.sin_f32(wave_phase + fx * 0.72 + fz * 0.58)
+		local s2: f32 = cam_mod.cos_f32(wave_phase * 2.0 - fx * 0.48 + fz * 0.88)
 		local wave_v: f32 = 0.6 * s1 + 0.4 * s2
 		local glint: f32 = 0.0
 		if wave_v > 0.65 then
@@ -912,11 +918,11 @@ region text
 		local near_shore: bool = false
 		if utx > 0 and is_tile_dry_land(chunk, pal, utx - 1, utz) then
 			near_shore = true
-		elseif utx < 62 and is_tile_dry_land(chunk, pal, utx + 1, utz) then
+		elseif utx < 63 and is_tile_dry_land(chunk, pal, utx + 1, utz) then
 			near_shore = true
 		elseif utz > 0 and is_tile_dry_land(chunk, pal, utx, utz - 1) then
 			near_shore = true
-		elseif utz < 62 and is_tile_dry_land(chunk, pal, utx, utz + 1) then
+		elseif utz < 63 and is_tile_dry_land(chunk, pal, utx, utz + 1) then
 			near_shore = true
 		end
 		if near_shore then
@@ -962,7 +968,7 @@ region text
 			local h: f32 = ((chunk.tiles[idx].height_q8 as i32) as f32) * 0.00390625
 			local fx: f32 = vx as f32
 			if is_vertex_interior_water(chunk, pal, vx, vz) then
-				h += 0.036 * cam_mod.sin_f32(wave_phase + fx * 0.85 + fz * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 1.35 - fx * 0.55 + fz * 0.95)
+				h += 0.036 * cam_mod.sin_f32(wave_phase + fx * 0.85 + fz * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx * 0.55 + fz * 0.95)
 			end
 			out_h[vx as usize] = h
 
@@ -1020,72 +1026,99 @@ region text
 		targs.two_sided = 0
 		targs._pad      = 0
 
-		if shape == 3 or shape == 4 then
-			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
-			local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
-			local corner_col: u32 = ov_col
-			local rest_col: u32 = ul_col
-			if shape == 4 then
-				corner_col = ul_col
-				rest_col = ov_col
-			end
-			s9[0] = x0; s9[1] = y0; s9[2] = z0
-			s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
-			s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
-			targs.final_col = corner_col
-			rfast.raster_tri_fast(&targs as *const u8)
-
-			targs.final_col = rest_col
-			s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
-			s9[3] = x1; s9[4] = y1; s9[5] = z1
-			s9[6] = x2; s9[7] = y2; s9[8] = z2
-			rfast.raster_tri_fast(&targs as *const u8)
-
-			s9[3] = x2; s9[4] = y2; s9[5] = z2
-			s9[6] = x3; s9[7] = y3; s9[8] = z3
-			rfast.raster_tri_fast(&targs as *const u8)
-
-			s9[3] = x3; s9[4] = y3; s9[5] = z3
-			s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
-			rfast.raster_tri_fast(&targs as *const u8)
-			return
-		end
-
-		if shape == 5 then
-			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
-			local m23x: f32 = (x2 + x3) * 0.5; local m23y: f32 = (y2 + y3) * 0.5; local m23z: f32 = (z2 + z3) * 0.5
-
+		// Exact RS2 Build 578 0-based tile shapes (px[0..3] = [SW, NW, NE, SE] CW; rotated CW by rot & 3).
+		if shape == 1 then
+			// Diagonal half: overlay on (r3, r0, r1) [touches W & S at rot=0], underlay on (r1, r2, r3)
 			targs.final_col = ov_col
-			s9[0] = x0; s9[1] = y0; s9[2] = z0
-			s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
-			s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
-			rfast.raster_tri_fast(&targs as *const u8)
-
-			s9[3] = m23x; s9[4] = m23y; s9[5] = m23z
-			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			s9[0] = x3; s9[1] = y3; s9[2] = z3
+			s9[3] = x0; s9[4] = y0; s9[5] = z0
+			s9[6] = x1; s9[7] = y1; s9[8] = z1
 			rfast.raster_tri_fast(&targs as *const u8)
 
 			targs.final_col = ul_col
-			s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
-			s9[3] = x1; s9[4] = y1; s9[5] = z1
-			s9[6] = x2; s9[7] = y2; s9[8] = z2
-			rfast.raster_tri_fast(&targs as *const u8)
-
+			s9[0] = x1; s9[1] = y1; s9[2] = z1
 			s9[3] = x2; s9[4] = y2; s9[5] = z2
-			s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
 			rfast.raster_tri_fast(&targs as *const u8)
 			return
 		end
 
-		if shape == 6 or shape == 7 then
+		if shape == 7 or shape == 8 or shape == 9 or shape == 10 then
+			// 1/8 corner around r1 (NW at rot=0): (m01, r1, m12)
+			// shapes 7 & 9: corner is overlay, rest is underlay; shapes 8 & 10: inverted (corner is underlay)
+			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
 			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
-			local big_col: u32 = ov_col
-			local small_col: u32 = ul_col
-			if shape == 7 then
-				big_col = ul_col
-				small_col = ov_col
+			local corner_col: u32 = ov_col
+			local rest_col: u32 = ul_col
+			if shape == 8 or shape == 10 then
+				corner_col = ul_col
+				rest_col = ov_col
 			end
-			targs.final_col = big_col
+			targs.final_col = corner_col
+			s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = rest_col
+			s9[0] = x3; s9[1] = y3; s9[2] = z3
+			s9[3] = x0; s9[4] = y0; s9[5] = z0
+			s9[6] = m01x; s9[7] = m01y; s9[8] = m01z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
+			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+			s9[6] = x2; s9[7] = y2; s9[8] = z2
+			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
+
+		if shape == 2 or shape == 4 then
+			// 1/4 wedge along W-to-midN: (r0, r1, m12) (shape 2 = wedge overlay, shape 4 = wedge underlay)
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local wedge_col: u32 = ov_col
+			local rest_col: u32 = ul_col
+			if shape == 4 then
+				wedge_col = ul_col
+				rest_col = ov_col
+			end
+			targs.final_col = wedge_col
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = rest_col
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+			s9[6] = x2; s9[7] = y2; s9[8] = z2
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = x2; s9[4] = y2; s9[5] = z2
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
+
+		if shape == 3 or shape == 5 then
+			// Mirrored 1/4 wedge along E-to-midN: (m12, r2, r3) (shape 3 = wedge overlay, shape 5 = wedge underlay)
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local wedge_col: u32 = ov_col
+			local rest_col: u32 = ul_col
+			if shape == 5 then
+				wedge_col = ul_col
+				rest_col = ov_col
+			end
+			targs.final_col = wedge_col
+			s9[0] = m12x; s9[1] = m12y; s9[2] = m12z
+			s9[3] = x2; s9[4] = y2; s9[5] = z2
+			s9[6] = x3; s9[7] = y3; s9[8] = z3
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = rest_col
 			s9[0] = x0; s9[1] = y0; s9[2] = z0
 			s9[3] = x1; s9[4] = y1; s9[5] = z1
 			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
@@ -1094,25 +1127,71 @@ region text
 			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
 			s9[6] = x3; s9[7] = y3; s9[8] = z3
 			rfast.raster_tri_fast(&targs as *const u8)
+			return
+		end
 
-			targs.final_col = small_col
-			s9[0] = m12x; s9[1] = m12y; s9[2] = m12z
+		if shape == 6 then
+			// Half-tile rectangle: West half (r0, r1, m12, m30) = overlay, East half = underlay
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
+
+			targs.final_col = ov_col
+			s9[0] = x0; s9[1] = y0; s9[2] = z0
+			s9[3] = x1; s9[4] = y1; s9[5] = z1
+			s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+			s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
+			rfast.raster_tri_fast(&targs as *const u8)
+
+			targs.final_col = ul_col
+			s9[0] = m30x; s9[1] = m30y; s9[2] = m30z
+			s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+			s9[6] = x2; s9[7] = y2; s9[8] = z2
+			rfast.raster_tri_fast(&targs as *const u8)
+
 			s9[3] = x2; s9[4] = y2; s9[5] = z2
 			s9[6] = x3; s9[7] = y3; s9[8] = z3
 			rfast.raster_tri_fast(&targs as *const u8)
 			return
 		end
 
-		// shape == 2 or shape >= 8: diagonal half split
+		// shape == 11 (or fallback): 4-corner diamond bevel (center diamond = overlay, 4 corners = underlay)
+		local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
+		local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+		local m23x: f32 = (x2 + x3) * 0.5; local m23y: f32 = (y2 + y3) * 0.5; local m23z: f32 = (z2 + z3) * 0.5
+		local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
+
 		targs.final_col = ov_col
-		s9[0] = x0; s9[1] = y0; s9[2] = z0
-		s9[3] = x1; s9[4] = y1; s9[5] = z1
-		s9[6] = x2; s9[7] = y2; s9[8] = z2
+		s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
+		s9[3] = m12x; s9[4] = m12y; s9[5] = m12z
+		s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
+		rfast.raster_tri_fast(&targs as *const u8)
+
+		s9[3] = m23x; s9[4] = m23y; s9[5] = m23z
+		s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
 		rfast.raster_tri_fast(&targs as *const u8)
 
 		targs.final_col = ul_col
+		s9[0] = x0; s9[1] = y0; s9[2] = z0
+		s9[3] = m01x; s9[4] = m01y; s9[5] = m01z
+		s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
+		rfast.raster_tri_fast(&targs as *const u8)
+
+		s9[0] = m01x; s9[1] = m01y; s9[2] = m01z
+		s9[3] = x1; s9[4] = y1; s9[5] = z1
+		s9[6] = m12x; s9[7] = m12y; s9[8] = m12z
+		rfast.raster_tri_fast(&targs as *const u8)
+
+		s9[0] = m12x; s9[1] = m12y; s9[2] = m12z
 		s9[3] = x2; s9[4] = y2; s9[5] = z2
-		s9[6] = x3; s9[7] = y3; s9[8] = z3
+		s9[6] = m23x; s9[7] = m23y; s9[8] = m23z
+		rfast.raster_tri_fast(&targs as *const u8)
+
+		s9[0] = m23x; s9[1] = m23y; s9[2] = m23z
+		s9[3] = x3; s9[4] = y3; s9[5] = z3
+		s9[6] = m30x; s9[7] = m30y; s9[8] = m30z
 		rfast.raster_tri_fast(&targs as *const u8)
 	end
 
@@ -1156,7 +1235,7 @@ region text
 		local eye_x: f32 = cam.eye_x
 		local eye_y: f32 = cam.eye_y
 		local eye_z: f32 = cam.eye_z
-		local wave_phase: f32 = ((anim_ms % 62832) as f32) * 0.0025
+		local wave_phase: f32 = ((anim_ms % 6283) as f32) * 0.001
 
 		// 2-row rolling projected vertex buffers (2,176 B total; Win64 4 KB guard safe)
 		local row0_sx: [64]f32
@@ -1276,7 +1355,7 @@ region text
 						local is_water: bool = is_tile_water(chunk, pal, utx, utz)
 						local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
 
-						// Unified smooth horizon fog (40.0 .. 76.0 tiles)
+						// Unified smooth eye-distance horizon fog (36.0 .. 62.0 tiles) matching model fog
 						local fx0: f32 = utx as f32
 						local h00: f32 = ph[ix0]
 						local fdx: f32 = (fx0 + 0.5) - eye_x
@@ -1284,9 +1363,9 @@ region text
 						local fdz: f32 = tcz_w - eye_z
 						local fdist_sq: f32 = fdx * fdx + fdy * fdy + fdz * fdz
 						local fog_q8: u32 = 0
-						if fdist_sq > 1600.0 and 1.0e15 >= fdist_sq then
+						if fdist_sq > 1296.0 and 1.0e15 >= fdist_sq then
 							local fdist: f32 = cam_mod.sqrt_f32(fdist_sq)
-							local fog_f: f32 = (fdist - 40.0) * 0.02777778
+							local fog_f: f32 = (fdist - 36.0) * 0.03846154
 							if fog_f > 1.0 then
 								fog_f = 1.0
 							end
@@ -1297,7 +1376,7 @@ region text
 
 						local all_front: bool = ((ok00 | ok10 | ok01 | ok11) & 16) == 0
 
-						if has_ov and shape >= 2 then
+						if has_ov and shape >= 1 then
 							local ul_col: u32 = 0
 							if has_blended then
 								ul_col = blended_underlay[tile_idx]
@@ -1305,9 +1384,12 @@ region text
 							if ul_col == 0 then
 								ul_col = sample_underlay_3x3(chunk, pal, utx, utz)
 							end
+							if is_water and is_color_water(ul_col) then
+								ul_col = apply_water_fx(chunk, pal, utx, utz, ul_col, wave_phase)
+							end
 							local ul_final: u32 = shade_rgba(ul_col, light)
 							local ov_col: u32 = pal.overlay_rgb[ov as usize]
-							if is_water then
+							if is_water and (ov == 112 or is_color_water(ov_col)) then
 								ov_col = apply_water_fx(chunk, pal, utx, utz, ov_col, wave_phase)
 							end
 							local ov_final: u32 = shade_rgba(ov_col, light)
@@ -1513,10 +1595,15 @@ region text
 			return
 		end
 
+		// Unified eye-distance horizon fog (36.0 .. 62.0 tiles) matching terrain fog exactly (eliminates pop-in)
+		local edx: f32 = wx - cam.eye_x
+		local edy: f32 = wy - cam.eye_y
+		local edz: f32 = wz - cam.eye_z
+		local edist_sq: f32 = edx * edx + edy * edy + edz * edz
 		local fog_q8: u32 = 0
-		if tdist_sq > 1600.0 then
-			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 40.0) * 0.02777778
+		if edist_sq > 1296.0 and 1.0e15 >= edist_sq then
+			local edist: f32 = cam_mod.sqrt_f32(edist_sq)
+			local fog_f: f32 = (edist - 36.0) * 0.03846154
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
@@ -1900,10 +1987,15 @@ region text
 			return
 		end
 
+		// Unified eye-distance horizon fog (36.0 .. 62.0 tiles) matching terrain fog exactly (eliminates pop-in)
+		local edx: f32 = wx - cam.eye_x
+		local edy: f32 = wy - cam.eye_y
+		local edz: f32 = wz - cam.eye_z
+		local edist_sq: f32 = edx * edx + edy * edy + edz * edz
 		local fog_q8: u32 = 0
-		if tdist_sq > 1600.0 then
-			local tdist: f32 = cam_mod.sqrt_f32(tdist_sq)
-			local fog_f: f32 = (tdist - 40.0) * 0.02777778
+		if edist_sq > 1296.0 and 1.0e15 >= edist_sq then
+			local edist: f32 = cam_mod.sqrt_f32(edist_sq)
+			local fog_f: f32 = (edist - 36.0) * 0.03846154
 			if fog_f > 1.0 then
 				fog_f = 1.0
 			end
