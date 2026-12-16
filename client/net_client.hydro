@@ -281,6 +281,11 @@ export struct NetClient
 	level_up_lvl:          u8
 	_sk_pad:               u16
 	level_up_until_ns:     u64
+	// Live 0ms client-predicted visual position for local_player (default returned by net_client_entity_xz)
+	pred_x:                f32
+	pred_z:                f32
+	pred_valid:            u8
+	_pred_pad:             [7]u8
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -635,6 +640,9 @@ region text
 		nc.hitsplat_until_ns = 0
 		nc.hitsplat_x = 0.0
 		nc.hitsplat_z = 0.0
+		nc.pred_x = 0.0
+		nc.pred_z = 0.0
+		nc.pred_valid = 0
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -2453,6 +2461,72 @@ region text
 		end
 		local delta: i32 = (curr_tile as i32) - (prev_tile as i32)
 		return (prev_tile as f32) + (delta as f32) * t + 0.5
+	end
+
+	// Publishes the live 0ms client-predicted local player world position onto NetClient so all
+	// overlays, hitsplats, VFX, overhead chat, and future entity queries stay locked to it by default.
+	export function net_client_set_pred_pos(nc: *NetClient, wx: f32, wz: f32)
+		if nc == (0 as *NetClient) then
+			return
+		end
+		nc.pred_x = wx
+		nc.pred_z = wz
+		nc.pred_valid = 1
+	end
+
+	export function net_client_clear_pred_pos(nc: *NetClient)
+		if nc == (0 as *NetClient) then
+			return
+		end
+		nc.pred_valid = 0
+	end
+
+	// Canonical default entity world position:
+	// - For nc.local_player (when pred_valid != 0): returns live 0ms client-predicted (pred_x, pred_z).
+	// - For remote players, NPCs, or pre-prediction state: returns 600ms server-tick interpolation.
+	export function net_client_entity_xz(nc: *const NetClient, ent: *const NetEntity, now_ns: u64, out_x: *f32, out_z: *f32): bool
+		if ent == (0 as *const NetEntity) or out_x == (0 as *f32) or out_z == (0 as *f32) or ent.active == 0 then
+			return false
+		end
+		if nc ~= (0 as *const NetClient) and ent == (&nc.local_player as *const NetEntity) and nc.pred_valid ~= 0 then
+			out_x[0] = nc.pred_x
+			out_z[0] = nc.pred_z
+			return true
+		end
+		out_x[0] = net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, now_ns)
+		out_z[0] = net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, now_ns)
+		return true
+	end
+
+	// Resolves live world (x, z) by entity kind (0=player [local/remote], 1=NPC) and entity_id,
+	// automatically returning live 0ms client-predicted position for the local player.
+	export function net_client_resolve_live_xz(nc: *const NetClient, kind: u8, entity_id: u16, now_ns: u64, out_x: *f32, out_z: *f32): bool
+		if nc == (0 as *const NetClient) or out_x == (0 as *f32) or out_z == (0 as *f32) then
+			return false
+		end
+		if kind == 0 then
+			if entity_id == 0 or entity_id == nc.local_pid then
+				return net_client_entity_xz(nc, &nc.local_player, now_ns, out_x, out_z)
+			end
+			local ri: u32 = 0
+			while ri < MAX_NET_PLAYERS do
+				if nc.remote_players[ri as usize].active ~= 0 and nc.remote_players[ri as usize].entity_id == entity_id then
+					return net_client_entity_xz(nc, &nc.remote_players[ri as usize], now_ns, out_x, out_z)
+				end
+				ri += 1
+			end
+			return false
+		elseif kind == 1 then
+			local ni: u32 = 0
+			while ni < MAX_NET_NPCS do
+				if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].entity_id == entity_id then
+					return net_client_entity_xz(nc, &nc.npcs[ni as usize], now_ns, out_x, out_z)
+				end
+				ni += 1
+			end
+			return false
+		end
+		return false
 	end
 
 end

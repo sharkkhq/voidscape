@@ -152,8 +152,17 @@ region text
 			local j2: f32 = step_frame(c, r, &pred, cg as *const col.CollisionPlane, &mout, t)
 			if j2 > max_jump2 then max_jump2 = j2 end
 			if fi == 0 then
-				// Must begin moving on Frame 0 (0ms latency!)
+				// Must begin moving on Frame 0 (0ms latency!) and NetClient default entity query MUST return 0ms predicted pos!
 				if mout.x <= 32.51 or mout.moving == 0 then return 11 end
+				netc.net_client_set_pred_pos(c, mout.x, mout.z)
+				local px_def: f32 = 0.0
+				local pz_def: f32 = 0.0
+				if not netc.net_client_entity_xz(c as *const netc.NetClient, &c.local_player, t, &px_def, &pz_def) or px_def ~= mout.x or pz_def ~= mout.z then
+					return 18
+				end
+				if not netc.net_client_resolve_live_xz(c as *const netc.NetClient, 0, c.local_pid, t, &px_def, &pz_def) or px_def ~= mout.x or pz_def ~= mout.z then
+					return 19
+				end
 			end
 			// Never reverse backward along +X during straight run!
 			if mout.x < prev_x - 0.002 then return 12 end

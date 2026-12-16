@@ -2562,11 +2562,10 @@ region text
         if found_n == 0 and not has_ent_hit then
             return false
         end
-        local nx: f32 = ws.player_x
-        local nz: f32 = ws.player_z
-        if kind ~= 0 then
-            nx = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, ws.now_ns)
-            nz = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, ws.now_ns)
+        local nx: f32 = 0.0
+        local nz: f32 = 0.0
+        if not netc.net_client_entity_xz(nc, ent, ws.now_ns, &nx, &nz) then
+            return false
         end
         if nx < 0.0 or nz < 0.0 then
             return false
@@ -2675,26 +2674,12 @@ region text
         if nc.hitsplat_active == 0 or ws.now_ns >= nc.hitsplat_until_ns then
             return
         end
-        local nx: f32 = nc.hitsplat_x
-        local nz: f32 = nc.hitsplat_z
-        if nc.hitsplat_kind == 1 then
-            local found_npc: bool = false
-            ni = 0
-            while ni < netc.MAX_NET_NPCS do
-                if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == nc.hitsplat_npc then
-                    nx = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                    nz = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                    found_npc = true
-                    break
-                end
-                ni = ni + 1
-            end
-            if not found_npc then
-                return
-            end
-        elseif nc.hitsplat_kind == 0 then
-            nx = ws.player_x
-            nz = ws.player_z
+        local nx: f32 = 0.0
+        local nz: f32 = 0.0
+        local tid_fb: u16 = 0
+        if nc.hitsplat_kind == 1 then tid_fb = nc.hitsplat_npc as u16 end
+        if not netc.net_client_resolve_live_xz(nc, nc.hitsplat_kind, tid_fb, ws.now_ns, &nx, &nz) then
+            return
         end
         if nx < 0.0 or nz < 0.0 then
             return
@@ -3548,37 +3533,15 @@ region text
             while i < (netc.MAX_OVERHEAD_CHATS as usize) do
                 local ov: *const netc.OverheadChat = &nc.overheads[i]
                 if ov.active ~= 0 and ov.until_ns > ws.now_ns and ov.text[0] ~= 0 then
-                    if ov.kind == netc.OVERHEAD_KIND_PLAYER then
-                        if ov.entity_id == nc.local_pid then
-                            p3[0] = ws.player_x
-                            p3[1] = rast.terrain_surface_height(chunk, ws.player_x, ws.player_z) + 1.95
-                            p3[2] = ws.player_z
-                            draw_overhead_line(&sfb, cam, bank, &p3[0], &ov.text[0] as *const u8)
-                        else
-                            local ri: u32 = 0
-                            while ri < netc.MAX_NET_PLAYERS do
-                                if nc.remote_players[ri as usize].active ~= 0 and nc.remote_players[ri as usize].entity_id == ov.entity_id then
-                                    local rx: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_x, nc.remote_players[ri as usize].curr_x, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
-                                    local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
-                                    p3[0] = rx; p3[1] = rast.terrain_surface_height(chunk, rx, rz) + 1.95; p3[2] = rz
-                                    draw_overhead_line(&sfb, cam, bank, &p3[0], &ov.text[0] as *const u8)
-                                    break
-                                end
-                                ri += 1
-                            end
-                        end
-                    elseif ov.kind == netc.OVERHEAD_KIND_NPC then
-                        local ni: u32 = 0
-                        while ni < netc.MAX_NET_NPCS do
-                            if nc.npcs[ni as usize].active ~= 0 and nc.npcs[ni as usize].entity_id == ov.entity_id then
-                                local nx: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                                local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                                p3[0] = nx; p3[1] = rast.terrain_surface_height(chunk, nx, nz) + 1.95; p3[2] = nz
-                                draw_overhead_line(&sfb, cam, bank, &p3[0], &ov.text[0] as *const u8)
-                                break
-                            end
-                            ni += 1
-                        end
+                    local okind: u8 = 0
+                    if ov.kind == netc.OVERHEAD_KIND_NPC then okind = 1 end
+                    local ox: f32 = 0.0
+                    local oz: f32 = 0.0
+                    if (ov.kind == netc.OVERHEAD_KIND_PLAYER or ov.kind == netc.OVERHEAD_KIND_NPC) and netc.net_client_resolve_live_xz(nc, okind, ov.entity_id, ws.now_ns, &ox, &oz) then
+                        p3[0] = ox
+                        p3[1] = rast.terrain_surface_height(chunk, ox, oz) + 1.95
+                        p3[2] = oz
+                        draw_overhead_line(&sfb, cam, bank, &p3[0], &ov.text[0] as *const u8)
                     end
                 end
                 i += 1
@@ -5512,6 +5475,7 @@ region text
                 wpred.walk_pred_step(pred, nc as *const netc.NetClient, cg, now_ns, dt_s, &mout)
                 pm.x = mout.x
                 pm.z = mout.z
+                netc.net_client_set_pred_pos(nc, pm.x, pm.z)
                 pm.moving = mout.moving as u32
                 if mout.move_state == wpred.MOVE_STATE_RUN then
                     pm.anim_slot = vpak_scene.VPAK_ANIM_PLAYER_RUN as u8
@@ -6617,12 +6581,11 @@ region text
                 end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
-                    local hx: f32 = nc.hitsplat_x
-                    local hz: f32 = nc.hitsplat_z
-                    if hx < 0.0 or hz < 0.0 then
-                        hx = player_x
-                        hz = player_z
-                    end
+                    local hx: f32 = player_x
+                    local hz: f32 = player_z
+                    local htid: u16 = 0
+                    if nc.hitsplat_kind == 1 then htid = nc.hitsplat_npc as u16 end
+                    local _hres: bool = netc.net_client_resolve_live_xz(nc as *const netc.NetClient, nc.hitsplat_kind, htid, now_ns, &hx, &hz)
                     if vfx_st ~= nil then
                         local hpos: vfx.VfxPos3
                         hpos.x = hx
