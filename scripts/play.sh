@@ -12,7 +12,7 @@ PORT_EXPLICIT=0
 if [ -n "$PORT" ]; then
 	PORT_EXPLICIT=1
 fi
-ACCOUNT="${VOIDSCAPE_ACCOUNT:-1}"
+ACCOUNT="${VOIDSCAPE_ACCOUNT:-}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
 ASSETS_RPAK="${VOIDSCAPE_ASSETS:-build/voidscape-assets.rpak}"
@@ -191,7 +191,10 @@ fi
 cat "$SRV_LOG"
 
 # 5. Launch client connected to the local server
-CLIENT_ARGS=(--connect "127.0.0.1:$PORT" --account "$ACCOUNT")
+CLIENT_ARGS=(--connect "127.0.0.1:$PORT")
+if [ -n "$ACCOUNT" ]; then
+	CLIENT_ARGS+=(--account "$ACCOUNT")
+fi
 if [ -f "$ASSETS_RPAK" ]; then
 	CLIENT_ARGS+=(--assets "$ASSETS_RPAK")
 	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (assets: $ASSETS_RPAK)"

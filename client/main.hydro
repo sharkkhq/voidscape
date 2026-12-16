@@ -41,6 +41,7 @@ import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/client/ui_views.hydro.asm" as uiviews
 import "build/gen/client/char_create.hydro.asm" as char_mod
+import "build/gen/client/login_screen.hydro.asm" as login_mod
 import "build/gen/client/examine.hydro.asm" as examine_mod
 import "build/gen/client/vfx.hydro.asm" as vfx
 
@@ -221,7 +222,8 @@ struct WorldState
     player_anim_blend:   u8
     player_anim_time_ms: u32
     flag_active:         u8
-    _flag_pad:           [3]u8
+    login_backdrop:      u8
+    _flag_pad:           [2]u8
     flag_x:              u16
     flag_z:              u16
 end
@@ -3849,7 +3851,7 @@ region text
         end
         local pose: kit_mod.BonePose16
         local ad: ActorDesc
-        if not online or online_ready then
+        if ws.login_backdrop == 0 and (not online or online_ready) then
             local player_pid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, local_idx, 0)
             local wep_id: u32 = 0
             local p_moving: bool = ws.player_moving ~= 0
@@ -4294,6 +4296,10 @@ region text
             end
         end
 
+        if ws.login_backdrop ~= 0 then
+            return
+        end
+
         // 6a. Iconic RuneScape bold yellow overhead chat text above speaking players & NPCs
         draw_overhead_chats(rt, cam, chunk, ws, nc)
 
@@ -4400,6 +4406,7 @@ region text
         ws.player_anim_blend   = 0
         ws.player_anim_time_ms = 0
         ws.flag_active         = 0
+        ws.login_backdrop      = 0
         ws.flag_x              = 0
         ws.flag_z              = 0
         local router: inp.InputRouter
@@ -4621,11 +4628,13 @@ region text
         ws.talk_head         = 0 as *const TalkHeadBuf
         ws.click_cross       = 0 as *const ClickCross
         ws.chunk_is_rs578      = 1
+        ws.login_backdrop      = 0
         ws.player_plane        = 0
         ws.player_anim_slot    = 0
         ws.player_anim_blend   = 0
         ws.player_anim_time_ms = 0
         ws.flag_active         = 0
+        ws.login_backdrop      = 0
         ws.flag_x              = 0
         ws.flag_z              = 0
 
@@ -6368,6 +6377,163 @@ region text
         end
     end
 
+    function login_submit_creds(lst: *login_mod.LoginState, nc: *netc.NetClient, now_ns: u64)
+        if lst == (0 as *login_mod.LoginState) or nc == (0 as *netc.NetClient) then
+            return
+        end
+        if lst.user_len == 0 or lst.pass_len == 0 then
+            login_mod.login_set_status(lst, "Please enter both a username and a password.", 0xFFFF5050)
+            return
+        end
+        if lst.has_connect_cfg == 0 or lst.srv_port == 0 then
+            login_mod.login_set_status(lst, "No server configured — click Play Offline.", 0xFFFF5050)
+            return
+        end
+        if nc.connected == 0 then
+            if not netc.net_client_connect_handshake_only(nc, lst.srv_ip, lst.srv_port, now_ns) then
+                login_mod.login_set_status(lst, "Could not connect to server. Is voidscape-server running?", 0xFFFF5050)
+                return
+            end
+            lst.last_resp_seq = nc.login_resp_seq
+        end
+        if not netc.net_client_send_login_creds(nc, &lst.username[0] as *const u8, &lst.password[0] as *const u8) then
+            login_mod.login_set_status(lst, "Failed to send credentials. Please try again.", 0xFFFF5050)
+            return
+        end
+        lst.connecting = 1
+        login_mod.login_set_status(lst, "Connecting to World 1...", 0xFFFFD840)
+    end
+
+    // Polls pre-login server responses while on the Login Screen. Returns true when entering world.
+    function login_poll_auth(lst: *login_mod.LoginState, nc: *netc.NetClient, ui_st: *uiviews.UiState, cp: *char_mod.CharPreviewBuf, chat_log: *examine_mod.ChatLog, now_ns: u64): bool
+        if lst == (0 as *login_mod.LoginState) or lst.active == 0 or nc == (0 as *netc.NetClient) then
+            return false
+        end
+        if nc.connected ~= 0 then
+            local _pr: i32 = netc.net_client_poll(nc, now_ns)
+        end
+        if nc.login_resp_seq ~= lst.last_resp_seq then
+            lst.last_resp_seq = nc.login_resp_seq
+            local st_c: u8 = nc.login_resp_status
+            if st_c == proto.LOGIN_RESP_ERR_BAD_NAME then
+                lst.connecting = 0
+                login_mod.login_set_status(lst, "Invalid username (use 1-12 letters, numbers, or spaces).", 0xFFFF5050)
+            elseif st_c == proto.LOGIN_RESP_ERR_BAD_PASS then
+                lst.connecting = 0
+                login_mod.login_scrub_password(lst)
+                lst.focus_field = login_mod.LOGIN_FIELD_PASS
+                login_mod.login_set_status(lst, "Invalid username or password.", 0xFFFF5050)
+            elseif st_c == proto.LOGIN_RESP_ERR_ONLINE then
+                lst.connecting = 0
+                login_mod.login_set_status(lst, "Your account is already logged in.", 0xFFFF5050)
+            elseif st_c == proto.LOGIN_RESP_ERR_FULL then
+                lst.connecting = 0
+                login_mod.login_set_status(lst, "World 1 is currently full. Please try again later.", 0xFFFF5050)
+            elseif st_c == proto.LOGIN_RESP_ERR_NO_DB then
+                lst.connecting = 0
+                login_mod.login_set_status(lst, "Server account database unavailable (--save-db required).", 0xFFFF5050)
+            elseif st_c == proto.LOGIN_RESP_ERR_RATE_LIMIT then
+                lst.connecting = 0
+                login_mod.login_scrub_password(lst)
+                login_mod.login_set_status(lst, "Too many failed login attempts. Try again shortly.", 0xFFFF5050)
+            end
+        end
+        if nc.connected ~= 0 and nc.logged_in ~= 0 then
+            login_mod.login_scrub_password(lst)
+            lst.active = 0
+            lst.connecting = 0
+            if nc.login_resp_is_new ~= 0 then
+                if ui_st ~= (0 as *uiviews.UiState) then
+                    ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
+                end
+                if cp ~= (0 as *char_mod.CharPreviewBuf) then
+                    cp._pad[0] = 1 // New Adventurer welcome mode
+                end
+                if chat_log ~= (0 as *examine_mod.ChatLog) then
+                    examine_mod.chat_log_push(chat_log, "Account created! Customize your adventurer to begin.", 0xFF005000)
+                end
+            elseif chat_log ~= (0 as *examine_mod.ChatLog) then
+                examine_mod.chat_log_push(chat_log, "Welcome back to Voidscape!", 0xFF005000)
+            end
+            return true
+        end
+        if lst.connecting ~= 0 and nc.connected == 0 then
+            lst.connecting = 0
+            if nc.login_resp_status == 0 then
+                login_mod.login_set_status(lst, "Connection closed by server. Please try again.", 0xFFFF5050)
+            end
+        end
+        return false
+    end
+
+    // Routes keyboard & mouse events while Login Screen is active. Returns 0=handled, 1=offline world, -1=exit.
+    function login_handle_ev(lst: *login_mod.LoginState, ev: *const wabi.InputEvent, nc: *netc.NetClient, ui_st: *uiviews.UiState, wh_pk: u64, now_ns: u64): i32
+        local act: u32 = login_mod.LOGIN_ACT_NONE
+        if ev.kind == wabi.EV_KEY then
+            local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
+            local kpk: u32 = ((ev.a as u32) & 0xFFFF) | (((ev.b as u32) & 0xFFFF) << 16)
+            act = login_mod.login_handle_key(lst, kpk, pressed)
+        elseif ev.kind == wabi.EV_POINTER_BUTTON then
+            if (ev.flags & wabi.EVF_PRESS) ~= 0 and ev.c == wabi.BTN_LEFT then
+                local vw: u32 = (wh_pk & 0xFFFFFFFF) as u32
+                local vh: u32 = ((wh_pk >> 32) & 0xFFFFFFFF) as u32
+                act = login_mod.login_handle_click(lst, ev.a, ev.b, vw, vh)
+            end
+        end
+        if act == login_mod.LOGIN_ACT_CONNECT then
+            login_submit_creds(lst, nc, now_ns)
+        elseif act == login_mod.LOGIN_ACT_OFFLINE then
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+                netc.net_client_disconnect(nc)
+            end
+            login_mod.login_scrub_password(lst)
+            lst.active = 0
+            lst.connecting = 0
+            return 1
+        elseif act == login_mod.LOGIN_ACT_TOGGLE_MUTE then
+            if ui_st ~= (0 as *uiviews.UiState) then
+                if ui_st.music_muted ~= 0 then ui_st.music_muted = 0 else ui_st.music_muted = 1 end
+            end
+        elseif act == login_mod.LOGIN_ACT_QUIT then
+            return -1
+        end
+        return 0
+    end
+
+    function perform_logout_reset(lst: *login_mod.LoginState, nc: *netc.NetClient, d: *NetEventDrain, ui_st: *uiviews.UiState, ci: *ChatInputState, chat_log: *examine_mod.ChatLog)
+        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
+            netc.net_client_disconnect(nc)
+        end
+        if d ~= (0 as *NetEventDrain) then
+            d.last_chat_seq = 0
+            d.last_loc_seq = 0
+            d.last_social_seq = 0
+            if d.router ~= (0 as *inp.InputRouter) then
+                inp.ctx_menu_clear(d.router)
+                inp.drag_abort(d.router)
+            end
+            if d.hud_state ~= (0 as *hud_mod.HudState) then
+                d.hud_state.world_map.open = 0
+            end
+        end
+        if ui_st ~= (0 as *uiviews.UiState) then
+            ui_st.modal_kind = uiviews.MODAL_NONE
+            ui_st.dialogue_step = 0
+            ui_st.cast_spell_id = 0
+            ui_st.use_active = 0
+            ui_st.use_slot = 0xFF
+        end
+        if ci ~= (0 as *ChatInputState) then
+            ci.len = 0
+            ci.buf[0] = 0
+            ci.prompt_mode = 0
+        end
+        if chat_log ~= (0 as *examine_mod.ChatLog) then
+            examine_mod.chat_log_init(chat_log)
+        end
+        login_mod.login_on_logout(lst, "You have logged out.")
+    end
+
     function run_interactive(platform_ctx: u64, cfg: *const ClientLaunchCfg): i64
         local connect_arg: *const u8 = cfg.connect_arg
         local account_id: u64 = cfg.account_id
@@ -6377,6 +6543,13 @@ region text
         local assets_path: *const u8 = cfg.assets_path
         local nc_mem: *u8 = nil
         local nc: *netc.NetClient = 0 as *netc.NetClient
+        local login_mem: *u8 = vm.alloc_rw(login_mod.LOGIN_STATE_ALLOC_BYTES)
+        if (login_mem as u64) == 0 then
+            if token_ptr ~= (0 as *u8) then mem.zero(token_ptr, 88) end
+            return 1
+        end
+        local login_st: *login_mod.LoginState = login_mem as *login_mod.LoginState
+        login_mod.login_init(login_st, 0, 0, false, false)
         if connect_arg ~= (0 as *const u8) then
             local srv_ip: u32 = 0
             local srv_port: u16 = 0
@@ -6384,6 +6557,7 @@ region text
                 if token_ptr ~= (0 as *u8) then
                     mem.zero(token_ptr, 88)
                 end
+                vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
                 write_stdout("[FAIL] voidscape-client: invalid --connect address (expected ip:port)\n")
                 return 1
             end
@@ -6392,23 +6566,30 @@ region text
                 if token_ptr ~= (0 as *u8) then
                     mem.zero(token_ptr, 88)
                 end
+                vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
                 write_stdout("[FAIL] voidscape-client: vm.alloc_rw for NetClient failed\n")
                 return 1
             end
             nc = nc_mem as *netc.NetClient
-            local conn_ok: bool = false
-            if token_ptr ~= (0 as *u8) then
-                conn_ok = netc.net_client_connect_token(nc, srv_ip, srv_port, token_ptr as *const u8, ostime.clock_monotonic_ns())
-                mem.zero(token_ptr, 88)
-            elseif account_id ~= 0 then
-                conn_ok = netc.net_client_connect_account(nc, srv_ip, srv_port, account_id, ostime.clock_monotonic_ns())
+            if token_ptr ~= (0 as *u8) or account_id ~= 0 then
+                // Automated/headless --account or --token login bypasses Login Screen
+                login_mod.login_init(login_st, srv_ip, srv_port, true, false)
+                local conn_ok: bool = false
+                if token_ptr ~= (0 as *u8) then
+                    conn_ok = netc.net_client_connect_token(nc, srv_ip, srv_port, token_ptr as *const u8, ostime.clock_monotonic_ns())
+                    mem.zero(token_ptr, 88)
+                else
+                    conn_ok = netc.net_client_connect_account(nc, srv_ip, srv_port, account_id, ostime.clock_monotonic_ns())
+                end
+                if not conn_ok then
+                    vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
+                    vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
+                    write_stdout("[FAIL] voidscape-client: failed to connect/handshake with server\n")
+                    return 1
+                end
             else
-                conn_ok = netc.net_client_connect(nc, srv_ip, srv_port, ostime.clock_monotonic_ns())
-            end
-            if not conn_ok then
-                vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
-                write_stdout("[FAIL] voidscape-client: failed to connect/handshake with server\n")
-                return 1
+                // Interactive launch: open directly onto the 2009 RS2 Login Screen!
+                login_mod.login_init(login_st, srv_ip, srv_port, true, true)
             end
         elseif token_ptr ~= (0 as *u8) then
             mem.zero(token_ptr, 88)
@@ -6838,6 +7019,18 @@ region text
                 end
             end
 
+            if login_st.active ~= 0 then
+                if login_poll_auth(login_st, nc, &ui_st, &char_preview, chat_log, now_ns) then
+                    last_hit_count = 0
+                    last_local_atk_seq = 0
+                    last_level_up_seq = 0
+                    last_ping_ns = 0
+                    last_net_rx = 0
+                    last_net_ry = 0
+                    wpred.walk_pred_init(&walk_pred, bfs_ptr)
+                end
+            end
+
             sync_local_mesh_cache(mesh_cache, nc as *const netc.NetClient, &local_kit_key, &local_kit_valid, &local_mesh_slot)
 
             win.pump(&window)
@@ -6845,6 +7038,11 @@ region text
             while win.next_event(&window, &ev) > 0 do
                 if ev.kind == wabi.EV_CLOSE then
                     running = false
+                elseif login_st.active ~= 0 and (ev.kind == wabi.EV_KEY or ev.kind == wabi.EV_POINTER_BUTTON) then
+                    local lrc: i32 = login_handle_ev(login_st, &ev, nc, &ui_st, (cur_w as u64) | ((cur_h as u64) << 32), now_ns)
+                    if lrc < 0 then
+                        running = false
+                    end
                 elseif ev.kind == wabi.EV_KEY then
                     local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
                     local released: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
@@ -7119,7 +7317,14 @@ region text
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             local mm_act: i32 = handle_minimap_chrome_click(ev.a, ev.b, &hud, &anim_ctrl, chat_log)
                             if mm_act == 2 then
-                                running = false
+                                if login_st.has_connect_cfg ~= 0 then
+                                    perform_logout_reset(login_st, nc, &net_drain, &ui_st, &chat_in, chat_log)
+                                    wpred.walk_pred_init(&walk_pred, bfs_ptr)
+                                    last_hit_count = 0; last_local_atk_seq = 0; last_level_up_seq = 0; last_ping_ns = 0
+                                    key_left = false; key_right = false; key_up = false; key_down = false; mmb_drag = false
+                                else
+                                    running = false
+                                end
                             elseif mm_act == 1 then
                                 // Help (?) handled
                             elseif mm_act == 3 then
@@ -7249,7 +7454,14 @@ region text
                                         ui_act = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
                                     end
                                     if ui_act == uiviews.UI_ACT_LOGOUT then
-                                        running = false
+                                        if login_st.has_connect_cfg ~= 0 then
+                                            perform_logout_reset(login_st, nc, &net_drain, &ui_st, &chat_in, chat_log)
+                                            wpred.walk_pred_init(&walk_pred, bfs_ptr)
+                                            last_hit_count = 0; last_local_atk_seq = 0; last_level_up_seq = 0; last_ping_ns = 0
+                                            key_left = false; key_right = false; key_up = false; key_down = false; mmb_drag = false
+                                        else
+                                            running = false
+                                        end
                                     elseif ui_act == uiviews.UI_ACT_OPEN_CHAR_CREATE then
                                         ui_st.cast_spell_id = 0
                                         ui_st.use_active = 0
@@ -7572,10 +7784,29 @@ region text
             end
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
-                local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
-                cam.target_x = player_x
-                cam.target_y = hp + 0.9
-                cam.target_z = player_z
+                if login_st.active ~= 0 then
+                    // Slow-orbiting 3D Lumbridge Castle Courtyard flyby (eye_y - ground_y >= 6.5 prevents roof popping!)
+                    login_st.orbit_yaw += dt_s * 0.14
+                    if login_st.orbit_yaw > 6.2831853 then login_st.orbit_yaw -= 6.2831853 end
+                    local lx: f32 = 32.5
+                    local lz: f32 = 32.5
+                    if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 then
+                        lx = 22.5
+                        lz = 18.5
+                    end
+                    local lh: f32 = rast.terrain_surface_height(chunk, lx, lz)
+                    cam.target_x  = lx
+                    cam.target_y  = lh + 0.9
+                    cam.target_z  = lz
+                    cam.yaw_rad   = login_st.orbit_yaw
+                    cam.pitch_rad = 0.50
+                    cam.dist      = 16.0
+                else
+                    local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
+                    cam.target_x = player_x
+                    cam.target_y = hp + 0.9
+                    cam.target_z = player_z
+                end
                 cam_mod.camera_update(&cam, cur_w, cur_h)
 
                 rt.color     = fbs.color as *u32
@@ -7614,6 +7845,7 @@ region text
                 ws.click_cross       = &click_cross as *const ClickCross
                 ws.chunk_is_rs578    = chunk_is_rs578
                 ws.flag_active       = walk_pred.flag_active
+                ws.login_backdrop    = login_st.active
                 ws.flag_x            = walk_pred.flag_x
                 ws.flag_z            = walk_pred.flag_y
                 local p_plane_cur: u8 = 0
@@ -7628,7 +7860,14 @@ region text
                 ui_st.fullscreen = 0
                 if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then ui_st.fullscreen = 1 end
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
-                has_pick = true
+                if login_st.active ~= 0 then
+                    local lfb: fb.SwFb
+                    rt_to_swfb(&rt, &lfb)
+                    login_mod.login_draw(&lfb, login_st as *const login_mod.LoginState, bank as *const assets.Rs578AssetBank, ui_st.music_muted, now_ns)
+                    has_pick = false
+                else
+                    has_pick = true
+                end
 
                 present_client_frame(&window, &fbs, &pbuf, bank as *const assets.Rs578AssetBank, (cur_w as u64) | ((cur_h as u64) << 32))
             end
@@ -7704,6 +7943,8 @@ region text
             netc.net_client_disconnect(nc)
             vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
         end
+        login_mod.login_scrub_password(login_st)
+        vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
         return 0
     end
 

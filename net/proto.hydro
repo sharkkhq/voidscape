@@ -658,17 +658,18 @@ const assert(offsetof(PktShopSlot, item_id) == 4)
 const assert(offsetof(PktShopSlot, stock) == 8)
 const assert(offsetof(PktShopSlot, buy_price) == 12)
 
-export struct PktLoginResp, packed
+export struct PktLoginResp
+	account_id: u64
 	status:     u8
 	is_new:     u8
 	_pad:       u16
-	account_id: u64
+	_pad2:      u32
 end
-const assert(sizeof(PktLoginResp) == 12)
-const assert(alignof(PktLoginResp) == 1)
-const assert(offsetof(PktLoginResp, status) == 0)
-const assert(offsetof(PktLoginResp, is_new) == 1)
-const assert(offsetof(PktLoginResp, account_id) == 4)
+const assert(sizeof(PktLoginResp) == 16)
+const assert(alignof(PktLoginResp) == 8)
+const assert(offsetof(PktLoginResp, account_id) == 0)
+const assert(offsetof(PktLoginResp, status) == 8)
+const assert(offsetof(PktLoginResp, is_new) == 9)
 
 // ---- Wire Framing & Noise AEAD Record Codec ----
 
@@ -1172,6 +1173,7 @@ region text
 			bi += 1
 		end
 		out.account_id = aid
+		out._pad2 = 0
 		return true
 	end
 

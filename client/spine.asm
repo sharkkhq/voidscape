@@ -52,6 +52,7 @@ import "build/gen/engine/sim/era2009.hydro.asm" as era_mod
 import "build/gen/engine/sim/skilling.hydro.asm" as skilling_mod
 import "build/gen/client/ui_views.hydro.asm" as uiviews
 import "build/gen/client/char_create.hydro.asm" as char_mod
+import "build/gen/client/login_screen.hydro.asm" as login_mod
 import "build/gen/client/examine.hydro.asm" as examine_mod
 import "build/gen/client/vfx.hydro.asm" as vfx
 import "build/gen/net/proto.hydro.asm" as proto
@@ -115,6 +116,8 @@ _client_entry:
 	emit uiviews.rodata
 	emit char_mod.text
 	emit char_mod.rodata
+	emit login_mod.text
+	emit login_mod.rodata
 	emit examine_mod.text
 	emit examine_mod.rodata
 	emit vfx.text
@@ -241,6 +244,8 @@ _start:
 	emit uiviews.rodata
 	emit char_mod.text
 	emit char_mod.rodata
+	emit login_mod.text
+	emit login_mod.rodata
 	emit examine_mod.text
 	emit examine_mod.rodata
 	emit vfx.text
@@ -332,7 +337,6 @@ _start:
 	emit pathfind.text
 	emit rpak.text
 	emit vpak.text
-	emit rs578.text
 	emit skel_mod.text
 	emit rfast.text
 	emit rast.text
@@ -344,16 +348,10 @@ _start:
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
-	emit uiviews.text
-	emit char_mod.text
-	emit examine_mod.text
 	emit vfx.text
-	emit rhi.text
 	emit proto.text
 	emit sync.text
-	emit netc.text
 	emit wpred.text
-	emit cmain.text
 	emit win.text
 	emit wcsd.text
 	emit mem.text
@@ -379,22 +377,32 @@ _start:
 	emit lz4.text
 	emit crc32c.text
 	emit cli.text
+	// Group rodata-emitting modules right before rdata_start so AArch64 addr.near stays well within +-1 MiB
+	emit rs578.text
+	emit rhi.text
+	emit netc.text
+	emit uiviews.text
+	emit char_mod.text
+	emit login_mod.text
+	emit examine_mod.text
+	emit cmain.text
 
 	align 0x1000
 text_end:
 
 rdata_start:
+	emit rs578.rodata
 	emit rhi.rodata
 	emit netc.rodata
 	emit uiviews.rodata
 	emit char_mod.rodata
+	emit login_mod.rodata
 	emit examine_mod.rodata
 	emit cmain.rodata
 	emit crc32.rodata
 	emit crc32c.rodata
 	emit deflate.rodata
 	emit bzip2.rodata
-	emit rs578.rodata
 	emit vm.rdata
 	emit osfs.rdata
 	emit ostime.rdata

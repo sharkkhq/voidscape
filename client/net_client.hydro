@@ -721,10 +721,24 @@ region text
 		smem.zero(&nc.clan_member_ranks[0], 15)
 		nc.social_msg_seq = 0
 		smem.zero(&nc.social_msgs[0] as *u8, sizeof(NetSocialMsg) * 4)
-		nc.login_resp_seq = 0
-		nc.login_resp_status = 0
-		nc.login_resp_is_new = 0
-		nc.login_resp_acct_id = 0
+		nc.wire_sent_count = 0
+		nc.wire_acked_count = 0
+		nc.ack_walk_seq = 0
+		nc.next_walk_seq = 0
+		nc.last_walk_seq = 0
+		nc.pend_tx_kind = 0
+		nc.region_x = 0
+		nc.region_y = 0
+		nc.skill_count = 0
+		nc.varp_count = 0
+		nc.container_count = 0
+		nc.hit_count = 0
+		if send_logout then
+			nc.login_resp_seq = 0
+			nc.login_resp_status = 0
+			nc.login_resp_is_new = 0
+			nc.login_resp_acct_id = 0
+		end
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -1807,14 +1821,15 @@ region text
 		end
 
 		// 1. Non-blocking drain from TCP socket into rx_buf
+		local got_eof: bool = false
 		while (nc.rx_len as usize) < RX_BUF_CAP do
 			local avail: usize = RX_BUF_CAP - (nc.rx_len as usize)
 			local n: isize = osnet.recv_some(nc.fd, &nc.rx_buf[nc.rx_len as usize], avail)
 			if n > 0 then
 				nc.rx_len += n as u32
 			elseif n == 0 then
-				disconnect_internal(nc, false)
-				return -1
+				got_eof = true
+				break
 			elseif is_wouldblock(nc.fd, n) then
 				break
 			else
@@ -2772,6 +2787,11 @@ region text
 				smem.move(&nc.rx_buf[0], &nc.rx_buf[off], rem)
 			end
 			nc.rx_len = rem as u32
+		end
+
+		if got_eof then
+			disconnect_internal(nc, false)
+			return -1
 		end
 
 		return processed
