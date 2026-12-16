@@ -36,6 +36,9 @@ export const UI_ACT_CAST_SPELL_VFX: u32   = 2
 export const UI_ACT_EMOTE: u32            = 3
 export const UI_ACT_OPEN_CHAR_CREATE: u32 = 4
 export const UI_ACT_ITEM_FEEDBACK: u32    = 5
+export const UI_ACT_TOGGLE_RUN: u32       = 6
+export const UI_ACT_PLAY_TRACK: u32       = 7
+export const UI_ACT_CHAT_NOTICE: u32      = 8
 
 export struct UiState
 	modal_kind:            u8
@@ -2167,6 +2170,397 @@ region text
 		end
 	end
 
+	// ---- Remaining Build 578 Side-Panel Tabs (7 Clan, 8 Friends, 9 Ignore, 10 Logout, 11 Options, 12 Emotes, 13 Music) ----
+
+	function emote_sprite_id(idx: u32): u32
+		match idx
+		when 0  then return 700 // Yes
+		when 1  then return 701 // No
+		when 2  then return 703 // Bow
+		when 3  then return 704 // Angry
+		when 4  then return 702 // Think
+		when 5  then return 708 // Wave
+		when 6  then return 720 // Shrug
+		when 7  then return 707 // Cheer
+		when 8  then return 709 // Beckon
+		when 9  then return 706 // Laugh
+		when 10 then return 716 // Jump for Joy
+		when 11 then return 718 // Yawn
+		when 12 then return 710 // Dance
+		when 13 then return 713 // Jig
+		when 14 then return 711 // Clap
+		else return 759         // Air Guitar
+		end
+	end
+
+	function emote_short_name(idx: u32): *const u8
+		match idx
+		when 0  then return "Yes"
+		when 1  then return "No"
+		when 2  then return "Bow"
+		when 3  then return "Angry"
+		when 4  then return "Think"
+		when 5  then return "Wave"
+		when 6  then return "Shrug"
+		when 7  then return "Cheer"
+		when 8  then return "Beckn"
+		when 9  then return "Laugh"
+		when 10 then return "Jump"
+		when 11 then return "Yawn"
+		when 12 then return "Dance"
+		when 13 then return "Jig"
+		when 14 then return "Clap"
+		else return "Guitar"
+		end
+	end
+
+	function music_track_name(idx: u32): *const u8
+		match idx
+		when 0 then return "Harmony"
+		when 1 then return "Autumn Voyage"
+		when 2 then return "Newbie Melody"
+		when 3 then return "Scape Main"
+		when 4 then return "Flute Salad"
+		else return "Sea Shanty 2"
+		end
+	end
+
+	function draw_tab_clan(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		ui_text_bold(fb, bank, r.x + 6, r.y + 4, "Clan Chat", COL_TEXT_ORANGE)
+		if has_atlas then
+			local _ls: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 1070, assets.assets_pack_xy(r.x + r.w - 30, r.y + 1), assets.assets_pack_wh(26, 22))
+		end
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 22, r.w - 4)
+		local in_clan: bool = true
+		if ui ~= nil and (ui.ui_flags & 0x20) ~= 0 then in_clan = false end
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		if in_clan then
+			ui_text(fb, bank, r.x + 6, r.y + 28, "Talking in: ", COL_TEXT_MUTED)
+			ui_text_bold(fb, bank, r.x + 6 + assets.assets_measure_text(fp, "Talking in: "), r.y + 28, "Voidscape", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 6, r.y + 44, "Owner: Duke Horacio", COL_TEXT_WHITE)
+			draw_stone_divider(fb, bank, r.x + 2, r.y + 60, r.w - 4)
+			swfb.draw_rect_filled(fb, r.x + 4, r.y + 66, r.w - 8, r.h - 96, 0xFF28221A)
+			swfb.draw_rect_outline(fb, r.x + 4, r.y + 66, r.w - 8, r.h - 96, COL_BORDER)
+			ui_text(fb, bank, r.x + 10, r.y + 72, "Adventurer", COL_TEXT_YELLOW)
+			ui_text(fb, bank, r.x + r.w - 48, r.y + 72, "W1", COL_TEXT_GREEN)
+			if is_online(nc) then
+				ui_text(fb, bank, r.x + 10, r.y + 88, "Lumbridge Cook", COL_TEXT_WHITE)
+				ui_text(fb, bank, r.x + r.w - 48, r.y + 88, "W1", COL_TEXT_GREEN)
+				ui_text(fb, bank, r.x + 10, r.y + 104, "Lumbridge Sage", COL_TEXT_WHITE)
+				ui_text(fb, bank, r.x + r.w - 48, r.y + 104, "W1", COL_TEXT_GREEN)
+			end
+		else
+			ui_text(fb, bank, r.x + 6, r.y + 32, "Not in a clan chat.", COL_TEXT_MUTED)
+		end
+		local by: i32 = r.y + r.h - 24
+		local hw: i32 = (r.w - 12) / 2
+		draw_btn(fb, r.x + 4, by, hw, 20, COL_BTN_BG)
+		if in_clan then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Leave Chat", COL_TEXT_RED)
+		else
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Join Chat", COL_TEXT_GREEN)
+		end
+		local ls_on: bool = ui ~= nil and (ui.ui_flags & 0x40) ~= 0
+		local ls_bg: u32 = COL_BTN_BG; if ls_on then ls_bg = COL_BTN_ACTIVE end
+		draw_btn(fb, r.x + 8 + hw, by, r.w - 12 - hw, 20, ls_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "LootShare", COL_TEXT_GOLD)
+	end
+
+	function draw_tab_friends(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
+		ui_text_bold(fb, bank, r.x + 6, r.y + 4, "Friends List", COL_TEXT_ORANGE)
+		ui_text(fb, bank, r.x + r.w - 58, r.y + 4, "World 1", COL_TEXT_GOLD)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 20, r.w - 4)
+		swfb.draw_rect_filled(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, 0xFF28221A)
+		swfb.draw_rect_outline(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, COL_BORDER)
+		ui_text(fb, bank, r.x + 10, r.y + 32, "Lumbridge Cook", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + r.w - 56, r.y + 32, "World 1", COL_TEXT_GREEN)
+		ui_text(fb, bank, r.x + 10, r.y + 48, "Lumbridge Sage", COL_TEXT_WHITE)
+		ui_text(fb, bank, r.x + r.w - 56, r.y + 48, "World 1", COL_TEXT_GREEN)
+		ui_text(fb, bank, r.x + 10, r.y + 64, "Hans", COL_TEXT_WHITE)
+		if is_online(nc) then
+			ui_text(fb, bank, r.x + r.w - 56, r.y + 64, "World 1", COL_TEXT_GREEN)
+		else
+			ui_text(fb, bank, r.x + r.w - 56, r.y + 64, "Offline", COL_TEXT_RED)
+		end
+		local by: i32 = r.y + r.h - 24
+		local hw: i32 = (r.w - 12) / 2
+		draw_btn(fb, r.x + 4, by, hw, 20, COL_BTN_BG)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Add Friend", COL_TEXT_WHITE)
+		draw_btn(fb, r.x + 8 + hw, by, r.w - 12 - hw, 20, COL_BTN_BG)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "Del Friend", COL_TEXT_MUTED)
+	end
+
+	function draw_tab_ignore(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank)
+		ui_text_bold(fb, bank, r.x + 6, r.y + 4, "Ignore List", COL_TEXT_ORANGE)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 20, r.w - 4)
+		swfb.draw_rect_filled(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, 0xFF28221A)
+		swfb.draw_rect_outline(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, COL_BORDER)
+		ui_text(fb, bank, r.x + 10, r.y + 34, "Ignore list: 0/100", COL_TEXT_MUTED)
+		local by: i32 = r.y + r.h - 24
+		local hw: i32 = (r.w - 12) / 2
+		draw_btn(fb, r.x + 4, by, hw, 20, COL_BTN_BG)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Add Name", COL_TEXT_WHITE)
+		draw_btn(fb, r.x + 8 + hw, by, r.w - 12 - hw, 20, COL_BTN_BG)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "Del Name", COL_TEXT_MUTED)
+	end
+
+	function draw_tab_logout(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 6), assets.assets_pack_wh(r.w - 8, 16), "Logout", COL_TEXT_ORANGE)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 24, r.w - 4)
+		if r.h >= 150 then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 6, r.y + 38), assets.assets_pack_wh(r.w - 12, 16), "When you have finished", COL_TEXT_GOLD)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 6, r.y + 54), assets.assets_pack_wh(r.w - 12, 16), "playing Voidscape, use", COL_TEXT_GOLD)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 6, r.y + 70), assets.assets_pack_wh(r.w - 12, 16), "the button below to exit.", COL_TEXT_GOLD)
+		end
+		local bw: i32 = r.w - 16
+		local bh: i32 = 30
+		local bx: i32 = r.x + 8
+		local by: i32 = r.y + (r.h - bh) / 2
+		draw_btn(fb, bx, by, bw, bh, COL_BTN_CRIMSON)
+		if bank ~= nil and bank.ui_atlas_count > 0 then
+			local cxy: u64 = assets.assets_pack_xy(bx, by)
+			local cwh: u64 = assets.assets_pack_wh(bw, bh)
+			local _l: bool = assets.assets_blit_ui_sprite_clipped(fb, bank, 177, assets.assets_pack_xy(bx, by - 3), cxy, cwh)
+			local _r: bool = assets.assets_blit_ui_sprite_clipped(fb, bank, 178, assets.assets_pack_xy(bx + bw - 36, by - 3), cxy, cwh)
+		end
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(bw, bh), "Click here to logout", COL_TEXT_WHITE)
+	end
+
+	function draw_tab_options(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		ui_text_bold(fb, bank, r.x + 6, r.y + 2, "Options", COL_TEXT_ORANGE)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 16, r.w - 4)
+
+		local muted: u8 = 0
+		local run_on: u8 = 1
+		local flags: u8 = 0
+		if ui ~= nil then
+			muted = ui.music_muted
+			run_on = ui.run_mode
+			flags = ui.ui_flags
+		end
+		local run_pct: u32 = 100
+		if nc ~= nil and nc.logged_in ~= 0 then
+			run_pct = nc.run_energy as u32
+		end
+		local vol: u32 = 4 - (((flags >> 1) & 3) as u32)
+		if muted ~= 0 then vol = 0 end
+
+		// Row 1 (y = r.y + 20, h = 40): [Audio 661] [Look/Gfx 1392] [Run 677 + %]
+		// Preserves test_ui_m21 hitbox at (r.x + 12, r.y + 28) -> Audio toggle!
+		local y1: i32 = r.y + 20
+		local sq: i32 = 40
+		local ax: i32 = r.x + 4
+		local lx: i32 = ax + sq + 6
+		local rx: i32 = lx + sq + 6
+		local rw_run: i32 = (r.x + r.w - 4) - rx
+		if rw_run < 40 then rw_run = 40 end
+
+		// Audio toggle button (762 on / 761 muted + icon 661)
+		if has_atlas then
+			local af: u32 = 762; if muted ~= 0 then af = 761 end
+			local _b0: bool = assets.assets_blit_ui_sprite_centered(fb, bank, af, assets.assets_pack_xy(ax, y1), assets.assets_pack_wh(sq, sq))
+			local _i0: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 661, assets.assets_pack_xy(ax, y1), assets.assets_pack_wh(sq, sq))
+		else
+			local abg: u32 = COL_BTN_ACTIVE; if muted ~= 0 then abg = COL_BTN_BG end
+			draw_btn(fb, ax, y1, sq, sq, abg)
+			if muted ~= 0 then
+				ui_text_centered(fb, bank, assets.assets_pack_xy(ax, y1), assets.assets_pack_wh(sq, sq), "Mute", COL_TEXT_RED)
+			else
+				ui_text_centered(fb, bank, assets.assets_pack_xy(ax, y1), assets.assets_pack_wh(sq, sq), "Sfx", COL_TEXT_GREEN)
+			end
+		end
+
+		// Character Makeover / Graphics button (761 + icon 1392)
+		if has_atlas then
+			local _b1: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 761, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq))
+			local _i1: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 1392, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq))
+		else
+			draw_btn(fb, lx, y1, sq, sq, COL_BTN_CYAN)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq), "Look", COL_TEXT_GOLD)
+		end
+
+		// Run mode toggle button (icon 677 + live run energy %)
+		local rbg: u32 = COL_BTN_BG; if run_on ~= 0 then rbg = COL_BTN_ACTIVE end
+		draw_btn(fb, rx, y1, rw_run, sq, rbg)
+		if has_atlas then
+			local _ir: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 677, assets.assets_pack_xy(rx + 4, y1 + 2), assets.assets_pack_wh(20, 20))
+		end
+		local fp11: *const rs578.Rs578Font = ui_font_p11(bank)
+		if run_on ~= 0 then
+			assets.assets_draw_text(fb, fp11, rx + 26, y1 + 6, "Run", COL_TEXT_GREEN)
+		else
+			assets.assets_draw_text(fb, fp11, rx + 26, y1 + 6, "Walk", COL_TEXT_MUTED)
+		end
+		assets.assets_draw_u32(fb, fp11, rx + 12, y1 + 23, run_pct, COL_TEXT_YELLOW)
+		assets.assets_draw_text(fb, fp11, rx + 12 + assets.assets_measure_u32(fp11, run_pct), y1 + 23, "%", COL_TEXT_YELLOW)
+
+		// Row 2 (y = r.y + 68): Authentic Build 578 IF 743 5-step Audio Volume Bar (icon 660 + notches 692..696)
+		local y2: i32 = r.y + 68
+		if r.h >= 140 then
+			if has_atlas then
+				local _vm: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 660, assets.assets_pack_xy(r.x + 4, y2), assets.assets_pack_wh(28, 28))
+			else
+				ui_text(fb, bank, r.x + 4, y2 + 6, "Vol", COL_TEXT_GOLD)
+			end
+			local bx_v: i32 = r.x + 36
+			local step_w: i32 = (r.w - 42) / 5
+			if step_w < 18 then step_w = 18 end
+			local vi: u32 = 0
+			while vi < 5 do
+				local vx: i32 = bx_v + (vi as i32) * step_w
+				local active_v: bool = (vi == 0 and vol == 0) or (vi > 0 and vol >= vi)
+				local vbg: u32 = COL_SLOT_BG
+				if active_v then
+					if vi == 0 then vbg = COL_BTN_CRIMSON else vbg = COL_BTN_ACTIVE end
+				end
+				draw_btn(fb, vx + 1, y2 + 5, step_w - 2, 18, vbg)
+				if has_atlas then
+					local _vn: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 692 + vi, assets.assets_pack_xy(vx + 1, y2 + 5), assets.assets_pack_wh(step_w - 2, 18))
+				end
+				vi += 1
+			end
+		end
+
+		// Row 3 (y = r.y + 106): Authentic IF 261 4 toggle squares (Mouse 663, Chat 662, Split PM 664, Accept Aid 665)
+		local y3: i32 = r.y + 106
+		if r.h >= 164 then
+			local gap4: i32 = (r.w - 8 - sq * 4) / 3
+			if gap4 < 2 then gap4 = 2 end
+			local ti: u32 = 0
+			while ti < 4 do
+				local tx: i32 = r.x + 4 + (ti as i32) * (sq + gap4)
+				local icon_id: u32 = 663
+				local bit_on: bool = ((flags >> 4) & 1) ~= 0
+				if ti == 1 then icon_id = 662; bit_on = ((flags >> 5) & 1) == 0
+				elseif ti == 2 then icon_id = 664; bit_on = ((flags >> 6) & 1) ~= 0
+				elseif ti == 3 then icon_id = 665; bit_on = ((flags >> 7) & 1) == 0
+				end
+				if has_atlas then
+					local fr_id: u32 = 761; if bit_on then fr_id = 762 end
+					local _bf: bool = assets.assets_blit_ui_sprite_centered(fb, bank, fr_id, assets.assets_pack_xy(tx, y3), assets.assets_pack_wh(sq, sq))
+					local _bi: bool = assets.assets_blit_ui_sprite_centered(fb, bank, icon_id, assets.assets_pack_xy(tx, y3), assets.assets_pack_wh(sq, sq))
+				else
+					local bg4: u32 = COL_BTN_BG; if bit_on then bg4 = COL_BTN_ACTIVE end
+					draw_btn(fb, tx, y3, sq, sq, bg4)
+				end
+				ti += 1
+			end
+		end
+
+		// Footer hotkeys
+		if r.h >= 186 then
+			draw_stone_divider(fb, bank, r.x + 2, r.y + r.h - 38, r.w - 4)
+			ui_text(fb, bank, r.x + 6, r.y + r.h - 32, "B: Bank   G: GE   C: Look", COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 6, r.y + r.h - 16, "F1-F5: Tabs   F6-F9: Region", COL_TEXT_MUTED)
+		end
+	end
+
+	function draw_tab_emotes(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		ui_text_bold(fb, bank, r.x + 6, r.y + 2, "Emotes", COL_TEXT_ORANGE)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 16, r.w - 4)
+		local last_em: u8 = 0
+		if ui ~= nil then last_em = ui.last_emote_id end
+
+		local gy0: i32 = r.y + 20
+		local gh: i32 = r.h - 24
+		local cw: i32 = (r.w - 8) / 4
+		local ch: i32 = gh / 4
+		if cw < 24 then cw = 24 end
+		if ch < 20 then ch = 20 end
+		local gx0: i32 = r.x + 4
+		local idx: u32 = 0
+		while idx < 16 do
+			local col: i32 = (idx % 4) as i32
+			local row: i32 = (idx / 4) as i32
+			local ex: i32 = gx0 + col * cw + 1
+			local ey: i32 = gy0 + row * ch + 1
+			local ew: i32 = cw - 2
+			local eh: i32 = ch - 2
+			local is_sel: bool = last_em == ((idx + 1) as u8)
+			local drew_sp: bool = false
+			if has_atlas and ew >= 34 and eh >= 34 then
+				if is_sel then
+					swfb.draw_rect_filled(fb, ex, ey, ew, eh, COL_BTN_ACTIVE)
+					swfb.draw_rect_outline(fb, ex, ey, ew, eh, COL_TEXT_GOLD)
+				else
+					swfb.draw_rect_outline(fb, ex, ey, ew, eh, COL_BORDER)
+				end
+				drew_sp = assets.assets_blit_ui_sprite_clipped(fb, bank, emote_sprite_id(idx), assets.assets_pack_xy(ex + (ew - 48) / 2, ey + (eh - 48) / 2), assets.assets_pack_xy(ex + 1, ey + 1), assets.assets_pack_wh(ew - 2, eh - 2))
+			end
+			if not drew_sp then
+				local bg: u32 = COL_BTN_BG; if is_sel then bg = COL_BTN_ACTIVE end
+				draw_btn(fb, ex, ey, ew, eh, bg)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(ex, ey), assets.assets_pack_wh(ew, eh), emote_short_name(idx), COL_TEXT_WHITE)
+			end
+			idx += 1
+		end
+	end
+
+	function draw_tab_music(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		local tx0: i32 = r.x + 6
+		if has_atlas then
+			if assets.assets_blit_ui_sprite_centered(fb, bank, 9, assets.assets_pack_xy(r.x + 4, r.y + 1), assets.assets_pack_wh(22, 20)) then
+				tx0 = r.x + 28
+			end
+		end
+		ui_text_bold(fb, bank, tx0, r.y + 4, "Music Player", COL_TEXT_ORANGE)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 22, r.w - 4)
+
+		local cur_trk: u32 = 0
+		local muted: u8 = 0
+		if ui ~= nil then
+			cur_trk = (ui.make_aux as u32) % 6
+			muted = ui.music_muted
+		end
+		ui_text(fb, bank, r.x + 6, r.y + 28, "Playing:", COL_TEXT_MUTED)
+		if muted ~= 0 then
+			ui_text_bold(fb, bank, r.x + 60, r.y + 28, "Muted", COL_TEXT_RED)
+		else
+			ui_text_bold(fb, bank, r.x + 60, r.y + 28, music_track_name(cur_trk), COL_TEXT_GREEN)
+		end
+		ui_text(fb, bank, r.x + 6, r.y + 44, "Unlocked: 500/640", COL_TEXT_GOLD)
+
+		// Framed track list (Interface 187 style box)
+		local lx: i32 = r.x + 6
+		local ly: i32 = r.y + 62
+		local lw: i32 = r.w - 12
+		local lh: i32 = r.h - 90
+		if lh >= 40 then
+			swfb.draw_rect_filled(fb, lx, ly, lw, lh, 0xFF28221A)
+			swfb.draw_rect_outline(fb, lx, ly, lw, lh, COL_BORDER_HI)
+			local ti: u32 = 0
+			while ti < 6 do
+				local ry: i32 = ly + 4 + (ti as i32) * 20
+				if ry + 18 <= ly + lh then
+					if ti == cur_trk and muted == 0 then
+						swfb.draw_rect_filled(fb, lx + 2, ry, lw - 4, 18, COL_BTN_ACTIVE)
+						ui_text_bold(fb, bank, lx + 8, ry + 2, music_track_name(ti), COL_TEXT_YELLOW)
+					else
+						ui_text(fb, bank, lx + 8, ry + 2, music_track_name(ti), COL_TEXT_GREEN)
+					end
+				end
+				ti += 1
+			end
+		end
+
+		// Footer controls: [Auto] [Mute/Unmute]
+		local by: i32 = r.y + r.h - 24
+		local hw: i32 = (r.w - 12) / 2
+		draw_btn(fb, r.x + 4, by, hw, 20, COL_BTN_ACTIVE)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Auto", COL_TEXT_GOLD)
+		local mbg: u32 = COL_BTN_BG; if muted ~= 0 then mbg = COL_BTN_CRIMSON end
+		draw_btn(fb, r.x + 8 + hw, by, r.w - 12 - hw, 20, mbg)
+		if muted ~= 0 then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "Unmute", COL_TEXT_WHITE)
+		else
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "Mute", COL_TEXT_WHITE)
+		end
+	end
+
 	// ---- Public 14-Tab Stone HUD Renderer ----
 
 	export function ui_draw_stone_tab(fb: *swfb.SwFb, hud: *const swfb.HudLayout, active_tab: u32, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
@@ -2200,96 +2594,19 @@ region text
 		when 6 then
 			draw_tab_magic(fb, &r, nc, bank, ui)
 		when 7 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Clan Chat", COL_TEXT_ORANGE)
-			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 24, "Voidscape Clan", COL_TEXT_GOLD)
-			if is_online(nc) then
-				ui_text(fb, bank, r.x + 4, r.y + 40, "Status: Online", COL_TEXT_GREEN)
-			else
-				ui_text(fb, bank, r.x + 4, r.y + 40, "Status: Offline", COL_TEXT_MUTED)
-			end
-			ui_text(fb, bank, r.x + 4, r.y + 56, "Rank: Corp+", COL_TEXT_WHITE)
+			draw_tab_clan(fb, &r, nc, bank, ui)
 		when 8 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Friends List", COL_TEXT_ORANGE)
-			ui_text(fb, bank, r.x + 4, r.y + 18, "F2P 100 / P2P 200", COL_TEXT_MUTED)
-			swfb.draw_rect_filled(fb, r.x + 4, r.y + 32, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 38, "Cook", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 60, r.y + 38, "Online", COL_TEXT_GREEN)
+			draw_tab_friends(fb, &r, nc, bank)
 		when 9 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Ignore List", COL_TEXT_ORANGE)
-			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 26, "Ignore list: 0/100", COL_TEXT_MUTED)
+			draw_tab_ignore(fb, &r, bank)
 		when 10 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Logout", COL_TEXT_ORANGE)
-			local bw: i32 = r.w - 16
-			local bh: i32 = 30
-			local bx: i32 = r.x + 8
-			local by: i32 = r.y + (r.h - bh) / 2
-			draw_btn(fb, bx, by, bw, bh, COL_BTN_CRIMSON)
-			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(bx, by), assets.assets_pack_wh(bw, bh), "Click here to logout", COL_TEXT_WHITE)
+			draw_tab_logout(fb, &r, bank)
 		when 11 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Options", COL_TEXT_ORANGE)
-			local muted: u8 = 0
-			if ui ~= nil then
-				muted = ui.music_muted
-			end
-			local abg: u32 = COL_BTN_ACTIVE
-			if muted ~= 0 then
-				abg = COL_BTN_BG
-			end
-			draw_btn(fb, r.x + 4, r.y + 20, r.w - 8, 24, abg)
-			if muted ~= 0 then
-				ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 20), assets.assets_pack_wh(r.w - 8, 24), "Audio: Muted", COL_TEXT_RED)
-			else
-				ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 20), assets.assets_pack_wh(r.w - 8, 24), "Audio: On", COL_TEXT_GREEN)
-			end
-			draw_btn(fb, r.x + 4, r.y + 50, r.w - 8, 24, COL_BTN_CYAN)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 50), assets.assets_pack_wh(r.w - 8, 24), "Change Look (C)", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 84, "F6-F9: Region", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 100, "B: Bank", COL_TEXT_WHITE)
-			ui_text(fb, bank, r.x + 4, r.y + 116, "G: Grand Exchange", COL_TEXT_WHITE)
+			draw_tab_options(fb, &r, nc, bank, ui)
 		when 12 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Emotes", COL_TEXT_ORANGE)
-			local last_em: u8 = 0
-			if ui ~= nil then
-				last_em = ui.last_emote_id
-			end
-			local ey0: i32 = r.y + 22
-			local bh: i32 = clamp_i32((r.h - 46) / 3, 18, 28)
-			local col_w: i32 = (r.w - 12) / 2
-			if col_w < 24 then col_w = 24 end
-			local c0x: i32 = r.x + 4
-			local c1x: i32 = r.x + 8 + col_w
-
-			local b1: u32 = COL_BTN_BG; if last_em == 1 then b1 = COL_BTN_ACTIVE end
-			draw_btn(fb, c0x, ey0, col_w, bh, b1)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0), assets.assets_pack_wh(col_w, bh), "Wave", COL_TEXT_WHITE)
-
-			local b2: u32 = COL_BTN_BG; if last_em == 2 then b2 = COL_BTN_ACTIVE end
-			draw_btn(fb, c1x, ey0, col_w, bh, b2)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0), assets.assets_pack_wh(col_w, bh), "Dance", COL_TEXT_WHITE)
-
-			local b3: u32 = COL_BTN_BG; if last_em == 3 then b3 = COL_BTN_ACTIVE end
-			draw_btn(fb, c0x, ey0 + (bh + 6), col_w, bh, b3)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0 + (bh + 6)), assets.assets_pack_wh(col_w, bh), "Bow", COL_TEXT_WHITE)
-
-			local b4: u32 = COL_BTN_BG; if last_em == 4 then b4 = COL_BTN_ACTIVE end
-			draw_btn(fb, c1x, ey0 + (bh + 6), col_w, bh, b4)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0 + (bh + 6)), assets.assets_pack_wh(col_w, bh), "Cheer", COL_TEXT_WHITE)
-
-			local b5: u32 = COL_BTN_BG; if last_em == 5 then b5 = COL_BTN_ACTIVE end
-			draw_btn(fb, c0x, ey0 + (bh + 6) * 2, col_w, bh, b5)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c0x, ey0 + (bh + 6) * 2), assets.assets_pack_wh(col_w, bh), "Yes", COL_TEXT_WHITE)
-
-			local b6: u32 = COL_BTN_BG; if last_em == 6 then b6 = COL_BTN_ACTIVE end
-			draw_btn(fb, c1x, ey0 + (bh + 6) * 2, col_w, bh, b6)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(c1x, ey0 + (bh + 6) * 2), assets.assets_pack_wh(col_w, bh), "Slash", COL_TEXT_GOLD)
+			draw_tab_emotes(fb, &r, bank, ui)
 		when 13 then
-			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Music Player", COL_TEXT_ORANGE)
-			swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
-			ui_text(fb, bank, r.x + 4, r.y + 24, "Track: Harmony", COL_TEXT_GREEN)
-			ui_text(fb, bank, r.x + 4, r.y + 40, "Unlocked: 500/640", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 4, r.y + 56, "Air Guitar: Unlocked", COL_TEXT_CYAN)
+			draw_tab_music(fb, &r, bank, ui)
 		else
 			ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Voidscape", COL_TEXT_GOLD)
 		end
@@ -2826,6 +3143,33 @@ region text
 				end
 			end
 			return UI_ACT_NONE
+		when 7 then
+			local by: i32 = r.y + r.h - 24
+			local hw: i32 = (r.w - 12) / 2
+			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
+				ui.ui_flags = ui.ui_flags ^ 0x20
+				return UI_ACT_CHAT_NOTICE | (1 << 8)
+			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
+				ui.ui_flags = ui.ui_flags ^ 0x40
+				return UI_ACT_CHAT_NOTICE | (2 << 8)
+			end
+			return UI_ACT_NONE
+		when 8 then
+			local by: i32 = r.y + r.h - 24
+			local hw: i32 = (r.w - 12) / 2
+			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
+				return UI_ACT_CHAT_NOTICE | (3 << 8)
+			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
+				return UI_ACT_CHAT_NOTICE | (4 << 8)
+			end
+			return UI_ACT_NONE
+		when 9 then
+			local by: i32 = r.y + r.h - 24
+			local hw: i32 = (r.w - 12) / 2
+			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) or pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
+				return UI_ACT_CHAT_NOTICE | (5 << 8)
+			end
+			return UI_ACT_NONE
 		when 10 then
 			local bw: i32 = r.w - 16
 			local bh: i32 = 30
@@ -2836,41 +3180,105 @@ region text
 			end
 			return UI_ACT_NONE
 		when 11 then
-			if pt_in_rect(mx, my, r.x + 4, r.y + 20, r.w - 8, 24) then
-				if ui.music_muted ~= 0 then
-					ui.music_muted = 0
-				else
-					ui.music_muted = 1
-				end
-			elseif pt_in_rect(mx, my, r.x + 4, r.y + 50, r.w - 8, 24) then
+			local y1: i32 = r.y + 20
+			local sq: i32 = 40
+			local ax: i32 = r.x + 4
+			local lx: i32 = ax + sq + 6
+			local rx: i32 = lx + sq + 6
+			local rw_run: i32 = (r.x + r.w - 4) - rx
+			if rw_run < 40 then rw_run = 40 end
+			// Row 1: Audio mute (preserves test_ui_m21 at r.x+12, r.y+28), Look (C), Run Toggle
+			if pt_in_rect(mx, my, ax, y1, sq, sq) then
+				ui.music_muted = ui.music_muted ^ 1
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, lx, y1, sq, sq) then
 				return UI_ACT_OPEN_CHAR_CREATE
+			elseif pt_in_rect(mx, my, rx, y1, rw_run, sq) then
+				return UI_ACT_TOGGLE_RUN
+			end
+			// Row 2: 5-step Volume Bar
+			local y2: i32 = r.y + 68
+			if r.h >= 140 then
+				local bx_v: i32 = r.x + 36
+				local step_w: i32 = (r.w - 42) / 5
+				if step_w < 18 then step_w = 18 end
+				local vi: u32 = 0
+				while vi < 5 do
+					local vx: i32 = bx_v + (vi as i32) * step_w
+					if pt_in_rect(mx, my, vx, y2 + 3, step_w, 22) then
+						if vi == 0 then
+							ui.music_muted = 1
+						else
+							ui.music_muted = 0
+							local inv_v: u8 = ((4 - vi) & 3) as u8
+							ui.ui_flags = (ui.ui_flags & 0xF9) | (inv_v << 1)
+						end
+						return UI_ACT_NONE
+					end
+					vi += 1
+				end
+			end
+			// Row 3: 4 Toggle Squares (Mouse, Chat Effects, Split Private, Accept Aid)
+			local y3: i32 = r.y + 106
+			if r.h >= 164 then
+				local gap4: i32 = (r.w - 8 - sq * 4) / 3
+				if gap4 < 2 then gap4 = 2 end
+				local ti: u32 = 0
+				while ti < 4 do
+					local tx: i32 = r.x + 4 + (ti as i32) * (sq + gap4)
+					if pt_in_rect(mx, my, tx, y3, sq, sq) then
+						ui.ui_flags = ui.ui_flags ^ (((1 as u32) << (4 + ti)) as u8)
+						return UI_ACT_CHAT_NOTICE | ((6 + ti) << 8)
+					end
+					ti += 1
+				end
 			end
 			return UI_ACT_NONE
 		when 12 then
-			local ey0: i32 = r.y + 22
-			local bh: i32 = clamp_i32((r.h - 46) / 3, 18, 28)
-			local col_w: i32 = (r.w - 12) / 2
-			if col_w < 24 then col_w = 24 end
-			local c0x: i32 = r.x + 4
-			local c1x: i32 = r.x + 8 + col_w
-			if pt_in_rect(mx, my, c0x, ey0, col_w, bh) then
-				ui.last_emote_id = 1
-				return UI_ACT_EMOTE
-			elseif pt_in_rect(mx, my, c1x, ey0, col_w, bh) then
-				ui.last_emote_id = 2
-				return UI_ACT_EMOTE
-			elseif pt_in_rect(mx, my, c0x, ey0 + (bh + 6), col_w, bh) then
-				ui.last_emote_id = 3
-				return UI_ACT_EMOTE
-			elseif pt_in_rect(mx, my, c1x, ey0 + (bh + 6), col_w, bh) then
-				ui.last_emote_id = 4
-				return UI_ACT_EMOTE
-			elseif pt_in_rect(mx, my, c0x, ey0 + (bh + 6) * 2, col_w, bh) then
-				ui.last_emote_id = 5
-				return UI_ACT_EMOTE
-			elseif pt_in_rect(mx, my, c1x, ey0 + (bh + 6) * 2, col_w, bh) then
-				ui.last_emote_id = 6
-				return UI_ACT_EMOTE
+			local gy0: i32 = r.y + 20
+			local gh: i32 = r.h - 24
+			local cw: i32 = (r.w - 8) / 4
+			local ch: i32 = gh / 4
+			if cw < 24 then cw = 24 end
+			if ch < 20 then ch = 20 end
+			local gx0: i32 = r.x + 4
+			local idx: u32 = 0
+			while idx < 16 do
+				local col: i32 = (idx % 4) as i32
+				local row: i32 = (idx / 4) as i32
+				if pt_in_rect(mx, my, gx0 + col * cw + 1, gy0 + row * ch + 1, cw - 2, ch - 2) then
+					ui.last_emote_id = (idx + 1) as u8
+					return UI_ACT_EMOTE
+				end
+				idx += 1
+			end
+			return UI_ACT_NONE
+		when 13 then
+			local lx: i32 = r.x + 6
+			local ly: i32 = r.y + 62
+			local lw: i32 = r.w - 12
+			local lh: i32 = r.h - 90
+			if lh >= 40 then
+				local ti: u32 = 0
+				while ti < 6 do
+					local ry: i32 = ly + 4 + (ti as i32) * 20
+					if ry + 18 <= ly + lh and pt_in_rect(mx, my, lx + 2, ry, lw - 4, 18) then
+						ui.make_aux = ti as u8
+						ui.music_muted = 0
+						return UI_ACT_PLAY_TRACK | (ti << 8)
+					end
+					ti += 1
+				end
+			end
+			local by: i32 = r.y + r.h - 24
+			local hw: i32 = (r.w - 12) / 2
+			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
+				ui.make_aux = 0
+				ui.music_muted = 0
+				return UI_ACT_PLAY_TRACK
+			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
+				ui.music_muted = ui.music_muted ^ 1
+				return UI_ACT_NONE
 			end
 			return UI_ACT_NONE
 		else
