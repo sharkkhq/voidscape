@@ -193,6 +193,42 @@ region text
 			return 32
 		end
 
+		// ---- 5b. Secure Argon2id Username+Password Auto-Account-Creation, Wrong-Pass Retry & Duplicate Lease ----
+		netc.net_client_disconnect(c2)
+		reactor.reactor_step(r, now_ns + TICK_NS + 26_000_000, 5)
+		// 1) Novel username+password auto-creates persistent Argon2id account (is_new=1, acct_id>=1000)
+		local st4: noise.NoiseState
+		if not netc.net_client_connect_begin(c1, &st4, LOOPBACK_IPV4_NET, srv_port) then return 40 end
+		reactor.reactor_step(r, now_ns + TICK_NS + 27_000_000, 5)
+		if not netc.net_client_connect_finish_handshake(c1, &st4, now_ns + TICK_NS + 28_000_000) then return 41 end
+		if not netc.net_client_send_login_creds(c1, "SkyHero", "DragonScim99!") then return 42 end
+		pump_one(c1, r, now_ns + TICK_NS + 30_000_000)
+		if c1.logged_in == 0 or c1.login_resp_seq ~= 1 or c1.login_resp_status ~= 0 or c1.login_resp_is_new ~= 1 or c1.login_resp_acct_id < 1000 then
+			return 43
+		end
+		if c1.my_name[0] ~= 83 or c1.my_name[1] ~= 107 then return 44 end
+		local sky_acct: u64 = c1.login_resp_acct_id
+		// 2) Duplicate online login attempt for "skyhero" while c1 is online -> ERR_ONLINE (3), socket stays open!
+		local st5: noise.NoiseState
+		if not netc.net_client_connect_begin(c2, &st5, LOOPBACK_IPV4_NET, srv_port) then return 45 end
+		reactor.reactor_step(r, now_ns + TICK_NS + 31_000_000, 5)
+		if not netc.net_client_connect_finish_handshake(c2, &st5, now_ns + TICK_NS + 32_000_000) then return 46 end
+		if not netc.net_client_send_login_creds(c2, "skyhero", "DragonScim99!") then return 47 end
+		pump_one(c2, r, now_ns + TICK_NS + 34_000_000)
+		if c2.logged_in ~= 0 or c2.connected == 0 or c2.login_resp_status ~= 3 then return 48 end
+		// 3) c1 logs out; c2 retries on SAME open socket with WRONG password -> ERR_BAD_PASS (2), socket stays open!
+		netc.net_client_disconnect(c1)
+		reactor.reactor_step(r, now_ns + TICK_NS + 35_000_000, 5)
+		if not netc.net_client_send_login_creds(c2, "skyhero", "WrongPass123") then return 49 end
+		pump_one(c2, r, now_ns + TICK_NS + 37_000_000)
+		if c2.logged_in ~= 0 or c2.connected == 0 or c2.login_resp_status ~= 2 then return 50 end
+		// 4) c2 retries on SAME open socket with CORRECT password -> OK, is_new=0, same acct_id!
+		if not netc.net_client_send_login_creds(c2, "skyhero", "DragonScim99!") then return 51 end
+		pump_one(c2, r, now_ns + TICK_NS + 39_000_000)
+		if c2.logged_in == 0 or c2.login_resp_status ~= 0 or c2.login_resp_is_new ~= 0 or c2.login_resp_acct_id ~= sky_acct then
+			return 52
+		end
+
 		// ---- 6. Verify 5x7 Bitmap Font Renderer Determinism ----
 		local pix_mem: *u8 = vm.alloc_rw(65536)
 		if (pix_mem as u64) == 0 then return 33 end

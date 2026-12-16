@@ -83,8 +83,6 @@ emit script_host.rodata
 emit content.rodata
 emit qvm_mod.rodata
 emit region_vm.rodata
-emit reactor.rodata
-emit rs578.rodata
 
 emit osfs.text
 emit ostime.text
@@ -143,10 +141,12 @@ emit region_vm.text
 emit persist.text
 emit auth.text
 emit reactor.text
+emit reactor.rodata
 emit swfb.text
 emit cam_mod.text
 emit terrain.text
 emit rs578.text
+emit rs578.rodata
 emit rfast.text
 emit rast.text
 emit assets.text

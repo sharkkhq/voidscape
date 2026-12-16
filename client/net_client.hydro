@@ -330,6 +330,12 @@ export struct NetClient
 	social_msg_seq:        u32
 	_smsg_pad:             u32
 	social_msgs:           [4]NetSocialMsg
+	// Secure Login Response State (S2C_LOGIN_RESP = 0x0117)
+	login_resp_seq:        u32
+	login_resp_status:     u8
+	login_resp_is_new:     u8
+	_lr_pad:               u16
+	login_resp_acct_id:    u64
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -715,6 +721,10 @@ region text
 		smem.zero(&nc.clan_member_ranks[0], 15)
 		nc.social_msg_seq = 0
 		smem.zero(&nc.social_msgs[0] as *u8, sizeof(NetSocialMsg) * 4)
+		nc.login_resp_seq = 0
+		nc.login_resp_status = 0
+		nc.login_resp_is_new = 0
+		nc.login_resp_acct_id = 0
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -926,6 +936,49 @@ region text
 		nc.logged_in = 0
 		nc.account_id = account_id
 		nc.local_player.step_tick_ns = now_ns
+		return true
+	end
+
+	// Phase 2 of Noise_XX handshake only (for single-threaded loopback tests / async login screens):
+	// reads Msg 2, writes Msg 3, splits transport ciphers, leaves client in CONN_AUTH_WAIT.
+	export function net_client_connect_finish_handshake(nc: *NetClient, st: *noise.NoiseState, now_ns: u64): bool
+		return finish_noise_handshake(nc, st, 0, now_ns)
+	end
+
+	// Connects TCP and completes the Noise_XX 3-message handshake, leaving the client in
+	// CONN_AUTH_WAIT (`connected == 1`, `logged_in == 0`) ready for `net_client_send_login_creds`.
+	export function net_client_connect_handshake_only(nc: *NetClient, ipv4_net: u32, port: u16, now_ns: u64): bool
+		local st: noise.NoiseState
+		if not net_client_connect_begin(nc, &st, ipv4_net, port) then
+			return false
+		end
+		return finish_noise_handshake(nc, &st, 0, now_ns)
+	end
+
+	// Sends C2S_LOGIN_CREDS (0x0019) over Noise_XX AEAD and immediately scrubs the local credential buffer.
+	export function net_client_send_login_creds(nc: *NetClient, username: *const u8, password: *const u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in ~= 0 or username == (0 as *const u8) or password == (0 as *const u8) then
+			return false
+		end
+		local ulen: usize = 0
+		while ulen < 12 and username[ulen] ~= 0 do ulen += 1 end
+		local pwlen: usize = 0
+		while pwlen < 64 and password[pwlen] ~= 0 do pwlen += 1 end
+		if ulen == 0 or pwlen == 0 then
+			return false
+		end
+		local payload: [80]u8
+		smem.zero(&payload[0], 80)
+		payload[0] = ulen as u8
+		payload[1] = pwlen as u8
+		smem.copy(&payload[2], username, ulen)
+		smem.copy(&payload[2 + ulen], password, pwlen)
+		local ok: bool = send_noise_pkt(nc, proto.C2S_LOGIN_CREDS, &payload[0], 2 + ulen + pwlen)
+		smem.secure_zero(&payload[0], 80)
+		if not ok then
+			disconnect_internal(nc, false)
+			return false
+		end
 		return true
 	end
 
@@ -1806,6 +1859,21 @@ region text
 
 			if hdr.opcode == proto.S2C_PONG then
 				nc.pong_count += 1
+			elseif hdr.opcode == proto.S2C_LOGIN_RESP then
+				if hdr.length ~= 12 then
+					disconnect_internal(nc, false)
+					return -1
+				end
+				local lr: proto.PktLoginResp
+				if proto.decode_login_resp(&nc.rx_pt[poff], hdr.length as usize, &lr) then
+					nc.login_resp_status  = lr.status
+					nc.login_resp_is_new  = lr.is_new
+					nc.login_resp_acct_id = lr.account_id
+					if lr.status == proto.LOGIN_RESP_OK then
+						nc.account_id = lr.account_id
+					end
+					nc.login_resp_seq += 1
+				end
 			elseif hdr.opcode == proto.S2C_LOGIN_OK then
 				if nc.logged_in ~= 0 or hdr.length ~= 8 then
 					disconnect_internal(nc, false)

@@ -6,6 +6,7 @@ import "std/storage/kkv.asm" as kkv
 import "std/storage/wal.asm" as wal
 import "std/ds/hashmap.asm" as hm
 import "std/hash/crc32c.asm" as crc32c
+import "std/crypto/blake3.asm" as blake3
 import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 
@@ -26,7 +27,34 @@ export const PERSIST_ENTRIES_BYTES: usize   = 24576   // 1024 * sizeof(hm.HmEntr
 export const PERSIST_SCRATCH_CAP: usize     = 4096
 export const PERSIST_ARENA_BYTES: usize     = 32768   // 32 KiB (16 KiB page-aligned across all 6 ABIs)
 export const PERSIST_META_WORLD_TICK_KEY: u64 = 0xFFFFFFFFFFFFFFFF
-const PERSIST_ERR_ENOSPC: isize             = -28
+export const PERSIST_META_NEXT_ACCT_KEY: u64  = 0xFFFFFFFFFFFFFFFE
+export const PERSIST_ACCT_KEY_PREFIX: u64     = 0x8000000000000000
+export const ACCOUNT_REC_MAGIC: u32           = 0x56414343 // "VACC" LE
+export const ACCOUNT_REC_VERSION: u16         = 1
+export const ACCOUNT_REC_CRC_LEN: usize       = 80
+const ACCOUNT_ID_AUTO_START: u64              = 1000
+const PERSIST_ERR_ENOSPC: isize               = -28
+
+// ---- Packed Account Record (84 bytes, CRC32C-protected, stored in upper-bit KKV keyspace) ----
+
+export struct AccountRecord, packed
+	magic:      u32
+	version:    u16
+	flags:      u16
+	account_id: u64
+	username:   [16]u8
+	salt:       [16]u8
+	pwd_hash:   [32]u8
+	crc32c:     u32
+end
+const assert(sizeof(AccountRecord) == 84)
+const assert(alignof(AccountRecord) == 1)
+const assert(offsetof(AccountRecord, magic) == 0)
+const assert(offsetof(AccountRecord, account_id) == 8)
+const assert(offsetof(AccountRecord, username) == 16)
+const assert(offsetof(AccountRecord, salt) == 32)
+const assert(offsetof(AccountRecord, pwd_hash) == 48)
+const assert(offsetof(AccountRecord, crc32c) == 80)
 
 // ---- Packed Player Save Blob (704 bytes, CRC32C-protected) ----
 
@@ -270,7 +298,7 @@ region text
 
 	// Stamps magic/version/flags/CRC32C and appends to KKV WAL without immediate fsync (call persist_sync_if_dirty to flush).
 	export function persist_save_blob_nosync(ps: *PersistStore, account_id: u64, blob: *PlayerSaveBlob): bool
-		if ps == (0 as *PersistStore) or ps.opened == 0 or blob == (0 as *PlayerSaveBlob) or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
+		if ps == (0 as *PersistStore) or ps.opened == 0 or blob == (0 as *PlayerSaveBlob) or account_id == 0 or (account_id & PERSIST_ACCT_KEY_PREFIX) ~= 0 then
 			return false
 		end
 		blob.magic = PLAYER_SAVE_MAGIC
@@ -360,7 +388,7 @@ region text
 	// CRC32C, and coordinate bounds BEFORE copying into out_blob (never taints out_blob on failure).
 	// Returns: 1 = found and valid, 0 = key not found (new account), -1 = invalid args or corrupt save.
 	export function persist_load_blob_status(ps: *PersistStore, account_id: u64, out_blob: *PlayerSaveBlob): i32
-		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
+		if ps == (0 as *PersistStore) or ps.opened == 0 or out_blob == (0 as *PlayerSaveBlob) or account_id == 0 or (account_id & PERSIST_ACCT_KEY_PREFIX) ~= 0 then
 			return -1
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
@@ -436,7 +464,7 @@ region text
 
 	// Appends a tombstone record for account_id and fsyncs to disk.
 	export function persist_delete_blob(ps: *PersistStore, account_id: u64): bool
-		if ps == (0 as *PersistStore) or ps.opened == 0 or account_id == 0 or account_id == PERSIST_META_WORLD_TICK_KEY then
+		if ps == (0 as *PersistStore) or ps.opened == 0 or account_id == 0 or (account_id & PERSIST_ACCT_KEY_PREFIX) ~= 0 then
 			return false
 		end
 		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
@@ -446,6 +474,186 @@ region text
 		end
 		ps._pad[0] = 1
 		return persist_sync_if_dirty(ps)
+	end
+
+	// ---- Account Credential Store (upper-bit KKV keyspace, case-insensitive username lookup) ----
+
+	function acct_lower(ch: u8): u8
+		if ch >= 65 and ch <= 90 then return ch + 32 end
+		return ch
+	end
+
+	function acct_name_eq_ci(a: *const u8, b: *const u8): bool
+		local i: usize = 0
+		while i < 16 do
+			local ca: u8 = acct_lower(a[i])
+			local cb: u8 = acct_lower(b[i])
+			if ca ~= cb then return false end
+			if ca == 0 then return true end
+			i += 1
+		end
+		return true
+	end
+
+	function acct_base_hash63(username: *const u8, ulen: usize): u64
+		local lbuf: [16]u8
+		local n: usize = ulen
+		if n > 15 then n = 15 end
+		local i: usize = 0
+		while i < n do
+			lbuf[i] = acct_lower(username[i])
+			i += 1
+		end
+		local digest: [32]u8
+		blake3.hash(&lbuf[0] as *const u8, n, &digest[0], 32)
+		local h: u64 = 0
+		local bi: usize = 0
+		while bi < 8 do
+			h = h | ((digest[bi] as u64) << ((bi * 8) as u64))
+			bi += 1
+		end
+		return h & 0x7FFFFFFFFFFFFFFF
+	end
+
+	function acct_probe_key(base63: u64, probe: u64): u64
+		return PERSIST_ACCT_KEY_PREFIX | ((base63 + probe) & 0x7FFFFFFFFFFFFFFF)
+	end
+
+	// Looks up an AccountRecord by case-insensitive username.
+	// Returns: 1 = found & valid (copied to out_rec), 0 = not found (novel username), -1 = invalid args / corrupt store.
+	export function persist_find_account(ps: *PersistStore, username: *const u8, ulen: usize, out_rec: *AccountRecord): i32
+		if ps == (0 as *PersistStore) or ps.opened == 0 or username == (0 as *const u8) or ulen == 0 or ulen > 15 or out_rec == (0 as *AccountRecord) then
+			return -1
+		end
+		local target: [16]u8
+		smem.zero(&target[0], 16)
+		smem.copy(&target[0], username, ulen)
+		local base63: u64 = acct_base_hash63(username, ulen)
+		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		local tmp: AccountRecord
+		local tmp_ptr: *u8 = (&tmp as u64) as *u8
+		local probe: u64 = 0
+		while probe < 16 do
+			local key: u64 = acct_probe_key(base63, probe)
+			if key == PERSIST_META_WORLD_TICK_KEY or key == PERSIST_META_NEXT_ACCT_KEY then
+				probe += 1
+				continue
+			end
+			local _, idx_found = hm.get(&db.index, key)
+			if not idx_found then
+				return 0
+			end
+			local got_len, found = kkv.get(db, key, tmp_ptr, sizeof(AccountRecord))
+			if not found or got_len ~= sizeof(AccountRecord) then
+				return -1
+			end
+			if tmp.magic ~= ACCOUNT_REC_MAGIC or tmp.version ~= ACCOUNT_REC_VERSION then
+				return -1
+			end
+			if crc32c.hash(tmp_ptr as *const u8, ACCOUNT_REC_CRC_LEN) ~= tmp.crc32c then
+				return -1
+			end
+			if acct_name_eq_ci(&tmp.username[0], &target[0]) then
+				smem.copy((out_rec as u64) as *u8, tmp_ptr as *const u8, sizeof(AccountRecord))
+				return 1
+			end
+			probe += 1
+		end
+		return 0
+	end
+
+	// Allocates and fsyncs the next monotonic account_id (>= 1000) under PERSIST_META_NEXT_ACCT_KEY.
+	export function persist_alloc_account_id(ps: *PersistStore, out_id: *u64): bool
+		if ps == (0 as *PersistStore) or ps.opened == 0 or out_id == (0 as *u64) then
+			return false
+		end
+		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		local next_id: u64 = ACCOUNT_ID_AUTO_START
+		local raw: [8]u8
+		local _, idx_found = hm.get(&db.index, PERSIST_META_NEXT_ACCT_KEY)
+		if idx_found then
+			local got_len, found = kkv.get(db, PERSIST_META_NEXT_ACCT_KEY, &raw[0], 8)
+			if found and got_len == 8 then
+				local v: u64 = 0
+				local bi: usize = 0
+				while bi < 8 do
+					v = v | ((raw[bi] as u64) << ((bi * 8) as u64))
+					bi += 1
+				end
+				if v >= ACCOUNT_ID_AUTO_START and (v & PERSIST_ACCT_KEY_PREFIX) == 0 then
+					next_id = v
+				end
+			end
+		end
+		local new_next: u64 = next_id + 1
+		if (new_next & PERSIST_ACCT_KEY_PREFIX) ~= 0 then
+			return false
+		end
+		local bi2: usize = 0
+		while bi2 < 8 do
+			raw[bi2] = ((new_next >> ((bi2 * 8) as u64)) & 0xFF) as u8
+			bi2 += 1
+		end
+		if not persist_ensure_index_cap(ps, db) then return false end
+		local rc: isize = kkv.put(db, PERSIST_META_NEXT_ACCT_KEY, &raw[0] as *const u8, 8)
+		if rc == PERSIST_ERR_ENOSPC then
+			if not persist_ensure_index_cap(ps, db) then return false end
+			rc = kkv.put(db, PERSIST_META_NEXT_ACCT_KEY, &raw[0] as *const u8, 8)
+		end
+		if rc < 0 then return false end
+		ps._pad[0] = 1
+		if not persist_sync_if_dirty(ps) then return false end
+		out_id[0] = next_id
+		return true
+	end
+
+	// Persists & fsyncs an AccountRecord into the upper-bit KKV keyspace (linear-probing collisions).
+	export function persist_save_account(ps: *PersistStore, rec: *AccountRecord): bool
+		if ps == (0 as *PersistStore) or ps.opened == 0 or rec == (0 as *AccountRecord) or rec.account_id == 0 or (rec.account_id & PERSIST_ACCT_KEY_PREFIX) ~= 0 then
+			return false
+		end
+		local ulen: usize = 0
+		while ulen < 15 and rec.username[ulen] ~= 0 do ulen += 1 end
+		if ulen == 0 then return false end
+		rec.magic = ACCOUNT_REC_MAGIC
+		rec.version = ACCOUNT_REC_VERSION
+		rec.flags = 0
+		local raw: *const u8 = (rec as u64) as *const u8
+		rec.crc32c = crc32c.hash(raw, ACCOUNT_REC_CRC_LEN)
+
+		local base63: u64 = acct_base_hash63(&rec.username[0], ulen)
+		local db: *kkv.Kkv = (&ps.kkv_mem[0] as u64) as *kkv.Kkv
+		local tmp: AccountRecord
+		local tmp_ptr: *u8 = (&tmp as u64) as *u8
+		local probe: u64 = 0
+		while probe < 16 do
+			local key: u64 = acct_probe_key(base63, probe)
+			if key == PERSIST_META_WORLD_TICK_KEY or key == PERSIST_META_NEXT_ACCT_KEY then
+				probe += 1
+				continue
+			end
+			local _, idx_found = hm.get(&db.index, key)
+			local use_slot: bool = not idx_found
+			if idx_found then
+				local got_len, found = kkv.get(db, key, tmp_ptr, sizeof(AccountRecord))
+				if found and got_len == sizeof(AccountRecord) and acct_name_eq_ci(&tmp.username[0], &rec.username[0]) then
+					use_slot = true
+				end
+			end
+			if use_slot then
+				if not persist_ensure_index_cap(ps, db) then return false end
+				local rc: isize = kkv.put(db, key, raw, sizeof(AccountRecord))
+				if rc == PERSIST_ERR_ENOSPC then
+					if not persist_ensure_index_cap(ps, db) then return false end
+					rc = kkv.put(db, key, raw, sizeof(AccountRecord))
+				end
+				if rc < 0 then return false end
+				ps._pad[0] = 1
+				return persist_sync_if_dirty(ps)
+			end
+			probe += 1
+		end
+		return false
 	end
 
 end

@@ -32,7 +32,8 @@ export const CONN_HS_MSG3: u8   = 2
 export const CONN_AUTH_WAIT: u8 = 3
 export const CONN_IN_WORLD: u8  = 4
 
-export const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+export const HANDSHAKE_TIMEOUT_NS: u64    = 5_000_000_000
+export const AUTH_WAIT_TIMEOUT_NS: u64    = 60_000_000_000
 export const DEFAULT_IDLE_TIMEOUT_NS: u64 = 30_000_000_000
 export const NOISE_XX_MSG1_MIN: usize  = 32
 export const NOISE_XX_MSG3_MIN: usize  = 64
@@ -67,7 +68,7 @@ export struct ConnSlot
 	bank_open:         u8
 	known_players:     u16
 	shop_open:         u8
-	_old_nmask_pad:    u8
+	auth_fails:        u8
 	dirty_appearances: u16
 	hs:                noise.NoiseState
 	tx:                noise.NoiseCipher
@@ -174,6 +175,7 @@ export struct Reactor
 	clans:              [15]ClanChannel
 	_cl_pad:            [4]u8
 	save_scratch:       persist.PlayerSaveBlob
+	argon2_work:        [65536]u8
 end
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
@@ -1045,6 +1047,7 @@ region text
 		slot.want_write = 0
 		slot.bank_open = 0
 		slot.shop_open = 0
+		slot.auth_fails = 0
 		slot.dirty_appearances = 0
 		slot.walk_budget = 0
 		slot.pend_kind = 0
@@ -1146,6 +1149,7 @@ region text
 						slot.want_write = 0
 						slot.bank_open = 0
 						slot.shop_open = 0
+						slot.auth_fails = 0
 						slot.dirty_appearances = 0
 						slot.walk_budget = 0
 						slot.known_players = 0
@@ -1293,6 +1297,19 @@ region text
 			end
 		end
 
+		return enter_world_for_account(r, slot, slot_idx, acct_id, 0 as *const u8, 0)
+	end
+
+	function send_login_resp(r: *Reactor, slot: *ConnSlot, slot_idx: u32, status: u8, is_new: u8, acct_id: u64): bool
+		local buf: [12]u8
+		local n: usize = proto.encode_login_resp(&buf[0], 12, status, is_new, acct_id)
+		if n == 0 then return false end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_LOGIN_RESP, &buf[0], n)
+	end
+
+	// Shared world-entry path for both legacy C2S_LOGIN (`resp_flags == 0`) and C2S_LOGIN_CREDS
+	// (`resp_flags`: bit 0 = emit S2C_LOGIN_RESP(OK), bit 1 = is_new_account).
+	function enter_world_for_account(r: *Reactor, slot: *ConnSlot, slot_idx: u32, acct_id: u64, forced_name: *const u8, resp_flags: u8): i32
 		local spawn_x: u16 = 32
 		local spawn_y: u16 = 32
 		// When real Lumbridge (12850) collision is loaded from --assets (River Lum water at (36,35) blocked),
@@ -1328,6 +1345,12 @@ region text
 
 		local w: *world.WorldState = r.world
 		local burst_ok: bool = true
+		if (resp_flags & 1) ~= 0 then
+			local is_new: u8 = (resp_flags >> 1) & 1
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_OK, is_new, acct_id) then
+				burst_ok = false
+			end
+		end
 		local lok: [8]u8
 		lok[0] = (pid & 0xFF) as u8
 		lok[1] = ((pid >> 8) & 0xFF) as u8
@@ -1337,7 +1360,7 @@ region text
 		lok[5] = ((w.players[pid].y >> 8) & 0xFF) as u8
 		lok[6] = w.players[pid].plane
 		lok[7] = 0
-		if not send_noise_pkt(r, slot, slot_idx, proto.S2C_LOGIN_OK, &lok[0], 8) then
+		if burst_ok and not send_noise_pkt(r, slot, slot_idx, proto.S2C_LOGIN_OK, &lok[0], 8) then
 			burst_ok = false
 		end
 
@@ -1441,7 +1464,7 @@ region text
 		slot.known_players = new_pmask
 		slot.known_npcs = new_nmask
 		slot.state = CONN_IN_WORLD
-		social_init_on_login(r, slot_idx, acct_id, pid, loaded_social)
+		social_init_on_login(r, slot_idx, acct_id, pid, loaded_social, forced_name)
 
 		if r.sim ~= (0 as *gameplay.SimWorld) and pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[pid as usize].appearance[13] ~= 0 then
 			local ci: u32 = 0
@@ -1457,6 +1480,140 @@ region text
 		end
 
 		return 1
+	end
+
+	// Handles C2S_LOGIN_CREDS (0x0019) over Noise_XX AEAD:
+	// - Novel username automatically creates a persistent Argon2id-hashed account (is_new=1).
+	// - Existing username verifies password with constant-time Argon2id; wrong password sends
+	//   S2C_LOGIN_RESP(ERR_BAD_PASS) and keeps the connection open in CONN_AUTH_WAIT for retry.
+	function handle_login_creds(r: *Reactor, slot: *ConnSlot, slot_idx: u32, payload: *u8, plen: usize, now_ns: u64): i32
+		if slot.state ~= CONN_AUTH_WAIT or slot.pid ~= 0 or r.world == (0 as *world.WorldState) then
+			return -1
+		end
+		if r.require_auth_token ~= 0 then
+			return -1
+		end
+		if plen < 4 or plen > 146 then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_BAD_NAME, 0, 0) then return -1 end
+			return 1
+		end
+		if r.persist == (0 as *persist.PersistStore) then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_NO_DB, 0, 0) then return -1 end
+			return 1
+		end
+		if slot.auth_fails >= 5 then
+			local _1 = send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_RATE_LIMIT, 0, 0)
+			local _2 = tx_flush(r, slot, slot_idx)
+			return -1
+		end
+
+		local ulen: usize = payload[0] as usize
+		local pwlen: usize = payload[1] as usize
+		if ulen == 0 or ulen > 12 or pwlen == 0 or pwlen > 64 or 2 + ulen + pwlen ~= plen then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_BAD_NAME, 0, 0) then return -1 end
+			return 1
+		end
+
+		local uname: [16]u8
+		local norm_len: usize = social_name_norm(((payload as u64) + 2) as *const u8, ulen, &uname[0])
+		if norm_len == 0 then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_BAD_NAME, 0, 0) then return -1 end
+			return 1
+		end
+
+		// Validate password bytes are printable ASCII (32..126)
+		local pw_ptr: *const u8 = ((payload as u64) + 2 + (ulen as u64)) as *const u8
+		local pi: usize = 0
+		while pi < pwlen do
+			if pw_ptr[pi] < 32 or pw_ptr[pi] > 126 then
+				if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_BAD_PASS, 0, 0) then return -1 end
+				return 1
+			end
+			pi += 1
+		end
+
+		local rec: persist.AccountRecord
+		smem.zero(&rec as *u8, sizeof(persist.AccountRecord))
+		local found: i32 = persist.persist_find_account(r.persist, &uname[0], norm_len, &rec)
+		if found < 0 then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_NO_DB, 0, 0) then return -1 end
+			return 1
+		end
+
+		if found == 1 then
+			// Existing account: constant-time Argon2id verification
+			local ok_pw: bool = auth.auth_verify_password(pw_ptr, pwlen, &rec.salt[0], &rec.pwd_hash[0], &r.argon2_work[0], auth.AUTH_ARGON2_WORK_BYTES)
+			smem.secure_zero(payload, plen)
+			if not ok_pw then
+				slot.auth_fails += 1
+				slot.deadline_ns = now_ns + AUTH_WAIT_TIMEOUT_NS
+				if slot.auth_fails >= 5 then
+					local _1 = send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_RATE_LIMIT, 0, 0)
+					local _2 = tx_flush(r, slot, slot_idx)
+					return -1
+				end
+				if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_BAD_PASS, 0, 0) then return -1 end
+				return 1
+			end
+			// Reject duplicate live session (keeping socket open with ERR_ONLINE)
+			local j: u32 = 0
+			while j < MAX_CONNS do
+				if r.conns[j as usize].state == CONN_IN_WORLD and r.conns[j as usize].account_id == rec.account_id then
+					if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_ONLINE, 0, 0) then return -1 end
+					return 1
+				end
+				j += 1
+			end
+			// Verify world capacity before entering
+			local w_cnt: u32 = 0
+			local wi: u32 = 1
+			while wi < world.MAX_PLAYERS do
+				if r.world.players[wi].active ~= 0 then w_cnt += 1 end
+				wi += 1
+			end
+			if w_cnt >= MAX_CONNS then
+				if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_FULL, 0, 0) then return -1 end
+				return 1
+			end
+			return enter_world_for_account(r, slot, slot_idx, rec.account_id, &rec.username[0], 1) // emit OK, is_new=0
+		end
+
+		// Novel username: verify world capacity BEFORE creating a persistent account!
+		local w_cnt2: u32 = 0
+		local wi2: u32 = 1
+		while wi2 < world.MAX_PLAYERS do
+			if r.world.players[wi2].active ~= 0 then w_cnt2 += 1 end
+			wi2 += 1
+		end
+		if w_cnt2 >= MAX_CONNS then
+			smem.secure_zero(payload, plen)
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_FULL, 0, 0) then return -1 end
+			return 1
+		end
+
+		local new_acct_id: u64 = 0
+		if not persist.persist_alloc_account_id(r.persist, &new_acct_id) then
+			smem.secure_zero(payload, plen)
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_NO_DB, 0, 0) then return -1 end
+			return 1
+		end
+
+		smem.zero(&rec as *u8, sizeof(persist.AccountRecord))
+		rec.account_id = new_acct_id
+		smem.copy(&rec.username[0], &uname[0], 16)
+		if rng.fill_bytes(&rec.salt[0], auth.AUTH_SALT_LEN) ~= 0 then
+			smem.secure_zero(payload, plen)
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_NO_DB, 0, 0) then return -1 end
+			return 1
+		end
+		local hashed: bool = auth.auth_hash_password(pw_ptr, pwlen, &rec.salt[0], &rec.pwd_hash[0], &r.argon2_work[0], auth.AUTH_ARGON2_WORK_BYTES)
+		smem.secure_zero(payload, plen)
+		if not hashed or not persist.persist_save_account(r.persist, &rec) then
+			if not send_login_resp(r, slot, slot_idx, proto.LOGIN_RESP_ERR_NO_DB, 0, 0) then return -1 end
+			return 1
+		end
+
+		return enter_world_for_account(r, slot, slot_idx, new_acct_id, &rec.username[0], 3) // emit OK, is_new=1
 	end
 
 	function execute_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, op: u8): i32
@@ -2362,7 +2519,7 @@ region text
 		return true
 	end
 
-	function social_init_on_login(r: *Reactor, slot_idx: u32, acct_id: u64, pid: u32, loaded_blob: bool)
+	function social_init_on_login(r: *Reactor, slot_idx: u32, acct_id: u64, pid: u32, loaded_blob: bool, forced_name: *const u8)
 		local soc: *ConnSocial = &r.social[slot_idx as usize]
 		smem.zero(soc as *u8, sizeof(ConnSocial))
 		soc.clan_idx = -1
@@ -2381,6 +2538,12 @@ region text
 			smem.copy(&soc.friends[0], &r.save_scratch.friends[0], 256)
 			smem.copy(&soc.ignores[0], &r.save_scratch.ignores[0], 256)
 			smem.copy(&soc.last_clan[0], &r.save_scratch.last_clan[0], 16)
+		end
+		if soc.display_name[0] == 0 and forced_name ~= (0 as *const u8) and forced_name[0] ~= 0 then
+			local fbuf: [16]u8
+			if social_name_norm(forced_name, 15, &fbuf[0]) > 0 and social_find_online_by_name(r as *const Reactor, &fbuf[0]) < 0 then
+				smem.copy(&soc.display_name[0], &fbuf[0], 16)
+			end
 		end
 		if soc.display_name[0] == 0 then
 			social_set_default_name(&soc.display_name[0], acct_id, pid)
@@ -3777,7 +3940,7 @@ region text
 				return -1
 			end
 			slot.state = CONN_AUTH_WAIT
-			slot.deadline_ns = now_ns + HANDSHAKE_TIMEOUT_NS
+			slot.deadline_ns = now_ns + AUTH_WAIT_TIMEOUT_NS
 			return 1
 		end
 
@@ -3810,7 +3973,10 @@ region text
 			end
 
 			if hdr.opcode == proto.C2S_PING then
-				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 0 then
+				if (st ~= CONN_IN_WORLD and st ~= CONN_AUTH_WAIT) or hdr.length ~= 0 then
+					return -1
+				end
+				if st == CONN_IN_WORLD and slot.pid == 0 then
 					return -1
 				end
 				if not send_noise_pkt(r, slot, idx, proto.S2C_PONG, 0 as *const u8, 0) then
@@ -3819,6 +3985,10 @@ region text
 				return 1
 			elseif hdr.opcode == proto.C2S_LOGIN then
 				return handle_login(r, slot, idx, &rx_pt[0], poff, hdr.length)
+			elseif hdr.opcode == proto.C2S_LOGIN_CREDS then
+				local lrc: i32 = handle_login_creds(r, slot, idx, ((&rx_pt[0] as u64) + (poff as u64)) as *u8, hdr.length as usize, now_ns)
+				smem.secure_zero(&rx_pt[poff], hdr.length as usize)
+				return lrc
 			elseif hdr.opcode == proto.C2S_CHAT then
 				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length < 1 or hdr.length > 96 then
 					return -1
@@ -4379,6 +4549,7 @@ region text
 			r.conns[i as usize].want_write = 0
 			r.conns[i as usize].bank_open = 0
 			r.conns[i as usize].shop_open = 0
+			r.conns[i as usize].auth_fails = 0
 			r.conns[i as usize].dirty_appearances = 0
 			r.conns[i as usize].walk_budget = 0
 			r.conns[i as usize].ack_walk_seq = 0
