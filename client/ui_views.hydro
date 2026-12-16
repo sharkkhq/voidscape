@@ -6,6 +6,7 @@ import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/render/sw_fb.hydro.asm" as swfb
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/cache_assets.hydro.asm" as assets
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling
 
 export const MODAL_NONE: u8        = 0
 export const MODAL_DIALOGUE: u8    = 1
@@ -1995,6 +1996,46 @@ region text
 		end
 	end
 
+	function ui_count_inv_item(nc: *const netc.NetClient, item_id: u32): u32
+		local total: u32 = 0
+		local i: usize = 0
+		while i < 28 do
+			if nc.inv_id[i] == item_id then
+				total += nc.inv_amt[i]
+			end
+			i += 1
+		end
+		return total
+	end
+
+	// True iff the local player holds the runes (or equipped elemental staff) required to cast spell_id.
+	export function ui_has_spell_runes(nc: *const netc.NetClient, spell_id: u16): bool
+		if nc == (0 as *const netc.NetClient) then
+			return false
+		end
+		local meta: skilling.SpellMeta
+		if not skilling.skill_spell_meta(spell_id, &meta) then
+			return false
+		end
+		local wid: u32 = 0
+		if nc.equip_amt[3] > 0 then
+			wid = nc.equip_id[3]
+		end
+		if meta.r0_id ~= 0 and meta.r0_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r0_id as u32) then
+			if ui_count_inv_item(nc, meta.r0_id as u32) < (meta.r0_qty as u32) then return false end
+		end
+		if meta.r1_id ~= 0 and meta.r1_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r1_id as u32) then
+			if ui_count_inv_item(nc, meta.r1_id as u32) < (meta.r1_qty as u32) then return false end
+		end
+		if meta.r2_id ~= 0 and meta.r2_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r2_id as u32) then
+			if ui_count_inv_item(nc, meta.r2_id as u32) < (meta.r2_qty as u32) then return false end
+		end
+		if meta.r3_id ~= 0 and meta.r3_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r3_id as u32) then
+			if ui_count_inv_item(nc, meta.r3_id as u32) < (meta.r3_qty as u32) then return false end
+		end
+		return true
+	end
+
 	// Single-page 4x5 spellbook order (slot 0 = SPELL_WIND_STRIKE at top-left)
 	function magic_book_spell(book: u8, slot: u32): u16
 		if book == 0 then
@@ -2091,7 +2132,7 @@ region text
 				local sy: i32 = sy0 + row * ch + 1
 				local sw: i32 = cw - 2
 				local sh: i32 = ch - 2
-				local unlocked: bool = mag_lvl >= spell_req_lvl(sp)
+				local unlocked: bool = mag_lvl >= spell_req_lvl(sp) and ui_has_spell_runes(nc, sp)
 				local ssid: u32 = spell_sprite_id(sp)
 				local drew_sp: bool = false
 				if has_atlas and ssid ~= 0 and sw >= 22 and sh >= 20 then
@@ -3118,6 +3159,16 @@ region text
 			end
 
 			if spell_id ~= 0 and is_online(nc) then
+				local mag_lvl_c: u32 = nc.skill_lvl[6] as u32
+				if mag_lvl_c < 1 then mag_lvl_c = 1 end
+				if mag_lvl_c < spell_req_lvl(spell_id) then
+					ui.autocast_select_mode = 0
+					return UI_ACT_CHAT_NOTICE | (10 << 8)
+				end
+				if not ui_has_spell_runes(nc as *const netc.NetClient, spell_id) then
+					ui.autocast_select_mode = 0
+					return UI_ACT_CHAT_NOTICE | (11 << 8)
+				end
 				if ui.autocast_select_mode ~= 0 then
 					ui.autocast_select_mode = 0
 					if spell_is_combat(spell_id) then

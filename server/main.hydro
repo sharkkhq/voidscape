@@ -626,6 +626,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	local sim: *gameplay.SimWorld = (sim_mem as u64) as *gameplay.SimWorld
 	local qvm: *qvm_mod.QuestVm = (qvm_mem as u64) as *qvm_mod.QuestVm
 	gameplay.sim_init(sim)
+	gameplay.sim_set_enforce_runes(sim, 1)
 	gameplay.sim_populate_from_world(sim, w)
 
 	local cs_mem: *u8 = 0 as *u8

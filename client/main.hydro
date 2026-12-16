@@ -4979,6 +4979,9 @@ region text
         local spell_id: u16 = (spell_npc_rm & 0xFFFF) as u16
         local npc_id: u32   = ((spell_npc_rm >> 16) & 0xFFFF) as u32
         local rm: u32       = ((spell_npc_rm >> 32) & 1) as u32
+        if not uiviews.ui_has_spell_runes(nc as *const netc.NetClient, spell_id) then
+            return
+        end
         local _cs: bool = netc.net_client_send_cast_spell(nc, spell_id, npc_id as u16)
         local cnx: u32 = 0
         local cnz: u32 = 0
@@ -5323,6 +5326,8 @@ region text
             when 6 then examine_mod.chat_log_push(chat_log, "Options: Mouse button mode toggled.", 0xFF103070)
             when 7 then examine_mod.chat_log_push(chat_log, "Options: Chat effects toggled.", 0xFF103070)
             when 8 then examine_mod.chat_log_push(chat_log, "Options: Split private chat toggled.", 0xFF103070)
+            when 10 then examine_mod.chat_log_push(chat_log, "Your Magic level is not high enough for this spell.", 0xFF801010)
+            when 11 then examine_mod.chat_log_push(chat_log, "You do not have enough runes to cast this spell.", 0xFF801010)
             else examine_mod.chat_log_push(chat_log, "Options: Accept Aid toggled.", 0xFF103070)
             end
         end
@@ -6170,7 +6175,7 @@ region text
                         vfx.vfx_spawn_server_proj(vfx_st, pev.proj_kind, src_pk, dst_pk, now_ns)
                     end
                     if pev.src_kind == 0 and pev.src_idx == (nc.local_pid as u8) then
-                        if pev.proj_kind >= 1 and pev.proj_kind <= 32 then
+                        if (pev.proj_kind >= 1 and pev.proj_kind <= 32) or pev.proj_kind == 203 or pev.proj_kind == 204 or pev.proj_kind == 206 then
                             trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                         end
                     end
@@ -6590,9 +6595,10 @@ region text
                                         local alch_slot: u8 = 0xFF
                                         if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                                             local alch_iid: u32 = uiviews.ui_inv_item_at(&hud, fb.pack_cursor(ev.a, ev.b), nc as *const netc.NetClient, &alch_slot)
-                                            if alch_iid ~= 0 and alch_slot < 28 then
+                                            if alch_iid ~= 0 and alch_iid ~= 995 and alch_slot < 28 and uiviews.ui_has_spell_runes(nc as *const netc.NetClient, ui_st.cast_spell_id) then
                                                 local _as: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_HIGH_ALCH, alch_slot, ui_st.cast_spell_id)
-                                                trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                                            elseif chat_log ~= (0 as *examine_mod.ChatLog) and alch_iid ~= 0 then
+                                                examine_mod.chat_log_push(chat_log, "You do not have enough runes to cast this spell.", 0xFF801010)
                                             end
                                         end
                                         ui_st.cast_spell_id = 0
@@ -6619,7 +6625,6 @@ region text
                                     elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
                                         handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
-                                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                         local spell_id: u16 = (ui_act >> 8) as u16
                                         local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64
                                         local pz_q8: u64 = (((player_z * 256.0) as u32) & 0xFFFF) as u64
@@ -6773,7 +6778,6 @@ region text
                                             local sp_pk: u64 = (ui_st.cast_spell_id as u64) | (((peid & 0xFFFF) as u64) << 16) | (((anim_ctrl.run_mode as u64) & 1) << 32)
                                             begin_online_cast_spell_on_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, sp_pk, now_ns)
                                             player_target_yaw = pm.target_yaw
-                                            trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                             ui_st.cast_spell_id = 0
                                         else
                                             ui_st.cast_spell_id = 0

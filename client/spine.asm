@@ -48,6 +48,8 @@ import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
+import "build/gen/engine/sim/era2009.hydro.asm" as era_mod
+import "build/gen/engine/sim/skilling.hydro.asm" as skilling_mod
 import "build/gen/client/ui_views.hydro.asm" as uiviews
 import "build/gen/client/char_create.hydro.asm" as char_mod
 import "build/gen/client/examine.hydro.asm" as examine_mod
@@ -107,6 +109,8 @@ _client_entry:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit era_mod.text
+	emit skilling_mod.text
 	emit uiviews.text
 	emit uiviews.rodata
 	emit char_mod.text
@@ -231,6 +235,8 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit era_mod.text
+	emit skilling_mod.text
 	emit uiviews.text
 	emit uiviews.rodata
 	emit char_mod.text
@@ -336,6 +342,8 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit hud_mod.text
+	emit era_mod.text
+	emit skilling_mod.text
 	emit uiviews.text
 	emit char_mod.text
 	emit examine_mod.text

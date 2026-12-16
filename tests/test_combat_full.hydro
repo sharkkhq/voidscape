@@ -859,6 +859,21 @@ region text
 		gameplay.sim_step_tick(sim, w, nil, 0)
 		if sim.npcs[0].hp_cur ~= 1 then return 184 end
 
+		// 9b: Magic rune enforcement on out-of-range C2S_CAST_SPELL -> MUST reject without walking & notify via chat!
+		gameplay.sim_set_enforce_runes(sim, 1)
+		inv_clear(p)
+		p.equip_slots[3].item_id = 0; p.equip_slots[3].amount = 0
+		p.target_npc = 0; p.pending_spell = 0; p.autocast_spell = 0
+		w.players[pid].x = 20; w.players[pid].y = 32
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		spawn_npc(w, sim, 0, 35 | (32 << 16), 20 | (1 << 16) | (0 << 24))
+		local prev_cseq_m: u32 = c.chat_msg_seq
+		if not netc.net_client_send_cast_spell(c, 1, 0) then return 185 end
+		step_ticks(c, r, &t, 1)
+		if w.players[pid].x ~= 20 or w.players[pid].steps.count ~= 0 or p.pending_spell ~= 0 then return 186 end
+		if c.chat_msg_seq <= prev_cseq_m then return 187 end
+		gameplay.sim_set_enforce_runes(sim, 0)
+
 		// Clean shutdown & zero leaks
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)

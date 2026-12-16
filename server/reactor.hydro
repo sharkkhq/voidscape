@@ -2331,6 +2331,19 @@ region text
 					end
 					r.sim.aoe_hit_count = 0
 				end
+			else
+				local smeta: skilling.SpellMeta
+				if skilling.skill_spell_meta(spell_id, &smeta) then
+					if ps.cur_lvl[6] < smeta.req_lvl then
+						if not send_chat_msg(r, slot, slot_idx, "Your Magic level is not high enough for this spell.") then
+							return -1
+						end
+					elseif not gameplay.sim_player_has_spell_runes(r.sim, slot.pid, spell_id) then
+						if not send_chat_msg(r, slot, slot_idx, "You do not have enough runes to cast this spell.") then
+							return -1
+						end
+					end
+				end
 			end
 		end
 		return 1

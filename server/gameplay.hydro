@@ -2142,6 +2142,16 @@ region text
 			return false
 		end
 
+		if s.players[pid].autocast_spell ~= 0 then
+			local ac_meta: skilling.SpellMeta
+			if not skilling.skill_spell_meta(s.players[pid].autocast_spell, &ac_meta) or not player_has_runes(s, &s.players[pid], &ac_meta) then
+				s.players[pid].autocast_spell = 0
+				s.players[pid].autocast_def   = 0
+				s.dirty_combat_varps[pid]     = 1
+				return false
+			end
+		end
+
 		s.players[pid].target_npc = npc_idx + 1
 		s.players[pid].pending_spell = 0
 		sim_cancel_skilling(s, pid)
@@ -4411,6 +4421,53 @@ region text
 		award_hp_xp(s, w, pid, dmg)
 	end
 
+	function player_count_inv_item(p: *const PlayerSim, item_id: u32): u32
+		local total: u32 = 0
+		local i: usize = 0
+		while i < container.INV_SLOTS do
+			if p.inv_slots[i].item_id == item_id then
+				total += p.inv_slots[i].amount
+			end
+			i += 1
+		end
+		return total
+	end
+
+	// Non-consuming rune check (respects s.enforce_runes and equipped elemental staves).
+	function player_has_runes(s: *const SimWorld, p: *const PlayerSim, meta: *const skilling.SpellMeta): bool
+		if s.enforce_runes == 0 then
+			return true
+		end
+		local wid: u32 = 0
+		if p.equip_slots[EQUIP_WEAPON].amount > 0 then
+			wid = p.equip_slots[EQUIP_WEAPON].item_id
+		end
+		if meta.r0_id ~= 0 and meta.r0_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r0_id as u32) then
+			if player_count_inv_item(p, meta.r0_id as u32) < (meta.r0_qty as u32) then return false end
+		end
+		if meta.r1_id ~= 0 and meta.r1_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r1_id as u32) then
+			if player_count_inv_item(p, meta.r1_id as u32) < (meta.r1_qty as u32) then return false end
+		end
+		if meta.r2_id ~= 0 and meta.r2_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r2_id as u32) then
+			if player_count_inv_item(p, meta.r2_id as u32) < (meta.r2_qty as u32) then return false end
+		end
+		if meta.r3_id ~= 0 and meta.r3_qty > 0 and not skilling.skill_staff_provides_rune(wid, meta.r3_id as u32) then
+			if player_count_inv_item(p, meta.r3_id as u32) < (meta.r3_qty as u32) then return false end
+		end
+		return true
+	end
+
+	export function sim_player_has_spell_runes(s: *const SimWorld, pid: u32, spell_id: u16): bool
+		if s == (0 as *const SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or s.players[pid].active == 0 then
+			return false
+		end
+		local meta: skilling.SpellMeta
+		if not skilling.skill_spell_meta(spell_id, &meta) then
+			return false
+		end
+		return player_has_runes(s, &s.players[pid], &meta)
+	end
+
 	// Checks and atomically consumes runes required by `meta` if `s.enforce_runes != 0`, respecting elemental staves.
 	function check_and_consume_runes(s: *SimWorld, p: *PlayerSim, meta: *const skilling.SpellMeta): bool
 		if s.enforce_runes == 0 then
@@ -5349,6 +5406,9 @@ region text
 		if p.cur_lvl[SKILL_MAGIC] < meta.req_lvl then
 			return false
 		end
+		if not player_has_runes(s, p, &meta) then
+			return false
+		end
 
 		local in_range: bool = world.world_can_ranged_npc(w, pid, nidx, 10)
 
@@ -5727,6 +5787,11 @@ region text
 										local _ok: bool = execute_combat_spell(s, w, pid, nidx, sp, &sink)
 										if not _ok then
 											p.target_npc = 0
+											if not was_pending and p.autocast_spell ~= 0 then
+												p.autocast_spell = 0
+												p.autocast_def   = 0
+												s.dirty_combat_varps[pid] = 1
+											end
 										elseif was_pending and p.autocast_spell == 0 then
 											p.target_npc = 0
 										end

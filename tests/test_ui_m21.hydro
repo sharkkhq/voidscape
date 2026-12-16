@@ -344,18 +344,26 @@ region text
 			end
 		end
 
-		// Tab 6 (Magic): Wind Strike row -> returns UI_ACT_CAST_SPELL_VFX | (1 << 8) + live TCP roundtrip
+		// Tab 6 (Magic): Wind Strike WITHOUT runes MUST be blocked (UI_ACT_CHAT_NOTICE | (11 << 8));
+		// WITH Air+Mind runes returns UI_ACT_CAST_SPELL_VFX | (1 << 8) + live TCP roundtrip
 		if rc == 0 then
 			local sy0: i32 = pr.y + 20
-			local act_ws: u32 = uiviews.ui_click_stone_tab(hud, 6, swfb.pack_cursor(pr.x + 12, sy0 + 4), c1, &ui)
-			local expect_ws: u32 = uiviews.UI_ACT_CAST_SPELL_VFX | (1 << 8)
-			if act_ws ~= expect_ws or ui.last_spell_id ~= 1 then
+			local act_no_runes: u32 = uiviews.ui_click_stone_tab(hud, 6, swfb.pack_cursor(pr.x + 12, sy0 + 4), c1, &ui)
+			if act_no_runes ~= (uiviews.UI_ACT_CHAT_NOTICE | (11 << 8)) then
 				rc = 44
 			else
-				t_ns += 1_000_000
-				pump_one(c1, r, t_ns)
-				if c1.skill_xp[6] < 6 or c1.hit_count < 1 then
-					rc = 45
+				c1.inv_id[2] = 556; c1.inv_amt[2] = 10 // Air runes
+				c1.inv_id[3] = 558; c1.inv_amt[3] = 10 // Mind runes
+				local act_ws: u32 = uiviews.ui_click_stone_tab(hud, 6, swfb.pack_cursor(pr.x + 12, sy0 + 4), c1, &ui)
+				local expect_ws: u32 = uiviews.UI_ACT_CAST_SPELL_VFX | (1 << 8)
+				if act_ws ~= expect_ws or ui.last_spell_id ~= 1 then
+					rc = 44
+				else
+					t_ns += 1_000_000
+					pump_one(c1, r, t_ns)
+					if c1.skill_xp[6] < 6 or c1.hit_count < 1 then
+						rc = 45
+					end
 				end
 			end
 		end
