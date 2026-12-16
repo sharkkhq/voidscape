@@ -7746,7 +7746,9 @@ region text
                     end
                     end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
-                    if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+                    if login_st.active ~= 0 then
+                        // Ignore scroll wheel on Login Screen
+                    elseif hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
                         if ev.a > 0 then
                             hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
                         elseif ev.a < 0 then
@@ -7756,6 +7758,8 @@ region text
                             end
                             hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
                         end
+                    elseif ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                        char_mod.char_preview_zoom(&char_preview, ev.a)
                     elseif ui_st.modal_kind == uiviews.MODAL_SKILL_GUIDE then
                         if ev.a < 0 then
                             uiviews.ui_skill_guide_scroll_by(&ui_st, -1)
