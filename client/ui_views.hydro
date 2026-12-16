@@ -15,6 +15,7 @@ export const MODAL_GE: u8          = 3
 export const MODAL_CHAR_CREATE: u8 = 4
 export const MODAL_SKILL_GUIDE: u8 = 5
 export const MODAL_MAKE_X: u8      = 6
+export const MODAL_DISPLAY: u8     = 7
 
 const SKILL_MENU_COOK: u8      = 1
 const SKILL_MENU_SMELT: u8     = 2
@@ -2485,13 +2486,16 @@ region text
 			end
 		end
 
-		// Character Makeover / Graphics button (761 + icon 1392)
+		// Display Settings button (761/762 + monitor icon 1392 -> opens MODAL_DISPLAY)
+		local disp_open: bool = ui ~= nil and ui.modal_kind == MODAL_DISPLAY
 		if has_atlas then
-			local _b1: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 761, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq))
+			local df: u32 = 761; if disp_open then df = 762 end
+			local _b1: bool = assets.assets_blit_ui_sprite_centered(fb, bank, df, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq))
 			local _i1: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 1392, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq))
 		else
-			draw_btn(fb, lx, y1, sq, sq, COL_BTN_CYAN)
-			ui_text_centered(fb, bank, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq), "Look", COL_TEXT_GOLD)
+			local dbg: u32 = COL_BTN_BG; if disp_open then dbg = COL_BTN_ACTIVE end
+			draw_btn(fb, lx, y1, sq, sq, dbg)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(lx, y1), assets.assets_pack_wh(sq, sq), "Disp", COL_TEXT_GOLD)
 		end
 
 		// Run mode toggle button (icon 677 + live run energy %)
@@ -2562,43 +2566,16 @@ region text
 			end
 		end
 
-		// Row 4: Resolution Selector ([<] [preset] [>] [FS]) — accessible at every resolution including 640x480 & 765x503
+		// Row 4: Dedicated "Customize Look" button (opens Character Appearance modal; Display Settings lives in icon 1392)
 		local y4: i32 = options_res_row_y(r)
 		if y4 >= 0 then
 			local h4: i32 = 22
-			local res_p: u8 = 0
-			local fs_on: u8 = 0
-			if ui ~= nil then
-				res_p = ui.res_preset
-				fs_on = ui.fullscreen
-			end
-			local x_prev: i32 = r.x + 4
-			local w_nav: i32  = 22
-			local w_fs: i32   = 28
-			local x_fs: i32   = r.x + r.w - 4 - w_fs
-			local x_next: i32 = x_fs - 4 - w_nav
-			local x_lbl: i32  = x_prev + w_nav + 3
-			local w_lbl: i32  = x_next - 3 - x_lbl
-			if w_lbl < 36 then w_lbl = 36 end
-
-			draw_btn(fb, x_prev, y4, w_nav, h4, COL_BTN_BG)
-			assets.assets_draw_text(fb, fp11, x_prev + (w_nav - assets.assets_measure_text(fp11, "<")) / 2, assets.assets_center_y(fp11, y4, h4), "<", COL_TEXT_GOLD)
-
-			local lbl_bg: u32 = COL_SLOT_BG
-			if res_p ~= 0 then lbl_bg = COL_BTN_BG end
-			draw_btn(fb, x_lbl, y4, w_lbl, h4, lbl_bg)
-			local rlbl: *const u8 = ui_res_preset_label(res_p)
-			local rw_txt: i32 = assets.assets_measure_text(fp11, rlbl)
-			assets.assets_draw_text(fb, fp11, x_lbl + (w_lbl - rw_txt) / 2, assets.assets_center_y(fp11, y4, h4), rlbl, COL_TEXT_YELLOW)
-
-			draw_btn(fb, x_next, y4, w_nav, h4, COL_BTN_BG)
-			assets.assets_draw_text(fb, fp11, x_next + (w_nav - assets.assets_measure_text(fp11, ">")) / 2, assets.assets_center_y(fp11, y4, h4), ">", COL_TEXT_GOLD)
-
-			local fs_bg: u32 = COL_BTN_BG
-			local fs_col: u32 = COL_TEXT_WHITE
-			if fs_on ~= 0 then fs_bg = COL_BTN_ACTIVE; fs_col = COL_TEXT_GREEN end
-			draw_btn(fb, x_fs, y4, w_fs, h4, fs_bg)
-			assets.assets_draw_text(fb, fp11, x_fs + (w_fs - assets.assets_measure_text(fp11, "FS")) / 2, assets.assets_center_y(fp11, y4, h4), "FS", fs_col)
+			local x4: i32 = r.x + 4
+			local w4: i32 = r.w - 8
+			draw_btn(fb, x4, y4, w4, h4, COL_BTN_CYAN)
+			local lbl_lk: *const u8 = "Customize Look"
+			local lw_lk: i32 = assets.assets_measure_text(fp11, lbl_lk)
+			assets.assets_draw_text(fb, fp11, x4 + (w4 - lw_lk) / 2, assets.assets_center_y(fp11, y4, h4), lbl_lk, COL_TEXT_GOLD)
 		end
 
 		// Footer hotkeys (only when tall enough to stay clear of Row 4, i.e. 1024x768+)
@@ -3340,12 +3317,20 @@ region text
 			local rx: i32 = lx + sq + 6
 			local rw_run: i32 = (r.x + r.w - 4) - rx
 			if rw_run < 40 then rw_run = 40 end
-			// Row 1: Audio mute (preserves test_ui_m21 at r.x+12, r.y+28), Look (C), Run Toggle
+			// Row 1: Audio mute (preserves test_ui_m21 at r.x+12, r.y+28), Display Settings (1392), Run Toggle
 			if pt_in_rect(mx, my, ax, y1, sq, sq) then
 				ui.music_muted = ui.music_muted ^ 1
 				return UI_ACT_NONE
 			elseif pt_in_rect(mx, my, lx, y1, sq, sq) then
-				return UI_ACT_OPEN_CHAR_CREATE
+				if ui.modal_kind == MODAL_DISPLAY then
+					ui.modal_kind = MODAL_NONE
+				else
+					ui.modal_kind = MODAL_DISPLAY
+				end
+				ui.cast_spell_id = 0
+				ui.use_active = 0
+				ui.use_slot = 0xFF
+				return UI_ACT_NONE
 			elseif pt_in_rect(mx, my, rx, y1, rw_run, sq) then
 				return UI_ACT_TOGGLE_RUN
 			end
@@ -3386,34 +3371,10 @@ region text
 					ti += 1
 				end
 			end
-			// Row 4: Resolution Selector ([<] [preset] [>] [FS])
+			// Row 4: Dedicated "Customize Look" button -> opens Character Appearance modal
 			local y4: i32 = options_res_row_y(&r)
-			if y4 >= 0 then
-				local h4: i32 = 22
-				local x_prev: i32 = r.x + 4
-				local w_nav: i32  = 22
-				local w_fs: i32   = 28
-				local x_fs: i32   = r.x + r.w - 4 - w_fs
-				local x_next: i32 = x_fs - 4 - w_nav
-				local x_lbl: i32  = x_prev + w_nav + 3
-				local w_lbl: i32  = x_next - 3 - x_lbl
-				if w_lbl < 36 then w_lbl = 36 end
-				if pt_in_rect(mx, my, x_prev, y4, w_nav, h4) then
-					if ui.res_preset == 0 then
-						ui.res_preset = RES_PRESET_COUNT - 1
-					else
-						ui.res_preset -= 1
-					end
-					return UI_ACT_SET_RES | ((ui.res_preset as u32) << 8)
-				elseif pt_in_rect(mx, my, x_lbl, y4, w_lbl, h4) or pt_in_rect(mx, my, x_next, y4, w_nav, h4) then
-					ui.res_preset += 1
-					if ui.res_preset >= RES_PRESET_COUNT then
-						ui.res_preset = 0
-					end
-					return UI_ACT_SET_RES | ((ui.res_preset as u32) << 8)
-				elseif pt_in_rect(mx, my, x_fs, y4, w_fs, h4) then
-					return UI_ACT_TOGGLE_FS
-				end
+			if y4 >= 0 and pt_in_rect(mx, my, r.x + 4, y4, r.w - 8, 22) then
+				return UI_ACT_OPEN_CHAR_CREATE
 			end
 			return UI_ACT_NONE
 		when 12 then
@@ -5352,6 +5313,165 @@ region text
 		return true
 	end
 
+	// Shared preset button rect inside MODAL_DISPLAY (400x260 centered) for exact draw & click parity.
+	function display_preset_rect(r: *const Rect, preset: u8, out: *Rect): bool
+		if preset >= RES_PRESET_COUNT then
+			return false
+		end
+		local gap: i32 = 6
+		local bh: i32 = 28
+		if preset < 4 then
+			local bw4: i32 = (r.w - 24 - gap * 3) / 4
+			out.x = r.x + 12 + (preset as i32) * (bw4 + gap)
+			out.y = r.y + 106
+			out.w = bw4
+			out.h = bh
+		else
+			local col3: i32 = (preset as i32) - 4
+			local bw3: i32 = (r.w - 24 - gap * 2) / 3
+			out.x = r.x + 12 + col3 * (bw3 + gap)
+			out.y = r.y + 142
+			out.w = bw3
+			out.h = bh
+		end
+		return true
+	end
+
+	// Authentic RS2 Build 578 Interface 742 Display Settings modal (Screen Mode + Window Resolution Presets).
+	function draw_modal_display(fb: *swfb.SwFb, hud: *const swfb.HudLayout, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local r: Rect
+		if not centered_modal_rect(hud, 400, 240, &r) then
+			return
+		end
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		local fp11: *const rs578.Rs578Font = ui_font_p11(bank)
+		local fp12: *const rs578.Rs578Font = ui_font_p12(bank)
+
+		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
+		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
+		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
+		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
+		draw_stone_divider(fb, bank, r.x + 2, r.y + 26, r.w - 4)
+
+		if has_atlas then
+			local _mi: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 1392, assets.assets_pack_xy(r.x + 6, r.y + 3), assets.assets_pack_wh(22, 22))
+		end
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 30, r.y + 2), assets.assets_pack_wh(r.w - 60, 24), "Display Settings", COL_TEXT_GOLD)
+
+		local x_cl: i32 = r.x + r.w - 26
+		local y_cl: i32 = r.y + 5
+		if has_atlas then
+			local _cx: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 831, assets.assets_pack_xy(x_cl, y_cl), assets.assets_pack_wh(20, 18))
+		else
+			draw_btn(fb, x_cl, y_cl, 20, 18, COL_BTN_CRIMSON)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(x_cl, y_cl), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
+		end
+
+		local fs_on: u8 = 0
+		local res_p: u8 = 0
+		if ui ~= nil then
+			fs_on = ui.fullscreen
+			res_p = ui.res_preset
+		end
+
+		// Section 1: Screen Mode (Windowed / Fullscreen)
+		ui_text_bold(fb, bank, r.x + 12, r.y + 36, "Screen Mode", COL_TEXT_ORANGE)
+		local mbw: i32 = (r.w - 32) / 2
+		local y_m: i32 = r.y + 52
+		local w_bg: u32 = COL_BTN_BG; local w_tc: u32 = COL_TEXT_WHITE
+		local f_bg: u32 = COL_BTN_BG; local f_tc: u32 = COL_TEXT_WHITE
+		if fs_on == 0 then
+			w_bg = COL_BTN_ACTIVE; w_tc = COL_TEXT_YELLOW
+		else
+			f_bg = COL_BTN_ACTIVE; f_tc = COL_TEXT_YELLOW
+		end
+		draw_btn(fb, r.x + 12, y_m, mbw, 24, w_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 12, y_m), assets.assets_pack_wh(mbw, 24), "Windowed", w_tc)
+		draw_btn(fb, r.x + 20 + mbw, y_m, mbw, 24, f_bg)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 20 + mbw, y_m), assets.assets_pack_wh(mbw, 24), "Fullscreen", f_tc)
+
+		// Section 2: Window / Resolution Presets
+		ui_text_bold(fb, bank, r.x + 12, r.y + 88, "Window Size / Resolution", COL_TEXT_ORANGE)
+		local pi: u8 = 0
+		while pi < RES_PRESET_COUNT do
+			local pr: Rect
+			if display_preset_rect(&r, pi, &pr) then
+				local pbg: u32 = COL_BTN_BG
+				local ptc: u32 = COL_TEXT_WHITE
+				if pi == res_p then
+					pbg = COL_BTN_ACTIVE
+					ptc = COL_TEXT_YELLOW
+				end
+				draw_btn(fb, pr.x, pr.y, pr.w, pr.h, pbg)
+				local plbl: *const u8 = ui_res_preset_label(pi)
+				local pw_t: i32 = assets.assets_measure_text(fp11, plbl)
+				assets.assets_draw_text(fb, fp11, pr.x + (pr.w - pw_t) / 2, assets.assets_center_y(fp11, pr.y, pr.h), plbl, ptc)
+			end
+			pi += 1
+		end
+
+		// Footer: Live current viewport dimensions & mode
+		draw_stone_divider(fb, bank, r.x + 8, r.y + r.h - 36, r.w - 16)
+		local fy: i32 = assets.assets_center_y(fp12, r.y + r.h - 30, 24)
+		local fx: i32 = r.x + 12
+		assets.assets_draw_text(fb, fp12, fx, fy, "Current: ", COL_TEXT_GOLD)
+		fx += assets.assets_measure_text(fp12, "Current: ")
+		assets.assets_draw_u32(fb, fp12, fx, fy, hud.viewport_w, COL_TEXT_WHITE)
+		fx += assets.assets_measure_u32(fp12, hud.viewport_w)
+		assets.assets_draw_text(fb, fp12, fx, fy, "x", COL_TEXT_MUTED)
+		fx += assets.assets_measure_text(fp12, "x")
+		assets.assets_draw_u32(fb, fp12, fx, fy, hud.viewport_h, COL_TEXT_WHITE)
+		fx += assets.assets_measure_u32(fp12, hud.viewport_h)
+		if fs_on ~= 0 then
+			assets.assets_draw_text(fb, fp12, fx, fy, " (Fullscreen)", COL_TEXT_GREEN)
+		else
+			assets.assets_draw_text(fb, fp12, fx, fy, " (Windowed)", COL_TEXT_MUTED)
+		end
+	end
+
+	export function ui_click_display_modal(hud: *const swfb.HudLayout, mouse_xy: u64, ui: *UiState): u32
+		if hud == nil or ui == nil or ui.modal_kind ~= MODAL_DISPLAY then
+			return UI_ACT_NONE
+		end
+		local r: Rect
+		if not centered_modal_rect(hud, 400, 240, &r) then
+			ui.modal_kind = MODAL_NONE
+			return UI_ACT_NONE
+		end
+		local mx: i32 = (mouse_xy & 0xFFFFFFFF) as i32
+		local my: i32 = (mouse_xy >> 32) as i32
+		// Close on [X] or clicking outside the modal frame
+		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) or pt_in_rect(mx, my, r.x + r.w - 28, r.y + 3, 24, 22) then
+			ui.modal_kind = MODAL_NONE
+			return UI_ACT_NONE
+		end
+		// Windowed / Fullscreen mode buttons
+		local mbw: i32 = (r.w - 32) / 2
+		local y_m: i32 = r.y + 52
+		if pt_in_rect(mx, my, r.x + 12, y_m, mbw, 24) then
+			if ui.fullscreen ~= 0 then
+				return UI_ACT_TOGGLE_FS
+			end
+			return UI_ACT_NONE
+		elseif pt_in_rect(mx, my, r.x + 20 + mbw, y_m, mbw, 24) then
+			if ui.fullscreen == 0 then
+				return UI_ACT_TOGGLE_FS
+			end
+			return UI_ACT_NONE
+		end
+		// Resolution preset buttons (0..6)
+		local pi: u8 = 0
+		while pi < RES_PRESET_COUNT do
+			local pr: Rect
+			if display_preset_rect(&r, pi, &pr) and pt_in_rect(mx, my, pr.x, pr.y, pr.w, pr.h) then
+				ui.res_preset = pi
+				return UI_ACT_SET_RES | ((pi as u32) << 8)
+			end
+			pi += 1
+		end
+		return UI_ACT_NONE
+	end
+
 	export function ui_draw_modal(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		if fb == nil or hud == nil or ui == nil or ui.modal_kind == MODAL_NONE then
 			return
@@ -5367,6 +5487,8 @@ region text
 			draw_modal_skill_guide(fb, hud, nc, bank, ui)
 		when MODAL_MAKE_X then
 			draw_modal_make_x(fb, hud, nc, bank, ui)
+		when MODAL_DISPLAY then
+			draw_modal_display(fb, hud, bank, ui)
 		else
 			return
 		end
@@ -5503,6 +5625,9 @@ region text
 			return click_modal_skill_guide(hud, mx, my, nc, ui)
 		when MODAL_MAKE_X then
 			return click_modal_make_x(hud, mx, my, nc, ui)
+		when MODAL_DISPLAY then
+			local _da: u32 = ui_click_display_modal(hud, mouse_xy, ui)
+			return true
 		else
 			ui.modal_kind = MODAL_NONE
 			return true

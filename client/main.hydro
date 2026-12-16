@@ -6710,6 +6710,18 @@ region text
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
                                 local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, now_ns)
                                 handle_char_create_action(cc_act, vsc, nc, &char_app, &ui_st, chat_log)
+                            elseif ui_st.modal_kind == uiviews.MODAL_DISPLAY then
+                                local d_act: u32 = uiviews.ui_click_display_modal(&hud, fb.pack_cursor(ev.a, ev.b), &ui_st)
+                                if d_act ~= uiviews.UI_ACT_NONE then
+                                    handle_display_ui_act(d_act, &ui_st, &window, &router, chat_log)
+                                    if window.client_w > 0 and window.client_h > 0 then
+                                        win_w = window.client_w
+                                        win_h = window.client_h
+                                    end
+                                    resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
+                                    fb_ensure(&fbs, cur_w, cur_h)
+                                    has_pick = false
+                                end
                             else
                                 uiviews.ui_click_modal(&hud, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
                             end
@@ -6868,15 +6880,6 @@ region text
                                         trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
                                         handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
-                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_SET_RES or (ui_act & 0xFF) == uiviews.UI_ACT_TOGGLE_FS then
-                                        handle_display_ui_act(ui_act, &ui_st, &window, &router, chat_log)
-                                        if window.client_w > 0 and window.client_h > 0 then
-                                            win_w = window.client_w
-                                            win_h = window.client_h
-                                        end
-                                        resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
-                                        fb_ensure(&fbs, cur_w, cur_h)
-                                        has_pick = false
                                     elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
                                         handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
@@ -7100,7 +7103,7 @@ region text
                         elseif ev.a > 0 then
                             uiviews.ui_skill_guide_scroll_by(&ui_st, 1)
                         end
-                    elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X then
+                    elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X or ui_st.modal_kind == uiviews.MODAL_DISPLAY then
                         // Lock 3D camera zoom while Bank, Grand Exchange, or Make-X modal is open
                     else
                         cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)

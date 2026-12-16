@@ -327,25 +327,37 @@ region text
 			end
 		end
 
-		// Tab 11 (Options): Audio mute -> music_muted == 1; Resolution selector [>] -> 765x503, [<] -> Auto, [FS] -> UI_ACT_TOGGLE_FS
+		// Tab 11 (Options): Audio mute -> music_muted == 1; Display icon (1392) -> MODAL_DISPLAY (res presets + FS + close); Row 4 "Customize Look" -> UI_ACT_OPEN_CHAR_CREATE
 		if rc == 0 then
 			local act_opt: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 12, pr.y + 28), c1, &ui)
 			if act_opt ~= uiviews.UI_ACT_NONE or ui.music_muted ~= 1 then
 				rc = 42
 			else
-				local y4_r: i32 = pr.y + 148 + 10
-				local x_fs_r: i32 = pr.x + pr.w - 4 - 28
-				local x_next_r: i32 = x_fs_r - 4 - 22
-				local act_next: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(x_next_r + 10, y4_r), c1, &ui)
-				local rw_p: u32 = 0
-				local rh_p: u32 = 0
-				if act_next ~= (uiviews.UI_ACT_SET_RES | (1 << 8)) or ui.res_preset ~= 1 or not uiviews.ui_res_preset_wh(1, &rw_p, &rh_p) or rw_p ~= 765 or rh_p ~= 503 then
+				// Click Row 1 Display Settings icon (1392) -> opens MODAL_DISPLAY
+				local act_disp: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 4 + 40 + 6 + 10, pr.y + 28), c1, &ui)
+				if act_disp ~= uiviews.UI_ACT_NONE or ui.modal_kind ~= uiviews.MODAL_DISPLAY then
 					rc = 46
 				else
-					local act_prev: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 12, y4_r), c1, &ui)
-					local act_fs: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(x_fs_r + 10, y4_r), c1, &ui)
-					if act_prev ~= uiviews.UI_ACT_SET_RES or ui.res_preset ~= 0 or act_fs ~= uiviews.UI_ACT_TOGGLE_FS then
+					// Inside MODAL_DISPLAY (400x240 centered in 1280x720 -> x=440, y=240):
+					local dmx: i32 = ((FB_W as i32) - 400) / 2
+					local dmy: i32 = ((FB_H as i32) - 240) / 2
+					local bw4_d: i32 = (400 - 24 - 18) / 4
+					// Click preset 1 (765x503) at col 1, row A (y = dmy + 106)
+					local act_p1: u32 = uiviews.ui_click_display_modal(hud, swfb.pack_cursor(dmx + 12 + bw4_d + 6 + 10, dmy + 114), &ui)
+					local rw_p: u32 = 0
+					local rh_p: u32 = 0
+					if act_p1 ~= (uiviews.UI_ACT_SET_RES | (1 << 8)) or ui.res_preset ~= 1 or not uiviews.ui_res_preset_wh(1, &rw_p, &rh_p) or rw_p ~= 765 or rh_p ~= 503 then
 						rc = 47
+					else
+						// Click preset 0 (Auto) + Fullscreen button + Close [X]
+						local act_p0: u32 = uiviews.ui_click_display_modal(hud, swfb.pack_cursor(dmx + 20, dmy + 114), &ui)
+						local act_fs: u32 = uiviews.ui_click_display_modal(hud, swfb.pack_cursor(dmx + 20 + (400 - 32) / 2 + 10, dmy + 60), &ui)
+						local _act_cl: u32 = uiviews.ui_click_display_modal(hud, swfb.pack_cursor(dmx + 400 - 16, dmy + 12), &ui)
+						// Click Row 4 "Customize Look" button -> UI_ACT_OPEN_CHAR_CREATE
+						local act_lk: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 20, pr.y + 148 + 10), c1, &ui)
+						if act_p0 ~= uiviews.UI_ACT_SET_RES or ui.res_preset ~= 0 or act_fs ~= uiviews.UI_ACT_TOGGLE_FS or ui.modal_kind ~= uiviews.MODAL_NONE or act_lk ~= uiviews.UI_ACT_OPEN_CHAR_CREATE then
+							rc = 47
+						end
 					end
 				end
 			end
