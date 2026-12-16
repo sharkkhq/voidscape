@@ -259,7 +259,8 @@ export struct NetClient
 	prayer_book:           u8
 	spellbook:             u8
 	pray_mask_synced:      u8
-	_cmb_pad:              [7]u8
+	local_atk_spec:        u8
+	_cmb_pad:              [6]u8
 	// Skilling varps (108..114)
 	diary_mask:            u32
 	slayer_task:           u32 // low 16 = npc_type, bits 16..23 = rem, bits 24..31 = streak
@@ -2087,6 +2088,7 @@ region text
 						local atk_pid: u16 = (src_pk & 0x7F) as u16
 						if (src_pk & 0x80) == 0 and (atk_pid == nc.local_pid or src_pk == 0) then
 							nc.local_atk_seq += 1
+							nc.local_atk_spec = 0
 							if nc.local_player.anim_kind ~= 2 then
 								nc.local_player.anim_kind = 1
 								nc.local_player.anim_start_ns = now_ns
@@ -2269,6 +2271,11 @@ region text
 							if (hx.attacker_pk & 0x8000) == 0 then
 								if atk_id == nc.local_pid or atk_id == 0 then
 									nc.local_atk_seq += 1
+									if hx.hit_type == 3 then
+										nc.local_atk_spec = 1
+									else
+										nc.local_atk_spec = 0
+									end
 									if nc.local_player.anim_kind ~= 2 then
 										nc.local_player.anim_kind     = 1
 										nc.local_player.anim_start_ns = now_ns

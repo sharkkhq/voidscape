@@ -4909,12 +4909,94 @@ region text
         end
     end
 
+    function is_combat_oneshot_slot(slot: u8): bool
+        local su: u32 = slot as u32
+        return su == vpak_scene.VPAK_ANIM_PLAYER_SLASH or su == vpak_scene.VPAK_ANIM_PLAYER_CAST or (su >= vpak_scene.VPAK_ANIM_ATK_BASE and (su as usize) < vpak_scene.VPAK_ANIM_TOTAL_SLOTS)
+    end
+
+    // Authentic RS2 Build 578 (weapon_id, combat_style, is_spec) -> player attack animation slot
+    function resolve_player_attack_slot(wep_id: u32, style: u8, is_spec: u8): u32
+        if is_spec ~= 0 then
+            if wep_id == 14484 then return vpak_scene.VPAK_ANIM_ATK_SPEC_CLAW end
+            if wep_id == 1215 or wep_id == 5698 then return vpak_scene.VPAK_ANIM_ATK_SPEC_DDS end
+            if wep_id == 861 then return vpak_scene.VPAK_ANIM_ATK_SPEC_BOW end
+        end
+        // Special-case distinct weapons sharing broader combat categories
+        if wep_id == 14484 then
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_CLAW_STAB end
+            return vpak_scene.VPAK_ANIM_ATK_CLAW
+        elseif wep_id == 1351 then
+            if style == 0 then return vpak_scene.VPAK_ANIM_ATK_AXE end
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_SPIKE end
+            return vpak_scene.VPAK_ANIM_ATK_CRUSH
+        elseif wep_id == 1205 or wep_id == 1215 or wep_id == 5698 then
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_CHOP end
+            if style == 1 then return vpak_scene.VPAK_ANIM_ATK_STAB end
+            return vpak_scene.VPAK_ANIM_ATK_JAB
+        end
+
+        local cat: u32 = uiviews.ui_weapon_category(wep_id)
+        if cat == 0 then
+            // Unarmed: 0=Punch, 1=Kick, 2=Block (punches on attack in RS2)
+            if style == 1 then return vpak_scene.VPAK_ANIM_ATK_KICK end
+            return vpak_scene.VPAK_ANIM_ATK_PUNCH
+        elseif cat == 1 then
+            // Scimitar: 0=Chop (390), 1=Slash (451), 2=Lunge (386), 3=Block (390)
+            if style == 1 then return vpak_scene.VPAK_ANIM_PLAYER_SLASH end
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_STAB end
+            return vpak_scene.VPAK_ANIM_ATK_CHOP
+        elseif cat == 2 then
+            // Sword / Dagger: 0=Stab (386), 1=Lunge (386), 2=Slash (390), 3=Block (386)
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_CHOP end
+            return vpak_scene.VPAK_ANIM_ATK_STAB
+        elseif cat == 3 then
+            // Whip: Flick / Lash / Deflect
+            return vpak_scene.VPAK_ANIM_ATK_WHIP
+        elseif cat == 4 then
+            // 2H Sword: 0=Chop, 1=Slash, 2=Smash, 3=Block
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_2H_SMASH end
+            return vpak_scene.VPAK_ANIM_ATK_2H_SLASH
+        elseif cat == 5 then
+            // Mace / Pickaxe: 0=Pound, 1=Pummel, 2=Spike, 3=Block
+            if style == 2 then return vpak_scene.VPAK_ANIM_ATK_SPIKE end
+            return vpak_scene.VPAK_ANIM_ATK_CRUSH
+        elseif cat == 6 then
+            // Staff: Bash / Pound / Focus
+            return vpak_scene.VPAK_ANIM_ATK_STAFF
+        elseif cat == 7 then
+            // Bow: Accurate / Rapid / Longrange
+            return vpak_scene.VPAK_ANIM_ATK_BOW
+        elseif cat == 8 then
+            // Crossbow: Accurate / Rapid / Longrange
+            return vpak_scene.VPAK_ANIM_ATK_CROSSBOW
+        end
+        return vpak_scene.VPAK_ANIM_ATK_PUNCH
+    end
+
+    function trigger_local_attack_anim(pa: *PlayerAnimCtrl, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, now_ns: u64)
+        if nc == (0 as *const netc.NetClient) then
+            return
+        end
+        if nc.autocast_spell ~= 0 then
+            trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+            return
+        end
+        local wep_id: u32 = 0
+        if nc.equip_amt[3] > 0 then
+            wep_id = nc.equip_id[3]
+        end
+        local atk_slot: u32 = resolve_player_attack_slot(wep_id, nc.combat_style, nc.local_atk_spec)
+        local atk_ms: u32 = vpak_scene.vpak_anim_duration_ms(vsc, atk_slot)
+        if atk_ms < 300 then atk_ms = 300 elseif atk_ms > 1800 then atk_ms = 1800 end
+        trigger_player_oneshot(pa, atk_slot, atk_ms, now_ns)
+    end
+
     function resolve_player_anim(pa: *PlayerAnimCtrl, base_slot: u8, moving: u32, now_ns: u64, out_ws: *WorldState)
         local slot: u8 = base_slot
         local t_ms: u32 = ((now_ns / 1000000) & 0xFFFFFFFF) as u32
         if moving ~= 0 then
-            // Moving cancels emotes/skilling cleanly like RS2; keep combat slash if arrival slide overlaps first swing
-            if pa.oneshot_slot ~= (vpak_scene.VPAK_ANIM_PLAYER_SLASH as u8) then
+            // Moving cancels emotes/skilling cleanly like RS2; keep combat swing if arrival slide overlaps first swing
+            if not is_combat_oneshot_slot(pa.oneshot_slot) then
                 pa.oneshot_until = 0
             end
             if pa.run_mode ~= 0 then
@@ -5671,13 +5753,7 @@ region text
                 end
                 if nc.local_atk_seq ~= last_local_atk_seq then
                     last_local_atk_seq = nc.local_atk_seq
-                    if nc.autocast_spell ~= 0 then
-                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
-                    else
-                        local slash_ms: u32 = vpak_scene.vpak_anim_duration_ms(vsc as *const vpak_scene.VpakScene, vpak_scene.VPAK_ANIM_PLAYER_SLASH)
-                        if slash_ms < 300 then slash_ms = 300 elseif slash_ms > 900 then slash_ms = 900 end
-                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_SLASH, slash_ms, now_ns)
-                    end
+                    trigger_local_attack_anim(&anim_ctrl, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, now_ns)
                 end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
