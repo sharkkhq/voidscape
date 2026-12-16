@@ -335,6 +335,25 @@ region text
 			end
 		end
 
+		// Tab 1 (Skills): row 0 col 0 (Attack=0) and row 7 col 2 (Summoning=23) exact grid hit-test parity
+		if rc == 0 then
+			local gw_s: i32 = pr.w - 4
+			local gh_s: i32 = pr.h - 16
+			local cw_s: i32 = gw_s / 3
+			local ch_s: i32 = gh_s / 8
+			local _sk0: u32 = uiviews.ui_click_stone_tab(hud, 1, swfb.pack_cursor(pr.x + 4, pr.y + 3), c1, &ui)
+			if ui.modal_kind ~= uiviews.MODAL_SKILL_GUIDE or ui.guide_skill_id ~= 0 then
+				rc = 48
+			else
+				ui.modal_kind = uiviews.MODAL_NONE
+				local _sk23: u32 = uiviews.ui_click_stone_tab(hud, 1, swfb.pack_cursor(pr.x + 4 + cw_s * 2, pr.y + 3 + ch_s * 7), c1, &ui)
+				if ui.modal_kind ~= uiviews.MODAL_SKILL_GUIDE or ui.guide_skill_id ~= 23 then
+					rc = 49
+				end
+				ui.modal_kind = uiviews.MODAL_NONE
+			end
+		end
+
 		// Tab 10 (Logout): Logout button -> returns UI_ACT_LOGOUT
 		if rc == 0 then
 			local lby: i32 = pr.y + (pr.h - 30) / 2

@@ -1007,12 +1007,30 @@ region text
 		end
 	end
 
-	function draw_tab_skills(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
+	// Shared 3x8 Skills grid cell rectangle for both draw_tab_skills and ui_click_stone_tab (exact pixel parity).
+	function skills_cell_rect(r: *const Rect, idx: u32, out: *Rect): bool
+		if idx >= 24 then
+			return false
+		end
 		local gw: i32 = r.w - 4
-		local gh: i32 = r.h - 20
+		local gh: i32 = r.h - 16
 		local cell_w: i32 = gw / 3
 		local cell_h: i32 = gh / 8
 		if cell_w < 12 or cell_h < 10 then
+			return false
+		end
+		local col: i32 = (idx % 3) as i32
+		local row: i32 = (idx / 3) as i32
+		out.x = r.x + 2 + col * cell_w
+		out.y = r.y + 1 + row * cell_h
+		out.w = cell_w - 2
+		out.h = cell_h - 1
+		return true
+	end
+
+	function draw_tab_skills(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
+		local probe: Rect
+		if not skills_cell_rect(r, 0, &probe) then
 			return
 		end
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
@@ -1023,21 +1041,16 @@ region text
 		local total_lvl: u32 = 0
 		local idx: u32 = 0
 		while idx < 24 do
-			local col: i32 = (idx % 3) as i32
-			local row: i32 = (idx / 3) as i32
-			local cx: i32 = r.x + 2 + col * cell_w
-			local cy: i32 = r.y + 2 + row * cell_h
-			local cw: i32 = cell_w - 2
-			local ch: i32 = cell_h - 2
+			local cr: Rect
+			skills_cell_rect(r, idx, &cr)
+			local cx: i32 = cr.x
+			local cy: i32 = cr.y
+			local cw: i32 = cr.w
+			local ch: i32 = cr.h
 			local drew_box: bool = false
-			if has_atlas and cw >= 54 and ch >= 20 then
-				// Authentic Build 578 Interface 320 dual-half stone skill cell (174 left + 175 right)
-				local cxy: u64 = assets.assets_pack_xy(cx, cy)
-				local cwh: u64 = assets.assets_pack_wh(cw, ch)
-				local by_sp: i32 = cy + (ch - 32) / 2
-				local _b0: bool = assets.assets_blit_ui_sprite_clipped(fb, bank, 174, assets.assets_pack_xy(cx - 2, by_sp), cxy, cwh)
-				local _b1: bool = assets.assets_blit_ui_sprite_clipped(fb, bank, 175, assets.assets_pack_xy(cx + cw - 33, by_sp), cxy, cwh)
-				drew_box = _b0 and _b1
+			if has_atlas and cw >= 46 and ch >= 16 then
+				// Seamless Build 578 Interface 320 stone skill pill (174 left + stone bridge + 175 right with baked diagonal)
+				drew_box = assets.assets_blit_skill_cell(fb, bank, assets.assets_pack_xy(cx, cy), assets.assets_pack_wh(cw, ch))
 			end
 			if not drew_box then
 				swfb.draw_rect_filled(fb, cx, cy, cw, ch, COL_SLOT_BG)
@@ -1064,19 +1077,30 @@ region text
 			local ty: i32 = assets.assets_center_y(fp, cy, ch)
 			if has_icons and bank.sp_skill_icons[idx as usize].loaded ~= 0 then
 				local sp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[idx as usize]
-				local icon_cx: i32 = cx + 4 + ((sp.w as i32) / 2)
+				local rw: i32 = cw / 2
+				if rw > 31 then rw = 31 end
+				local left_w: i32 = cw - rw
+				local icon_cx: i32 = cx + 2 + (left_w - 2) / 2
 				local icon_cy: i32 = cy + ch / 2
-				assets.assets_blit_sprite_clipped(fb, icon_cx, icon_cy, sp, assets.assets_pack_xy(cx + 1, cy + 1), assets.assets_pack_wh(cw - 2, ch - 2))
-				if ch >= 22 and cw >= 56 then
-					// Authentic RS2 Interface 320 split cur / base level readout in yellow
-					local tx_cur: i32 = cx + cw - 29
-					local tx_bas: i32 = cx + cw - 17
-					assets.assets_draw_u32(fb, fp11, tx_cur, cy + 2, cur_lvl, COL_TEXT_YELLOW)
-					assets.assets_draw_text(fb, fp11, cx + cw - 20, cy + ch / 2 - 5, "/", 0xFFC0A030)
-					assets.assets_draw_u32(fb, fp11, tx_bas, cy + ch - 12, lvl, COL_TEXT_YELLOW)
+				assets.assets_blit_sprite_clipped(fb, icon_cx, icon_cy, sp, assets.assets_pack_xy(cx + 2, cy + 2), assets.assets_pack_wh(cw - 4, ch - 4))
+				if ch >= 20 and cw >= 54 then
+					// Authentic RS2 Interface 320 split cur / base readout centered inside 175's upper-left & lower-right triangles
+					local w_cur: i32 = assets.assets_measure_u32(fp11, cur_lvl)
+					local w_bas: i32 = assets.assets_measure_u32(fp11, lvl)
+					local tx_cur: i32 = (cx + cw - 23) - (w_cur / 2)
+					local tx_bas: i32 = (cx + cw - 11) - (w_bas / 2)
+					if tx_bas + w_bas > cx + cw - 3 then tx_bas = cx + cw - 3 - w_bas end
+					local ty_cur: i32 = cy + 2
+					if ch < 23 then ty_cur = cy + 1 end
+					local ty_bas: i32 = cy + ch - 12
+					assets.assets_draw_u32(fb, fp11, tx_cur, ty_cur, cur_lvl, COL_TEXT_YELLOW)
+					if not drew_box then
+						assets.assets_draw_text(fb, fp11, cx + cw - 19, assets.assets_center_y(fp11, cy, ch), "/", 0xFFC0A030)
+					end
+					assets.assets_draw_u32(fb, fp11, tx_bas, ty_bas, lvl, COL_TEXT_YELLOW)
 				else
 					local lw_px: i32 = assets.assets_measure_u32(fp, lvl)
-					local lx: i32 = cx + cw - lw_px - 4
+					local lx: i32 = cx + cw - lw_px - 3
 					if lx < cx + 22 then lx = cx + 22 end
 					ui_u32(fb, bank, lx, ty, lvl, COL_TEXT_YELLOW)
 				end
@@ -1089,8 +1113,10 @@ region text
 			end
 			idx += 1
 		end
-		draw_stone_divider(fb, bank, r.x + 2, r.y + r.h - 19, r.w - 4)
-		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
+		if r.h >= 180 then
+			draw_stone_divider(fb, bank, r.x + 2, r.y + r.h - 15, r.w - 4)
+		end
+		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 13, 13)
 		local tl_w: i32 = assets.assets_measure_text(fb_f, "Total level: ")
 		ui_text_bold(fb, bank, r.x + 6, foot_y, "Total level: ", COL_TEXT_ORANGE)
 		ui_u32(fb, bank, r.x + 6 + tl_w, foot_y, total_lvl, COL_TEXT_YELLOW)
@@ -2862,28 +2888,19 @@ region text
 			end
 			return UI_ACT_NONE
 		when 1 then
-			local gw: i32 = r.w - 4
-			local gh: i32 = r.h - 18
-			local cell_w: i32 = gw / 3
-			local cell_h: i32 = gh / 8
-			if cell_w >= 12 and cell_h >= 10 then
-				local rx: i32 = mx - (r.x + 2)
-				local ry: i32 = my - (r.y + 2)
-				if rx >= 0 and ry >= 0 then
-					local col: i32 = rx / cell_w
-					local row: i32 = ry / cell_h
-					if col >= 0 and col < 3 and row >= 0 and row < 8 then
-						local idx: u32 = (row * 3 + col) as u32
-						if idx < 24 then
-							ui.guide_skill_id = idx as u8
-							ui.guide_scroll = 0
-							ui.guide_subtab = 0
-							ui.modal_kind = MODAL_SKILL_GUIDE
-							ui.use_active = 0
-							ui.use_slot = 0xFF
-						end
-					end
+			local si: u32 = 0
+			while si < 24 do
+				local cr: Rect
+				if skills_cell_rect(&r, si, &cr) and pt_in_rect(mx, my, cr.x, cr.y, cr.w, cr.h) then
+					ui.guide_skill_id = si as u8
+					ui.guide_scroll = 0
+					ui.guide_subtab = 0
+					ui.modal_kind = MODAL_SKILL_GUIDE
+					ui.use_active = 0
+					ui.use_slot = 0xFF
+					break
 				end
+				si += 1
 			end
 			return UI_ACT_NONE
 		when 2 then
