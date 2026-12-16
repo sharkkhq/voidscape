@@ -593,6 +593,51 @@ region text
 		return true
 	end
 
+	function flush_skilling_varps(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pid: u32): bool
+		if r.sim == (0 as *gameplay.SimWorld) or pid == 0 or pid >= gameplay.SIM_MAX_PLAYERS then
+			return true
+		end
+		local p: *const gameplay.PlayerSim = &r.sim.players[pid as usize]
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_DIARY_MASK, p.diary_mask) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_SLAYER_TASK, gameplay.sim_pack_slayer_varp(p)) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_SLAYER_POINTS, p.slayer_points as u32) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_FAMILIAR_STATE, gameplay.sim_pack_familiar_varp(p, r.world, pid)) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_FARM_PATCHES, gameplay.sim_pack_farm_varp(p)) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_RANDOM_EVENT, p.random_event_ready as u32) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, proto.VARP_SKILL_UNLOCKS, p.skill_unlocks) then
+			return false
+		end
+		r.sim.dirty_skilling_varps[pid as usize] = 0
+		return true
+	end
+
+	function send_skill_menu(r: *Reactor, slot: *ConnSlot, slot_idx: u32, packed_menu: u32, aux: u32): bool
+		local pkt: proto.PktSkillMenu
+		pkt.menu_kind   = (packed_menu & 0xFF) as u8
+		pkt.sub_tier    = ((packed_menu >> 8) & 0xFF) as u8
+		pkt.default_qty = ((packed_menu >> 16) & 0xFF) as u8
+		pkt.flags       = ((packed_menu >> 24) & 0xFF) as u8
+		pkt.aux         = aux
+		local buf: [8]u8
+		local n: usize = proto.encode_skill_menu(&buf[0], 8, &pkt)
+		if n ~= 8 then
+			return false
+		end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_SKILL_MENU, &buf[0], 8)
+	end
+
 	function broadcast_proj_events(r: *Reactor)
 		if r.sim == (0 as *gameplay.SimWorld) or r.sim.proj_count == 0 then
 			return
@@ -634,6 +679,44 @@ region text
 		end
 	end
 
+	function broadcast_res_node_changes(r: *Reactor)
+		if r.sim == (0 as *gameplay.SimWorld) or r.sim.res_dirty_mask == 0 then
+			return
+		end
+		local mask: u64 = r.sim.res_dirty_mask
+		r.sim.res_dirty_mask = 0
+		local ni: u32 = 0
+		while ni < 64 do
+			if (mask & ((1 as u64) << (ni as u64))) ~= 0 then
+				local node: *const gameplay.ResourceNode = &r.sim.res_nodes[ni as usize]
+				local buf: [12]u8
+				buf[0]  = (node.obj_id & 0xFF) as u8
+				buf[1]  = ((node.obj_id >> 8) & 0xFF) as u8
+				buf[2]  = ((node.obj_id >> 16) & 0xFF) as u8
+				buf[3]  = ((node.obj_id >> 24) & 0xFF) as u8
+				buf[4]  = node.x
+				buf[5]  = node.y
+				buf[6]  = node.x
+				buf[7]  = node.y
+				buf[8]  = node.plane
+				buf[9]  = 0
+				buf[10] = node.active
+				buf[11] = 0
+				local ci: u32 = 0
+				while ci < MAX_CONNS do
+					if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].pid ~= 0 then
+						local cslot: *ConnSlot = &r.conns[ci as usize]
+						if not send_noise_pkt(r, cslot, ci, proto.S2C_LOC_CHANGE, &buf[0], 12) then
+							conn_close(r, ci)
+						end
+					end
+					ci += 1
+				end
+			end
+			ni += 1
+		end
+	end
+
 	function send_login_gameplay_snapshot(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pid: u32, ps: *const gameplay.PlayerSim): bool
 		local si: u32 = 0
 		while si < 24 do
@@ -649,6 +732,10 @@ region text
 		end
 
 		if not flush_combat_varps(r, slot, slot_idx, pid) then
+			return false
+		end
+
+		if not flush_skilling_varps(r, slot, slot_idx, pid) then
 			return false
 		end
 
@@ -1675,16 +1762,201 @@ region text
 		return b - a
 	end
 
-	function dispatch_region_loc_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, act_slot: u32, obj_id: u32): i32
-		if r.rvm == (0 as *region_vm.RegionVm) or r.rvm.loaded == 0 or r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+	function dispatch_global_skilling_loc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32): i32
+		if r.sim == (0 as *gameplay.SimWorld) or r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
 			return 1
 		end
 		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
-		local wx: u32 = (p.x as u32) + 3200
-		local wy: u32 = (p.y as u32) + 3200
-		local ares: region_vm.RegionActionResult
-		if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) or ares.ok == 0 then
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		local xy_pl: u32 = (p.x as u32) | ((p.y as u32) << 8) | ((p.plane as u32) << 16)
+
+		// 1. Trees -> Woodcutting
+		if obj_id == 1276 or obj_id == 1278 or obj_id == 1281 or obj_id == 1282 or obj_id == 1286 or obj_id == 1289
+			or obj_id == 1308 or obj_id == 1309 or obj_id == 1315
+			or obj_id == 5551 or obj_id == 5552 or obj_id == 5553
+			or (obj_id >= 47594 and obj_id <= 47600) then
+			local tree_tier: u8 = 0
+			if obj_id == 1281 then
+				tree_tier = 1
+			elseif obj_id == 1308 or obj_id == 5551 or obj_id == 5552 or obj_id == 5553 then
+				tree_tier = 2
+			elseif obj_id == 1309 then
+				tree_tier = 3
+			end
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_WOODCUT, tree_tier, 0)
+		end
+
+		// 2. Choking Ivy
+		if obj_id == 46318 or obj_id == 46320 or obj_id == 46322 or obj_id == 46324 then
+			if gameplay.sim_handle_choking_ivy(r.sim, r.world, slot.pid) then
+				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+				if not flush_skilling_varps(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+			end
 			return 1
+		end
+
+		// 3. Mining Rocks
+		if obj_id == 11930 or obj_id == 11931 or (obj_id >= 11956 and obj_id <= 11960)
+			or (obj_id >= 14850 and obj_id <= 14853) or obj_id == 37307 or obj_id == 4027 then
+			local mine_tier: u8 = 0
+			if obj_id >= 11956 and obj_id <= 11958 then
+				mine_tier = 1
+			elseif obj_id == 11930 or obj_id == 11931 then
+				mine_tier = 2
+			elseif obj_id == 14850 then
+				mine_tier = 3
+			elseif obj_id == 14852 or obj_id == 14853 then
+				mine_tier = 4
+			end
+			return handle_skill_action(r, slot, slot_idx, skilling.SKILL_ACT_MINE, mine_tier, 0)
+		end
+
+		// 4. Cooking Ranges
+		if obj_id == 114 or obj_id == 2728 or obj_id == 24283 or obj_id == 24284 or obj_id == 25730 or obj_id == 45316 or obj_id == 36973 then
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_COOK, 0, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_COOK as u32) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 5. Furnaces
+		if obj_id == 45310 or obj_id == 11666 or obj_id == 26814 then
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_SMELT, 0, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_SMELT as u32) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 6. Anvils (detect highest bar in inv: sub_tier 0..5)
+		if obj_id == 2783 or obj_id == 25349 then
+			local sub_tier: u8 = 0
+			if cont.container_count(&ps.inv, 2363) > 0 then
+				sub_tier = 5
+			elseif cont.container_count(&ps.inv, 2361) > 0 then
+				sub_tier = 4
+			elseif cont.container_count(&ps.inv, 2359) > 0 then
+				sub_tier = 3
+			elseif cont.container_count(&ps.inv, 2353) > 0 then
+				sub_tier = 2
+			elseif cont.container_count(&ps.inv, 2351) > 0 then
+				sub_tier = 1
+			end
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_SMITH, sub_tier, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_SMITH as u32) | ((sub_tier as u32) << 8) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 7. Spinning Wheel / Potter's Wheel / Oven / Loom
+		if obj_id == 36970 or obj_id == 2644 or obj_id == 2642 or obj_id == 2643 or obj_id == 11601 or obj_id == 8717 then
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_CRAFT, 0, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_CRAFT as u32) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 8. RC Ruins & Altars
+		if (obj_id >= 2452 and obj_id <= 2457) or (obj_id >= 2478 and obj_id <= 2483) then
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_RUNECRAFT, 0, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_RUNECRAFT as u32) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 9. Thieving Stalls
+		if obj_id == 635 or obj_id == 629 or obj_id == 632 or obj_id == 35437 then
+			local stall_tier: u8 = 1
+			if obj_id == 629 then
+				stall_tier = 2
+			elseif obj_id == 632 then
+				stall_tier = 3
+			elseif obj_id == 35437 then
+				stall_tier = 7
+			end
+			local prev_inv_rev: u32 = ps.inv.revision
+			if gameplay.sim_handle_thieving(r.sim, r.world, slot.pid, stall_tier) then
+				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+				if ps.inv.revision ~= prev_inv_rev then
+					if not send_full_inv(r, slot, slot_idx, ps) then
+						return -1
+					end
+				end
+				if not send_player_orbs(r, slot, slot_idx, r.world, slot.pid) then
+					return -1
+				end
+				if not flush_skilling_varps(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+			end
+			return 1
+		end
+
+		// 10. Agility Stiles
+		if obj_id == 7527 or obj_id == 45205 or obj_id == 44378 or obj_id == 44379 then
+			if gameplay.sim_handle_agility(r.sim, r.world, slot.pid, 0) then
+				if not flush_skill_updates(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+				if not flush_skilling_varps(r, slot, slot_idx, slot.pid) then
+					return -1
+				end
+			end
+			return 1
+		end
+
+		// 11. Farming Patches
+		if obj_id == 8175 or obj_id == 8550 or obj_id == 8551 or obj_id == 8388 or obj_id == 8389 or obj_id == 7578 then
+			gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_FARM, 0, xy_pl)
+			if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_FARM as u32) | ((28 as u32) << 16), 0) then
+				return -1
+			end
+			return 1
+		end
+
+		// 12. Prayer Altars
+		if obj_id == 409 or obj_id == 411 or obj_id == 2640 or obj_id == 61 or obj_id == 24343 or obj_id == 39842 then
+			gameplay.sim_recharge_prayer(r.sim, r.world, slot.pid)
+			if not send_player_orbs(r, slot, slot_idx, r.world, slot.pid) then
+				return -1
+			end
+			if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
+				return -1
+			end
+			return 1
+		end
+
+		return 1
+	end
+
+	function dispatch_region_loc_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, act_slot: u32, obj_id: u32): i32
+		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
+			return 1
+		end
+		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+		local ares: region_vm.RegionActionResult
+		ares.ok = 0
+		ares.effect = region_vm.REGION_EFFECT_NONE
+		if r.rvm ~= (0 as *region_vm.RegionVm) and r.rvm.loaded ~= 0 then
+			local wx: u32 = (p.x as u32) + 3200
+			local wy: u32 = (p.y as u32) + 3200
+			if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) then
+				ares.ok = 0
+				ares.effect = region_vm.REGION_EFFECT_NONE
+			end
+		end
+		if ares.ok == 0 or ares.effect == region_vm.REGION_EFFECT_NONE then
+			return dispatch_global_skilling_loc(r, slot, slot_idx, obj_id)
 		end
 		if ares.effect == region_vm.REGION_EFFECT_TELEPORT then
 			local nx: u32 = ares.new_x as u32
@@ -1784,6 +2056,13 @@ region text
 					return -1
 				end
 			end
+			if obj_id == 36970 and r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+				local xy_pl: u32 = (p.x as u32) | ((p.y as u32) << 8) | ((p.plane as u32) << 16)
+				gameplay.sim_open_skill_menu(r.sim, slot.pid, skilling.SKILL_MENU_CRAFT, 0, xy_pl)
+				if not send_skill_menu(r, slot, slot_idx, (skilling.SKILL_MENU_CRAFT as u32) | ((28 as u32) << 16), 0) then
+					return -1
+				end
+			end
 			return 1
 		elseif ares.effect == region_vm.REGION_EFFECT_TOGGLE_DOOR then
 			local didx_s: i32 = world.world_find_door_near_obj(r.world, obj_id, p.x as u32, p.y as u32, p.plane)
@@ -1869,6 +2148,14 @@ region text
 					if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
 						return -1
 					end
+				end
+				if r.sim.dirty_skilling_varps[slot.pid as usize] ~= 0 then
+					if not flush_skilling_varps(r, slot, slot_idx, slot.pid) then
+						return -1
+					end
+				end
+				if r.sim.res_dirty_mask ~= 0 then
+					broadcast_res_node_changes(r)
 				end
 			end
 		end
@@ -2166,6 +2453,11 @@ region text
 		if not flush_combat_varps(r, slot, slot_idx, slot.pid) then
 			return -1
 		end
+		if r.sim.dirty_skilling_varps[slot.pid as usize] ~= 0 then
+			if not flush_skilling_varps(r, slot, slot_idx, slot.pid) then
+				return -1
+			end
+		end
 		return 1
 	end
 
@@ -2340,6 +2632,7 @@ region text
 				slot.bank_open = 0
 				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
 					r.sim.players[slot.pid as usize].target_npc = 0
+					gameplay.sim_cancel_skilling(r.sim, slot.pid)
 				end
 				// Last-write-wins intent latch: guarantees <= 1 BFS/player/tick AND zero silently dropped clicks at any CPS!
 				if dx < 64 and dy < 64 then
@@ -2366,6 +2659,9 @@ region text
 				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
 					slot.latched_kind = LATCH_NONE
 					return 1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_cancel_skilling(r.sim, slot.pid)
 				end
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
 					// Never drop the player's latest intent under spam-click: latch for next tick!
@@ -2431,6 +2727,9 @@ region text
 				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[slot.pid as usize].dying_ticks > 0 then
 					slot.latched_kind = LATCH_NONE
 					return 1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) then
+					gameplay.sim_cancel_skilling(r.sim, slot.pid)
 				end
 				slot.pend_kind = 0
 				if slot.walk_budget >= MAX_WALKS_PER_TICK then
@@ -2593,6 +2892,122 @@ region text
 							return -1
 						end
 						broadcast_proj_events(r)
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_ITEM_ON_ITEM then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 12 then
+					return -1
+				end
+				local pkt: proto.PktItemOnItem
+				local p_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				if not proto.decode_item_on_item(p_ptr, hdr.length as usize, &pkt) then
+					return -1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local prev_inv_rev: u32 = ps.inv.revision
+					local slots_pk: u32 = (pkt.slot_a as u32) | ((pkt.slot_b as u32) << 8)
+					local res: u32 = gameplay.sim_handle_item_on_item(r.sim, r.world, slot.pid, slots_pk, pkt.item_a, pkt.item_b)
+					if (res & ((1 as u32) << 16)) ~= 0 then
+						if not send_skill_menu(r, slot, idx, (res & 0xFFFF) | ((28 as u32) << 16), 0) then
+							return -1
+						end
+					end
+					if res ~= 0 then
+						if not flush_skill_updates(r, slot, idx, slot.pid) then
+							return -1
+						end
+						if ps.inv.revision ~= prev_inv_rev then
+							if not send_full_inv(r, slot, idx, ps) then
+								return -1
+							end
+						end
+						if r.world ~= (0 as *world.WorldState) then
+							if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
+								return -1
+							end
+						end
+						if not flush_skilling_varps(r, slot, idx, slot.pid) then
+							return -1
+						end
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_ITEM_ON_LOC then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 12 then
+					return -1
+				end
+				local pkt: proto.PktItemOnLoc
+				local p_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				if not proto.decode_item_on_loc(p_ptr, hdr.length as usize, &pkt) then
+					return -1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local prev_inv_rev: u32 = ps.inv.revision
+					local slot_xy_pl: u32 = (pkt.inv_slot as u32) | ((pkt.x as u32) << 8) | ((pkt.y as u32) << 16) | ((pkt.plane as u32) << 24)
+					local res: u32 = gameplay.sim_handle_item_on_loc(r.sim, r.world, slot.pid, slot_xy_pl, pkt.item_id, pkt.obj_id)
+					if (res & ((1 as u32) << 16)) ~= 0 then
+						if not send_skill_menu(r, slot, idx, (res & 0xFFFF) | ((28 as u32) << 16), 0) then
+							return -1
+						end
+					end
+					if res ~= 0 then
+						if not flush_skill_updates(r, slot, idx, slot.pid) then
+							return -1
+						end
+						if ps.inv.revision ~= prev_inv_rev then
+							if not send_full_inv(r, slot, idx, ps) then
+								return -1
+							end
+						end
+						if r.world ~= (0 as *world.WorldState) then
+							if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
+								return -1
+							end
+						end
+						if not flush_skilling_varps(r, slot, idx, slot.pid) then
+							return -1
+						end
+					end
+				end
+				return 1
+			elseif hdr.opcode == proto.C2S_MAKE_X then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 8 then
+					return -1
+				end
+				local pkt: proto.PktMakeX
+				local p_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				if not proto.decode_make_x(p_ptr, hdr.length as usize, &pkt) then
+					return -1
+				end
+				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+					local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+					local prev_inv_rev: u32 = ps.inv.revision
+					local prev_eq_rev: u32 = ps.equip.revision
+					local packed: u32 = (pkt.menu_kind as u32) | ((pkt.recipe_idx as u32) << 8) | ((pkt.qty as u32) << 16) | ((pkt.aux as u32) << 24)
+					gameplay.sim_handle_make_x(r.sim, r.world, slot.pid, packed)
+					if not flush_skill_updates(r, slot, idx, slot.pid) then
+						return -1
+					end
+					if ps.inv.revision ~= prev_inv_rev then
+						if not send_full_inv(r, slot, idx, ps) then
+							return -1
+						end
+					end
+					if ps.equip.revision ~= prev_eq_rev then
+						if not send_full_equip(r, slot, idx, ps) then
+							return -1
+						end
+					end
+					if r.world ~= (0 as *world.WorldState) then
+						if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
+							return -1
+						end
+					end
+					if not flush_skilling_varps(r, slot, idx, slot.pid) then
+						return -1
 					end
 				end
 				return 1
@@ -3173,6 +3588,7 @@ region text
 				end
 				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 64)
 				broadcast_proj_events(r)
+				broadcast_res_node_changes(r)
 			end
 			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
 				handle_hot_reload(r)
@@ -3281,6 +3697,11 @@ region text
 						end
 						if ok and (r.sim.dirty_combat_varps[slot.pid as usize] ~= 0 or (resp_mask & pbit_r) ~= 0) then
 							if not flush_combat_varps(r, slot, i, slot.pid) then
+								ok = false
+							end
+						end
+						if ok and r.sim.dirty_skilling_varps[slot.pid as usize] ~= 0 then
+							if not flush_skilling_varps(r, slot, i, slot.pid) then
 								ok = false
 							end
 						end

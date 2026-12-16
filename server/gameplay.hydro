@@ -21,10 +21,11 @@ import "build/gen/server/persist.hydro.asm" as persist
 
 // ---- Simulation Capacity Constants ----
 
-export const SIM_MAX_PLAYERS: u32  = 16
-export const SIM_MAX_NPCS: u32     = 64
-export const SIM_BANK_SLOTS: u32   = 32
-export const SIM_FARM_PATCHES: u32 = 4
+export const SIM_MAX_PLAYERS: u32   = 16
+export const SIM_MAX_NPCS: u32      = 64
+export const SIM_BANK_SLOTS: u32    = 32
+export const SIM_FARM_PATCHES: u32  = 4
+export const SIM_MAX_RES_NODES: u32 = 64
 
 // ---- Canonical 2009 RS2 Quest Varps ----
 // Cook's Assistant Varp 29: 0 = not started, 1 = started, 2 = complete.
@@ -63,9 +64,11 @@ export const ITEM_DRAGON_DAGGER_P: u32 = 5698
 export const ITEM_MAGIC_SHORTBOW: u32  = 861
 export const ITEM_RUNE_CROSSBOW: u32   = 9185
 export const ITEM_AVAS_ACCUM: u32      = 10499
-export const ITEM_SLAYER_HELM: u32     = 13263
-export const ITEM_SALVE_AMULET: u32    = 4081
-export const ITEM_SALVE_AMULET_E: u32  = 10588
+export const ITEM_SLAYER_HELM: u32         = 13263
+export const ITEM_SALVE_AMULET: u32        = 4081
+export const ITEM_SALVE_AMULET_E: u32      = 10588
+export const ITEM_EXPLORERS_RING: u32      = 13560
+export const ITEM_GOLDSMITH_GAUNTLETS: u32 = 776
 
 // ---- Combat Command Kinds (mirroring net/proto.hydro) ----
 
@@ -101,20 +104,30 @@ const NPC_TYPE_COOK: u16   = 278
 
 // ---- Skill Indices ----
 
-const SKILL_ATTACK: u32      = 0
-const SKILL_DEFENCE: u32     = 1
-const SKILL_STRENGTH: u32    = 2
-const SKILL_HITPOINTS: u32   = 3
-const SKILL_RANGED: u32      = 4
-const SKILL_PRAYER: u32      = 5
-const SKILL_MAGIC: u32       = 6
-const SKILL_COOKING: u32     = 7
-const SKILL_WOODCUTTING: u32 = 8
-const SKILL_FISHING: u32     = 10
-const SKILL_FIREMAKING: u32  = 11
-const SKILL_SMITHING: u32    = 13
-const SKILL_MINING: u32      = 14
-const SKILL_SUMMONING: u32   = 23
+const SKILL_ATTACK: u32       = 0
+const SKILL_DEFENCE: u32      = 1
+const SKILL_STRENGTH: u32     = 2
+const SKILL_HITPOINTS: u32    = 3
+const SKILL_RANGED: u32       = 4
+const SKILL_PRAYER: u32       = 5
+const SKILL_MAGIC: u32        = 6
+const SKILL_COOKING: u32      = 7
+const SKILL_WOODCUTTING: u32  = 8
+const SKILL_FLETCHING: u32    = 9
+const SKILL_FISHING: u32      = 10
+const SKILL_FIREMAKING: u32   = 11
+const SKILL_CRAFTING: u32     = 12
+const SKILL_SMITHING: u32     = 13
+const SKILL_MINING: u32       = 14
+const SKILL_HERBLORE: u32     = 15
+const SKILL_AGILITY: u32      = 16
+const SKILL_THIEVING: u32     = 17
+const SKILL_SLAYER: u32       = 18
+const SKILL_FARMING: u32      = 19
+const SKILL_RUNECRAFTING: u32 = 20
+const SKILL_HUNTER: u32       = 21
+const SKILL_CONSTRUCTION: u32 = 22
+const SKILL_SUMMONING: u32    = 23
 
 // ---- Equipment Slot Indices ----
 
@@ -215,6 +228,27 @@ struct HitSink
 	cap:   u32
 end
 
+export struct ResourceNode
+	obj_id:     u32
+	x:          u8
+	y:          u8
+	plane:      u8
+	active:     u8
+	respawn_cd: u16
+	_pad0:      u16
+	_pad1:      u32
+end
+const assert(sizeof(ResourceNode) == 16)
+const assert(alignof(ResourceNode) == 4)
+const assert(offsetof(ResourceNode, obj_id) == 0)
+const assert(offsetof(ResourceNode, x) == 4)
+const assert(offsetof(ResourceNode, y) == 5)
+const assert(offsetof(ResourceNode, plane) == 6)
+const assert(offsetof(ResourceNode, active) == 7)
+const assert(offsetof(ResourceNode, respawn_cd) == 8)
+const assert(offsetof(ResourceNode, _pad0) == 10)
+const assert(offsetof(ResourceNode, _pad1) == 12)
+
 export struct PlayerSim
 	active:          u8
 	attack_cd:       u8
@@ -259,8 +293,33 @@ export struct PlayerSim
 	combat_timer:    u8
 	quick_pray_on:   u8
 	_ps_pad:         u8
+	sk_act_kind:        u8
+	sk_act_sub:         u8
+	sk_act_recipe:      u8
+	sk_act_qty:         u8
+	sk_act_cd:          u8
+	sk_menu_kind:       u8
+	sk_menu_sub:        u8
+	sk_menu_plane:      u8
+	sk_menu_x:          u16
+	sk_menu_y:          u16
+	slayer_npc:         u16
+	slayer_rem:         u8
+	slayer_streak:      u8
+	slayer_points:      u16
+	familiar_id:        u16
+	familiar_ticks:     u16
+	overload_ticks:     u16
+	overload_hits:      u8
+	stun_ticks:         u8
+	run_regen_rem:      u8
+	random_event_ready: u8
+	_sk_pad2:           u16
+	random_xp_acc:      u32
+	diary_mask:         u32
+	skill_unlocks:      u32
 end
-const assert(sizeof(PlayerSim) == 9376)
+const assert(sizeof(PlayerSim) == 9424)
 const assert(alignof(PlayerSim) == 8)
 const assert(offsetof(PlayerSim, active) == 0)
 const assert(offsetof(PlayerSim, attack_cd) == 1)
@@ -287,6 +346,10 @@ const assert(offsetof(PlayerSim, combat_style) == 9333)
 const assert(offsetof(PlayerSim, appearance) == 9336)
 const assert(offsetof(PlayerSim, spec_energy) == 9352)
 const assert(offsetof(PlayerSim, quick_pray_mask) == 9360)
+const assert(offsetof(PlayerSim, sk_act_kind) == 9376)
+const assert(offsetof(PlayerSim, random_xp_acc) == 9408)
+const assert(offsetof(PlayerSim, diary_mask) == 9412)
+const assert(offsetof(PlayerSim, skill_unlocks) == 9416)
 
 export struct NpcSim
 	active:      u8
@@ -335,9 +398,12 @@ export struct SimWorld
 	_sim_pad:           u8
 	proj_count:         u32
 	proj_events:        [32]SimProjEvent
-	dirty_combat_varps: [16]u8
-	aoe_hit_count:      u32
-	aoe_hits:           [9]CombatHitEvent
+	dirty_combat_varps:   [16]u8
+	aoe_hit_count:        u32
+	aoe_hits:             [9]CombatHitEvent
+	res_nodes:            [64]ResourceNode
+	res_dirty_mask:       u64
+	dirty_skilling_varps: [16]u8
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -438,11 +504,19 @@ region text
 		if item_id >= 554 and item_id <= 566 then
 			return true
 		end
+		if item_id >= 12158 and item_id <= 12163 then
+			return true // Summoning charms
+		end
 		match item_id
 		when ITEM_COINS then return true
 		when 9075 then return true // Astral rune
 		when 882, 884, 886, 888, 890, 892 then return true // Bronze..Rune arrows
 		when 9144 then return true // Runite bolts
+		when 314, 52, 53 then return true // Feathers, arrow shafts, headless arrows
+		when 39, 40, 41, 42, 43, 44 then return true // Arrowtips
+		when 1734, 12183 then return true // Thread, spirit shards
+		when 5318, 5291, 5295, 5304 then return true // Farming seeds
+		when 10034, 10088, 10091, 12539 then return true // Chinchompas & hunter feathers/spikes
 		else return false
 		end
 	end
@@ -540,6 +614,7 @@ region text
 		when 1095 then return EQUIP_LEGS as i32 // Leather chaps
 		// Hands (7)
 		when 1059 then return EQUIP_HANDS as i32 // Leather gloves
+		when ITEM_GOLDSMITH_GAUNTLETS then return EQUIP_HANDS as i32 // Goldsmith gauntlets
 		// Feet (8)
 		when 1061 then return EQUIP_FEET as i32 // Leather boots
 		when 4121 then return EQUIP_FEET as i32 // Iron boots
@@ -548,6 +623,7 @@ region text
 		when 2568 then return EQUIP_RING as i32 // Ring of forging
 		when 2550 then return EQUIP_RING as i32 // Ring of recoil
 		when 6737 then return EQUIP_RING as i32 // Berserker ring
+		when ITEM_EXPLORERS_RING then return EQUIP_RING as i32 // Explorer's ring
 		// Ammo (10)
 		when 882, 884, 886, 888, 890, 892 then return EQUIP_AMMO as i32 // Bronze..Rune arrows
 		when 9144 then return EQUIP_AMMO as i32 // Runite bolts
@@ -921,6 +997,7 @@ region text
 		when 4121  then b.stab_def += 4; b.slash_def += 4; b.crush_def += 4; b.ranged_def += 4
 		when 4131  then b.stab_def += 11; b.slash_def += 13; b.crush_def += 12; b.ranged_def += 11; b.melee_str += 2
 		when 6737  then b.crush_def += 4; b.melee_str += 4
+		when ITEM_EXPLORERS_RING then b.prayer_bonus += 1
 		else return
 		end
 	end
@@ -1049,6 +1126,35 @@ region text
 		dst[15] = 0
 	end
 
+	// Zeroes all extended skilling, Make-X, Slayer, Summoning, Overload, Diary & Random Event fields on `p`.
+	function reset_player_skilling_state(p: *PlayerSim)
+		p.sk_act_kind        = 0
+		p.sk_act_sub         = 0
+		p.sk_act_recipe      = 0
+		p.sk_act_qty         = 0
+		p.sk_act_cd          = 0
+		p.sk_menu_kind       = 0
+		p.sk_menu_sub        = 0
+		p.sk_menu_plane      = 0
+		p.sk_menu_x          = 0
+		p.sk_menu_y          = 0
+		p.slayer_npc         = 0
+		p.slayer_rem         = 0
+		p.slayer_streak      = 0
+		p.slayer_points      = 0
+		p.familiar_id        = 0
+		p.familiar_ticks     = 0
+		p.overload_ticks     = 0
+		p.overload_hits      = 0
+		p.stun_ticks         = 0
+		p.run_regen_rem      = 0
+		p.random_event_ready = 0
+		p._sk_pad2           = 0
+		p.random_xp_acc      = 0
+		p.diary_mask         = 0
+		p.skill_unlocks      = 0
+	end
+
 	// Initializes SimWorld: zeroes state, initializes GE book, Jad state, and spawns Goblin (slot 0) + Cook (slot 1).
 	export function sim_init(s: *SimWorld)
 		if s == (0 as *SimWorld) then
@@ -1084,6 +1190,19 @@ region text
 		s.enforce_runes = 0
 		s._sim_pad = 0
 		s.proj_count = 0
+		s.res_dirty_mask = 0
+		local ri: u32 = 0
+		while ri < SIM_MAX_RES_NODES do
+			s.res_nodes[ri].obj_id     = 0
+			s.res_nodes[ri].x          = 0
+			s.res_nodes[ri].y          = 0
+			s.res_nodes[ri].plane      = 0
+			s.res_nodes[ri].active     = 0
+			s.res_nodes[ri].respawn_cd = 0
+			s.res_nodes[ri]._pad0      = 0
+			s.res_nodes[ri]._pad1      = 0
+			ri += 1
+		end
 
 		// Slot 0: Lumbridge Goblin (attackable)
 		s.npcs[0].active = 1
@@ -1164,9 +1283,11 @@ region text
 			s.players[pi].combat_timer = 0
 			s.players[pi].quick_pray_on = 0
 			s.players[pi]._ps_pad = 0
+			reset_player_skilling_state(&s.players[pi])
 			s.dirty_skills[pi] = 0
 			s.leveled_skills[pi] = 0
 			s.dirty_combat_varps[pi] = 0
+			s.dirty_skilling_varps[pi] = 0
 			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
 		end
@@ -1327,9 +1448,11 @@ region text
 		p.combat_timer = 0
 		p.quick_pray_on = 0
 		p._ps_pad = 0
-		s.dirty_skills[pid]       = 0
-		s.leveled_skills[pid]     = 0
-		s.dirty_combat_varps[pid] = 1
+		reset_player_skilling_state(p)
+		s.dirty_skills[pid]         = 0
+		s.leveled_skills[pid]       = 0
+		s.dirty_combat_varps[pid]   = 1
+		s.dirty_skilling_varps[pid] = 0
 		sync_player_equip_state(s, pid, false)
 		reset_default_appearance(&p.appearance[0])
 
@@ -1762,7 +1885,9 @@ region text
 		p.combat_timer = 0
 		p.quick_pray_on = 0
 		p._ps_pad = 0
+		reset_player_skilling_state(p)
 		s.dirty_combat_varps[pid] = 1
+		s.dirty_skilling_varps[pid] = 0
 		sync_player_equip_state(s, pid, true)
 
 		return true
@@ -1812,8 +1937,134 @@ region text
 		s.players[pid].poison_cd = 0
 		s.players[pid].poison_hits = 0
 		s.players[pid].quick_pray_on = 0
+		reset_player_skilling_state(&s.players[pid])
 		s.dirty_combat_varps[pid] = 0
+		s.dirty_skilling_varps[pid] = 0
 		reset_default_appearance(&s.players[pid].appearance[0])
+	end
+
+	// Returns true if world resource node (obj_id, x, y, plane) is currently depleted.
+	export function sim_is_node_depleted(s: *const SimWorld, obj_id: u32, x: u8, y: u8, plane: u8): bool
+		if s == (0 as *const SimWorld) or obj_id == 0 then
+			return false
+		end
+		local i: u32 = 0
+		while i < SIM_MAX_RES_NODES do
+			if s.res_nodes[i].active ~= 0
+				and s.res_nodes[i].obj_id == obj_id
+				and s.res_nodes[i].x == x
+				and s.res_nodes[i].y == y
+				and s.res_nodes[i].plane == plane then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	// Depletes world resource node (obj_id, xy_pl_pk = x | y<<8 | plane<<16) for respawn_ticks ticks.
+	export function sim_deplete_node(s: *SimWorld, obj_id: u32, xy_pl_pk: u32, respawn_ticks: u16): bool
+		if s == (0 as *SimWorld) or obj_id == 0 then
+			return false
+		end
+		local x: u8  = (xy_pl_pk & 0xFF) as u8
+		local y: u8  = ((xy_pl_pk >> 8) & 0xFF) as u8
+		local pl: u8 = ((xy_pl_pk >> 16) & 0xFF) as u8
+		local cd: u16 = respawn_ticks
+		if cd == 0 then cd = 1 end
+
+		local i: u32 = 0
+		local free_idx: i32 = -1
+		while i < SIM_MAX_RES_NODES do
+			if s.res_nodes[i].active ~= 0 then
+				if s.res_nodes[i].obj_id == obj_id and s.res_nodes[i].x == x and s.res_nodes[i].y == y and s.res_nodes[i].plane == pl then
+					s.res_nodes[i].respawn_cd = cd
+					s.res_dirty_mask = s.res_dirty_mask | ((1 as u64) << (i as u64))
+					return true
+				end
+			elseif free_idx < 0 then
+				free_idx = i as i32
+			end
+			i += 1
+		end
+		if free_idx < 0 then
+			return false
+		end
+		local fi: u32 = free_idx as u32
+		s.res_nodes[fi].obj_id     = obj_id
+		s.res_nodes[fi].x          = x
+		s.res_nodes[fi].y          = y
+		s.res_nodes[fi].plane      = pl
+		s.res_nodes[fi].active     = 1
+		s.res_nodes[fi].respawn_cd = cd
+		s.res_nodes[fi]._pad0      = 0
+		s.res_nodes[fi]._pad1      = 0
+		s.res_dirty_mask = s.res_dirty_mask | ((1 as u64) << (fi as u64))
+		return true
+	end
+
+	// Cancels any active tick-paced Make-X / skilling loop for player `pid`.
+	export function sim_cancel_skilling(s: *SimWorld, pid: u32)
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return
+		end
+		s.players[pid].sk_act_kind = 0
+		s.players[pid].sk_act_qty  = 0
+		s.players[pid].sk_act_cd   = 0
+	end
+
+	// Packs farm[0..3] each as (state & 3) | ((stage & 0x3F) << 2) into 4 bytes.
+	export function sim_pack_farm_varp(p: *const PlayerSim): u32
+		if p == (0 as *const PlayerSim) then
+			return 0
+		end
+		local out: u32 = 0
+		local i: u32 = 0
+		while i < SIM_FARM_PATCHES do
+			local b: u32 = ((p.farm[i].state as u32) & 3) | (((p.farm[i].stage as u32) & 0x3F) << 2)
+			out = out | (b << (i * 8))
+			i += 1
+		end
+		return out
+	end
+
+	// Packs Slayer assignment state: (slayer_npc & 0xFFFF) | ((slayer_rem & 0xFF) << 16) | ((slayer_streak & 0xFF) << 24).
+	export function sim_pack_slayer_varp(p: *const PlayerSim): u32
+		if p == (0 as *const PlayerSim) then
+			return 0
+		end
+		return ((p.slayer_npc as u32) & 0xFFFF)
+			| (((p.slayer_rem as u32) & 0xFF) << 16)
+			| (((p.slayer_streak as u32) & 0xFF) << 24)
+	end
+
+	// Packs Summoning familiar state: (familiar_id & 0xFFFF) | ((mins_rem & 0xFF) << 16) | ((summ_cur & 0xFF) << 24).
+	export function sim_pack_familiar_varp(p: *const PlayerSim, w: *const world.WorldState, pid: u32): u32
+		if p == (0 as *const PlayerSim) then
+			return 0
+		end
+		local mins: u32 = (p.familiar_ticks as u32) / 100
+		if p.familiar_ticks > 0 and mins == 0 then
+			mins = 1
+		end
+		if mins > 255 then mins = 255 end
+		local summ_cur: u32 = p.cur_lvl[SKILL_SUMMONING] as u32
+		if w ~= (0 as *const world.WorldState) and pid < world.MAX_PLAYERS then
+			summ_cur = w.players[pid].summ_cur as u32
+		end
+		return ((p.familiar_id as u32) & 0xFFFF) | ((mins & 0xFF) << 16) | ((summ_cur & 0xFF) << 24)
+	end
+
+	// Grants an Achievement Diary task bit idempotently and flags skilling varps dirty on new unlock.
+	function grant_diary_task(s: *SimWorld, pid: u32, task_bit: u32)
+		if task_bit >= 32 then
+			return
+		end
+		local bit: u32 = (1 as u32) << task_bit
+		if (s.players[pid].diary_mask & bit) == 0 then
+			s.players[pid].diary_mask = s.players[pid].diary_mask | bit
+			s.dirty_skilling_varps[pid] = 1
+		end
 	end
 
 	// Awards XP to skill_id, saturating at 200,000,000, recalculating base_lvl and bumping cur_lvl.
@@ -1833,6 +2084,30 @@ region text
 		p.xp[skill_id] = next_xp as u32
 		if xp_gain > 0 then
 			s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << skill_id)
+			if skill_id >= 7 and skill_id <= 23 then
+				local acc64: u64 = (p.random_xp_acc as u64) + (xp_gain as u64)
+				if acc64 > 0xFFFFFFFF then acc64 = 0xFFFFFFFF end
+				p.random_xp_acc = acc64 as u32
+				if p.random_xp_acc >= 2500 and p.random_event_ready == 0 then
+					p.random_xp_acc -= 2500
+					p.random_event_ready = 1
+					s.dirty_skilling_varps[pid] = 1
+				end
+			end
+			match skill_id
+			when SKILL_WOODCUTTING  then grant_diary_task(s, pid, 0)
+			when SKILL_COOKING      then grant_diary_task(s, pid, 1)
+			when SKILL_SMITHING     then grant_diary_task(s, pid, 2)
+			when SKILL_MINING       then grant_diary_task(s, pid, 3)
+			when SKILL_FISHING      then grant_diary_task(s, pid, 4)
+			when SKILL_RUNECRAFTING then grant_diary_task(s, pid, 5)
+			when SKILL_THIEVING     then grant_diary_task(s, pid, 6)
+			when SKILL_FARMING      then grant_diary_task(s, pid, 7)
+			when SKILL_AGILITY      then grant_diary_task(s, pid, 8)
+			when SKILL_CRAFTING, SKILL_FLETCHING then grant_diary_task(s, pid, 9)
+			when SKILL_HERBLORE, SKILL_HUNTER, SKILL_CONSTRUCTION, SKILL_SUMMONING then grant_diary_task(s, pid, 10)
+			else
+			end
 		end
 		local new_lvl: u8 = xp.level_for_xp(next_xp as u32) as u8
 		if new_lvl > old_lvl then
@@ -1866,6 +2141,7 @@ region text
 
 		s.players[pid].target_npc = npc_idx + 1
 		s.players[pid].pending_spell = 0
+		sim_cancel_skilling(s, pid)
 
 		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.npcs[nidx].active ~= 0 then
 			local atk_range: u32 = sim_player_attack_range(&s.players[pid])
@@ -2230,6 +2506,21 @@ region text
 		end
 	end
 
+	// Applies Dec 2009 Overload Extreme boosts to Attack, Strength, Defence, Ranged, and Magic.
+	function apply_overload_boosts(s: *SimWorld, pid: u32)
+		local p: *PlayerSim = &s.players[pid]
+		local ba: u32 = p.base_lvl[SKILL_ATTACK] as u32
+		local bs: u32 = p.base_lvl[SKILL_STRENGTH] as u32
+		local bd: u32 = p.base_lvl[SKILL_DEFENCE] as u32
+		local br: u32 = p.base_lvl[SKILL_RANGED] as u32
+		local bm: u32 = p.base_lvl[SKILL_MAGIC] as u32
+		boost_skill_to(s, pid, SKILL_ATTACK,   ba + 5 + (ba * 22) / 100)
+		boost_skill_to(s, pid, SKILL_STRENGTH, bs + 5 + (bs * 22) / 100)
+		boost_skill_to(s, pid, SKILL_DEFENCE,  bd + 5 + (bd * 22) / 100)
+		boost_skill_to(s, pid, SKILL_RANGED,   br + 4 + (br * 19) / 100)
+		boost_skill_to(s, pid, SKILL_MAGIC,    bm + 7)
+	end
+
 	// Authoritative item action handler (C2S_ITEM_ACTION).
 	// packed_op = (container_id & 0xFF) | ((slot & 0xFF) << 8) | ((action_kind & 0xFF) << 16).
 	// Returns change bitmask: bit 0=inv, bit 1=equip, bit 2=bank, bit 3=orbs, bit 4=skill (bits 8..15=skill_id), 0=rejected.
@@ -2432,6 +2723,114 @@ region text
 					ret_skill = SKILL_HITPOINTS
 				end
 				return 1 | 8 | 16 | (ret_skill << 8)
+			end
+
+			// Overload potion (15332..15335, Dec 2009 1..99 HP scale: MUST refuse if hp_cur <= 50!)
+			if item_id >= 15332 and item_id <= 15335 then
+				if p.potion_cd > 0 then
+					return 0
+				end
+				local cur_hp: u32 = p.cur_lvl[SKILL_HITPOINTS] as u32
+				if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+					cur_hp = w.players[pid].hp_cur as u32
+				end
+				if cur_hp <= 50 then
+					return 0
+				end
+				local next_ovl: u32 = ITEM_VIAL
+				match item_id
+				when 15332 then next_ovl = 15333
+				when 15333 then next_ovl = 15334
+				when 15334 then next_ovl = 15335
+				else next_ovl = ITEM_VIAL
+				end
+				p.inv_slots[slot].item_id = next_ovl
+				p.inv_slots[slot].amount  = 1
+				p.inv.revision += 1
+				p.potion_cd      = 3
+				p.overload_ticks = 500
+				p.overload_hits  = 5
+				apply_overload_boosts(s, pid)
+				return 1 | 8 | 16 | (SKILL_HITPOINTS << 8)
+			end
+
+			// Grimy Herb cleaning (199/207/3051/219)
+			local clean_id: u32 = 0
+			local herb_req: u8  = 0
+			local herb_xp: u32  = 0
+			match item_id
+			when 199  then clean_id = 249;  herb_req = 3;  herb_xp = 3
+			when 207  then clean_id = 257;  herb_req = 25; herb_xp = 8
+			when 3051 then clean_id = 3000; herb_req = 59; herb_xp = 12
+			when 219  then clean_id = 269;  herb_req = 75; herb_xp = 15
+			else clean_id = 0
+			end
+			if clean_id ~= 0 then
+				if p.cur_lvl[SKILL_HERBLORE] < herb_req then
+					return 0
+				end
+				p.inv_slots[slot].item_id = clean_id
+				p.inv_slots[slot].amount  = 1
+				p.inv.revision += 1
+				sim_add_xp(s, pid, SKILL_HERBLORE, herb_xp)
+				return 1 | 16 | (SKILL_HERBLORE << 8)
+			end
+
+			// Summoning Pouch summoning (12047/12007/12031/12029/12093/12790)
+			local fam_id: u16  = 0
+			local fam_req: u8  = 0
+			local fam_dur: u16 = 0
+			match item_id
+			when 12047 then fam_id = 6829; fam_req = 1;  fam_dur = 600
+			when 12007 then fam_id = era.FAMILIAR_SPIRIT_TERRORBIRD as u16; fam_req = 52; fam_dur = 3600
+			when 12031 then fam_id = era.FAMILIAR_WAR_TORTOISE as u16;      fam_req = 67; fam_dur = 4300
+			when 12029 then fam_id = era.FAMILIAR_BUNYIP as u16;            fam_req = 68; fam_dur = 4400
+			when 12093 then fam_id = era.FAMILIAR_PACK_YAK as u16;          fam_req = 96; fam_dur = 5800
+			when 12790 then fam_id = era.FAMILIAR_STEEL_TITAN as u16;       fam_req = 99; fam_dur = 6400
+			else fam_id = 0
+			end
+			if fam_id ~= 0 then
+				if p.base_lvl[SKILL_SUMMONING] < fam_req then
+					return 0
+				end
+				p.inv_slots[slot].amount -= 1
+				if p.inv_slots[slot].amount == 0 then
+					p.inv_slots[slot].item_id = 0
+					if p.inv.used_slots > 0 then p.inv.used_slots -= 1 end
+				end
+				p.inv.revision += 1
+				p.familiar_id    = fam_id
+				p.familiar_ticks = fam_dur
+				s.dirty_skilling_varps[pid] = 1
+				sim_add_xp(s, pid, SKILL_SUMMONING, 1)
+				if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+					w.players[pid].summ_cur = p.cur_lvl[SKILL_SUMMONING]
+				end
+				return 1 | 8 | 16 | (SKILL_SUMMONING << 8)
+			end
+
+			// XP Lamp (2528): awards max(250, lvl * 10) XP to lowest skill
+			if item_id == skilling.ITEM_XP_LAMP then
+				local best_sk: u32 = 0
+				local best_lv: u8  = p.base_lvl[0]
+				local lsi: u32 = 1
+				while lsi < types.SKILL_COUNT do
+					if p.base_lvl[lsi] < best_lv then
+						best_lv = p.base_lvl[lsi]
+						best_sk = lsi
+					end
+					lsi += 1
+				end
+				local lamp_xp: u32 = (best_lv as u32) * 10
+				if lamp_xp < 250 then lamp_xp = 250 end
+				p.inv_slots[slot].amount -= 1
+				if p.inv_slots[slot].amount == 0 then
+					p.inv_slots[slot].item_id = 0
+					if p.inv.used_slots > 0 then p.inv.used_slots -= 1 end
+				end
+				p.inv.revision += 1
+				sim_add_xp(s, pid, best_sk, lamp_xp)
+				return 1 | 16 | (best_sk << 8)
 			end
 
 			local bone_xp: u32 = 0
@@ -2854,6 +3253,969 @@ region text
 		return true
 	end
 
+	// Helper: executes a single Farming patch action (0=Plant, 1=Compost, 2=Supercompost, 3=Cure, 4=Harvest).
+	function execute_farm_action(s: *SimWorld, pid: u32, patch_idx: u32, act: u8, recipe_idx: u8): bool
+		if patch_idx >= SIM_FARM_PATCHES then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		local fp: *farming.FarmPatch = &p.farm[patch_idx]
+		local tx: container.ContainerTx
+
+		if act == 0 then
+			if fp.state ~= farming.PATCH_EMPTY and fp.state ~= farming.PATCH_DEAD then
+				return false
+			end
+			local rec: skilling.RecipeDef
+			if not skilling.skill_get_recipe(skilling.SKILL_MENU_FARM, 0, recipe_idx, &rec) or rec.ok == 0 then
+				return false
+			end
+			if p.cur_lvl[SKILL_FARMING] < rec.req_lvl then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, rec.in0_id, rec.in0_qty as u32)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			local comp: u8 = fp.compost
+			if fp.state == farming.PATCH_DEAD then comp = farming.COMPOST_NONE end
+			farming.farming_plant(fp, ((recipe_idx as u16) + 1), 4, farming.CYCLE_5M, 16, comp)
+			sim_add_xp(s, pid, SKILL_FARMING, rec.xp_award)
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		elseif act == 1 then
+			if fp.state ~= farming.PATCH_EMPTY and fp.state ~= farming.PATCH_GROWING then
+				return false
+			end
+			if fp.compost >= farming.COMPOST_NORMAL then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_COMPOST, 1)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			fp.compost = farming.COMPOST_NORMAL
+			if fp.state == farming.PATCH_GROWING and fp.lives < 4 then
+				fp.lives = 4
+			end
+			sim_add_xp(s, pid, SKILL_FARMING, 18)
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		elseif act == 2 then
+			if fp.state ~= farming.PATCH_EMPTY and fp.state ~= farming.PATCH_GROWING then
+				return false
+			end
+			if fp.compost >= farming.COMPOST_SUPER then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_SUPERCOMPOST, 1)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			fp.compost = farming.COMPOST_SUPER
+			if fp.state == farming.PATCH_GROWING and fp.lives < 5 then
+				fp.lives = 5
+			end
+			sim_add_xp(s, pid, SKILL_FARMING, 26)
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		elseif act == 3 then
+			if fp.state ~= farming.PATCH_DISEASED then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_PLANT_CURE, 1)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			local _c: bool = farming.farming_cure(fp)
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		elseif act == 4 then
+			if fp.state ~= farming.PATCH_READY or fp.crop_id < 1 or fp.crop_id > 4 then
+				return false
+			end
+			local ridx: u8 = (fp.crop_id - 1) as u8
+			local rec: skilling.RecipeDef
+			if not skilling.skill_get_recipe(skilling.SKILL_MENU_FARM, 1, ridx, &rec) or rec.ok == 0 then
+				return false
+			end
+			local stk: bool = item_is_stackable(s.content, rec.out_id)
+			if not container.container_can_add(&p.inv, rec.out_id, 1, stk) then
+				return false
+			end
+			local has_sec: bool = (p.equip_slots[EQUIP_WEAPON].item_id == skilling.ITEM_SECATEURS and p.equip_slots[EQUIP_WEAPON].amount > 0)
+				or (container.container_count(&p.inv, skilling.ITEM_SECATEURS) > 0)
+			if not farming.farming_harvest_one(fp, has_sec, (rng_next(&p.combat_rng) & 0xFFFFFFFF) as u32) then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_add(&tx, &p.inv, rec.out_id, 1, stk)
+			local _ok: bool = container.tx_commit(&tx)
+			sim_add_xp(s, pid, SKILL_FARMING, rec.xp_award)
+			if fp.state == farming.PATCH_EMPTY then
+				fp.compost = farming.COMPOST_NONE
+			end
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		end
+		return false
+	end
+
+	// Binds the currently open Make-X / station menu and world coordinates on player `pid`.
+	export function sim_open_skill_menu(s: *SimWorld, pid: u32, menu_kind: u8, sub_tier: u8, xy_pl_pk: u32)
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return
+		end
+		if s.players[pid].active == 0 then
+			return
+		end
+		local p: *PlayerSim = &s.players[pid]
+		p.sk_menu_kind  = menu_kind
+		p.sk_menu_sub   = sub_tier
+		p.sk_menu_x     = (xy_pl_pk & 0xFF) as u16
+		p.sk_menu_y     = ((xy_pl_pk >> 8) & 0xFF) as u16
+		p.sk_menu_plane = ((xy_pl_pk >> 16) & 0xFF) as u8
+	end
+
+	// Authoritative Make-X, Farming, Slayer, Diary, Random Event & Skillcape handler.
+	// packed_cmd = menu_kind | (recipe_idx << 8) | (qty << 16) | (aux << 24).
+	export function sim_handle_make_x(s: *SimWorld, w: *world.WorldState, pid: u32, packed_cmd: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 then
+			return false
+		end
+
+		local p: *PlayerSim = &s.players[pid]
+		local menu_kind: u8  = (packed_cmd & 0xFF) as u8
+		local recipe_idx: u8 = ((packed_cmd >> 8) & 0xFF) as u8
+		local qty: u8        = ((packed_cmd >> 16) & 0xFF) as u8
+		local aux: u8        = ((packed_cmd >> 24) & 0xFF) as u8
+		local tx: container.ContainerTx
+
+		// Farming (menu 8): patch_idx = aux & 3, act = (aux >> 2) & 7
+		if menu_kind == skilling.SKILL_MENU_FARM then
+			local patch_idx: u32 = (aux & 3) as u32
+			local act: u8 = (aux >> 2) & 7
+			return execute_farm_action(s, pid, patch_idx, act, recipe_idx)
+		end
+
+		// Slayer (menu 11): aux 0=Assign, 1=Unlock Slayer Helm (400 pts), 2=Cancel task (30 pts)
+		if menu_kind == skilling.SKILL_MENU_SLAYER then
+			if aux == 0 then
+				local pk: u32 = skilling.skill_slayer_task_for_master(recipe_idx, (rng_next(&p.combat_rng) & 0xFF) as u8)
+				p.slayer_npc = (pk & 0xFFFF) as u16
+				p.slayer_rem = ((pk >> 16) & 0xFF) as u8
+				s.dirty_skilling_varps[pid] = 1
+				return true
+			elseif aux == 1 then
+				local helm_bit: u32 = (1 as u32) << 24
+				if p.slayer_points < 400 or (p.skill_unlocks & helm_bit) ~= 0 then
+					return false
+				end
+				p.slayer_points -= 400
+				p.skill_unlocks = p.skill_unlocks | helm_bit
+				container.tx_begin(&tx)
+				container.tx_stage_add(&tx, &p.inv, ITEM_SLAYER_HELM, 1, false)
+				local _ok: bool = container.tx_commit(&tx)
+				s.dirty_skilling_varps[pid] = 1
+				return true
+			elseif aux == 2 then
+				if p.slayer_points < 30 or p.slayer_rem == 0 then
+					return false
+				end
+				p.slayer_points -= 30
+				p.slayer_rem = 0
+				p.slayer_npc = 0
+				s.dirty_skilling_varps[pid] = 1
+				return true
+			end
+			return false
+		end
+
+		// Achievement Diary Reward Claim (menu 12, strictly idempotent via skill_unlocks bit 25)
+		if menu_kind == skilling.SKILL_MENU_DIARY then
+			local dbit: u32 = (1 as u32) << 25
+			if p.diary_mask == 0 or (p.skill_unlocks & dbit) ~= 0 then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_add(&tx, &p.inv, ITEM_EXPLORERS_RING, 1, false)
+			container.tx_stage_add(&tx, &p.inv, skilling.ITEM_XP_LAMP, 1, false)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			p.skill_unlocks = p.skill_unlocks | dbit
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		end
+
+		// Random Event Gift Box Claim (menu 13, strictly idempotent via random_event_ready)
+		if menu_kind == skilling.SKILL_MENU_RANDOM then
+			if p.random_event_ready == 0 then
+				return false
+			end
+			container.tx_begin(&tx)
+			container.tx_stage_add(&tx, &p.inv, skilling.ITEM_XP_LAMP, 1, false)
+			container.tx_stage_add(&tx, &p.inv, ITEM_COINS, 500, true)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			p.random_event_ready = 0
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		end
+
+		// Level-99 Skillcape Unlock Claim (menu 14, strictly idempotent via skill_unlocks bits 0..23)
+		if menu_kind == skilling.SKILL_MENU_SKILLCAPE then
+			local sid: u32 = recipe_idx as u32
+			if sid >= types.SKILL_COUNT then
+				return false
+			end
+			local sbit: u32 = (1 as u32) << sid
+			if p.base_lvl[sid] < 99 or (p.skill_unlocks & sbit) ~= 0 then
+				return false
+			end
+			p.skill_unlocks = p.skill_unlocks | sbit
+			container.tx_begin(&tx)
+			container.tx_stage_add(&tx, &p.inv, 1052, 1, false)
+			local _ok: bool = container.tx_commit(&tx)
+			s.dirty_skilling_varps[pid] = 1
+			return true
+		end
+
+		// Processing Make-X menus: 1..7, 9, 10
+		if not ((menu_kind >= skilling.SKILL_MENU_COOK and menu_kind <= skilling.SKILL_MENU_RUNECRAFT)
+			or menu_kind == skilling.SKILL_MENU_SUMMON
+			or menu_kind == skilling.SKILL_MENU_CONSTRUCT) then
+			return false
+		end
+
+		if qty == 0 then qty = 1 end
+		if qty > 28 then qty = 28 end
+
+		local sub: u8 = aux
+		if p.sk_menu_kind == menu_kind and aux == 0 then
+			sub = p.sk_menu_sub
+		end
+
+		// Station proximity check (Chebyshev <= 6) when bound to world coordinates
+		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0
+			and p.sk_menu_kind == menu_kind and (p.sk_menu_x ~= 0 or p.sk_menu_y ~= 0) then
+			if w.players[pid].plane ~= p.sk_menu_plane then
+				return false
+			end
+			local dx: i32 = (w.players[pid].x as i32) - (p.sk_menu_x as i32)
+			if dx < 0 then dx = -dx end
+			local dy: i32 = (w.players[pid].y as i32) - (p.sk_menu_y as i32)
+			if dy < 0 then dy = -dy end
+			if dx > 6 or dy > 6 then
+				return false
+			end
+		end
+
+		local rec: skilling.RecipeDef
+		if not skilling.skill_get_recipe(menu_kind, sub, recipe_idx, &rec) or rec.ok == 0 then
+			return false
+		end
+		if p.cur_lvl[rec.skill_id as u32] < rec.req_lvl then
+			return false
+		end
+
+		p.sk_act_kind   = menu_kind
+		p.sk_act_sub    = sub
+		p.sk_act_recipe = recipe_idx
+		p.sk_act_qty    = qty
+		p.sk_act_cd     = 1
+		return true
+	end
+
+	// Executes one tick-paced Make-X craft step for player `pid` inside sim_step_tick.
+	function step_player_make_x(s: *SimWorld, w: *world.WorldState, pid: u32)
+		local p: *PlayerSim = &s.players[pid]
+		if p.sk_act_kind == 0 or p.sk_act_qty == 0 then
+			return
+		end
+		if p.sk_act_cd > 0 then
+			p.sk_act_cd -= 1
+		end
+		if p.sk_act_cd > 0 then
+			return
+		end
+
+		local rec: skilling.RecipeDef
+		if not skilling.skill_get_recipe(p.sk_act_kind, p.sk_act_sub, p.sk_act_recipe, &rec) or rec.ok == 0 then
+			sim_cancel_skilling(s, pid)
+			return
+		end
+		local sid: u32 = rec.skill_id as u32
+		if sid >= types.SKILL_COUNT or p.cur_lvl[sid] < rec.req_lvl then
+			sim_cancel_skilling(s, pid)
+			return
+		end
+		local tx: container.ContainerTx
+
+		// Runecrafting: converts ALL essence up to qty in one atomic altar craft; XP is per essence (NEVER multiplied!)
+		if p.sk_act_kind == skilling.SKILL_MENU_RUNECRAFT then
+			local ess_id: u32 = rec.in0_id
+			local ess_cnt: u64 = container.container_count(&p.inv, ess_id)
+			if ess_cnt == 0 and ess_id == skilling.ITEM_RUNE_ESSENCE then
+				ess_id = skilling.ITEM_PURE_ESSENCE
+				ess_cnt = container.container_count(&p.inv, ess_id)
+			end
+			local batch: u32 = p.sk_act_qty as u32
+			if ess_cnt < (batch as u64) then
+				batch = ess_cnt as u32
+			end
+			if batch == 0 then
+				sim_cancel_skilling(s, pid)
+				return
+			end
+			local mult: u32 = skilling.skill_rc_multiplier(p.sk_act_recipe, p.cur_lvl[SKILL_RUNECRAFTING] as u32)
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, ess_id, batch)
+			container.tx_stage_add(&tx, &p.inv, rec.out_id, batch * mult, true)
+			if container.tx_commit(&tx) then
+				sim_add_xp(s, pid, SKILL_RUNECRAFTING, rec.xp_award * batch)
+			end
+			sim_cancel_skilling(s, pid)
+			return
+		end
+
+		// Cooking: authentic burn roll
+		if p.sk_act_kind == skilling.SKILL_MENU_COOK then
+			local stop_burn: u32 = 34
+			match p.sk_act_recipe
+			when 0 then stop_burn = 34
+			when 1 then stop_burn = 49
+			when 2 then stop_burn = 58
+			when 3 then stop_burn = 74
+			when 4 then stop_burn = 86
+			when 5 then stop_burn = 94
+			when 6 then stop_burn = 99
+			else stop_burn = 99
+			end
+			local clvl: u32 = p.cur_lvl[SKILL_COOKING] as u32
+			local succeeded: bool = false
+			if clvl >= stop_burn then
+				succeeded = true
+			else
+				local span: u64 = (stop_burn - (rec.req_lvl as u32)) as u64
+				if span == 0 then span = 1 end
+				local delta: u64 = (clvl - (rec.req_lvl as u32)) as u64
+				local thresh: u64 = 128 + ((128 * delta) / span)
+				succeeded = ((rng_next(&p.combat_rng) & 255) as u64) < thresh
+			end
+			local out_item: u32 = skilling.ITEM_BURNT_FISH
+			if succeeded then out_item = rec.out_id end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, rec.in0_id, rec.in0_qty as u32)
+			container.tx_stage_add(&tx, &p.inv, out_item, 1, false)
+			if not container.tx_commit(&tx) then
+				sim_cancel_skilling(s, pid)
+				return
+			end
+			if succeeded and rec.xp_award > 0 then
+				sim_add_xp(s, pid, SKILL_COOKING, rec.xp_award)
+			end
+			p.sk_act_qty -= 1
+			if p.sk_act_qty == 0 then
+				sim_cancel_skilling(s, pid)
+			else
+				local cd: u8 = rec.ticks
+				if cd == 0 then cd = 1 end
+				p.sk_act_cd = cd
+			end
+			return
+		end
+
+		// Smelting: Iron 50% (100% Ring of Forging) & Gold 56 XP with Goldsmith Gauntlets (776)
+		if p.sk_act_kind == skilling.SKILL_MENU_SMELT then
+			if p.sk_act_recipe == 1 then
+				local has_ring: bool = (p.equip_slots[EQUIP_RING].item_id == ITEM_RING_OF_FORGING and p.equip_slots[EQUIP_RING].amount > 0)
+				local ok_iron: bool = era.iron_smelt_succeeds(has_ring, (rng_next(&p.combat_rng) & 0xFFFFFFFF) as u32)
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, rec.in0_id, 1)
+				if ok_iron then
+					container.tx_stage_add(&tx, &p.inv, rec.out_id, 1, false)
+				end
+				if not container.tx_commit(&tx) then
+					sim_cancel_skilling(s, pid)
+					return
+				end
+				if ok_iron then
+					sim_add_xp(s, pid, SKILL_SMITHING, rec.xp_award)
+				end
+			else
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, rec.in0_id, rec.in0_qty as u32)
+				if rec.in1_id ~= 0 and rec.in1_qty > 0 then
+					container.tx_stage_remove(&tx, &p.inv, rec.in1_id, rec.in1_qty as u32)
+				end
+				container.tx_stage_add(&tx, &p.inv, rec.out_id, rec.out_qty as u32, false)
+				if not container.tx_commit(&tx) then
+					sim_cancel_skilling(s, pid)
+					return
+				end
+				local xp_out: u32 = rec.xp_award
+				if p.sk_act_recipe == 4
+					and p.equip_slots[EQUIP_HANDS].item_id == ITEM_GOLDSMITH_GAUNTLETS
+					and p.equip_slots[EQUIP_HANDS].amount > 0 then
+					xp_out = 56
+				end
+				if xp_out > 0 then
+					sim_add_xp(s, pid, SKILL_SMITHING, xp_out)
+				end
+			end
+			p.sk_act_qty -= 1
+			if p.sk_act_qty == 0 then
+				sim_cancel_skilling(s, pid)
+			else
+				local cd: u8 = rec.ticks
+				if cd == 0 then cd = 1 end
+				p.sk_act_cd = cd
+			end
+			return
+		end
+
+		// Summoning pouch infusion: consumes charm + spirit shards + empty pouch (12155) atomically
+		if p.sk_act_kind == skilling.SKILL_MENU_SUMMON then
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, rec.in0_id, rec.in0_qty as u32)
+			container.tx_stage_remove(&tx, &p.inv, rec.in1_id, rec.in1_qty as u32)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_EMPTY_POUCH, 1)
+			container.tx_stage_add(&tx, &p.inv, rec.out_id, rec.out_qty as u32, false)
+			if not container.tx_commit(&tx) then
+				sim_cancel_skilling(s, pid)
+				return
+			end
+			if rec.xp_award > 0 then
+				sim_add_xp(s, pid, SKILL_SUMMONING, rec.xp_award)
+			end
+			p.sk_act_qty -= 1
+			if p.sk_act_qty == 0 then
+				sim_cancel_skilling(s, pid)
+			else
+				local cd: u8 = rec.ticks
+				if cd == 0 then cd = 1 end
+				p.sk_act_cd = cd
+			end
+			return
+		end
+
+		// Generic Make-X (Smithing, Fletching, Crafting, Herblore, Construction)
+		container.tx_begin(&tx)
+		if rec.in0_id ~= 0 and rec.in0_qty > 0 then
+			container.tx_stage_remove(&tx, &p.inv, rec.in0_id, rec.in0_qty as u32)
+		end
+		if rec.in1_id ~= 0 and rec.in1_qty > 0 then
+			container.tx_stage_remove(&tx, &p.inv, rec.in1_id, rec.in1_qty as u32)
+		end
+		if rec.out_id ~= 0 and rec.out_qty > 0 then
+			container.tx_stage_add(&tx, &p.inv, rec.out_id, rec.out_qty as u32, item_is_stackable(s.content, rec.out_id))
+		end
+		if not container.tx_commit(&tx) then
+			sim_cancel_skilling(s, pid)
+			return
+		end
+		if rec.xp_award > 0 then
+			sim_add_xp(s, pid, sid, rec.xp_award)
+		end
+		p.sk_act_qty -= 1
+		if p.sk_act_qty == 0 then
+			sim_cancel_skilling(s, pid)
+		else
+			local cd: u8 = rec.ticks
+			if cd == 0 then cd = 1 end
+			p.sk_act_cd = cd
+		end
+	end
+
+	function pair_match(a: u32, b: u32, x: u32, y: u32): bool
+		return (a == x and b == y) or (a == y and b == x)
+	end
+
+	// Authoritative Item-on-Item handler (Firemaking, Fletching, Crafting, Herblore, Overload).
+	// slots_pk = slot_a | (slot_b << 8).
+	// Returns (1 << 24) on immediate craft, menu_kind | (sub << 8) | (1 << 16) to open Make-X, or 0 if rejected.
+	export function sim_handle_item_on_item(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		slots_pk: u32,
+		item_a: u32,
+		item_b: u32
+	): u32
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return 0
+		end
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 then
+			return 0
+		end
+		local slot_a: u32 = slots_pk & 0xFF
+		local slot_b: u32 = (slots_pk >> 8) & 0xFF
+		if slot_a >= container.INV_SLOTS or slot_b >= container.INV_SLOTS or slot_a == slot_b then
+			return 0
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.inv_slots[slot_a].item_id ~= item_a or p.inv_slots[slot_a].amount == 0 then
+			return 0
+		end
+		if p.inv_slots[slot_b].item_id ~= item_b or p.inv_slots[slot_b].amount == 0 then
+			return 0
+		end
+		local tx: container.ContainerTx
+
+		// 1. Tinderbox (590) + Logs (1511/1521/1519/1515/1513) -> immediate Firemaking
+		if item_a == skilling.ITEM_TINDERBOX or item_b == skilling.ITEM_TINDERBOX then
+			local log_id: u32 = item_b
+			if item_b == skilling.ITEM_TINDERBOX then log_id = item_a end
+			local fm_tier: u8 = 255
+			match log_id
+			when 1511 then fm_tier = 0
+			when 1521 then fm_tier = 1
+			when 1519 then fm_tier = 2
+			when 1515 then fm_tier = 3
+			when 1513 then fm_tier = 4
+			else fm_tier = 255
+			end
+			if fm_tier ~= 255 then
+				local fm_res: skilling.SkillActionResult
+				if not skilling.skill_resolve_firemake(p.cur_lvl[SKILL_FIREMAKING] as u32, fm_tier, &fm_res) or fm_res.ok == 0 then
+					return 0
+				end
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, log_id, 1)
+				if not container.tx_commit(&tx) then
+					return 0
+				end
+				sim_add_xp(s, pid, SKILL_FIREMAKING, fm_res.xp_award)
+				if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+					local xy_pl: u32 = ((w.players[pid].x as u32) & 63) | (((w.players[pid].y as u32) & 63) << 6) | (((w.players[pid].plane as u32) & 3) << 12)
+					local _d: i32 = world.world_spawn_ground_drop(w, skilling.ITEM_ASHES, 1, xy_pl)
+				end
+				return (1 as u32) << 24
+			end
+		end
+
+		// 2. Knife (946) + Logs -> open Fletching Make-X
+		if item_a == skilling.ITEM_KNIFE or item_b == skilling.ITEM_KNIFE then
+			local log_id: u32 = item_b
+			if item_b == skilling.ITEM_KNIFE then log_id = item_a end
+			local tier: u8 = 255
+			match log_id
+			when 1511 then tier = 0
+			when 1521 then tier = 1
+			when 1519 then tier = 2
+			when 1515 then tier = 3
+			when 1513 then tier = 4
+			else tier = 255
+			end
+			if tier ~= 255 then
+				sim_open_skill_menu(s, pid, skilling.SKILL_MENU_FLETCH, tier, 0)
+				return (skilling.SKILL_MENU_FLETCH as u32) | ((tier as u32) << 8) | ((1 as u32) << 16)
+			end
+		end
+
+		// 3. Arrow Shaft (52) + Feather (314) -> Headless Arrows (53, up to 15)
+		if pair_match(item_a, item_b, skilling.ITEM_ARROW_SHAFT, skilling.ITEM_FEATHER) then
+			local c0: u64 = container.container_count(&p.inv, skilling.ITEM_ARROW_SHAFT)
+			local c1: u64 = container.container_count(&p.inv, skilling.ITEM_FEATHER)
+			local cnt: u32 = 15
+			if c0 < (cnt as u64) then cnt = c0 as u32 end
+			if c1 < (cnt as u64) then cnt = c1 as u32 end
+			if cnt == 0 then return 0 end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_ARROW_SHAFT, cnt)
+			container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_FEATHER, cnt)
+			container.tx_stage_add(&tx, &p.inv, skilling.ITEM_HEADLESS_ARROW, cnt, true)
+			if not container.tx_commit(&tx) then return 0 end
+			sim_add_xp(s, pid, SKILL_FLETCHING, cnt)
+			return (1 as u32) << 24
+		end
+
+		// 4. Headless Arrow (53) + Arrowtips (39/40/44) -> Bronze/Iron/Rune arrows (up to 15)
+		if item_a == skilling.ITEM_HEADLESS_ARROW or item_b == skilling.ITEM_HEADLESS_ARROW then
+			local tip_id: u32 = item_b
+			if item_b == skilling.ITEM_HEADLESS_ARROW then tip_id = item_a end
+			local arr_id: u32 = 0
+			local req_lv: u8  = 1
+			local xp15: u32   = 0
+			match tip_id
+			when 39 then arr_id = 882; req_lv = 1;  xp15 = 20
+			when 40 then arr_id = 884; req_lv = 15; xp15 = 38
+			when 44 then arr_id = 892; req_lv = 75; xp15 = 188
+			else arr_id = 0
+			end
+			if arr_id ~= 0 then
+				if p.cur_lvl[SKILL_FLETCHING] < req_lv then return 0 end
+				local c0: u64 = container.container_count(&p.inv, skilling.ITEM_HEADLESS_ARROW)
+				local c1: u64 = container.container_count(&p.inv, tip_id)
+				local cnt: u32 = 15
+				if c0 < (cnt as u64) then cnt = c0 as u32 end
+				if c1 < (cnt as u64) then cnt = c1 as u32 end
+				if cnt == 0 then return 0 end
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_HEADLESS_ARROW, cnt)
+				container.tx_stage_remove(&tx, &p.inv, tip_id, cnt)
+				container.tx_stage_add(&tx, &p.inv, arr_id, cnt, true)
+				if not container.tx_commit(&tx) then return 0 end
+				local xp_g: u32 = (xp15 * cnt) / 15
+				if xp_g < 1 then xp_g = 1 end
+				sim_add_xp(s, pid, SKILL_FLETCHING, xp_g)
+				return (1 as u32) << 24
+			end
+		end
+
+		// 5. Unstrung Shortbow (50/54/60/64/68/72) + Bowstring (1777) -> strung shortbow
+		if item_a == skilling.ITEM_BOWSTRING or item_b == skilling.ITEM_BOWSTRING then
+			local unstrung: u32 = item_b
+			if item_b == skilling.ITEM_BOWSTRING then unstrung = item_a end
+			local bow_id: u32 = 0
+			local req_lv: u8  = 0
+			local bxp: u32    = 0
+			match unstrung
+			when 50 then bow_id = 841; req_lv = 5;  bxp = 5
+			when 54 then bow_id = 843; req_lv = 20; bxp = 17
+			when 60 then bow_id = 849; req_lv = 35; bxp = 33
+			when 64 then bow_id = 853; req_lv = 50; bxp = 50
+			when 68 then bow_id = 857; req_lv = 65; bxp = 68
+			when 72 then bow_id = 861; req_lv = 80; bxp = 83
+			else bow_id = 0
+			end
+			if bow_id ~= 0 then
+				if p.cur_lvl[SKILL_FLETCHING] < req_lv then return 0 end
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, unstrung, 1)
+				container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_BOWSTRING, 1)
+				container.tx_stage_add(&tx, &p.inv, bow_id, 1, false)
+				if not container.tx_commit(&tx) then return 0 end
+				sim_add_xp(s, pid, SKILL_FLETCHING, bxp)
+				return (1 as u32) << 24
+			end
+		end
+
+		// 6. Chisel (1755) + Uncut Gem (1623/1621/1619/1617/1631) -> cut gem
+		if item_a == skilling.ITEM_CHISEL or item_b == skilling.ITEM_CHISEL then
+			local uncut: u32 = item_b
+			if item_b == skilling.ITEM_CHISEL then uncut = item_a end
+			local cut_id: u32 = 0
+			local req_lv: u8  = 0
+			local gxp: u32    = 0
+			match uncut
+			when 1623 then cut_id = 1607; req_lv = 20; gxp = 50
+			when 1621 then cut_id = 1605; req_lv = 27; gxp = 68
+			when 1619 then cut_id = 1603; req_lv = 34; gxp = 85
+			when 1617 then cut_id = 1601; req_lv = 43; gxp = 108
+			when 1631 then cut_id = 1615; req_lv = 55; gxp = 138
+			else cut_id = 0
+			end
+			if cut_id ~= 0 then
+				if p.cur_lvl[SKILL_CRAFTING] < req_lv then return 0 end
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, uncut, 1)
+				container.tx_stage_add(&tx, &p.inv, cut_id, 1, false)
+				if not container.tx_commit(&tx) then return 0 end
+				sim_add_xp(s, pid, SKILL_CRAFTING, gxp)
+				return (1 as u32) << 24
+			end
+		end
+
+		// 7. Needle (1733) + Leather (1741) -> open Crafting Make-X
+		if pair_match(item_a, item_b, skilling.ITEM_NEEDLE, skilling.ITEM_LEATHER) then
+			sim_open_skill_menu(s, pid, skilling.SKILL_MENU_CRAFT, 0, 0)
+			return (skilling.SKILL_MENU_CRAFT as u32) | ((1 as u32) << 16)
+		end
+
+		// 8. Clean Herb (249/257/3000) + Vial of Water (227) -> Unfinished potion
+		if item_a == skilling.ITEM_VIAL_WATER or item_b == skilling.ITEM_VIAL_WATER then
+			local herb_id: u32 = item_b
+			if item_b == skilling.ITEM_VIAL_WATER then herb_id = item_a end
+			local unf_id: u32 = 0
+			local req_lv: u8  = 0
+			match herb_id
+			when 249  then unf_id = 91;   req_lv = 3
+			when 257  then unf_id = 99;   req_lv = 30
+			when 3000 then unf_id = 3004; req_lv = 63
+			else unf_id = 0
+			end
+			if unf_id ~= 0 then
+				if p.cur_lvl[SKILL_HERBLORE] < req_lv then return 0 end
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, herb_id, 1)
+				container.tx_stage_remove(&tx, &p.inv, skilling.ITEM_VIAL_WATER, 1)
+				container.tx_stage_add(&tx, &p.inv, unf_id, 1, false)
+				if not container.tx_commit(&tx) then return 0 end
+				return (1 as u32) << 24
+			end
+		end
+
+		// 9. Unfinished Potion (91/99/3004) + Secondary (221/231/223/6693) -> Finished Potion
+		local pot_out: u32 = 0
+		local pot_in0: u32 = 0
+		local pot_in1: u32 = 0
+		local pot_req: u8  = 0
+		local pot_xp: u32  = 0
+		if pair_match(item_a, item_b, 91, 221) then
+			pot_in0 = 91; pot_in1 = 221; pot_out = 121; pot_req = 3; pot_xp = 25
+		elseif pair_match(item_a, item_b, 99, 231) then
+			pot_in0 = 99; pot_in1 = 231; pot_out = 139; pot_req = 38; pot_xp = 88
+		elseif pair_match(item_a, item_b, 3004, 223) then
+			pot_in0 = 3004; pot_in1 = 223; pot_out = 3026; pot_req = 63; pot_xp = 143
+		elseif pair_match(item_a, item_b, 3004, 6693) then
+			pot_in0 = 3004; pot_in1 = 6693; pot_out = 6687; pot_req = 81; pot_xp = 180
+		elseif pair_match(item_a, item_b, skilling.ITEM_EXTREME_ATK_3, skilling.ITEM_CLEAN_TORSTOL) then
+			// 10. Extreme Attack (15309) + Clean Torstol (269) -> Overload(3) (15333, lvl 96, 1000 XP)
+			pot_in0 = skilling.ITEM_EXTREME_ATK_3
+			pot_in1 = skilling.ITEM_CLEAN_TORSTOL
+			pot_out = skilling.ITEM_OVERLOAD_3
+			pot_req = 96
+			pot_xp  = 1000
+		end
+		if pot_out ~= 0 then
+			if p.cur_lvl[SKILL_HERBLORE] < pot_req then return 0 end
+			container.tx_begin(&tx)
+			container.tx_stage_remove(&tx, &p.inv, pot_in0, 1)
+			container.tx_stage_remove(&tx, &p.inv, pot_in1, 1)
+			container.tx_stage_add(&tx, &p.inv, pot_out, 1, false)
+			if not container.tx_commit(&tx) then return 0 end
+			sim_add_xp(s, pid, SKILL_HERBLORE, pot_xp)
+			return (1 as u32) << 24
+		end
+
+		return 0
+	end
+
+	// Authoritative Item-on-Loc handler (Range, Furnace, Anvil, Altar Bones, RC Ruins, Farming Patch).
+	// slot_xy_pl = slot | (x << 8) | (y << 16) | (plane << 24).
+	export function sim_handle_item_on_loc(
+		s: *SimWorld,
+		w: *world.WorldState,
+		pid: u32,
+		slot_xy_pl: u32,
+		item_id: u32,
+		obj_id: u32
+	): u32
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or item_id == 0 or obj_id == 0 then
+			return 0
+		end
+		if s.players[pid].active == 0 or s.players[pid].dying_ticks > 0 then
+			return 0
+		end
+		local slot: u32 = slot_xy_pl & 0xFF
+		if slot >= container.INV_SLOTS then
+			return 0
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.inv_slots[slot].item_id ~= item_id or p.inv_slots[slot].amount == 0 then
+			return 0
+		end
+		local xy_pl_pk: u32 = (slot_xy_pl >> 8) & 0xFFFFFF
+
+		// 1. Raw Fish + Cooking Range / Fire -> open SKILL_MENU_COOK
+		if obj_id == 114 or obj_id == 2728 or obj_id == 2732 or obj_id == 4172 or obj_id == 12269 or obj_id == 25730 or obj_id == 36973 then
+			if item_id == 317 or item_id == 335 or item_id == 331 or item_id == 377 or item_id == 371 or item_id == 383 or item_id == 15270 then
+				sim_open_skill_menu(s, pid, skilling.SKILL_MENU_COOK, 0, xy_pl_pk)
+				return (skilling.SKILL_MENU_COOK as u32) | ((1 as u32) << 16)
+			end
+		end
+
+		// 2. Ore + Furnace -> open SKILL_MENU_SMELT
+		if obj_id == 45310 or obj_id == 2781 or obj_id == 11666 or obj_id == 26814 or obj_id == 30510 then
+			if item_id == 436 or item_id == 438 or item_id == 440 or item_id == 442 or item_id == 444 or item_id == 447 or item_id == 449 or item_id == 451 or item_id == 453 then
+				sim_open_skill_menu(s, pid, skilling.SKILL_MENU_SMELT, 0, xy_pl_pk)
+				return (skilling.SKILL_MENU_SMELT as u32) | ((1 as u32) << 16)
+			end
+		end
+
+		// 3. Metal Bar + Anvil -> open SKILL_MENU_SMITH with sub_tier = 0..5
+		if obj_id == 2783 or obj_id == 25349 or obj_id == 2782 or obj_id == 4306 then
+			local bar_tier: u8 = 255
+			match item_id
+			when 2349 then bar_tier = 0
+			when 2351 then bar_tier = 1
+			when 2353 then bar_tier = 2
+			when 2359 then bar_tier = 3
+			when 2361 then bar_tier = 4
+			when 2363 then bar_tier = 5
+			else bar_tier = 255
+			end
+			if bar_tier ~= 255 then
+				sim_open_skill_menu(s, pid, skilling.SKILL_MENU_SMITH, bar_tier, xy_pl_pk)
+				return (skilling.SKILL_MENU_SMITH as u32) | ((bar_tier as u32) << 8) | ((1 as u32) << 16)
+			end
+		end
+
+		// 4. Bones + Altar -> 3.5x Prayer XP offering (Bones 18 XP, Dragon Bones 252 XP!)
+		if obj_id == 36972 or obj_id == 409 or obj_id == 411 or obj_id == 2640 or (obj_id >= 13197 and obj_id <= 13199) then
+			local altar_xp: u32 = 0
+			if item_id == ITEM_BONES then
+				altar_xp = 18
+			elseif item_id == ITEM_DRAGON_BONES then
+				altar_xp = 252
+			end
+			if altar_xp > 0 then
+				local tx: container.ContainerTx
+				container.tx_begin(&tx)
+				container.tx_stage_remove(&tx, &p.inv, item_id, 1)
+				if not container.tx_commit(&tx) then
+					return 0
+				end
+				local nl: u8 = sim_add_xp(s, pid, SKILL_PRAYER, altar_xp)
+				p.pray.max_points = nl
+				if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+					w.players[pid].pray_max = nl
+				end
+				return (1 as u32) << 24
+			end
+		end
+
+		// 5. Rune/Pure Essence + Runecrafting Ruins (2452..2462, 2478..2488) -> open SKILL_MENU_RUNECRAFT
+		if (obj_id >= 2452 and obj_id <= 2462) or (obj_id >= 2478 and obj_id <= 2488) then
+			if item_id == skilling.ITEM_RUNE_ESSENCE or item_id == skilling.ITEM_PURE_ESSENCE then
+				local rc_sub: u8 = 0
+				if obj_id >= 2452 and obj_id <= 2457 then
+					rc_sub = (obj_id - 2452) as u8
+				end
+				sim_open_skill_menu(s, pid, skilling.SKILL_MENU_RUNECRAFT, rc_sub, xy_pl_pk)
+				return (skilling.SKILL_MENU_RUNECRAFT as u32) | ((rc_sub as u32) << 8) | ((1 as u32) << 16)
+			end
+		end
+
+		// 6. Seed / Compost / Cure + Farming Patch -> immediate Farming action
+		if (obj_id >= 8150 and obj_id <= 8153) or (obj_id >= 8550 and obj_id <= 8557) or (obj_id >= 7847 and obj_id <= 7850) then
+			local patch_idx: u32 = obj_id & 3
+			local act: u8 = 255
+			local ridx: u8 = 0
+			match item_id
+			when 5318 then act = 0; ridx = 0
+			when 5291 then act = 0; ridx = 1
+			when 5295 then act = 0; ridx = 2
+			when 5304 then act = 0; ridx = 3
+			when 6032 then act = 1; ridx = 0
+			when 6034 then act = 2; ridx = 0
+			when 6036 then act = 3; ridx = 0
+			else act = 255
+			end
+			if act ~= 255 then
+				if execute_farm_action(s, pid, patch_idx, act, ridx) then
+					return (1 as u32) << 24
+				end
+				return 0
+			end
+		end
+
+		return 0
+	end
+
+	// Authoritative Thieving handler (Pickpocketing & Stalls, stun_ticks=7 on fail).
+	export function sim_handle_thieving(s: *SimWorld, w: *world.WorldState, pid: u32, target_tier: u8): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.active == 0 or p.dying_ticks > 0 or p.stun_ticks > 0 then
+			return false
+		end
+		local res: skilling.SkillActionResult
+		if not skilling.skill_resolve_thieving(p.cur_lvl[SKILL_THIEVING] as u32, target_tier, (rng_next(&p.combat_rng) & 0xFF) as u8, &res) or res.ok == 0 then
+			return false
+		end
+		if res.success ~= 0 then
+			if res.produce_item_id ~= 0 and res.produce_amount > 0 then
+				local tx: container.ContainerTx
+				container.tx_begin(&tx)
+				container.tx_stage_add(&tx, &p.inv, res.produce_item_id, res.produce_amount, item_is_stackable(s.content, res.produce_item_id))
+				if not container.tx_commit(&tx) then
+					return false
+				end
+			end
+			if res.xp_award > 0 then
+				sim_add_xp(s, pid, SKILL_THIEVING, res.xp_award)
+			end
+			return true
+		end
+		p.stun_ticks = res.respawn_ticks as u8
+		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.players[pid].hp_cur > 1 then
+			w.players[pid].hp_cur -= 1
+			p.cur_lvl[SKILL_HITPOINTS] = w.players[pid].hp_cur
+			s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+		end
+		return true
+	end
+
+	// Authoritative Agility obstacle/course handler.
+	export function sim_handle_agility(s: *SimWorld, w: *world.WorldState, pid: u32, obstacle_tier: u8): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.active == 0 or p.dying_ticks > 0 then
+			return false
+		end
+		local res: skilling.SkillActionResult
+		if not skilling.skill_resolve_agility(p.cur_lvl[SKILL_AGILITY] as u32, obstacle_tier, &res) or res.ok == 0 then
+			return false
+		end
+		if res.xp_award > 0 then
+			sim_add_xp(s, pid, SKILL_AGILITY, res.xp_award)
+		end
+		return true
+	end
+
+	// Authoritative Hunter snaring / box trapping handler.
+	export function sim_handle_hunter(s: *SimWorld, w: *world.WorldState, pid: u32, trap_tier: u8): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.active == 0 or p.dying_ticks > 0 then
+			return false
+		end
+		local res: skilling.SkillActionResult
+		if not skilling.skill_resolve_hunter(p.cur_lvl[SKILL_HUNTER] as u32, trap_tier, (rng_next(&p.combat_rng) & 0xFF) as u8, &res) or res.ok == 0 then
+			return false
+		end
+		if res.success ~= 0 then
+			if res.produce_item_id ~= 0 and res.produce_amount > 0 then
+				local tx: container.ContainerTx
+				container.tx_begin(&tx)
+				container.tx_stage_add(&tx, &p.inv, res.produce_item_id, res.produce_amount, item_is_stackable(s.content, res.produce_item_id))
+				if not container.tx_commit(&tx) then
+					return false
+				end
+			end
+			if res.xp_award > 0 then
+				sim_add_xp(s, pid, SKILL_HUNTER, res.xp_award)
+			end
+		end
+		return true
+	end
+
+	// Authoritative Choking Ivy Woodcutting handler (Sep 2009: Lvl 68 WC, 333 XP, zero item).
+	export function sim_handle_choking_ivy(s: *SimWorld, w: *world.WorldState, pid: u32): bool
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.active == 0 or p.dying_ticks > 0 then
+			return false
+		end
+		local res: skilling.SkillActionResult
+		if not skilling.skill_resolve_choking_ivy(p.cur_lvl[SKILL_WOODCUTTING] as u32, (rng_next(&p.combat_rng) & 0xFF) as u8, &res) or res.ok == 0 then
+			return false
+		end
+		if res.success ~= 0 and res.xp_award > 0 then
+			sim_add_xp(s, pid, SKILL_WOODCUTTING, res.xp_award)
+		end
+		return true
+	end
+
 	// Rolls the 2009 weighted Goblin drop table and commits the drop to player inventory.
 	function spawn_npc_floor_drops(s: *SimWorld, w: *world.WorldState, nidx: u32, killer_pid: u32)
 		if w == (0 as *world.WorldState) or nidx >= world.MAX_NPCS then
@@ -2912,6 +4274,32 @@ region text
 			w.npcs[nidx].target_player = 0
 			w.npcs[nidx].flags = (killer_pid & 0xF) as u16
 			w.npc_freeze_until[nidx] = w.tick_count + (NPC_DYING_TICKS as u64) + 1
+		end
+		// Slayer kill progression & streak points
+		if killer_pid >= 1 and killer_pid < SIM_MAX_PLAYERS and s.players[killer_pid].active ~= 0 then
+			local kp: *PlayerSim = &s.players[killer_pid]
+			if kp.slayer_rem > 0 and kp.slayer_npc == s.npcs[nidx].npc_type then
+				local sl_xp: u32 = s.npcs[nidx].hp_max as u32
+				if sl_xp < 1 then sl_xp = 1 end
+				sim_add_xp(s, killer_pid, SKILL_SLAYER, sl_xp)
+				kp.slayer_rem -= 1
+				if kp.slayer_rem == 0 then
+					kp.slayer_npc = 0
+					if kp.slayer_streak < 255 then
+						kp.slayer_streak += 1
+					end
+					local pts: u32 = 10
+					if (kp.slayer_streak % 50) == 0 then
+						pts = 150
+					elseif (kp.slayer_streak % 10) == 0 then
+						pts = 50
+					end
+					local tot_pts: u32 = (kp.slayer_points as u32) + pts
+					if tot_pts > 65535 then tot_pts = 65535 end
+					kp.slayer_points = tot_pts as u16
+				end
+				s.dirty_skilling_varps[killer_pid] = 1
+			end
 		end
 	end
 
@@ -3134,6 +4522,10 @@ region text
 		tp.poison_dmg  = 0
 		tp.poison_cd   = 0
 		tp.poison_hits = 0
+		tp.overload_ticks = 0
+		tp.overload_hits  = 0
+		tp.stun_ticks     = 0
+		sim_cancel_skilling(s, pid)
 		if w ~= (0 as *world.WorldState) then
 			w.players[pid].steps.count = 0
 			w.players[pid].steps.head  = 0
@@ -3498,7 +4890,10 @@ region text
 		minp.turmoil_atk_bonus = turm_atk
 		minp.turmoil_str_bonus = turm_str
 		minp.void_melee        = 0
-		if p.equip_slots[EQUIP_HEAD].item_id == ITEM_SLAYER_HELM and p.equip_slots[EQUIP_HEAD].amount > 0 then
+		if p.equip_slots[EQUIP_HEAD].item_id == ITEM_SLAYER_HELM
+			and p.equip_slots[EQUIP_HEAD].amount > 0
+			and p.slayer_rem > 0
+			and p.slayer_npc == s.npcs[nidx].npc_type then
 			minp.slayer_mask = 1
 		else
 			minp.slayer_mask = 0
@@ -3870,6 +5265,7 @@ region text
 			w.players[pid].steps.head  = 0
 			p.target_npc = 0
 			p.pending_spell = 0
+			sim_cancel_skilling(s, pid)
 			if cres.magic_xp > 0 then
 				sim_add_xp(s, pid, SKILL_MAGIC, cres.magic_xp as u32)
 			end
@@ -3950,6 +5346,7 @@ region text
 			return false
 		end
 
+		sim_cancel_skilling(s, pid)
 		s.aoe_hit_count = 0
 		local sink: HitSink
 		sink.buf = &s.aoe_hits[0]
@@ -3978,6 +5375,21 @@ region text
 		sink.buf   = out_hits
 		sink.count = 0
 		sink.cap   = max_hits
+
+		// 0. Step depleted world resource nodes (respawn_cd -> 0 restores node and marks res_dirty_mask)
+		local rni: u32 = 0
+		while rni < SIM_MAX_RES_NODES do
+			if s.res_nodes[rni].active ~= 0 then
+				if s.res_nodes[rni].respawn_cd > 0 then
+					s.res_nodes[rni].respawn_cd -= 1
+				end
+				if s.res_nodes[rni].respawn_cd == 0 then
+					s.res_nodes[rni].active = 0
+					s.res_dirty_mask = s.res_dirty_mask | ((1 as u64) << (rni as u64))
+				end
+			end
+			rni += 1
+		end
 
 		// 1. Step player dying/respawn, prayer drain, cooldowns, regen, poison, and combat per active player
 		local pid: u32 = 1
@@ -4061,6 +5473,122 @@ region text
 					if p.food_cd > 0 then p.food_cd -= 1 end
 					if p.potion_cd > 0 then p.potion_cd -= 1 end
 					if p.combat_timer > 0 then p.combat_timer -= 1 end
+					if p.stun_ticks > 0 then p.stun_ticks -= 1 end
+
+					// Agility run-energy bonus (strictly no-op when cur_lvl[SKILL_AGILITY] <= 1!)
+					if p.cur_lvl[SKILL_AGILITY] > 1 and w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.players[pid].run_energy < 100 then
+						if w.players[pid].run_enabled == 0 or w.players[pid].steps.head >= w.players[pid].steps.count then
+							local r_acc: u32 = (p.run_regen_rem as u32) + ((p.cur_lvl[SKILL_AGILITY] - 1) as u32)
+							while r_acc >= 100 do
+								r_acc -= 100
+								if w.players[pid].run_energy < 100 then
+									w.players[pid].run_energy += 1
+								end
+							end
+							p.run_regen_rem = r_acc as u8
+						end
+					end
+
+					// Overload (Dec 2009 1..99 HP scale: 5 hits of 10 HP every 2 ticks, refresh every 25 ticks, +50 HP on expiry)
+					if p.overload_ticks > 0 then
+						p.overload_ticks -= 1
+						local elapsed: u32 = 500 - (p.overload_ticks as u32)
+						if p.overload_hits > 0 and (elapsed % 2) == 1 then
+							p.overload_hits -= 1
+							local cur_h: u32 = p.cur_lvl[SKILL_HITPOINTS] as u32
+							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+								cur_h = w.players[pid].hp_cur as u32
+							end
+							local odmg: u32 = 10
+							if odmg > cur_h then odmg = cur_h end
+							local new_h: u32 = cur_h - odmg
+							p.cur_lvl[SKILL_HITPOINTS] = new_h as u8
+							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+								w.players[pid].hp_cur = new_h as u8
+							end
+							s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+							local oev: CombatHitEvent
+							oev.attacker_pid = 0
+							oev.target_kind  = TARGET_KIND_PLAYER
+							oev.target_idx   = pid as u8
+							oev.dmg          = odmg as u16
+							oev.target_hp    = new_h as u16
+							oev.hit_type     = combat.HIT_TYPE_NORMAL as u8
+							oev.flags        = 0
+							oev.hp_max       = p.base_lvl[SKILL_HITPOINTS] as u16
+							if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+								oev.hp_max = w.players[pid].hp_max as u16
+							end
+							emit_hit(&sink, &oev)
+							if new_h == 0 then
+								kill_player(s, w, pid, &sink)
+							end
+						end
+						if p.dying_ticks == 0 then
+							if p.overload_ticks > 0 and (p.overload_ticks % 25) == 0 then
+								apply_overload_boosts(s, pid)
+							elseif p.overload_ticks == 0 then
+								if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+									heal_player_capped(s, w, pid, 50)
+								else
+									local hcap: u32 = p.base_lvl[SKILL_HITPOINTS] as u32
+									local hcur: u32 = p.cur_lvl[SKILL_HITPOINTS] as u32
+									if hcur < hcap then
+										local nh: u32 = hcur + 50
+										if nh > hcap then nh = hcap end
+										p.cur_lvl[SKILL_HITPOINTS] = nh as u8
+										s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_HITPOINTS)
+									end
+								end
+								if p.cur_lvl[SKILL_ATTACK] > p.base_lvl[SKILL_ATTACK] then
+									p.cur_lvl[SKILL_ATTACK] = p.base_lvl[SKILL_ATTACK]
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_ATTACK)
+								end
+								if p.cur_lvl[SKILL_STRENGTH] > p.base_lvl[SKILL_STRENGTH] then
+									p.cur_lvl[SKILL_STRENGTH] = p.base_lvl[SKILL_STRENGTH]
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_STRENGTH)
+								end
+								if p.cur_lvl[SKILL_DEFENCE] > p.base_lvl[SKILL_DEFENCE] then
+									p.cur_lvl[SKILL_DEFENCE] = p.base_lvl[SKILL_DEFENCE]
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_DEFENCE)
+								end
+								if p.cur_lvl[SKILL_RANGED] > p.base_lvl[SKILL_RANGED] then
+									p.cur_lvl[SKILL_RANGED] = p.base_lvl[SKILL_RANGED]
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_RANGED)
+								end
+								if p.cur_lvl[SKILL_MAGIC] > p.base_lvl[SKILL_MAGIC] then
+									p.cur_lvl[SKILL_MAGIC] = p.base_lvl[SKILL_MAGIC]
+									s.dirty_skills[pid] = s.dirty_skills[pid] | ((1 as u32) << SKILL_MAGIC)
+								end
+							end
+						end
+					end
+
+					// Summoning familiar countdown & Bunyip passive heal (+2 HP every 25 ticks)
+					if p.dying_ticks == 0 and p.familiar_id ~= 0 then
+						if p.familiar_ticks > 0 then
+							p.familiar_ticks -= 1
+							if p.familiar_id == (era.FAMILIAR_BUNYIP as u16) and (p.familiar_ticks % 25) == 0 then
+								heal_player_capped(s, w, pid, 2)
+							end
+							if p.familiar_ticks == 0 then
+								p.familiar_id = 0
+								s.dirty_skilling_varps[pid] = 1
+							end
+						else
+							p.familiar_id = 0
+							s.dirty_skilling_varps[pid] = 1
+						end
+					end
+
+					// Tick-paced Make-X crafting loop (cancelled on movement, combat, or stun)
+					if p.dying_ticks == 0 and p.sk_act_kind ~= 0 and p.sk_act_qty > 0 then
+						if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 and w.players[pid].steps.head < w.players[pid].steps.count then
+							sim_cancel_skilling(s, pid)
+						elseif p.stun_ticks == 0 and p.target_npc == 0 then
+							step_player_make_x(s, w, pid)
+						end
+					end
 
 					// Special attack energy regen (+100 every 50 ticks up to 1000)
 					if p.spec_energy < 1000 then
@@ -4477,6 +6005,9 @@ region text
 								local rf: u64 = rng_next(&s.players[pid].combat_rng)
 								farming.farming_advance_cycle(&s.players[pid].farm[fi], (rf & 0xFF) as u8)
 								wi += 1
+							end
+							if wins > 0 then
+								s.dirty_skilling_varps[pid] = 1
 							end
 						end
 						fi += 1
