@@ -225,6 +225,61 @@ region text
 			return 27
 		end
 
+		// ---- 3b. Authoritative Shops (Live Wire + General Store + Specialist Bob + Restock) ----
+		// Open Lumbridge General Store (shop 0) on c1's live connection and buy 5x Air runes over TCP + Noise_XX!
+		local p1_pid: u32 = c1.local_pid as u32
+		local coins_before_sh: u64 = cont.container_count(&p1.inv, gameplay.ITEM_COINS)
+		r.conns[0].shop_open = 1 // shop_id 0 + 1
+		if not netc.net_client_send_shop_op(c1, 1, 0, 13, 5, 556) then
+			return 57
+		end
+		pump_pair(c1, c2, r, now_ns + 41_000_000)
+		if sim.shops[0].slots[13].cur_stock ~= 295 or cont.container_count(&p1.inv, 556) < 5 then
+			return 58
+		end
+		if cont.container_count(&p1.inv, gameplay.ITEM_COINS) ~= coins_before_sh - 20 then
+			return 59
+		end
+		// Sell 1x Air rune back to General Store over TCP -> 40% of 4 = 1 gp min, stock 295 -> 296
+		local air_slot: u8 = 0
+		local asi: u32 = 0
+		while asi < cont.INV_SLOTS do
+			if p1.inv_slots[asi as usize].item_id == 556 and p1.inv_slots[asi as usize].amount > 0 then
+				air_slot = asi as u8
+				break
+			end
+			asi += 1
+		end
+		if not netc.net_client_send_shop_op(c1, 2, 0, air_slot, 1, 556) then
+			return 60
+		end
+		pump_pair(c1, c2, r, now_ns + 41_500_000)
+		if sim.shops[0].slots[13].cur_stock ~= 296 then
+			return 61
+		end
+		// Close shop over wire -> clears server shop_open session
+		if not netc.net_client_send_shop_op(c1, 0, 0, 0, 0, 0) then
+			return 62
+		end
+		pump_pair(c1, c2, r, now_ns + 41_800_000)
+		if r.conns[0].shop_open ~= 0 then
+			return 63
+		end
+		// Specialist shop (Bob's Brilliant Axes, shop 1) MUST reject Air runes, but allow buying Iron hatchet (slot 1, 56 gp)
+		local sold_n: u32 = 0
+		local sold_gp: u32 = 0
+		if gameplay.sim_shop_sell(sim, p1_pid, (1 as u32) | ((air_slot as u32) << 8) | (1 << 16), 556, &sold_n, &sold_gp) then
+			return 64
+		end
+		local bought_n: u32 = 0
+		local bought_c: u32 = 0
+		if not gameplay.sim_shop_buy(sim, p1_pid, (1 as u32) | (1 << 8) | (1 << 16), &bought_n, &bought_c) or bought_n ~= 1 or bought_c ~= 56 then
+			return 65
+		end
+		if sim.shops[1].slots[1].cur_stock ~= 7 then
+			return 66
+		end
+
 		// ---- 4. Live Prayer Toggle (Mutual Exclusion & Invalid Guard) + Melee Combat -> Kill, Broadcast & Respawn ----
 		// Toggle Protect from Melee (book=0, prayer_idx=19)
 		if not netc.net_client_send_toggle_prayer(c1, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MELEE as u8) then
@@ -364,6 +419,19 @@ region text
 		end
 		persist.persist_close(&ps2)
 		osfs.unlink(save_path)
+
+		// ---- 5b. Verify Shop Restock Tick ran during combat/respawn (>= 50 ticks -> Bob's Iron hatchet 7 -> 8) ----
+		if sim.shops[1].slots[1].cur_stock ~= 8 then
+			local rtk: u32 = 0
+			local sh_hits: [16]gameplay.CombatHitEvent
+			while rtk < 50 do
+				local _hc: u32 = gameplay.sim_step_tick(sim, w, &sh_hits[0], 16)
+				rtk += 1
+			end
+			if sim.shops[1].slots[1].cur_stock ~= 8 then
+				return 67
+			end
+		end
 
 		// ---- 6. Hostile Infinite-Loop Kahlua Fuel-Trap Safety Test ----
 		local hostile: *const u8 = "return { on_talk_cook = function(s,e,m,f) while true do end end }"

@@ -16,6 +16,7 @@ export const MODAL_CHAR_CREATE: u8 = 4
 export const MODAL_SKILL_GUIDE: u8 = 5
 export const MODAL_MAKE_X: u8      = 6
 export const MODAL_DISPLAY: u8     = 7
+export const MODAL_SHOP: u8        = 8
 
 const SKILL_MENU_COOK: u8      = 1
 const SKILL_MENU_SMELT: u8     = 2
@@ -77,7 +78,8 @@ export struct UiState
 	guide_subtab:          u8
 	res_preset:            u8
 	fullscreen:            u8
-	_pad_ui:               [2]u8
+	shop_sel_slot:         u8
+	shop_qty_mode:         u8
 end
 const assert(sizeof(UiState) == 40)
 const assert(alignof(UiState) == 4)
@@ -572,8 +574,8 @@ region text
 		u.guide_subtab = 0
 		u.res_preset = 0
 		u.fullscreen = 0
-		u._pad_ui[0] = 0
-		u._pad_ui[1] = 0
+		u.shop_sel_slot = 0
+		u.shop_qty_mode = 0
 	end
 
 	export function ui_res_preset_wh(preset: u8, out_w: *u32, out_h: *u32): bool
@@ -617,7 +619,7 @@ region text
 		when 1321, 1323, 1325, 1329, 1331, 1333, 14484 then return WCAT_SCIMITAR
 		when 1205, 1215, 5698, 1277 then return WCAT_DAGGER
 		when 4151 then return WCAT_WHIP
-		when 1351, 1265 then return WCAT_MACE
+		when 1351, 1349, 1353, 1355, 1357, 1359, 1265, 1267, 1269, 1273, 1271, 1275 then return WCAT_MACE
 		when 1381, 1383, 1385, 1387, 4675 then return WCAT_STAFF
 		when 841, 843, 849, 853, 857, 861 then return WCAT_BOW
 		when 9185 then return WCAT_CROSSBOW
@@ -5472,6 +5474,222 @@ region text
 		return UI_ACT_NONE
 	end
 
+	function shop_modal_rect(hud: *const swfb.HudLayout, out: *Rect): bool
+		if not centered_modal_rect(hud, 460, 310, out) then
+			return false
+		end
+		// Keep right-hand Tab 3 Inventory 100% uncovered even at 765x503 so players can click items to sell!
+		local panel_x: i32 = hud.panel_x as i32
+		if panel_x > 0 and out.x + out.w > panel_x - 6 then
+			local nx: i32 = panel_x - 6 - out.w
+			if nx < 8 then nx = 8 end
+			out.x = nx
+		end
+		return true
+	end
+
+	function shop_title_for_id(shop_id: u8): *const u8
+		match shop_id
+		when 0 then return "Lumbridge General Store"
+		when 1 then return "Bob's Brilliant Axes"
+		when 2 then return "Varrock General Store"
+		when 3 then return "Al Kharid General Store"
+		when 4 then return "Draynor Market"
+		when 5 then return "Mikasi's Magic Supplies"
+		else return "General Store"
+		end
+	end
+
+	function shop_qty_from_mode(mode: u8): u8
+		match mode
+		when 1 then return 5
+		when 2 then return 10
+		when 3 then return 50
+		else return 1
+		end
+	end
+
+	function draw_modal_shop(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local r: Rect
+		if not shop_modal_rect(hud, &r) then
+			return
+		end
+		local has_atlas: bool = bank ~= nil and bank.ui_atlas_count > 0
+		local fp11: *const rs578.Rs578Font = ui_font_p11(bank)
+		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
+		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
+		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
+		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
+
+		local sid: u8 = 0
+		if nc ~= nil then sid = nc.shop_id end
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 24, r.y + 2), assets.assets_pack_wh(r.w - 56, 24), shop_title_for_id(sid), COL_TEXT_GOLD)
+
+		if has_atlas then
+			local _cl: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 831, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18))
+		else
+			draw_btn(fb, r.x + r.w - 26, r.y + 5, 20, 18, COL_BTN_CRIMSON)
+			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
+		end
+		draw_stone_divider(fb, bank, r.x + 4, r.y + 27, r.w - 8)
+
+		// 6x4 grid of 24 authoritative shop slots
+		local gx: i32 = r.x + 12
+		local gy: i32 = r.y + 32
+		local gw: i32 = r.w - 24
+		local gh: i32 = r.h - 94
+		local cell_w: i32 = gw / 6
+		local cell_h: i32 = gh / 4
+		local sel: u32 = ui.shop_sel_slot as u32
+		if sel >= 24 then sel = 0 end
+		if cell_w >= 8 and cell_h >= 8 then
+			local slot: u32 = 0
+			while slot < 24 do
+				local col: i32 = (slot % 6) as i32
+				local row: i32 = (slot / 6) as i32
+				local sx: i32 = gx + col * cell_w + 2
+				local sy: i32 = gy + row * cell_h + 2
+				local sw: i32 = cell_w - 4
+				local sh: i32 = cell_h - 4
+				local drew_box: bool = false
+				if has_atlas and sw >= 36 and sh >= 36 then
+					drew_box = assets.assets_blit_ui_sprite_centered(fb, bank, 1454, assets.assets_pack_xy(sx, sy), assets.assets_pack_wh(sw, sh))
+				end
+				if not drew_box then
+					swfb.draw_rect_filled(fb, sx, sy, sw, sh, COL_SLOT_BG)
+					swfb.draw_rect_outline(fb, sx, sy, sw, sh, COL_BORDER)
+				end
+				if nc ~= nil and nc.shop_item_id[slot as usize] > 0 then
+					local iid: u32 = nc.shop_item_id[slot as usize]
+					local stk: u32 = nc.shop_stock[slot as usize]
+					local bp: u32  = nc.shop_buy_price[slot as usize]
+					draw_item_in_slot(fb, bank, iid, sx, sy, assets.assets_pack_wh(sw, sh))
+					draw_stack_count(fb, bank, sx + 4, sy + 3, stk)
+					// Show compact gp price at bottom-left of each slot
+					assets.assets_draw_u32(fb, fp11, sx + 4, sy + sh - 13, bp, COL_TEXT_GOLD)
+				end
+				if slot == sel then
+					swfb.draw_rect_outline(fb, sx, sy, sw, sh, COL_TEXT_GOLD)
+				end
+				slot += 1
+			end
+		end
+
+		// Info bar (selected item price & sell hint)
+		local info_y: i32 = r.y + r.h - 58
+		swfb.draw_rect_filled(fb, r.x + 10, info_y, r.w - 20, 18, COL_PANEL_MID)
+		local info_ty: i32 = assets.assets_center_y(fp11, info_y, 18)
+		if nc ~= nil and nc.shop_item_id[sel as usize] > 0 then
+			assets.assets_draw_text(fb, fp11, r.x + 16, info_ty, "Price:", COL_TEXT_MUTED)
+			local px: i32 = r.x + 56
+			assets.assets_draw_u32(fb, fp11, px, info_ty, nc.shop_buy_price[sel as usize], COL_TEXT_GOLD)
+			px += assets.assets_measure_u32(fp11, nc.shop_buy_price[sel as usize])
+			assets.assets_draw_text(fb, fp11, px + 4, info_ty, "gp  |  Click inv item to sell", COL_TEXT_WHITE)
+		else
+			assets.assets_draw_text(fb, fp11, r.x + 16, info_ty, "Select an item to buy, or click an inventory item to sell.", COL_TEXT_MUTED)
+		end
+
+		// Bottom action buttons: [Buy 1] [Buy 5] [Buy 10] [Buy 50] [Value]
+		local btn_y: i32 = r.y + r.h - 34
+		local btn_h: i32 = 24
+		local bw: i32 = (r.w - 44) / 5
+		local bi: i32 = 0
+		while bi < 5 do
+			local bx: i32 = r.x + 10 + bi * (bw + 6)
+			local bg: u32 = COL_BTN_BG
+			if bi < 4 and ui.shop_qty_mode == (bi as u8) then bg = COL_BTN_ACTIVE end
+			draw_btn(fb, bx, btn_y, bw, btn_h, bg)
+			local lbl: *const u8 = "Value"
+			if bi == 0 then lbl = "Buy 1"
+			elseif bi == 1 then lbl = "Buy 5"
+			elseif bi == 2 then lbl = "Buy 10"
+			elseif bi == 3 then lbl = "Buy 50"
+			end
+			ui_text_centered(fb, bank, assets.assets_pack_xy(bx, btn_y), assets.assets_pack_wh(bw, btn_h), lbl, COL_TEXT_GOLD)
+			bi += 1
+		end
+	end
+
+	function click_modal_shop(hud: *const swfb.HudLayout, mx: i32, my: i32, mouse_xy: u64, nc: *netc.NetClient, ui: *UiState): bool
+		local r: Rect
+		if not shop_modal_rect(hud, &r) then
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		// Close [X] button
+		if pt_in_rect(mx, my, r.x + r.w - 26, r.y + 5, 20, 18) then
+			if is_online(nc) then
+				netc.net_client_send_shop_op(nc, 0, nc.shop_id, 0, 0, 0)
+			end
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		// Outside modal: allow clicking Tab 3 inventory items directly to sell!
+		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) then
+			local inv_slot: u8 = 0
+			local inv_iid: u32 = ui_inv_item_at(hud, mouse_xy, nc as *const netc.NetClient, &inv_slot)
+			if inv_iid ~= 0 then
+				if is_online(nc) then
+					local sqty: u8 = shop_qty_from_mode(ui.shop_qty_mode)
+					netc.net_client_send_shop_op(nc, 2, nc.shop_id, inv_slot, sqty, inv_iid)
+				end
+				return true
+			end
+			if is_online(nc) then
+				netc.net_client_send_shop_op(nc, 0, nc.shop_id, 0, 0, 0)
+			end
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		// 6x4 shop grid clicks: first click selects, second click on same slot buys active qty
+		local gx: i32 = r.x + 12
+		local gy: i32 = r.y + 32
+		local gw: i32 = r.w - 24
+		local gh: i32 = r.h - 94
+		local cell_w: i32 = gw / 6
+		local cell_h: i32 = gh / 4
+		if cell_w >= 8 and cell_h >= 8 and pt_in_rect(mx, my, gx, gy, cell_w * 6, cell_h * 4) then
+			local col: i32 = (mx - gx) / cell_w
+			local row: i32 = (my - gy) / cell_h
+			if col >= 0 and col < 6 and row >= 0 and row < 4 then
+				local sidx: u8 = (row * 6 + col) as u8
+				if ui.shop_sel_slot == sidx and is_online(nc) and nc.shop_item_id[sidx as usize] > 0 then
+					local bqty: u8 = shop_qty_from_mode(ui.shop_qty_mode)
+					netc.net_client_send_shop_op(nc, 1, nc.shop_id, sidx, bqty, nc.shop_item_id[sidx as usize])
+				else
+					ui.shop_sel_slot = sidx
+				end
+			end
+			return true
+		end
+		// Bottom action bar: [Buy 1] [Buy 5] [Buy 10] [Buy 50] [Value]
+		local btn_y: i32 = r.y + r.h - 34
+		local btn_h: i32 = 24
+		local bw: i32 = (r.w - 44) / 5
+		local bi: i32 = 0
+		while bi < 5 do
+			local bx: i32 = r.x + 10 + bi * (bw + 6)
+			if pt_in_rect(mx, my, bx, btn_y, bw, btn_h) then
+				local sidx: u8 = ui.shop_sel_slot
+				if sidx >= 24 then sidx = 0 end
+				if bi < 4 then
+					ui.shop_qty_mode = bi as u8
+					if is_online(nc) and nc.shop_item_id[sidx as usize] > 0 then
+						local bqty: u8 = shop_qty_from_mode(bi as u8)
+						netc.net_client_send_shop_op(nc, 1, nc.shop_id, sidx, bqty, nc.shop_item_id[sidx as usize])
+					end
+				else
+					if is_online(nc) and nc.shop_item_id[sidx as usize] > 0 then
+						netc.net_client_send_shop_op(nc, 3, nc.shop_id, sidx, 1, nc.shop_item_id[sidx as usize])
+					end
+				end
+				return true
+			end
+			bi += 1
+		end
+		return true
+	end
+
 	export function ui_draw_modal(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		if fb == nil or hud == nil or ui == nil or ui.modal_kind == MODAL_NONE then
 			return
@@ -5489,6 +5707,8 @@ region text
 			draw_modal_make_x(fb, hud, nc, bank, ui)
 		when MODAL_DISPLAY then
 			draw_modal_display(fb, hud, bank, ui)
+		when MODAL_SHOP then
+			draw_modal_shop(fb, hud, nc, bank, ui)
 		else
 			return
 		end
@@ -5628,6 +5848,8 @@ region text
 		when MODAL_DISPLAY then
 			local _da: u32 = ui_click_display_modal(hud, mouse_xy, ui)
 			return true
+		when MODAL_SHOP then
+			return click_modal_shop(hud, mx, my, mouse_xy, nc, ui)
 		else
 			ui.modal_kind = MODAL_NONE
 			return true

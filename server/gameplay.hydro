@@ -26,6 +26,29 @@ export const SIM_MAX_NPCS: u32      = 64
 export const SIM_BANK_SLOTS: u32    = 32
 export const SIM_FARM_PATCHES: u32  = 4
 export const SIM_MAX_RES_NODES: u32 = 64
+export const SHOP_MAX_SHOPS: u32    = 6
+export const SHOP_MAX_SLOTS: u32    = 24
+export const SHOP_RESTOCK_TICKS: u64 = 50
+
+export struct ShopSlot
+	item_id:    u32
+	base_price: u32
+	base_stock: u32
+	cur_stock:  u32
+	is_main:    u8
+	_pad:       [3]u8
+end
+const assert(sizeof(ShopSlot) == 20)
+
+export struct ShopState
+	shop_id:     u8
+	is_general:  u8
+	slot_count:  u8
+	_pad:        u8
+	dirty_slots: u32
+	slots:       [24]ShopSlot
+end
+const assert(sizeof(ShopState) == 488)
 
 // ---- Canonical 2009 RS2 Quest Varps ----
 // Cook's Assistant Varp 29: 0 = not started, 1 = started, 2 = complete.
@@ -405,6 +428,9 @@ export struct SimWorld
 	res_dirty_mask:       u64
 	dirty_skilling_varps: [16]u8
 	npc_regen_cd:         [64]u8
+	shops:                [6]ShopState
+	shop_dirty_mask:      u8
+	_shop_pad:            [7]u8
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -522,9 +548,9 @@ region text
 		end
 	end
 
-	// Canonical 2009 Grand Exchange guide price lookup for tradeable gameplay items (0 = untradeable/rejected).
-	function ge_guide_price(cs: *const content.ContentStore, item_id: u32): u32
-		if item_id == ITEM_COINS then
+	// Canonical 2009 base item value (in gp) for shops, alching, and GE pricing (0 = untradeable/unknown).
+	export function item_base_value(cs: *const content.ContentStore, item_id: u32): u32
+		if item_id == 0 or item_id == ITEM_COINS then
 			return 0
 		end
 		if cs ~= (0 as *const content.ContentStore) then
@@ -537,14 +563,114 @@ region text
 			end
 		end
 		match item_id
+		// Starter & quest ingredients (preserve exact M11/M18 GE guide values)
 		when ITEM_BRONZE_SCIMITAR then return 32
 		when ITEM_RUNE_SCIMITAR   then return 25000
 		when ITEM_EGG             then return 50
 		when ITEM_BUCKET_OF_MILK  then return 60
 		when ITEM_POT_OF_FLOUR    then return 50
 		when ITEM_BONES           then return 70
+		when 536                  then return 2500 // Dragon bones
+		// General store tools & containers
+		when 1931 then return 1    // Pot
+		when 1935 then return 1    // Jug
+		when 1735 then return 1    // Shears
+		when 1925 then return 2    // Bucket
+		when 590  then return 1    // Tinderbox
+		when 1755 then return 1    // Chisel
+		when 2347 then return 1    // Hammer
+		when 303  then return 5    // Small fishing net
+		when 301  then return 20   // Lobster pot
+		when 309  then return 5    // Fly fishing rod
+		when 307  then return 5    // Fishing rod
+		when 314  then return 2    // Feather
+		when 313  then return 3    // Fishing bait
+		when 1737 then return 2    // Wool
+		when 1759 then return 4    // Ball of wool
+		// Hatchets (Bob's Brilliant Axes)
+		when 1351 then return 16    // Bronze hatchet
+		when 1349 then return 56    // Iron hatchet
+		when 1353 then return 200   // Steel hatchet
+		when 1355 then return 520   // Mithril hatchet
+		when 1357 then return 1280  // Adamant hatchet
+		when 1359 then return 12800 // Rune hatchet
+		// Pickaxes (Bob's Brilliant Axes)
+		when 1265 then return 16    // Bronze pickaxe
+		when 1267 then return 140   // Iron pickaxe
+		when 1269 then return 500   // Steel pickaxe
+		when 1273 then return 1300  // Mithril pickaxe
+		when 1271 then return 3200  // Adamant pickaxe
+		when 1275 then return 32000 // Rune pickaxe
+		// Runes & Magic supplies (Mikasi)
+		when 556  then return 4    // Air rune
+		when 555  then return 4    // Water rune
+		when 557  then return 4    // Earth rune
+		when 554  then return 4    // Fire rune
+		when 558  then return 3    // Mind rune
+		when 559  then return 3    // Body rune
+		when 562  then return 90   // Chaos rune
+		when 561  then return 180  // Nature rune
+		when 563  then return 240  // Law rune
+		when 560  then return 180  // Death rune
+		when 565  then return 400  // Blood rune
+		when 1381, 1383, 1385, 1387 then return 1500 // Elemental staves
+		// Weapons, armour, bows, arrows, food, logs, ores
+		when 1205 then return 10   // Bronze dagger
+		when 1277 then return 26   // Bronze sword
+		when 1323 then return 112  // Iron scimitar
+		when 1325 then return 400  // Steel scimitar
+		when 1329 then return 1040 // Mithril scimitar
+		when 1331 then return 2560 // Adamant scimitar
+		when 841  then return 50   // Shortbow
+		when 843  then return 100  // Oak shortbow
+		when 849  then return 200  // Willow shortbow
+		when 853  then return 400  // Maple shortbow
+		when 861  then return 800  // Magic shortbow
+		when 882  then return 7    // Bronze arrow
+		when 884  then return 15   // Iron arrow
+		when 886  then return 30   // Steel arrow
+		when 888  then return 60   // Mithril arrow
+		when 890  then return 120  // Adamant arrow
+		when 892  then return 240  // Rune arrow
+		when 1171 then return 20   // Wooden shield
+		when 1189 then return 68   // Bronze kiteshield
+		when 1103 then return 60   // Bronze chainbody
+		when 1117 then return 160  // Bronze platebody
+		when 1075 then return 80   // Bronze platelegs
+		when 315, 317 then return 5   // Shrimps
+		when 333, 331 then return 20  // Trout
+		when 329, 335 then return 50  // Salmon
+		when 379, 377 then return 120 // Lobster
+		when 373, 371 then return 200 // Swordfish
+		when 385, 383 then return 350 // Shark
+		when 1511 then return 4    // Logs
+		when 1521 then return 20   // Oak logs
+		when 1519 then return 40   // Willow logs
+		when 1517 then return 80   // Maple logs
+		when 1515 then return 160  // Yew logs
+		when 436, 438 then return 10  // Copper / Tin ore
+		when 440 then return 17    // Iron ore
+		when 453 then return 45    // Coal
+		when 447 then return 162   // Mithril ore
+		when 449 then return 400   // Adamantite ore
+		when 451 then return 3200  // Runite ore
+		when 2349 then return 20   // Bronze bar
+		when 2351 then return 28   // Iron bar
+		when 2353 then return 100  // Steel bar
+		when 2359 then return 300  // Mithril bar
+		when 2361 then return 640  // Adamantite bar
+		when 2363 then return 5000 // Runite bar
+		when 2309 then return 12   // Bread
+		when 2140, 2142 then return 6 // Cooked chicken / meat
+		when 1739 then return 10   // Cowhide
+		when 1741 then return 12   // Leather
 		else return 0
 		end
+	end
+
+	// Canonical 2009 Grand Exchange guide price lookup for tradeable gameplay items (0 = untradeable/rejected).
+	function ge_guide_price(cs: *const content.ContentStore, item_id: u32): u32
+		return item_base_value(cs, item_id)
 	end
 
 	// Maps an equippable item_id to its canonical 2009 equipment slot, or -1 if non-equippable.
@@ -589,8 +715,8 @@ region text
 		when 1329 then return EQUIP_WEAPON as i32 // Mithril scimitar
 		when 1331 then return EQUIP_WEAPON as i32 // Adamant scimitar
 		when 1333 then return EQUIP_WEAPON as i32 // Rune scimitar
-		when 1351 then return EQUIP_WEAPON as i32 // Bronze hatchet
-		when 1265 then return EQUIP_WEAPON as i32 // Bronze pickaxe
+		when 1351, 1349, 1353, 1355, 1357, 1359 then return EQUIP_WEAPON as i32 // Bronze..Rune hatchets
+		when 1265, 1267, 1269, 1273, 1271, 1275 then return EQUIP_WEAPON as i32 // Bronze..Rune pickaxes
 		when 841, 843, 849, 853, 857, 861 then return EQUIP_WEAPON as i32 // Shortbows (2H)
 		when 9185 then return EQUIP_WEAPON as i32 // Rune crossbow (1H)
 		when 1381, 1383, 1385, 1387, 4675 then return EQUIP_WEAPON as i32 // Elemental & Ancient staves
@@ -1292,6 +1418,367 @@ region text
 			s.dirty_skilling_varps[pi] = 0
 			reset_default_appearance(&s.players[pi].appearance[0])
 			pi += 1
+		end
+		sim_init_shops(s)
+	end
+
+	function shop_add_stock(sh: *ShopState, item_id: u32, base_stock: u32, price: u32)
+		if sh == (0 as *ShopState) or (sh.slot_count as u32) >= SHOP_MAX_SLOTS then
+			return
+		end
+		local idx: usize = sh.slot_count as usize
+		sh.slots[idx].item_id    = item_id
+		sh.slots[idx].base_price = price
+		sh.slots[idx].base_stock = base_stock
+		sh.slots[idx].cur_stock  = base_stock
+		sh.slots[idx].is_main    = 1
+		sh.slot_count += 1
+	end
+
+	function shop_populate_general(sh: *ShopState, shop_id: u8)
+		sh.shop_id = shop_id
+		sh.is_general = 1
+		sh.slot_count = 0
+		sh.dirty_slots = 0
+		shop_add_stock(sh, 1931, 5, 1)    // Pot
+		shop_add_stock(sh, 1935, 5, 1)    // Jug
+		shop_add_stock(sh, 1735, 5, 1)    // Shears
+		shop_add_stock(sh, 1925, 5, 2)    // Bucket
+		shop_add_stock(sh, 590,  5, 1)    // Tinderbox
+		shop_add_stock(sh, 1755, 5, 1)    // Chisel
+		shop_add_stock(sh, 2347, 5, 1)    // Hammer
+		shop_add_stock(sh, 1351, 5, 16)   // Bronze hatchet
+		shop_add_stock(sh, 1265, 5, 16)   // Bronze pickaxe
+		shop_add_stock(sh, 303,  5, 5)    // Small fishing net
+		shop_add_stock(sh, 301,  5, 20)   // Lobster pot
+		shop_add_stock(sh, 309,  5, 5)    // Fly fishing rod
+		shop_add_stock(sh, 314,  100, 2)  // Feather
+		shop_add_stock(sh, 556,  300, 4)  // Air rune
+		shop_add_stock(sh, 555,  300, 4)  // Water rune
+		shop_add_stock(sh, 557,  300, 4)  // Earth rune
+		shop_add_stock(sh, 554,  300, 4)  // Fire rune
+		shop_add_stock(sh, 558,  300, 3)  // Mind rune
+	end
+
+	function sim_init_shops(s: *SimWorld)
+		s.shop_dirty_mask = 0
+		local si: u32 = 0
+		while si < SHOP_MAX_SHOPS do
+			s.shops[si].shop_id = si as u8
+			s.shops[si].is_general = 0
+			s.shops[si].slot_count = 0
+			s.shops[si].dirty_slots = 0
+			local sl: u32 = 0
+			while sl < SHOP_MAX_SLOTS do
+				s.shops[si].slots[sl].item_id = 0
+				s.shops[si].slots[sl].base_price = 0
+				s.shops[si].slots[sl].base_stock = 0
+				s.shops[si].slots[sl].cur_stock = 0
+				s.shops[si].slots[sl].is_main = 0
+				sl += 1
+			end
+			si += 1
+		end
+		// 0: Lumbridge General Store
+		shop_populate_general(&s.shops[0], 0)
+		// 1: Bob's Brilliant Axes (Specialist)
+		s.shops[1].shop_id = 1
+		s.shops[1].is_general = 0
+		shop_add_stock(&s.shops[1], 1351, 10, 16)    // Bronze hatchet
+		shop_add_stock(&s.shops[1], 1349, 8,  56)    // Iron hatchet
+		shop_add_stock(&s.shops[1], 1353, 5,  200)   // Steel hatchet
+		shop_add_stock(&s.shops[1], 1355, 3,  520)   // Mithril hatchet
+		shop_add_stock(&s.shops[1], 1357, 2,  1280)  // Adamant hatchet
+		shop_add_stock(&s.shops[1], 1359, 1,  12800) // Rune hatchet
+		shop_add_stock(&s.shops[1], 1265, 10, 16)    // Bronze pickaxe
+		shop_add_stock(&s.shops[1], 1267, 8,  140)   // Iron pickaxe
+		shop_add_stock(&s.shops[1], 1269, 5,  500)   // Steel pickaxe
+		shop_add_stock(&s.shops[1], 1273, 3,  1300)  // Mithril pickaxe
+		shop_add_stock(&s.shops[1], 1271, 2,  3200)  // Adamant pickaxe
+		shop_add_stock(&s.shops[1], 1275, 1,  32000) // Rune pickaxe
+		// 2: Varrock General Store, 3: Al Kharid General Store, 4: Draynor Market
+		shop_populate_general(&s.shops[2], 2)
+		shop_populate_general(&s.shops[3], 3)
+		shop_populate_general(&s.shops[4], 4)
+		// 5: Mikasi's Magic Supplies (Specialist)
+		s.shops[5].shop_id = 5
+		s.shops[5].is_general = 0
+		shop_add_stock(&s.shops[5], 556,  500, 4)    // Air rune
+		shop_add_stock(&s.shops[5], 555,  500, 4)    // Water rune
+		shop_add_stock(&s.shops[5], 557,  500, 4)    // Earth rune
+		shop_add_stock(&s.shops[5], 554,  500, 4)    // Fire rune
+		shop_add_stock(&s.shops[5], 558,  500, 3)    // Mind rune
+		shop_add_stock(&s.shops[5], 559,  250, 3)    // Body rune
+		shop_add_stock(&s.shops[5], 562,  100, 90)   // Chaos rune
+		shop_add_stock(&s.shops[5], 561,  50,  180)  // Nature rune
+		shop_add_stock(&s.shops[5], 563,  50,  240)  // Law rune
+		shop_add_stock(&s.shops[5], 560,  50,  180)  // Death rune
+		shop_add_stock(&s.shops[5], 1381, 5,   1500) // Staff of air
+		shop_add_stock(&s.shops[5], 1383, 5,   1500) // Staff of water
+		shop_add_stock(&s.shops[5], 1385, 5,   1500) // Staff of earth
+		shop_add_stock(&s.shops[5], 1387, 5,   1500) // Staff of fire
+	end
+
+	export function sim_shop_buy_price(s: *const SimWorld, shop_id: u8, slot: u8): u32
+		if s == (0 as *const SimWorld) or (shop_id as u32) >= SHOP_MAX_SHOPS or (slot as u32) >= SHOP_MAX_SLOTS then
+			return 0
+		end
+		local sl: *const ShopSlot = &s.shops[shop_id as usize].slots[slot as usize]
+		if sl.item_id == 0 then
+			return 0
+		end
+		local bp: u32 = sl.base_price
+		if bp == 0 then
+			bp = item_base_value(s.content, sl.item_id)
+		end
+		if bp == 0 then bp = 1 end
+		return bp
+	end
+
+	export function sim_shop_sell_price(s: *const SimWorld, shop_id: u8, item_id: u32): u32
+		if s == (0 as *const SimWorld) or (shop_id as u32) >= SHOP_MAX_SHOPS or item_id == 0 or item_id == ITEM_COINS then
+			return 0
+		end
+		local sh: *const ShopState = &s.shops[shop_id as usize]
+		local bv: u32 = item_base_value(s.content, item_id)
+		if bv == 0 then
+			return 0
+		end
+		if sh.is_general ~= 0 then
+			local sp: u32 = (bv * 40) / 100
+			if sp < 1 then sp = 1 end
+			return sp
+		end
+		// Specialist shop only buys items it stocks in its main stock (at 60% base value)
+		local i: u32 = 0
+		while i < SHOP_MAX_SLOTS do
+			if sh.slots[i as usize].item_id == item_id and sh.slots[i as usize].is_main ~= 0 then
+				local sp: u32 = (bv * 60) / 100
+				if sp < 1 then sp = 1 end
+				return sp
+			end
+			i += 1
+		end
+		return 0
+	end
+
+	// Atomic buy from shop_id[slot] (packed_op = shop_id | (slot << 8) | (req_qty << 16)). Returns true if >= 1 item bought.
+	export function sim_shop_buy(s: *SimWorld, pid: u32, packed_op: u32, out_bought: *u32, out_cost: *u32): bool
+		local shop_id: u8 = (packed_op & 0xFF) as u8
+		local slot: u8    = ((packed_op >> 8) & 0xFF) as u8
+		local req_qty: u32 = (packed_op >> 16) & 0xFFFF
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or (shop_id as u32) >= SHOP_MAX_SHOPS or (slot as u32) >= SHOP_MAX_SLOTS then
+			return false
+		end
+		if s.players[pid].active == 0 or req_qty == 0 then
+			return false
+		end
+		local qty: u32 = req_qty
+		if qty > 50 then qty = 50 end
+		local sh: *ShopState = &s.shops[shop_id as usize]
+		local sl: *ShopSlot = &sh.slots[slot as usize]
+		if sl.item_id == 0 or sl.cur_stock == 0 then
+			return false
+		end
+		local unit_price: u32 = sim_shop_buy_price(s as *const SimWorld, shop_id, slot)
+		if unit_price == 0 then
+			return false
+		end
+		if qty > sl.cur_stock then qty = sl.cur_stock end
+
+		local p: *PlayerSim = &s.players[pid]
+		local coins64: u64 = container.container_count(&p.inv, ITEM_COINS)
+		local coins: u32 = container.INT32_MAX
+		if coins64 < (container.INT32_MAX as u64) then coins = coins64 as u32 end
+		local max_afford: u32 = coins / unit_price
+		if max_afford == 0 then
+			return false
+		end
+		if qty > max_afford then qty = max_afford end
+
+		local stackable: bool = item_is_stackable(s.content, sl.item_id)
+		local free_slots: u32 = 0
+		if p.inv.capacity > p.inv.used_slots then
+			free_slots = p.inv.capacity - p.inv.used_slots
+		end
+		if stackable then
+			local cur64: u64 = container.container_count(&p.inv, sl.item_id)
+			local cur_amt: u32 = container.INT32_MAX
+			if cur64 < (container.INT32_MAX as u64) then cur_amt = cur64 as u32 end
+			if cur_amt == 0 and free_slots == 0 then
+				// Exact-coin purchase frees the coin slot
+				if (qty as u64) * (unit_price as u64) ~= (coins as u64) then
+					return false
+				end
+			end
+			if cur_amt >= container.INT32_MAX then
+				return false
+			end
+			local max_add: u32 = container.INT32_MAX - cur_amt
+			if qty > max_add then qty = max_add end
+		else
+			// Account for exact-coin spend freeing 1 slot
+			local max_slots: u32 = free_slots
+			if max_slots < qty and (coins % unit_price) == 0 and (coins / unit_price) == max_slots + 1 then
+				max_slots += 1
+			end
+			if max_slots == 0 then
+				return false
+			end
+			if qty > max_slots then qty = max_slots end
+		end
+		if qty == 0 then
+			return false
+		end
+
+		local total64: u64 = (qty as u64) * (unit_price as u64)
+		if total64 == 0 or total64 > (container.INT32_MAX as u64) then
+			return false
+		end
+		local total_cost: u32 = total64 as u32
+
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		container.tx_stage_remove(&tx, &p.inv, ITEM_COINS, total_cost)
+		container.tx_stage_add(&tx, &p.inv, sl.item_id, qty, stackable)
+		if not container.tx_commit(&tx) then
+			return false
+		end
+
+		// Commit succeeded — now mutate authoritative shop stock and mark slot dirty
+		sl.cur_stock -= qty
+		if sl.cur_stock == 0 and sl.is_main == 0 then
+			sl.item_id = 0
+			sl.base_price = 0
+			sl.base_stock = 0
+		end
+		sh.dirty_slots = sh.dirty_slots | ((1 as u32) << (slot as u32))
+		s.shop_dirty_mask = s.shop_dirty_mask | (((1 as u32) << (shop_id as u32)) as u8)
+		if out_bought ~= (0 as *u32) then out_bought[0] = qty end
+		if out_cost ~= (0 as *u32) then out_cost[0] = total_cost end
+		return true
+	end
+
+	// Atomic sell from player inventory slot into shop_id (packed_op = shop_id | (inv_slot << 8) | (req_qty << 16)).
+	export function sim_shop_sell(s: *SimWorld, pid: u32, packed_op: u32, item_id: u32, out_sold: *u32, out_earned: *u32): bool
+		local shop_id: u8  = (packed_op & 0xFF) as u8
+		local inv_slot: u8 = ((packed_op >> 8) & 0xFF) as u8
+		local req_qty: u32 = (packed_op >> 16) & 0xFFFF
+		if s == (0 as *SimWorld) or pid == 0 or pid >= SIM_MAX_PLAYERS or (shop_id as u32) >= SHOP_MAX_SHOPS then
+			return false
+		end
+		if s.players[pid].active == 0 or (inv_slot as u32) >= container.INV_SLOTS or item_id == 0 or item_id == ITEM_COINS or req_qty == 0 then
+			return false
+		end
+		local p: *PlayerSim = &s.players[pid]
+		if p.inv_slots[inv_slot as usize].item_id ~= item_id or p.inv_slots[inv_slot as usize].amount == 0 then
+			return false
+		end
+		local unit_sell: u32 = sim_shop_sell_price(s as *const SimWorld, shop_id, item_id)
+		if unit_sell == 0 then
+			return false
+		end
+
+		local sh: *ShopState = &s.shops[shop_id as usize]
+		// Find matching shop slot, or empty slot if general store
+		local target_slot: i32 = -1
+		local empty_slot: i32 = -1
+		local si: u32 = 0
+		while si < SHOP_MAX_SLOTS do
+			if sh.slots[si as usize].item_id == item_id then
+				target_slot = si as i32
+				break
+			elseif empty_slot < 0 and sh.slots[si as usize].item_id == 0 then
+				empty_slot = si as i32
+			end
+			si += 1
+		end
+		if target_slot < 0 then
+			if sh.is_general == 0 or empty_slot < 0 then
+				return false
+			end
+			target_slot = empty_slot
+		end
+
+		local qty: u32 = req_qty
+		if qty > 50 then qty = 50 end
+		local owned64: u64 = container.container_count(&p.inv, item_id)
+		local owned: u32 = container.INT32_MAX
+		if owned64 < (container.INT32_MAX as u64) then owned = owned64 as u32 end
+		if qty > owned then qty = owned end
+		if qty == 0 then
+			return false
+		end
+
+		local cur_st: u32 = sh.slots[target_slot as usize].cur_stock
+		if (cur_st as u64) + (qty as u64) > (container.INT32_MAX as u64) then
+			return false
+		end
+		local earned64: u64 = (qty as u64) * (unit_sell as u64)
+		if earned64 == 0 or earned64 > (container.INT32_MAX as u64) then
+			return false
+		end
+		local cur_coins64: u64 = container.container_count(&p.inv, ITEM_COINS)
+		if cur_coins64 + earned64 > (container.INT32_MAX as u64) then
+			return false
+		end
+		local earned: u32 = earned64 as u32
+
+		local tx: container.ContainerTx
+		container.tx_begin(&tx)
+		container.tx_stage_remove(&tx, &p.inv, item_id, qty)
+		container.tx_stage_add(&tx, &p.inv, ITEM_COINS, earned, true)
+		if not container.tx_commit(&tx) then
+			return false
+		end
+
+		// Commit succeeded — update shop slot stock & mark dirty
+		local sl: *ShopSlot = &sh.slots[target_slot as usize]
+		if sl.item_id == 0 then
+			sl.item_id = item_id
+			sl.base_price = item_base_value(s.content, item_id)
+			if sl.base_price == 0 then sl.base_price = 1 end
+			sl.base_stock = 0
+			sl.cur_stock = qty
+			sl.is_main = 0
+			if (target_slot as u32) + 1 > (sh.slot_count as u32) then
+				sh.slot_count = ((target_slot as u32) + 1) as u8
+			end
+		else
+			sl.cur_stock += qty
+		end
+		sh.dirty_slots = sh.dirty_slots | ((1 as u32) << (target_slot as u32))
+		s.shop_dirty_mask = s.shop_dirty_mask | (((1 as u32) << (shop_id as u32)) as u8)
+		if out_sold ~= (0 as *u32) then out_sold[0] = qty end
+		if out_earned ~= (0 as *u32) then out_earned[0] = earned end
+		return true
+	end
+
+	function sim_shop_step_restock(s: *SimWorld)
+		local si: u32 = 0
+		while si < SHOP_MAX_SHOPS do
+			local sh: *ShopState = &s.shops[si]
+			local sl: u32 = 0
+			while sl < SHOP_MAX_SLOTS do
+				if sh.slots[sl].item_id ~= 0 then
+					if sh.slots[sl].cur_stock < sh.slots[sl].base_stock then
+						sh.slots[sl].cur_stock += 1
+						sh.dirty_slots = sh.dirty_slots | ((1 as u32) << sl)
+						s.shop_dirty_mask = s.shop_dirty_mask | (((1 as u32) << si) as u8)
+					elseif sh.slots[sl].cur_stock > sh.slots[sl].base_stock then
+						sh.slots[sl].cur_stock -= 1
+						if sh.slots[sl].cur_stock == 0 and sh.slots[sl].is_main == 0 then
+							sh.slots[sl].item_id = 0
+							sh.slots[sl].base_price = 0
+							sh.slots[sl].base_stock = 0
+						end
+						sh.dirty_slots = sh.dirty_slots | ((1 as u32) << sl)
+						s.shop_dirty_mask = s.shop_dirty_mask | (((1 as u32) << si) as u8)
+					end
+				end
+				sl += 1
+			end
+			si += 1
 		end
 	end
 
@@ -6117,6 +6604,11 @@ region text
 				end
 				pid += 1
 			end
+		end
+
+		// 4. Every SHOP_RESTOCK_TICKS (50 ticks = 30s), drift shop stock 1 unit toward base_stock
+		if (s.tick_count % SHOP_RESTOCK_TICKS) == 0 then
+			sim_shop_step_restock(s)
 		end
 
 		return sink.count

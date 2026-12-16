@@ -66,7 +66,8 @@ export struct ConnSlot
 	state:             u8
 	bank_open:         u8
 	known_players:     u16
-	_old_nmask_pad:    u16
+	shop_open:         u8
+	_old_nmask_pad:    u8
 	dirty_appearances: u16
 	hs:                noise.NoiseState
 	tx:                noise.NoiseCipher
@@ -997,6 +998,7 @@ region text
 		slot.tx_len = 0
 		slot.want_write = 0
 		slot.bank_open = 0
+		slot.shop_open = 0
 		slot.dirty_appearances = 0
 		slot.walk_budget = 0
 		slot.pend_kind = 0
@@ -1094,6 +1096,7 @@ region text
 						slot.tx_dyn_cap = 0
 						slot.want_write = 0
 						slot.bank_open = 0
+						slot.shop_open = 0
 						slot.dirty_appearances = 0
 						slot.walk_budget = 0
 						slot.known_players = 0
@@ -1419,11 +1422,23 @@ region text
 		end
 		if ntype == 5913 then
 			// Lumbridge Castle Banker opens Bank modal
+			slot.shop_open = 0
 			slot.bank_open = 1
 			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_BANK) then
 				return -1
 			end
 			return 1
+		end
+		if r.sim ~= (0 as *gameplay.SimWorld) then
+			local sid: i32 = resolve_npc_shop_id(r, ntype, op)
+			if sid >= 0 then
+				slot.bank_open = 0
+				slot.shop_open = (sid + 1) as u8
+				if not send_shop_open_full(r, slot, slot_idx, sid as u8, ntype) then
+					return -1
+				end
+				return 1
+			end
 		end
 		if ntype == 43 then
 			if not send_chat_msg_overhead(r, slot, slot_idx, "Sheep: Baa!", 2, npc_idx as u8) then
@@ -1626,6 +1641,225 @@ region text
 				if not send_chat_msg(r, slot, slot_idx, "You close the door.") then
 					return -1
 				end
+			end
+		end
+		return 1
+	end
+
+	function resolve_npc_shop_id(r: *const Reactor, ntype: u16, op: u8): i32
+		if ntype == 519 then
+			if op == 0 or op == 2 then return 1 end // Bob's Brilliant Axes
+			return -1
+		elseif ntype == 520 or ntype == 521 then
+			if op ~= 0 and op ~= 2 then return -1 end
+			if r ~= (0 as *const Reactor) and r.world ~= (0 as *const world.WorldState) then
+				local rid: u32 = ((r.world.grids[0].region_x as u32) << 8) | (r.world.grids[0].region_y as u32)
+				if rid == 12853 or rid == 12854 then return 2 end // Varrock General Store
+				if rid == 13105 or rid == 13106 then return 3 end // Al Kharid General Store
+				if rid == 12338 then return 4 end                 // Draynor Market
+			end
+			return 0 // Lumbridge General Store
+		elseif ntype == 4707 then
+			if op == 2 then return 5 end // Mikasi's Magic Supplies (Trade option; op=0/1 stays Talk-to)
+			return -1
+		end
+		return -1
+	end
+
+	function send_shop_slot(r: *Reactor, slot: *ConnSlot, slot_idx: u32, shop_id: u8, sidx: u8): bool
+		if r.sim == (0 as *gameplay.SimWorld) or (shop_id as u32) >= gameplay.SHOP_MAX_SHOPS or (sidx as u32) >= gameplay.SHOP_MAX_SLOTS then
+			return true
+		end
+		local sl: *const gameplay.ShopSlot = &r.sim.shops[shop_id as usize].slots[sidx as usize]
+		local pkt: proto.PktShopSlot
+		pkt.shop_id   = shop_id
+		pkt.slot      = sidx
+		pkt._pad      = 0
+		pkt.item_id   = sl.item_id
+		pkt.stock     = sl.cur_stock
+		pkt.buy_price = gameplay.sim_shop_buy_price(r.sim as *const gameplay.SimWorld, shop_id, sidx)
+		local buf: [16]u8
+		local n: usize = proto.encode_shop_slot(&buf[0], 16, &pkt)
+		if n == 0 then return false end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_SHOP_SLOT, &buf[0], n)
+	end
+
+	function send_shop_open_full(r: *Reactor, slot: *ConnSlot, slot_idx: u32, shop_id: u8, npc_type: u16): bool
+		if r.sim == (0 as *gameplay.SimWorld) or (shop_id as u32) >= gameplay.SHOP_MAX_SHOPS then
+			return true
+		end
+		local sh: *const gameplay.ShopState = &r.sim.shops[shop_id as usize]
+		local obuf: [8]u8
+		local on: usize = proto.encode_shop_open(&obuf[0], 8, shop_id, sh.is_general, gameplay.SHOP_MAX_SLOTS as u8, npc_type)
+		if on == 0 then return false end
+		if not send_noise_pkt(r, slot, slot_idx, proto.S2C_SHOP_OPEN, &obuf[0], on) then
+			return false
+		end
+		local si: u32 = 0
+		while si < gameplay.SHOP_MAX_SLOTS do
+			if not send_shop_slot(r, slot, slot_idx, shop_id, si as u8) then
+				return false
+			end
+			si += 1
+		end
+		return true
+	end
+
+	function broadcast_shop_updates(r: *Reactor)
+		if r.sim == (0 as *gameplay.SimWorld) or r.sim.shop_dirty_mask == 0 then
+			return
+		end
+		local dmask: u8 = r.sim.shop_dirty_mask
+		r.sim.shop_dirty_mask = 0
+		local sid: u32 = 0
+		while sid < gameplay.SHOP_MAX_SHOPS do
+			if (dmask & ((1 as u8) << (sid as u8))) ~= 0 then
+				local smask: u32 = r.sim.shops[sid].dirty_slots
+				r.sim.shops[sid].dirty_slots = 0
+				if smask ~= 0 then
+					local ci: u32 = 0
+					while ci < MAX_CONNS do
+						if r.conns[ci as usize].state == CONN_IN_WORLD and r.conns[ci as usize].shop_open == ((sid + 1) as u8) then
+							local sidx: u32 = 0
+							while sidx < gameplay.SHOP_MAX_SLOTS do
+								if (smask & ((1 as u32) << sidx)) ~= 0 then
+									local _ok: bool = send_shop_slot(r, &r.conns[ci as usize], ci, sid as u8, sidx as u8)
+								end
+								sidx += 1
+							end
+						end
+						ci += 1
+					end
+				end
+			end
+			sid += 1
+		end
+	end
+
+	function append_cstr_u32(dst: *u8, cap: usize, pos: usize, val: u32): usize
+		local tmp: [12]u8
+		local n: usize = 0
+		local v: u32 = val
+		if v == 0 then
+			tmp[0] = 48
+			n = 1
+		else
+			while v > 0 and n < 12 do
+				tmp[n] = (48 + (v % 10)) as u8
+				v = v / 10
+				n += 1
+			end
+		end
+		local p: usize = pos
+		while n > 0 and p + 1 < cap do
+			n -= 1
+			dst[p] = tmp[n]
+			p += 1
+		end
+		dst[p] = 0
+		return p
+	end
+
+	function append_cstr_lit(dst: *u8, cap: usize, pos: usize, src: *const u8): usize
+		local p: usize = pos
+		local i: usize = 0
+		while src[i] ~= 0 and p + 1 < cap do
+			dst[p] = src[i]
+			p += 1
+			i += 1
+		end
+		dst[p] = 0
+		return p
+	end
+
+	function handle_shop_op(r: *Reactor, slot: *ConnSlot, slot_idx: u32, pkt: *const proto.PktShopOp): i32
+		if pkt.op == proto.SHOP_OP_CLOSE then
+			slot.shop_open = 0
+			return 1
+		end
+		if slot.shop_open == 0 or r.sim == (0 as *gameplay.SimWorld) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 1
+		end
+		local open_sid: u8 = slot.shop_open - 1
+		if open_sid ~= pkt.shop_id or (open_sid as u32) >= gameplay.SHOP_MAX_SHOPS then
+			return 1
+		end
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		if pkt.op == proto.SHOP_OP_BUY then
+			local prev_rev: u32 = ps.inv.revision
+			local bought: u32 = 0
+			local cost: u32 = 0
+			local qty: u32 = pkt.qty as u32
+			if qty == 0 then qty = 1 end
+			local buy_pk: u32 = (open_sid as u32) | ((pkt.slot as u32) << 8) | (qty << 16)
+			if gameplay.sim_shop_buy(r.sim, slot.pid, buy_pk, &bought, &cost) then
+				if ps.inv.revision ~= prev_rev then
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+				end
+				broadcast_shop_updates(r)
+				local msg: [80]u8
+				local p: usize = append_cstr_lit(&msg[0], 80, 0, "Bought ")
+				p = append_cstr_u32(&msg[0], 80, p, bought)
+				p = append_cstr_lit(&msg[0], 80, p, "x for ")
+				p = append_cstr_u32(&msg[0], 80, p, cost)
+				p = append_cstr_lit(&msg[0], 80, p, " coins.")
+				if not send_chat_msg(r, slot, slot_idx, &msg[0]) then return -1 end
+			else
+				// Give helpful feedback on why buy failed
+				local sl_idx: u32 = pkt.slot as u32
+				if sl_idx < gameplay.SHOP_MAX_SLOTS and r.sim.shops[open_sid as usize].slots[sl_idx].cur_stock == 0 then
+					if not send_chat_msg(r, slot, slot_idx, "The shop has run out of stock.") then return -1 end
+				else
+					local bp: u32 = gameplay.sim_shop_buy_price(r.sim as *const gameplay.SimWorld, open_sid, pkt.slot)
+					local coins: u64 = cont.container_count(&ps.inv, gameplay.ITEM_COINS)
+					if bp > 0 and coins < (bp as u64) then
+						if not send_chat_msg(r, slot, slot_idx, "You don't have enough coins.") then return -1 end
+					else
+						if not send_chat_msg(r, slot, slot_idx, "Not enough inventory space.") then return -1 end
+					end
+				end
+			end
+		elseif pkt.op == proto.SHOP_OP_SELL then
+			local prev_rev: u32 = ps.inv.revision
+			local sold: u32 = 0
+			local earned: u32 = 0
+			local qty: u32 = pkt.qty as u32
+			if qty == 0 then qty = 1 end
+			local sell_pk: u32 = (open_sid as u32) | ((pkt.slot as u32) << 8) | (qty << 16)
+			if gameplay.sim_shop_sell(r.sim, slot.pid, sell_pk, pkt.item_id, &sold, &earned) then
+				if ps.inv.revision ~= prev_rev then
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+				end
+				broadcast_shop_updates(r)
+				local msg: [80]u8
+				local p: usize = append_cstr_lit(&msg[0], 80, 0, "Sold ")
+				p = append_cstr_u32(&msg[0], 80, p, sold)
+				p = append_cstr_lit(&msg[0], 80, p, "x for ")
+				p = append_cstr_u32(&msg[0], 80, p, earned)
+				p = append_cstr_lit(&msg[0], 80, p, " coins.")
+				if not send_chat_msg(r, slot, slot_idx, &msg[0]) then return -1 end
+			else
+				if not send_chat_msg(r, slot, slot_idx, "You can't sell that item to this shop.") then return -1 end
+			end
+		elseif pkt.op == proto.SHOP_OP_VALUE_SHOP then
+			local bp: u32 = gameplay.sim_shop_buy_price(r.sim as *const gameplay.SimWorld, open_sid, pkt.slot)
+			if bp > 0 then
+				local msg: [80]u8
+				local p: usize = append_cstr_lit(&msg[0], 80, 0, "This item currently costs ")
+				p = append_cstr_u32(&msg[0], 80, p, bp)
+				p = append_cstr_lit(&msg[0], 80, p, " coins.")
+				if not send_chat_msg(r, slot, slot_idx, &msg[0]) then return -1 end
+			end
+		elseif pkt.op == proto.SHOP_OP_VALUE_INV then
+			local sp: u32 = gameplay.sim_shop_sell_price(r.sim as *const gameplay.SimWorld, open_sid, pkt.item_id)
+			if sp > 0 then
+				local msg: [80]u8
+				local p: usize = append_cstr_lit(&msg[0], 80, 0, "This shop will buy this item for ")
+				p = append_cstr_u32(&msg[0], 80, p, sp)
+				p = append_cstr_lit(&msg[0], 80, p, " coins.")
+				if not send_chat_msg(r, slot, slot_idx, &msg[0]) then return -1 end
+			else
+				if not send_chat_msg(r, slot, slot_idx, "You can't sell that item to this shop.") then return -1 end
 			end
 		end
 		return 1
@@ -2044,6 +2278,7 @@ region text
 		elseif ares.effect == region_vm.REGION_EFFECT_OPEN_BANK then
 			// Authoritative Lumbridge Castle 2nd-floor bank room check (plane 2, tiles [5..15, 13..24])
 			if p.plane == 2 and p.x >= 5 and p.x <= 15 and p.y >= 13 and p.y <= 24 then
+				slot.shop_open = 0
 				slot.bank_open = 1
 				if not send_quest_msg(r, slot, slot_idx, 0, proto.QUEST_MSG_OPEN_BANK) then
 					return -1
@@ -2659,6 +2894,7 @@ region text
 				end
 				slot.pend_kind = 0
 				slot.bank_open = 0
+				slot.shop_open = 0
 				if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
 					r.sim.players[slot.pid as usize].target_npc = 0
 					gameplay.sim_cancel_skilling(r.sim, slot.pid)
@@ -3041,6 +3277,16 @@ region text
 					end
 				end
 				return 1
+			elseif hdr.opcode == proto.C2S_SHOP_OP then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 12 then
+					return -1
+				end
+				local spkt: proto.PktShopOp
+				local sp_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				if not proto.decode_shop_op(sp_ptr, hdr.length as usize, &spkt) then
+					return -1
+				end
+				return handle_shop_op(r, slot, idx, &spkt)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -3136,6 +3382,7 @@ region text
 			r.conns[i as usize].tx_dyn_cap = 0
 			r.conns[i as usize].want_write = 0
 			r.conns[i as usize].bank_open = 0
+			r.conns[i as usize].shop_open = 0
 			r.conns[i as usize].dirty_appearances = 0
 			r.conns[i as usize].walk_budget = 0
 			r.conns[i as usize].ack_walk_seq = 0
@@ -3661,6 +3908,7 @@ region text
 				hit_count = gameplay.sim_step_tick(r.sim, r.world, &hits[0], 64)
 				broadcast_proj_events(r)
 				broadcast_res_node_changes(r)
+				broadcast_shop_updates(r)
 			end
 			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
 				handle_hot_reload(r)
@@ -3702,6 +3950,7 @@ region text
 					if (resp_mask & pbit_r) ~= 0 then
 						slot.pend_kind = 0
 						slot.bank_open = 0
+						slot.shop_open = 0
 						if not send_chat_msg(r, slot, i, "Oh dear, you are dead!") then
 							ok = false
 						end
@@ -3956,6 +4205,8 @@ region text
 					w.players[pid].steps.count = 0
 					w.players[pid].move_kind = 0
 					slot.pend_kind = 0
+					slot.bank_open = 0
+					slot.shop_open = 0
 					slot.known_players = 0
 					slot.known_npcs = 0
 					slot.latched_kind = 0

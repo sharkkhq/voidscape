@@ -1335,9 +1335,13 @@ region text
                     local nd: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
                     if nd ~= (0 as *const vpak.VpakNpcDef) and nd.name[0] ~= 0 then
                         tgt_s = &nd.name[0] as *const u8
-                        if nd.action0[0] ~= 0 then
+                        if ent.target_sub == 2 then
+                            verb_s = "Trade"
+                        elseif nd.action0[0] ~= 0 then
                             verb_s = &nd.action0[0] as *const u8
                         end
+                    elseif ent.target_sub == 2 then
+                        verb_s = "Trade"
                     end
                 elseif ent.target_kind == inp.TARGET_ITEM and ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
                     verb_s = "Take"
@@ -5168,6 +5172,17 @@ region text
         if picked_npc then
             local ntype: u16 = find_online_npc_type(nc, npc_id)
             if not npc_is_attackable(vsc, ntype) then
+                if ntype == 519 or ntype == 520 or ntype == 521 or ntype == 4707 then
+                    local e_trade: inp.ContextMenuEntry
+                    e_trade.action_code = inp.ACT_INTERACT
+                    e_trade.priority = inp.PRIO_INTERACT
+                    e_trade.target_kind = inp.TARGET_NPC
+                    e_trade.target_sub = 2
+                    e_trade._pad = 0
+                    e_trade.target_id = npc_id
+                    e_trade.label_id = ntype as u32
+                    inp.ctx_menu_push(router, &e_trade)
+                end
                 local e_talk: inp.ContextMenuEntry
                 e_talk.action_code = inp.ACT_INTERACT
                 e_talk.priority = inp.PRIO_INTERACT
@@ -5260,6 +5275,9 @@ region text
         local ntype: u16 = find_online_npc_type(nc, npc_id)
         if ntype == NPC_TYPE_COOK then
             local npk: u32 = (npc_id & 0xFFFF) | (1 << 16) | (rm << 22)
+            begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
+        elseif ntype == 519 or ntype == 520 or ntype == 521 then
+            local npk: u32 = (npc_id & 0xFFFF) | (2 << 16) | (rm << 22)
             begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
         elseif npc_is_attackable(vsc, ntype) then
             local apk: u32 = (npc_id & 0xFFFF) | (rm << 22) | (1 << 23)
@@ -6050,6 +6068,22 @@ region text
                 d.hud_state.world_map.open = 0
             end
         end
+        if nc.pending_shop_open ~= 0 then
+            nc.pending_shop_open = 0
+            inp.ctx_menu_clear(d.router)
+            inp.drag_abort(d.router)
+            d.ui_st.modal_kind = uiviews.MODAL_SHOP
+            d.ui_st.shop_sel_slot = 0
+            d.ui_st.shop_qty_mode = 0
+            d.ui_st.use_active = 0
+            d.ui_st.use_slot = 0xFF
+            d.ui_st.cast_spell_id = 0
+            if d.hud_state ~= (0 as *hud_mod.HudState) then
+                d.hud_state.world_map.open = 0
+                hud_mod.hud_set_tab(d.hud_state, hud_mod.TAB_INVENTORY)
+            end
+            d.router.active_tab = hud_mod.TAB_INVENTORY as u8
+        end
         if nc.loc_change_seq ~= d.last_loc_seq and d.vsc ~= (0 as *vpak_scene.VpakScene) and d.vsc.has_region ~= 0 then
             if nc.loc_change_seq - d.last_loc_seq > netc.NET_LOC_RING_CAP then
                 d.last_loc_seq = nc.loc_change_seq - netc.NET_LOC_RING_CAP
@@ -6656,6 +6690,8 @@ region text
                             ui_st.cast_spell_id = 0
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
+                            elseif ui_st.modal_kind == uiviews.MODAL_SHOP and nc ~= (0 as *netc.NetClient) then
+                                netc.net_client_send_shop_op(nc, proto.SHOP_OP_CLOSE, nc.shop_id, 0, 0, 0)
                             end
                             ui_st.modal_kind = uiviews.MODAL_NONE
                             ui_st.dialogue_step = 0
@@ -6833,7 +6869,11 @@ region text
                                         local ntype: u16 = find_online_npc_type(nc, talk_id)
                                         if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                                             local nop: u32 = 0
-                                            if ntype == NPC_TYPE_COOK then nop = 1 end
+                                            if talk_sub == 2 then
+                                                nop = 2
+                                            elseif ntype == NPC_TYPE_COOK then
+                                                nop = 1
+                                            end
                                             local npk: u32 = (talk_id & 0xFFFF) | (nop << 16) | ((anim_ctrl.run_mode as u32) << 22)
                                             begin_online_interact_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, npk, now_ns)
                                             player_target_yaw = pm.target_yaw
@@ -7255,7 +7295,7 @@ region text
                         elseif ev.a > 0 then
                             uiviews.ui_skill_guide_scroll_by(&ui_st, 1)
                         end
-                    elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X or ui_st.modal_kind == uiviews.MODAL_DISPLAY then
+                    elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X or ui_st.modal_kind == uiviews.MODAL_DISPLAY or ui_st.modal_kind == uiviews.MODAL_SHOP then
                         // Lock 3D camera zoom while Bank, Grand Exchange, or Make-X modal is open
                     else
                         cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)

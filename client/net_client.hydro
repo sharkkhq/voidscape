@@ -286,6 +286,16 @@ export struct NetClient
 	pred_z:                f32
 	pred_valid:            u8
 	_pred_pad:             [7]u8
+	// Authoritative Shop State (S2C_SHOP_OPEN / S2C_SHOP_SLOT)
+	pending_shop_open:     u8
+	shop_id:               u8
+	shop_is_general:       u8
+	shop_slot_count:       u8
+	shop_npc_type:         u16
+	_shop_pad:             u16
+	shop_item_id:          [24]u32
+	shop_stock:            [24]u32
+	shop_buy_price:        [24]u32
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -643,6 +653,14 @@ region text
 		nc.pred_x = 0.0
 		nc.pred_z = 0.0
 		nc.pred_valid = 0
+		nc.pending_shop_open = 0
+		nc.shop_id = 0
+		nc.shop_is_general = 0
+		nc.shop_slot_count = 0
+		nc.shop_npc_type = 0
+		smem.zero(&nc.shop_item_id[0] as *u8, 24 * 4)
+		smem.zero(&nc.shop_stock[0] as *u8, 24 * 4)
+		smem.zero(&nc.shop_buy_price[0] as *u8, 24 * 4)
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -1451,6 +1469,29 @@ region text
 		payload[10] = ((amount >> 16) & 0xFF) as u8
 		payload[11] = ((amount >> 24) & 0xFF) as u8
 		if not send_noise_pkt(nc, proto.C2S_BANK_OP, &payload[0], 12) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_shop_op(nc: *NetClient, op: u8, shop_id: u8, slot: u8, qty: u8, item_id: u32): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local pkt: proto.PktShopOp
+		pkt.op      = op
+		pkt.shop_id = shop_id
+		pkt.slot    = slot
+		pkt.qty     = qty
+		pkt.item_id = item_id
+		pkt._pad    = 0
+		local payload: [12]u8
+		local n: usize = proto.encode_shop_op(&payload[0], 12, &pkt)
+		if n == 0 then
+			return false
+		end
+		if not send_noise_pkt(nc, proto.C2S_SHOP_OP, &payload[0], n) then
 			disconnect_internal(nc, false)
 			return false
 		end
@@ -2429,6 +2470,35 @@ region text
 						nc.skill_menu_qty = sm.default_qty
 						nc.skill_menu_aux = sm.aux
 						nc.pending_skill_menu = 1
+					end
+				elseif hdr.opcode == proto.S2C_SHOP_OPEN then
+					if hdr.length ~= 8 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local so: proto.PktShopOpen
+					if proto.decode_shop_open(&nc.rx_pt[poff], hdr.length as usize, &so) then
+						nc.shop_id = so.shop_id
+						nc.shop_is_general = so.is_general
+						nc.shop_slot_count = so.slot_count
+						nc.shop_npc_type = so.npc_type
+						smem.zero(&nc.shop_item_id[0] as *u8, 24 * 4)
+						smem.zero(&nc.shop_stock[0] as *u8, 24 * 4)
+						smem.zero(&nc.shop_buy_price[0] as *u8, 24 * 4)
+						nc.pending_shop_open = 1
+					end
+				elseif hdr.opcode == proto.S2C_SHOP_SLOT then
+					if hdr.length ~= 16 then
+						disconnect_internal(nc, false)
+						return -1
+					end
+					local ss: proto.PktShopSlot
+					if proto.decode_shop_slot(&nc.rx_pt[poff], hdr.length as usize, &ss) then
+						if ss.shop_id == nc.shop_id and ss.slot < 24 then
+							nc.shop_item_id[ss.slot as usize] = ss.item_id
+							nc.shop_stock[ss.slot as usize] = ss.stock
+							nc.shop_buy_price[ss.slot as usize] = ss.buy_price
+						end
 					end
 				end
 			end
