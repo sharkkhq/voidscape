@@ -146,6 +146,11 @@ struct FrameBuffers
     pick_cap:  usize
 end
 
+struct PresentBuf
+    pixels: *u8
+    cap:    usize
+end
+
 struct ClientLaunchCfg
     connect_arg: *const u8
     account_id:  u64
@@ -420,6 +425,237 @@ region text
         fbs.color_cap = 0
         fbs.depth_cap = 0
         fbs.pick_cap  = 0
+    end
+
+    function present_buf_ensure(pb: *PresentBuf, w: u32, h: u32): bool
+        if w == 0 or h == 0 or w > 32768 or h > 32768 then
+            return false
+        end
+        local need: usize = ((w as usize) * (h as usize)) * 4
+        if (pb.pixels as u64) ~= 0 and pb.cap >= need then
+            return true
+        end
+        local new_cap: usize = ((need + 4194303) / 4194304) * 4194304
+        if new_cap < need then new_cap = need end
+        local nmem: *u8 = vm.alloc_rw(new_cap)
+        if (nmem as u64) == 0 then
+            return false
+        end
+        if (pb.pixels as u64) ~= 0 and pb.cap > 0 then
+            vm.free(pb.pixels, pb.cap)
+        end
+        pb.pixels = nmem
+        pb.cap    = new_cap
+        return true
+    end
+
+    function present_buf_free(pb: *PresentBuf)
+        if (pb.pixels as u64) ~= 0 and pb.cap > 0 then
+            vm.free(pb.pixels, pb.cap)
+            pb.pixels = nil
+        end
+        pb.cap = 0
+    end
+
+    function resolve_render_dims(preset: u8, win_w: u32, win_h: u32, out_w: *u32, out_h: *u32)
+        local rw: u32 = win_w
+        local rh: u32 = win_h
+        if rw == 0 then rw = 1280 end
+        if rh == 0 then rh = 720 end
+        local pw: u32 = 0
+        local ph: u32 = 0
+        if uiviews.ui_res_preset_wh(preset, &pw, &ph) then
+            rw = pw
+            rh = ph
+        end
+        out_w[0] = rw
+        out_h[0] = rh
+    end
+
+    // Aspect-preserving letterbox/pillarbox destination rect inside (win_w, win_h) using u64 cross-multiply (no 4K overflow).
+    // Writes [dx, dy, dw, dh] into out_xywh[0..3].
+    function compute_letterbox_rect(render_w: u32, render_h: u32, win_w: u32, win_h: u32, out_xywh: *u32)
+        if render_w == 0 or render_h == 0 or win_w == 0 or win_h == 0 then
+            out_xywh[0] = 0; out_xywh[1] = 0; out_xywh[2] = win_w; out_xywh[3] = win_h
+            return
+        end
+        local lhs: u64 = (win_w as u64) * (render_h as u64)
+        local rhs: u64 = (win_h as u64) * (render_w as u64)
+        local dw: u32 = win_w
+        local dh: u32 = win_h
+        if lhs >= rhs then
+            dh = win_h
+            dw = (rhs / (render_h as u64)) as u32
+            if dw < 1 then dw = 1 end
+            if dw > win_w then dw = win_w end
+        else
+            dw = win_w
+            dh = (lhs / (render_w as u64)) as u32
+            if dh < 1 then dh = 1 end
+            if dh > win_h then dh = win_h end
+        end
+        out_xywh[0] = (win_w - dw) / 2
+        out_xywh[1] = (win_h - dh) / 2
+        out_xywh[2] = dw
+        out_xywh[3] = dh
+    end
+
+    // Remaps window-space pointer coordinates inside ev into render-space (r_wh = rw | (rh << 32), w_wh = ww | (wh << 32)).
+    // Drops EVF_PRESS events on letterbox black bars (returns false) while clamping MOTION/RELEASE so drags never snag.
+    function remap_pointer_ev(ev: *wabi.InputEvent, r_wh: u64, w_wh: u64, raw_xy: *u64): bool
+        local rx_w: i32 = ev.a
+        local ry_w: i32 = ev.b
+        raw_xy[0] = ((rx_w as u32) as u64) | (((ry_w as u32) as u64) << 32)
+        local rw: u32 = (r_wh & 0xFFFFFFFF) as u32
+        local rh: u32 = ((r_wh >> 32) & 0xFFFFFFFF) as u32
+        local ww: u32 = (w_wh & 0xFFFFFFFF) as u32
+        local wh: u32 = ((w_wh >> 32) & 0xFFFFFFFF) as u32
+        if rw == ww and rh == wh then
+            return true
+        end
+        if rw == 0 or rh == 0 or ww == 0 or wh == 0 then
+            return true
+        end
+        local lb: [4]u32
+        compute_letterbox_rect(rw, rh, ww, wh, &lb[0])
+        local dx: i32 = lb[0] as i32
+        local dy: i32 = lb[1] as i32
+        local dw: i32 = lb[2] as i32
+        local dh: i32 = lb[3] as i32
+        if dw <= 0 or dh <= 0 then
+            return true
+        end
+        local is_press: bool = (ev.kind == wabi.EV_POINTER_BUTTON) and ((ev.flags & wabi.EVF_PRESS) ~= 0)
+        if is_press and (rx_w < dx or rx_w >= dx + dw or ry_w < dy or ry_w >= dy + dh) then
+            return false
+        end
+        local lx: i64 = (rx_w - dx) as i64
+        local ly: i64 = (ry_w - dy) as i64
+        if lx < 0 then lx = 0 elseif lx >= (dw as i64) then lx = (dw - 1) as i64 end
+        if ly < 0 then ly = 0 elseif ly >= (dh as i64) then ly = (dh - 1) as i64 end
+        ev.a = ((lx * (rw as i64)) / (dw as i64)) as i32
+        ev.b = ((ly * (rh as i64)) / (dh as i64)) as i32
+        if ev.a < 0 then ev.a = 0 elseif ev.a >= (rw as i32) then ev.a = (rw as i32) - 1 end
+        if ev.b < 0 then ev.b = 0 elseif ev.b >= (rh as i32) then ev.b = (rh as i32) - 1 end
+        return true
+    end
+
+    // Presents fbs.color (render_w x render_h) to window (client_w x client_h):
+    // - Zero-copy fast path when render dims match live OS window dims.
+    // - 16.16 fixed-point aspect-preserving letterbox blit into PresentBuf when a preset resolution differs.
+    function present_client_frame(window: *wabi.Window, fbs: *const FrameBuffers, pbuf: *PresentBuf, r_wh: u64)
+        local rw: u32 = (r_wh & 0xFFFFFFFF) as u32
+        local rh: u32 = ((r_wh >> 32) & 0xFFFFFFFF) as u32
+        local ww: u32 = window.client_w
+        local wh: u32 = window.client_h
+        if ww == 0 then ww = rw end
+        if wh == 0 then wh = rh end
+
+        local surf: wabi.Surface
+        surf._reserved = 0
+        if rw == ww and rh == wh then
+            surf.pixels       = fbs.color as u64
+            surf.width        = rw
+            surf.height       = rh
+            surf.stride_bytes = rw * 4
+            surf.byte_len     = fbs.cap as u64
+            win.present(window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
+            return
+        end
+        if not present_buf_ensure(pbuf, ww, wh) then
+            return
+        end
+
+        local lb: [4]u32
+        compute_letterbox_rect(rw, rh, ww, wh, &lb[0])
+        local dx0: u32 = lb[0]
+        local dy0: u32 = lb[1]
+        local dw: u32  = lb[2]
+        local dh: u32  = lb[3]
+        local dst_px: *u32 = pbuf.pixels as *u32
+        local src_px: *const u32 = fbs.color as *const u32
+        local ww_u: usize = ww as usize
+        local rw_u: usize = rw as usize
+
+        // Clear only the 2 black letterbox / pillarbox strips (never full buffer)
+        local black: u32 = 0xFF000000
+        if dy0 > 0 then
+            local top_n: usize = (dy0 as usize) * ww_u
+            local bi: usize = 0
+            while bi < top_n do dst_px[bi] = black; bi += 1 end
+            local bot_y: u32 = dy0 + dh
+            if bot_y < wh then
+                local b_off: usize = (bot_y as usize) * ww_u
+                local b_end: usize = (wh as usize) * ww_u
+                while b_off < b_end do dst_px[b_off] = black; b_off += 1 end
+            end
+        end
+
+        local step_x_q16: u64 = ((rw as u64) << 16) / (dw as u64)
+        local step_y_q16: u64 = ((rh as u64) << 16) / (dh as u64)
+        local v_q16: u64 = 0
+        local y: u32 = 0
+        while y < dh do
+            local sy: u32 = (v_q16 >> 16) as u32
+            if sy >= rh then sy = rh - 1 end
+            local s_row: usize = (sy as usize) * rw_u
+            local d_row: usize = ((dy0 + y) as usize) * ww_u
+            if dx0 > 0 then
+                local lx: usize = 0
+                while lx < (dx0 as usize) do dst_px[d_row + lx] = black; lx += 1 end
+                local rx0: usize = (dx0 + dw) as usize
+                while rx0 < ww_u do dst_px[d_row + rx0] = black; rx0 += 1 end
+            end
+            local u_q16: u64 = 0
+            local d_idx: usize = d_row + (dx0 as usize)
+            local x: u32 = 0
+            while x < dw do
+                local sx: u32 = (u_q16 >> 16) as u32
+                if sx >= rw then sx = rw - 1 end
+                dst_px[d_idx + (x as usize)] = src_px[s_row + (sx as usize)]
+                u_q16 += step_x_q16
+                x += 1
+            end
+            v_q16 += step_y_q16
+            y += 1
+        end
+
+        surf.pixels       = pbuf.pixels as u64
+        surf.width        = ww
+        surf.height       = wh
+        surf.stride_bytes = ww * 4
+        surf.byte_len     = pbuf.cap as u64
+        win.present(window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
+    end
+
+    function handle_display_ui_act(ui_act: u32, ui_st: *uiviews.UiState, window: *wabi.Window, router: *inp.InputRouter, chat_log: *examine_mod.ChatLog)
+        local kind: u32 = ui_act & 0xFF
+        inp.drag_abort(router)
+        inp.ctx_menu_clear(router)
+        if kind == uiviews.UI_ACT_TOGGLE_FS then
+            win.op(window, wabi.WIN_OP_TOGGLE_FULLSCREEN, 0)
+            if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then
+                ui_st.fullscreen = 1
+                if chat_log ~= (0 as *examine_mod.ChatLog) then
+                    examine_mod.chat_log_push(chat_log, "Display: Fullscreen enabled.", 0xFF103070)
+                end
+            else
+                ui_st.fullscreen = 0
+                if chat_log ~= (0 as *examine_mod.ChatLog) then
+                    examine_mod.chat_log_push(chat_log, "Display: Windowed mode.", 0xFF103070)
+                end
+            end
+        elseif kind == uiviews.UI_ACT_SET_RES and chat_log ~= (0 as *examine_mod.ChatLog) then
+            match ui_st.res_preset
+            when 1 then examine_mod.chat_log_push(chat_log, "Resolution: 765x503 (Classic Fixed).", 0xFF103070)
+            when 2 then examine_mod.chat_log_push(chat_log, "Resolution: 800x600.", 0xFF103070)
+            when 3 then examine_mod.chat_log_push(chat_log, "Resolution: 1024x768.", 0xFF103070)
+            when 4 then examine_mod.chat_log_push(chat_log, "Resolution: 1280x720.", 0xFF103070)
+            when 5 then examine_mod.chat_log_push(chat_log, "Resolution: 1600x900.", 0xFF103070)
+            when 6 then examine_mod.chat_log_push(chat_log, "Resolution: 1920x1080.", 0xFF103070)
+            else examine_mod.chat_log_push(chat_log, "Resolution: Auto (Window).", 0xFF103070)
+            end
+        end
     end
 
     function fb_ensure(fbs: *FrameBuffers, w: u32, h: u32): bool
@@ -5965,14 +6201,20 @@ region text
         end
 
         local frame_dt_ms: f64 = 16.0
-        local cur_w: u32 = window.client_w
-        local cur_h: u32 = window.client_h
-        if cur_w == 0 and frame_dt_ms > 0.0 then
-            cur_w = 1280
+        local win_w: u32 = window.client_w
+        local win_h: u32 = window.client_h
+        if win_w == 0 and frame_dt_ms > 0.0 then
+            win_w = 1280
         end
-        if cur_h == 0 then
-            cur_h = 720
+        if win_h == 0 then
+            win_h = 720
         end
+        local cur_w: u32 = win_w
+        local cur_h: u32 = win_h
+        local raw_win_xy: u64 = 0
+        local pbuf: PresentBuf
+        pbuf.pixels = nil
+        pbuf.cap    = 0
 
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
@@ -6304,6 +6546,7 @@ region text
                         end
                     end
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
+                    local _rm: bool = remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), &raw_win_xy)
                     cursor_x = ev.a
                     cursor_y = ev.b
                     router.cursor_x = ev.a
@@ -6317,6 +6560,9 @@ region text
                         drag_y = ev.b
                     end
                 elseif ev.kind == wabi.EV_POINTER_BUTTON then
+                    if not remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), &raw_win_xy) then
+                        inp.ctx_menu_clear(&router)
+                    else
                     cursor_x = ev.a
                     cursor_y = ev.b
                     router.cursor_x = ev.a
@@ -6622,6 +6868,15 @@ region text
                                         trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
                                         handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
+                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_SET_RES or (ui_act & 0xFF) == uiviews.UI_ACT_TOGGLE_FS then
+                                        handle_display_ui_act(ui_act, &ui_st, &window, &router, chat_log)
+                                        if window.client_w > 0 and window.client_h > 0 then
+                                            win_w = window.client_w
+                                            win_h = window.client_h
+                                        end
+                                        resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
+                                        fb_ensure(&fbs, cur_w, cur_h)
+                                        has_pick = false
                                     elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
                                         handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
@@ -6827,6 +7082,7 @@ region text
                             end
                         end
                     end
+                    end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
                     if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
                         if ev.a > 0 then
@@ -6863,8 +7119,9 @@ region text
                     inp.drag_abort(&router)
                     inp.ctx_menu_clear(&router)
                     if ev.a > 0 and ev.b > 0 then
-                        cur_w = ev.a as u32
-                        cur_h = ev.b as u32
+                        win_w = ev.a as u32
+                        win_h = ev.b as u32
+                        resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
                         fb_ensure(&fbs, cur_w, cur_h)
                         has_pick = false
                     end
@@ -6979,16 +7236,12 @@ region text
                 end
                 ws.player_plane      = p_plane_cur
                 resolve_player_anim(&anim_ctrl, player_anim_slot, player_moving, now_ns, &ws)
+                ui_st.fullscreen = 0
+                if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then ui_st.fullscreen = 1 end
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
-                surf.pixels       = fbs.color as u64
-                surf.width        = cur_w
-                surf.height       = cur_h
-                surf.stride_bytes = cur_w * 4
-                surf._reserved    = 0
-                surf.byte_len     = fbs.cap as u64
-                win.present(&window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
+                present_client_frame(&window, &fbs, &pbuf, (cur_w as u64) | ((cur_h as u64) << 32))
             end
 
             if audio_host ~= (0 as *audio_mod.AudioHost) then
@@ -7055,6 +7308,7 @@ region text
         win.close(&window)
         vm.free(evq_mem, 4096)
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+        present_buf_free(&pbuf)
         fb_free(&fbs)
         vm.free(backend, BACKEND_BYTES)
         if nc ~= (0 as *netc.NetClient) then

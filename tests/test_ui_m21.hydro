@@ -327,11 +327,27 @@ region text
 			end
 		end
 
-		// Tab 11 (Options): Audio mute -> music_muted == 1
+		// Tab 11 (Options): Audio mute -> music_muted == 1; Resolution selector [>] -> 765x503, [<] -> Auto, [FS] -> UI_ACT_TOGGLE_FS
 		if rc == 0 then
 			local act_opt: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 12, pr.y + 28), c1, &ui)
 			if act_opt ~= uiviews.UI_ACT_NONE or ui.music_muted ~= 1 then
 				rc = 42
+			else
+				local y4_r: i32 = pr.y + 148 + 10
+				local x_fs_r: i32 = pr.x + pr.w - 4 - 28
+				local x_next_r: i32 = x_fs_r - 4 - 22
+				local act_next: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(x_next_r + 10, y4_r), c1, &ui)
+				local rw_p: u32 = 0
+				local rh_p: u32 = 0
+				if act_next ~= (uiviews.UI_ACT_SET_RES | (1 << 8)) or ui.res_preset ~= 1 or not uiviews.ui_res_preset_wh(1, &rw_p, &rh_p) or rw_p ~= 765 or rh_p ~= 503 then
+					rc = 46
+				else
+					local act_prev: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(pr.x + 12, y4_r), c1, &ui)
+					local act_fs: u32 = uiviews.ui_click_stone_tab(hud, 11, swfb.pack_cursor(x_fs_r + 10, y4_r), c1, &ui)
+					if act_prev ~= uiviews.UI_ACT_SET_RES or ui.res_preset ~= 0 or act_fs ~= uiviews.UI_ACT_TOGGLE_FS then
+						rc = 47
+					end
+				end
 			end
 		end
 
