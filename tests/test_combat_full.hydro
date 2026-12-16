@@ -720,6 +720,61 @@ region text
 		if p.recoil_charges >= 40 then return 151 end
 		if sim.npcs[0].hp_cur >= 200 then return 152 end
 
+		// =====================================================================
+		// GATE 7: Same-Tile Combat & Entity Interaction Prevention
+		// =====================================================================
+		// 7a: npc_dumb_step MUST NOT step diagonally onto target_xy (20,20); MUST take E-W cardinal (20,21)!
+		local g_ov: *const col.CollisionPlane = world.world_grid(w, 0)
+		local dumb_out: u32 = 0
+		if not pathfind.npc_dumb_step(g_ov, pathfind.pack_xy(21, 21), 1, pathfind.pack_xy(20, 20), &dumb_out) then return 160 end
+		if pathfind.unpack_x(dumb_out) ~= 20 or pathfind.unpack_y(dumb_out) ~= 21 then return 161 end
+		// 7b: npc_dumb_step when already overlapping target_xy (20,20) MUST step off cardinally!
+		if not pathfind.npc_dumb_step(g_ov, pathfind.pack_xy(20, 20), 1, pathfind.pack_xy(20, 20), &dumb_out) then return 162 end
+		if pathfind.unpack_x(dumb_out) == 20 and pathfind.unpack_y(dumb_out) == 20 then return 163 end
+
+		// 7c: Same-tile combat -> world_can_interact_npc MUST return false; attacking steps off & fights adjacently!
+		p.target_npc = 0
+		p.auto_ret_off = 0
+		w.players[pid].hp_cur = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		w.players[pid].x = 32; w.players[pid].y = 32
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		spawn_npc(w, sim, 0, 32 | (32 << 16), 200 | (1 << 16) | (0 << 24))
+		if world.world_can_interact_npc(w, pid as u32, 0) then return 164 end
+		if not netc.net_client_send_attack_npc(c, 0) then return 165 end
+		step_ticks(c, r, &t, 2)
+		if w.players[pid].x == w.npcs[0].x and w.players[pid].y == w.npcs[0].y then return 166 end
+		p.target_npc = 0
+		w.npcs[0].active = 0; sim.npcs[0].active = 0
+
+		// 7d: Same-tile non-combat NPC interact -> player steps off before dialogue opens!
+		w.players[pid].x = 32; w.players[pid].y = 32
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		w.npcs[1].active = 1; w.npcs[1].x = 32; w.npcs[1].y = 32; w.npcs[1].plane = 0; w.npcs[1].size = 1
+		c.pending_dialogue_open = 0
+		if not netc.net_client_send_interact_npc(c, 1, 1) then return 167 end
+		step_ticks(c, r, &t, 2)
+		if w.players[pid].x == 32 and w.players[pid].y == 32 then return 168 end
+
+		// 7e: Non-ladder loc on same tile (Signpost 2754 at (35,35)) MUST step off; approaching from (30,35) MUST stop adjacent (never on (35,35))!
+		w.players[pid].x = 35; w.players[pid].y = 35
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		if not netc.net_client_send_interact_loc(c, 2754, 35, 35, 0) then return 169 end
+		step_ticks(c, r, &t, 2)
+		if w.players[pid].x == 35 and w.players[pid].y == 35 then return 170 end
+
+		w.players[pid].x = 30; w.players[pid].y = 35
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		if not netc.net_client_send_interact_loc(c, 2754, 35, 35, 0) then return 171 end
+		step_ticks(c, r, &t, 6)
+		if w.players[pid].x == 35 and w.players[pid].y == 35 then return 172 end
+
+		// 7f: Ladder (36768) at (35,35) MUST still allow same-tile interaction (does NOT force step-off)!
+		w.players[pid].x = 35; w.players[pid].y = 35
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		if not netc.net_client_send_interact_loc(c, 36768, 35, 35, 0) then return 173 end
+		step_ticks(c, r, &t, 1)
+		if w.players[pid].x ~= 35 or w.players[pid].y ~= 35 then return 174 end
+
 		// Clean shutdown & zero leaks
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)

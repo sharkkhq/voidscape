@@ -464,12 +464,32 @@ region text
 			return false
 		end
 
-		// Non-door loc: server executes immediately when Chebyshev distance <= 3; walks when > 3.
+		// Non-door loc: ladders/stairs/trapdoors (allow_same=1) may execute on same tile;
+		// all other locs disallow same-tile interaction (step off if standing on (lx, ly)) and route adjacent when > 3 tiles away.
+		local allow_same: u32 = (loc_pk >> 23) & 1
 		local dx_a: i32 = (sx as i32) - (lx as i32)
 		if dx_a < 0 then dx_a = -dx_a end
 		local dy_a: i32 = (sy as i32) - (ly as i32)
 		if dy_a < 0 then dy_a = -dy_a end
-		if dx_a <= 3 and dy_a <= 3 then
+		local on_same_disallowed: bool = (allow_same == 0 and dx_a == 0 and dy_a == 0)
+		if not on_same_disallowed and dx_a <= 3 and dy_a <= 3 then
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
+			return false
+		end
+		if allow_same == 0 then
+			local adj_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (1 << 16)
+			if pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, adj_pk, &pred.steps) and pred.steps.count > 0 then
+				commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
+				return true
+			end
+			if (cg.flags[((lx & 63) << 6) | (ly & 63)] & 0x00240100) ~= 0 then
+				local dst_xy_b: u32 = pathfind.pack_xy(lx, ly)
+				if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy_b, &pred.steps) and pred.steps.count > 0 then
+					commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
+					return true
+				end
+			end
 			pred.flag_active = 0
 			handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
 			return false

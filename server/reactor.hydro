@@ -2162,6 +2162,14 @@ region text
 		return 1
 	end
 
+	function loc_allows_same_tile(obj_id: u32): bool
+		// Ladders, stairs, and floor trapdoors legitimately allow standing on the loc tile
+		if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return true end
+		if obj_id >= 36773 and obj_id <= 36778 then return true end
+		if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return true end
+		return false
+	end
+
 	function handle_interact_loc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32, xy_plane_opt: u32): i32
 		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
 			return 1
@@ -2201,8 +2209,16 @@ region text
 			return 1
 		end
 		local pg_loc: *const col.CollisionPlane = world.world_grid(r.world, pl)
-		if abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
-			if world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled) then
+		local same_tile_loc: bool = ((p.x as u32) == (lx as u32) and (p.y as u32) == (ly as u32))
+		local allow_same: bool = loc_allows_same_tile(obj_id)
+		if (same_tile_loc and not allow_same) or abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
+			local queued_loc: bool = false
+			if allow_same then
+				queued_loc = world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
+			else
+				queued_loc = world.world_queue_walk_to_loc_adj(r.world, slot.pid, lx as u32, ly as u32)
+			end
+			if queued_loc then
 				slot.pend_kind      = 3
 				slot.pend_opt       = opt
 				slot.pend_id        = obj_id
@@ -3409,28 +3425,51 @@ region text
 				wi_r += 1
 			end
 
-			// Guard attacking players from stepping onto or running past a moving target NPC
+			// Sync NPC attack ranges & active player-to-NPC combat/interaction targets onto WorldState,
+			// and guard players from stepping onto or running past a moving target/interact NPC footprint.
+			local ci_clr: u32 = 0
+			while ci_clr < world.MAX_PLAYERS do
+				r.world.player_interact_npc[ci_clr as usize] = 0
+				ci_clr += 1
+			end
 			if r.sim ~= (0 as *gameplay.SimWorld) then
+				local ni_rng: u32 = 0
+				while ni_rng < world.MAX_NPCS and ni_rng < gameplay.SIM_MAX_NPCS do
+					r.world.npc_atk_range[ni_rng as usize] = r.sim.npcs[ni_rng as usize].atk_range
+					ni_rng += 1
+				end
 				local ap_i: u32 = 1
 				while ap_i < gameplay.SIM_MAX_PLAYERS do
 					if r.sim.players[ap_i as usize].active ~= 0 and r.sim.players[ap_i as usize].target_npc > 0 and r.world.players[ap_i as usize].active ~= 0 then
 						local tn_i: u32 = (r.sim.players[ap_i as usize].target_npc - 1) as u32
 						if tn_i < world.MAX_NPCS and r.world.npcs[tn_i as usize].active ~= 0 and r.world.players[ap_i as usize].plane == r.world.npcs[tn_i as usize].plane then
+							r.world.player_interact_npc[ap_i as usize] = (tn_i + 1) as u16
 							if gameplay.sim_can_attack_npc(r.sim, r.world, ap_i, tn_i) then
 								r.world.players[ap_i as usize].steps.count = 0
 								r.world.players[ap_i as usize].steps.head  = 0
 							else
 								local sh: u32 = r.world.players[ap_i as usize].steps.head
 								local sc_p: u32 = r.world.players[ap_i as usize].steps.count
-								local nx_t: u16 = r.world.npcs[tn_i as usize].x
-								local ny_t: u16 = r.world.npcs[tn_i as usize].y
+								local nx_t: i32 = r.world.npcs[tn_i as usize].x as i32
+								local ny_t: i32 = r.world.npcs[tn_i as usize].y as i32
+								local sz_t: i32 = r.world.npcs[tn_i as usize].size as i32
+								if sz_t < 1 then sz_t = 1 end
 								local hits_npc: bool = false
-								if sh < sc_p and r.world.players[ap_i as usize].steps.xs[sh as usize] == nx_t and r.world.players[ap_i as usize].steps.ys[sh as usize] == ny_t then
-									hits_npc = true
-								elseif sh + 1 < sc_p and r.world.players[ap_i as usize].steps.xs[(sh + 1) as usize] == nx_t and r.world.players[ap_i as usize].steps.ys[(sh + 1) as usize] == ny_t then
-									hits_npc = true
+								if sh < sc_p then
+									local sx0: i32 = r.world.players[ap_i as usize].steps.xs[sh as usize] as i32
+									local sy0: i32 = r.world.players[ap_i as usize].steps.ys[sh as usize] as i32
+									if sx0 >= nx_t and sx0 < nx_t + sz_t and sy0 >= ny_t and sy0 < ny_t + sz_t then
+										hits_npc = true
+									end
 								end
-								if hits_npc then
+								if not hits_npc and sh + 1 < sc_p then
+									local sx1: i32 = r.world.players[ap_i as usize].steps.xs[(sh + 1) as usize] as i32
+									local sy1: i32 = r.world.players[ap_i as usize].steps.ys[(sh + 1) as usize] as i32
+									if sx1 >= nx_t and sx1 < nx_t + sz_t and sy1 >= ny_t and sy1 < ny_t + sz_t then
+										hits_npc = true
+									end
+								end
+								if hits_npc or world.world_player_overlaps_npc(r.world, ap_i, tn_i) then
 									world.world_queue_walk_to_npc_range(r.world, ap_i, tn_i, gameplay.sim_player_attack_range(&r.sim.players[ap_i as usize]))
 								end
 							end
@@ -3438,6 +3477,23 @@ region text
 					end
 					ap_i += 1
 				end
+			end
+			// Also sync non-combat walk-to-interact NPC targets (pend_kind == 1) so Step 2 never steps onto them
+			local wi_in: u32 = 0
+			while wi_in < MAX_CONNS do
+				if r.conns[wi_in as usize].state == CONN_IN_WORLD and r.conns[wi_in as usize].pend_kind == 1 then
+					local ipid: u32 = r.conns[wi_in as usize].pid
+					local inid: u32 = r.conns[wi_in as usize].pend_id
+					if ipid >= 1 and ipid < world.MAX_PLAYERS and inid < world.MAX_NPCS and r.world.players[ipid as usize].active ~= 0 and r.world.npcs[inid as usize].active ~= 0 then
+						if r.world.player_interact_npc[ipid as usize] == 0 then
+							r.world.player_interact_npc[ipid as usize] = (inid + 1) as u16
+						end
+						if world.world_player_overlaps_npc(r.world, ipid, inid) then
+							world.world_queue_walk_to_npc(r.world, ipid, inid)
+						end
+					end
+				end
+				wi_in += 1
 			end
 
 			world.world_step_tick(r.world)
@@ -3523,9 +3579,11 @@ region text
 						local ppl: u8  = ((aslot.pend_loc_xy_pl >> 16) & 3) as u8
 						local popt: u32 = (aslot.pend_loc_xy_pl >> 24) & 3
 						local ap: *const world.PlayerSlot = &r.world.players[apid]
+						local lobj_p: u32 = aslot.pend_id
+						local on_same_disallowed: bool = ((ap.x as u32) == plx and (ap.y as u32) == ply and not loc_allows_same_tile(lobj_p))
 						if ap.plane ~= ppl then
 							aslot.pend_kind = 0
-						elseif abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
+						elseif not on_same_disallowed and abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
 							local lobj: u32 = aslot.pend_id
 							aslot.pend_kind = 0
 							local pg_arr: *const col.CollisionPlane = world.world_grid(r.world, ppl)

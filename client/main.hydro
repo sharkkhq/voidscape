@@ -4952,11 +4952,31 @@ region text
                 local atk_rng: u32 = uiviews.ui_player_attack_range(nc as *const netc.NetClient)
                 rng_bits = (wpred.walk_pred_pack_range_code(atk_rng) & 7) << 21
             end
-            local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | (1 << 16) | ((rm as u32) << 20) | rng_bits | ((nc.last_walk_seq as u32) << 24)
+            local nsz_pk: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc, npc_id as u32)
+            local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | ((nsz_pk & 15) << 16) | ((rm as u32) << 20) | rng_bits | ((nc.last_walk_seq as u32) << 24)
             local _ok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, npc_pk)
             wpred.walk_pred_set_start_ns(pred, now_ns)
             turn_toward_pred(pred as *const wpred.WalkPredState, pm, (nx as f32) + 0.5, (nz as f32) + 0.5)
         end
+    end
+
+    function resolve_online_npc_size(nc: *const netc.NetClient, vsc: *const vpak_scene.VpakScene, npc_id: u32): u32
+        local nsz: u32 = 1
+        if vsc ~= (0 as *const vpak_scene.VpakScene) then
+            local nt: u16 = find_online_npc_type(nc, npc_id)
+            local nd: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, nt)
+            if nd ~= (0 as *const vpak.VpakNpcDef) and nd.size >= 1 and nd.size <= 8 then
+                nsz = nd.size as u32
+            end
+        end
+        return nsz
+    end
+
+    function loc_allows_same_tile_client(obj_id: u32): u32
+        if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return 1 end
+        if obj_id >= 36773 and obj_id <= 36778 then return 1 end
+        if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return 1 end
+        return 0
     end
 
     // loc_idx_opt_run = (loc_idx & 0xFFFFFFFF) | ((opt & 3) << 32) | ((run_mode & 1) << 34)
@@ -5028,7 +5048,8 @@ region text
                 end
             end
         end
-        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (other_rot << 6) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | (has_other << 22) | ((nc.last_walk_seq as u32) << 24)
+        local allow_same: u32 = loc_allows_same_tile_client(loc_p.obj_id)
+        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (other_rot << 6) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | (has_other << 22) | (allow_same << 23) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
         wpred.walk_pred_set_start_ns(pred, now_ns)
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (loc_p.x as f32) + 0.5, (loc_p.y as f32) + 0.5)
@@ -6734,7 +6755,8 @@ region text
                                                     ccg = vpak_scene.vpak_scene_coll_plane(vsc as *const vpak_scene.VpakScene, nc.local_player.plane)
                                                 end
                                                 local crng: u32 = wpred.walk_pred_pack_range_code(10) & 7
-                                                local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | (1 << 16) | ((anim_ctrl.run_mode as u32) << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
+                                                local cnsz: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, peid)
+                                                local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | ((cnsz & 15) << 16) | ((anim_ctrl.run_mode as u32) << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
                                                 local _cok: bool = wpred.walk_pred_begin_npc(&walk_pred, nc as *const netc.NetClient, ccg, pm.x, pm.z, cnpc_pk)
                                                 wpred.walk_pred_set_start_ns(&walk_pred, now_ns)
                                                 turn_toward_pred(&walk_pred as *const wpred.WalkPredState, &pm, (cnx as f32) + 0.5, (cnz as f32) + 0.5)

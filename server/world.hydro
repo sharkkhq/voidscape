@@ -141,10 +141,12 @@ export struct WorldState
 	door_cap:          u32
 	doors_alloc:       usize
 	npc_freeze_until:  [64]u64
-	ground_items:      [64]GroundItemSlot
-	ground_item_count: u32
-	_gi_pad:           u32
-	ground_dirty_mask: u64
+	ground_items:        [64]GroundItemSlot
+	ground_item_count:   u32
+	_gi_pad:             u32
+	ground_dirty_mask:   u64
+	npc_atk_range:       [64]u8
+	player_interact_npc: [16]u16
 end
 const assert(sizeof(WorldState) <= WORLD_ALLOC_BYTES)
 const assert(alignof(WorldState) == 8)
@@ -742,7 +744,14 @@ region text
 						end
 					end
 					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
-						if not world_can_interact_npc(w, tpid, ni) then
+						local npc_rng: u32 = w.npc_atk_range[ni] as u32
+						local in_npc_rng: bool = false
+						if npc_rng > 1 then
+							in_npc_rng = world_can_ranged_npc(w, tpid, ni, npc_rng)
+						else
+							in_npc_rng = world_can_interact_npc(w, tpid, ni)
+						end
+						if not in_npc_rng then
 							local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
 							local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
 							local out_xy: u32 = 0
@@ -773,7 +782,22 @@ region text
 							local sdy: i32 = wny - (w.npcs[ni].spawn_y as i32)
 							if sdx >= -wr_i and sdx <= wr_i and sdy >= -wr_i and sdy <= wr_i and wnx >= 1 and wnx < 63 and wny >= 1 and wny < 63 then
 								local ng_w: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
-								if col.clip_can_step_sized(ng_w, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, wdx, wdy) then
+								local nsz_w: i32 = w.npcs[ni].size as i32
+								if nsz_w < 1 then nsz_w = 1 end
+								local hits_pl: bool = false
+								local wpi: u32 = 1
+								while wpi < MAX_PLAYERS do
+									if w.players[wpi].active ~= 0 and w.players[wpi].plane == w.npcs[ni].plane then
+										local wpx: i32 = w.players[wpi].x as i32
+										local wpy: i32 = w.players[wpi].y as i32
+										if wpx >= wnx and wpx < wnx + nsz_w and wpy >= wny and wpy < wny + nsz_w then
+											hits_pl = true
+											break
+										end
+									end
+									wpi += 1
+								end
+								if not hits_pl and col.clip_can_step_sized(ng_w, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, wdx, wdy) then
 									w.npcs[ni].dir1 = dir_from_delta(wdx, wdy)
 									w.npcs[ni].move_kind = sync.MOVE_WALK
 									w.npcs[ni].x = wnx as u16
@@ -832,7 +856,23 @@ region text
 					local dx1: i32 = (nx1 as i32) - (p.x as i32)
 					local dy1: i32 = (ny1 as i32) - (p.y as i32)
 
-					if col.clip_can_step(pg, p.x as u32, p.y as u32, dx1, dy1) then
+					// Never step into the live (post-Step-1) footprint of an NPC the player is actively attacking or interacting with
+					local inpc_id: u32 = w.player_interact_npc[pi] as u32
+					local step1_hits_npc: bool = false
+					if inpc_id > 0 then
+						local tni: u32 = inpc_id - 1
+						if tni < MAX_NPCS and w.npcs[tni].active ~= 0 and w.npcs[tni].plane == p.plane then
+							local tnx0: i32 = w.npcs[tni].x as i32
+							local tny0: i32 = w.npcs[tni].y as i32
+							local tnsz: i32 = w.npcs[tni].size as i32
+							if tnsz < 1 then tnsz = 1 end
+							if (nx1 as i32) >= tnx0 and (nx1 as i32) < tnx0 + tnsz and (ny1 as i32) >= tny0 and (ny1 as i32) < tny0 + tnsz then
+								step1_hits_npc = true
+							end
+						end
+					end
+
+					if not step1_hits_npc and col.clip_can_step(pg, p.x as u32, p.y as u32, dx1, dy1) then
 						p.steps.head = h1 + 1
 						p.dir1 = dir_from_delta(dx1, dy1)
 						p.x = nx1
@@ -846,7 +886,21 @@ region text
 							local dx2: i32 = (nx2 as i32) - (p.x as i32)
 							local dy2: i32 = (ny2 as i32) - (p.y as i32)
 
-							if col.clip_can_step(pg, p.x as u32, p.y as u32, dx2, dy2) then
+							local step2_hits_npc: bool = false
+							if inpc_id > 0 then
+								local tni2: u32 = inpc_id - 1
+								if tni2 < MAX_NPCS and w.npcs[tni2].active ~= 0 and w.npcs[tni2].plane == p.plane then
+									local tnx2: i32 = w.npcs[tni2].x as i32
+									local tny2: i32 = w.npcs[tni2].y as i32
+									local tnsz2: i32 = w.npcs[tni2].size as i32
+									if tnsz2 < 1 then tnsz2 = 1 end
+									if (nx2 as i32) >= tnx2 and (nx2 as i32) < tnx2 + tnsz2 and (ny2 as i32) >= tny2 and (ny2 as i32) < tny2 + tnsz2 then
+										step2_hits_npc = true
+									end
+								end
+							end
+
+							if not step2_hits_npc and col.clip_can_step(pg, p.x as u32, p.y as u32, dx2, dy2) then
 								p.steps.head = h2 + 1
 								p.dir2 = dir_from_delta(dx2, dy2)
 								p.x = nx2
@@ -1087,7 +1141,27 @@ region text
 		return col.clip_has_los(pg, px, py, tx, ty)
 	end
 
-	// True iff player is on the same plane and cardinally adjacent (or same tile) to NPC footprint with no wall/closed door between them.
+	// True iff player is standing inside NPC nidx's sz x sz footprint on the same plane.
+	export function world_player_overlaps_npc(w: *const WorldState, pid: u32, nidx: u32): bool
+		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
+			return false
+		end
+		if w.players[pid].active == 0 or w.npcs[nidx].active == 0 then
+			return false
+		end
+		if w.players[pid].plane ~= w.npcs[nidx].plane then
+			return false
+		end
+		local px: i32 = w.players[pid].x as i32
+		local py: i32 = w.players[pid].y as i32
+		local nx0: i32 = w.npcs[nidx].x as i32
+		local ny0: i32 = w.npcs[nidx].y as i32
+		local sz: i32 = w.npcs[nidx].size as i32
+		if sz <= 0 then sz = 1 end
+		return px >= nx0 and px < nx0 + sz and py >= ny0 and py < ny0 + sz
+	end
+
+	// True iff player is on the same plane and strictly cardinally adjacent (NEVER same tile/under footprint) to NPC footprint with no wall/closed door between them.
 	export function world_can_interact_npc(w: *const WorldState, pid: u32, nidx: u32): bool
 		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
 			return false
@@ -1111,7 +1185,7 @@ region text
 		local dx: i32 = nx - px
 		local dy: i32 = ny - py
 		if dx == 0 and dy == 0 then
-			return true
+			return false
 		end
 		local adx: i32 = dx
 		if adx < 0 then adx = -adx end
@@ -1125,6 +1199,29 @@ region text
 			return false
 		end
 		return col.clip_edge_proj_clear(pg, px as u32, py as u32, dx, dy)
+	end
+
+	// Queues shortest BFS path to an unobstructed cardinal tile adjacent to (lx, ly), never routing onto (lx, ly).
+	// If the player is already standing on (lx, ly), steps off to an adjacent cardinal tile.
+	export function world_queue_walk_to_loc_adj(w: *WorldState, pid: u32, lx: u32, ly: u32): bool
+		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or lx >= 64 or ly >= 64 then
+			return false
+		end
+		if w.players[pid].active == 0 then
+			return false
+		end
+		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
+		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
+		local loc_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (1 << 16)
+		if pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, loc_pk, &w.players[pid].steps) then
+			return true
+		end
+		// Fallback for solid multi-tile locs whose SW anchor (lx, ly) is surrounded by other loc tiles:
+		// only fall back to tile BFS when (lx, ly) itself is walk-blocked so the player can NEVER step onto (lx, ly).
+		if (pg.flags[((lx & 63) << 6) | (ly & 63)] & 0x00240100) ~= 0 then
+			return world_queue_walk(w, pid, lx as u16, ly as u16, w.players[pid].run_enabled)
+		end
+		return false
 	end
 
 	// Queues shortest BFS path to any unobstructed cardinal neighbor of NPC nidx; returns false if unreachable.

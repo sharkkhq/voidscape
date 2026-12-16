@@ -380,7 +380,12 @@ region text
 
 		c.pending_skill_menu = 0
 		c.skill_menu_kind    = 0
-		local loc_xy: u32 = 32 | (32 << 8)
+		// Same-tile item-on-loc (Furnace at player's own tile (32,32)) MUST be rejected!
+		if not netc.net_client_send_item_on_loc(c, 0, 32 | (32 << 8), 440, 45310) then return 20 end
+		step_ticks(c, r, &t, 1)
+		if c.pending_skill_menu ~= 0 then return 19 end
+		// Adjacent Furnace at (33,32) MUST succeed!
+		local loc_xy: u32 = 33 | (32 << 8)
 		if not netc.net_client_send_item_on_loc(c, 0, loc_xy, 440, 45310) then return 20 end
 		step_ticks(c, r, &t, 1)
 		if c.pending_skill_menu == 0 or c.skill_menu_kind ~= skilling.SKILL_MENU_SMELT then return 21 end

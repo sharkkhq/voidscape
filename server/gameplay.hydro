@@ -4034,7 +4034,7 @@ region text
 			if dx_l < 0 then dx_l = -dx_l end
 			local dy_l: i32 = (w.players[pid].y as i32) - ly
 			if dy_l < 0 then dy_l = -dy_l end
-			if dx_l > 4 or dy_l > 4 then
+			if dx_l > 4 or dy_l > 4 or (dx_l == 0 and dy_l == 0) then
 				return 0
 			end
 		end
@@ -5347,11 +5347,7 @@ region text
 			return false
 		end
 
-		local dx: i32 = (w.players[pid].x as i32) - (w.npcs[nidx].x as i32)
-		if dx < 0 then dx = -dx end
-		local dy: i32 = (w.players[pid].y as i32) - (w.npcs[nidx].y as i32)
-		if dy < 0 then dy = -dy end
-		local in_range: bool = (dx <= 10 and dy <= 10 and world.world_has_los_npc(w, pid, nidx))
+		local in_range: bool = world.world_can_ranged_npc(w, pid, nidx, 10)
 
 		if not in_range then
 			// Queue walk into 10-tile LoS range and fire pending_spell on arrival
