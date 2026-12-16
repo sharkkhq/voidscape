@@ -2789,18 +2789,27 @@ UI_ATLAS_SPRITE_IDS: Tuple[int, ...] = tuple(sorted(set((
 
 def pack_ui_sprite_atlas(cache_dir: str) -> bytes:
     """Pack sorted 24-byte UiSpriteMeta table + contiguous ARGB32 pixel buffer for all Build 578 UI icons."""
+    entries: List[Tuple[int, int, int]] = [(sid, 0, sid) for sid in UI_ATLAS_SPRITE_IDS]
+    # Pack all 8 frames of Build 578 sprite 299 (click cross: 0..3 yellow -> keys 2990..2993, 4..7 red -> keys 2994..2997)
+    for fi in range(8):
+        entries.append((299, fi, 2990 + fi))
+    entries.sort(key=lambda e: e[2])
     metas = bytearray()
     px_chunks: List[bytes] = []
     px_off = 0
-    for sid in UI_ATLAS_SPRITE_IDS:
-        sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
-        sblob = decode_sprite_chunk(sraw, 0)
+    raw_cache: Dict[int, bytes] = {}
+    for sid, fidx, key_id in entries:
+        sraw = raw_cache.get(sid)
+        if sraw is None:
+            sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
+            raw_cache[sid] = sraw
+        sblob = decode_sprite_chunk(sraw, fidx)
         fw, fh, off_x, off_y, max_w, max_h = struct.unpack_from("<HHHHHH", sblob, 0)
         px_bytes = sblob[16 : 16 + fw * fh * 4]
-        metas += struct.pack("<IHHIHHHHHH", sid, 0, 0, px_off, fw, fh, off_x, off_y, max_w, max_h)
+        metas += struct.pack("<IHHIHHHHHH", key_id, fidx, 0, px_off, fw, fh, off_x, off_y, max_w, max_h)
         px_chunks.append(px_bytes)
         px_off += fw * fh
-    return struct.pack("<II", len(UI_ATLAS_SPRITE_IDS), px_off) + bytes(metas) + b"".join(px_chunks)
+    return struct.pack("<II", len(entries), px_off) + bytes(metas) + b"".join(px_chunks)
 
 
 # ============================================================================

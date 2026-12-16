@@ -3743,24 +3743,37 @@ region text
         // 5c. Live floating combat hitsplat & HP bar above target entity (underneath 2D HUD)
         draw_hitsplat_overlay(rt, cam, chunk, ws, nc)
 
-        // 5d. Immediate 0ms RS2 animated Yellow/Red X click cross
+        // 5d. Immediate 0ms authentic Build 578 animated Yellow/Red X click cross (sprite 299 frames 0..3 yellow, 4..7 red)
         if ws.click_cross ~= (0 as *const ClickCross) and ws.click_cross.kind ~= 0 and ws.now_ns >= ws.click_cross.start_ns then
             local age_ms: u64 = (ws.now_ns - ws.click_cross.start_ns) / 1_000_000
             if age_ms < 320 then
-                local phase: i32 = (age_ms / 80) as i32
-                local arm: i32 = 3 + phase * 2
-                if phase >= 3 then arm = 5 end
-                local ccol: u32 = 0xFFFFE838
-                if ws.click_cross.kind == 2 then
-                    ccol = 0xFFFF3828
-                end
+                local phase: u32 = (age_ms / 80) as u32
+                if phase > 3 then phase = 3 end
                 local cx_k: i32 = ws.click_cross.x
                 local cy_k: i32 = ws.click_cross.y
-                local d: i32 = -arm
-                while d <= arm do
-                    fill_rect_rt(rt, cx_k + d - 1, cy_k + d - 1, 2, 2, ccol)
-                    fill_rect_rt(rt, cx_k + d - 1, cy_k - d - 1, 2, 2, ccol)
-                    d += 1
+                local drew_sp: bool = false
+                if has_assets and ws.assets.ui_atlas_count > 0 then
+                    local sfb_cc: fb.SwFb
+                    rt_to_swfb(rt, &sfb_cc)
+                    local key_cc: u32 = 2990 + phase
+                    if ws.click_cross.kind == 2 then
+                        key_cc = 2994 + phase
+                    end
+                    drew_sp = assets.assets_blit_ui_sprite_centered(&sfb_cc, ws.assets, key_cc, assets.assets_pack_xy(cx_k - 8, cy_k - 8), assets.assets_pack_wh(16, 16))
+                end
+                if not drew_sp then
+                    local arm: i32 = 3 + (phase as i32) * 2
+                    if phase >= 3 then arm = 5 end
+                    local ccol: u32 = 0xFFFFE838
+                    if ws.click_cross.kind == 2 then
+                        ccol = 0xFFFF3828
+                    end
+                    local d: i32 = -arm
+                    while d <= arm do
+                        fill_rect_rt(rt, cx_k + d - 1, cy_k + d - 1, 2, 2, ccol)
+                        fill_rect_rt(rt, cx_k + d - 1, cy_k - d - 1, 2, 2, ccol)
+                        d += 1
+                    end
                 end
             end
         end
@@ -4627,11 +4640,25 @@ region text
                 local nz: u32 = 0
                 if resolve_online_entity_tile(nc, terr_mod.PICK_NPC, ex_id, &nx, &nz) and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
                     local cg: *const col.CollisionPlane = vpak_scene.vpak_scene_coll_plane(vsc, ppl)
-                    if cg ~= (0 as *const col.CollisionPlane) and not col.clip_has_los(cg, px, py, nx, nz) then
-                        if chat_log ~= (0 as *examine_mod.ChatLog) then
-                            examine_mod.chat_log_push(chat_log, "You can't see that from here.", 0xFF000000)
+                    if cg ~= (0 as *const col.CollisionPlane) then
+                        local edx_n: i32 = (nx as i32) - (px as i32)
+                        local edy_n: i32 = (nz as i32) - (py as i32)
+                        local adx_n: i32 = edx_n; if adx_n < 0 then adx_n = -adx_n end
+                        local ady_n: i32 = edy_n; if ady_n < 0 then ady_n = -ady_n end
+                        local can_see: bool = false
+                        if adx_n + ady_n == 0 then
+                            can_see = true
+                        elseif adx_n + ady_n == 1 then
+                            can_see = col.clip_edge_proj_clear(cg, px, py, edx_n, edy_n)
+                        else
+                            can_see = col.clip_has_los(cg, px, py, nx, nz)
                         end
-                        return
+                        if not can_see then
+                            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                                examine_mod.chat_log_push(chat_log, "You can't see that from here.", 0xFF000000)
+                            end
+                            return
+                        end
                     end
                 end
             end
@@ -6250,7 +6277,7 @@ region text
                                 if router.menu[ridx].target_kind == inp.TARGET_ITEM and act ~= inp.ACT_EXAMINE then
                                     exec_item_menu_action(&router.menu[ridx], nc, &ui_st, &anim_ctrl, now_ns, chat_log)
                                 elseif act == inp.ACT_TAKE and router.menu[ridx].target_kind == inp.TARGET_TILE then
-                                    click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                    click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                                         local gpk: u32 = (router.menu[ridx].target_id & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16)
                                         begin_online_take_ground_item(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, gpk, now_ns)
@@ -6285,7 +6312,7 @@ region text
                                         target_z = 30.5
                                     end
                                 elseif act == inp.ACT_INTERACT then
-                                    click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                    click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                     local talk_id: u32 = router.menu[ridx].target_id
                                     local talk_sub: u8 = router.menu[ridx].target_sub
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
@@ -6545,12 +6572,12 @@ region text
                                                 local _iol: bool = netc.net_client_send_item_on_loc(nc, ui_st.use_slot, xy_pl_u, nc.inv_id[ui_st.use_slot as usize], oid_l)
                                                 ui_st.use_active = 0
                                                 ui_st.use_slot = 0xFF
-                                                click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                                click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                                 trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
                                             elseif loc_has_primary_action(vsc as *const vpak_scene.VpakScene, oid_l) then
                                                 ui_st.use_active = 0
                                                 ui_st.use_slot = 0xFF
-                                                click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                                click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                                 local sk_fx: u8 = loc_skilling_fx_kind(oid_l)
                                                 if sk_fx ~= 0 then
                                                     local bpos_l: vfx.VfxPos3
@@ -6656,9 +6683,15 @@ region text
                                             end
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
-                                        click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
                                         local ntype_l: u16 = find_online_npc_type(nc as *const netc.NetClient, peid)
-                                        if ui_st.cast_spell_id ~= 0 and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32 and npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype_l) then
+                                        local atk_npc: bool = npc_is_attackable(vsc as *const vpak_scene.VpakScene, ntype_l)
+                                        click_cross.x = ev.a; click_cross.y = ev.b; click_cross.start_ns = now_ns
+                                        if atk_npc then
+                                            click_cross.kind = 2 // Red cross strictly for attacking
+                                        else
+                                            click_cross.kind = 1 // Yellow cross for non-attack interactions (Talk-to, Bank, etc.)
+                                        end
+                                        if ui_st.cast_spell_id ~= 0 and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32 and atk_npc then
                                             local _cs: bool = netc.net_client_send_cast_spell(nc, ui_st.cast_spell_id, (peid & 0xFFFF) as u16)
                                             local cnx: u32 = 0
                                             local cnz: u32 = 0
@@ -6683,7 +6716,7 @@ region text
                                         end
                                     elseif pkind == terr_mod.PICK_GROUND_ITEM and is_online_ready then
                                         ui_st.cast_spell_id = 0
-                                        click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 2; click_cross.start_ns = now_ns
+                                        click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                         begin_online_take_ground_item(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, (peid & 0xFFFF) | ((anim_ctrl.run_mode as u32) << 16), now_ns)
                                         player_target_yaw = pm.target_yaw
                                     else

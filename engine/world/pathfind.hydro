@@ -434,7 +434,7 @@ region text
 					cx = nx - 1; cy = ny + k; tx = nx; ty = ny + k
 				end
 				if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 and tx >= 0 and tx < 64 and ty >= 0 and ty < 64 then
-					if col.clip_edge_clear(grid, cx as u32, cy as u32, tx - cx, ty - cy) and col.clip_has_los(grid, cx as u32, cy as u32, tx as u32, ty as u32) then
+					if col.clip_edge_clear(grid, cx as u32, cy as u32, tx - cx, ty - cy) and col.clip_edge_proj_clear(grid, cx as u32, cy as u32, tx - cx, ty - cy) then
 						local tmp_q: StepQueue
 						local dst_xy: u32 = pack_xy(cx as u32, cy as u32)
 						if bfs_find_path(grid, scratch, src_xy, dst_xy, &tmp_q) then

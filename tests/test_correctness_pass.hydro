@@ -206,6 +206,17 @@ region text
 		// ...AND the permanent stone corridor wall on West edge of (32, 34) MUST STILL BE INTACT!
 		if col.clip_edge_clear(g0, 32, 34, -1, 0) then return 53 end
 		if col.clip_has_los(g0, 32, 34, 31, 34) then return 54 end
+		if col.clip_edge_proj_clear(g0, 32, 34, 0, 1) then return 69 end
+		if col.clip_edge_proj_clear(g0, 32, 34, -1, 0) then return 70 end
+		// Scenery-occupied NPC tile (e.g. Lumbridge Sage carpet 0x020108: OBJECT_SOLID | OBJECT_PROJ | WALL_EAST)
+		// MUST still allow adjacent West interaction from (37, 21) -> (38, 21) while blocking East edge (39, 21)!
+		g0.flags[(38 << 6) | 21] = 0x020108
+		g0.flags[(39 << 6) | 21] = 0x000080
+		if not col.clip_edge_clear(g0, 37, 21, 1, 0) then return 71 end
+		if not col.clip_edge_proj_clear(g0, 37, 21, 1, 0) then return 72 end
+		if col.clip_edge_clear(g0, 39, 21, -1, 0) then return 73 end
+		g0.flags[(38 << 6) | 21] = 0
+		g0.flags[(39 << 6) | 21] = 0
 
 		// 2e. Late-joiner >8 toggled doors sync test: toggle 10 doors, connect c2, verify all 10 arrive without ring overflow!
 		local di_add: u32 = 0

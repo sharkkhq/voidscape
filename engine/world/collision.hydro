@@ -605,6 +605,37 @@ region text
 		end
 	end
 
+	// Checks Tier-2 projectile/sight wall bits strictly on the shared cardinal edge between (sx, sy) and (sx+dx, sy+dy),
+	// allowing interaction with NPCs standing on decorative scenery (e.g. Lumbridge Sage on carpet Loc 33512) while still blocking walls/doors.
+	export function clip_edge_proj_clear(grid: *const CollisionPlane, sx: u32, sy: u32, dx: i32, dy: i32): bool
+		if grid == (0 as *const CollisionPlane) or sx >= PLANE_SIZE or sy >= PLANE_SIZE then
+			return false
+		end
+		local adx: i32 = dx
+		if adx < 0 then adx = -adx end
+		local ady: i32 = dy
+		if ady < 0 then ady = -ady end
+		if adx + ady ~= 1 then
+			return false
+		end
+		local nx_i: i32 = (sx as i32) + dx
+		local ny_i: i32 = (sy as i32) + dy
+		if nx_i < 0 or nx_i >= 64 or ny_i < 0 or ny_i >= 64 then
+			return false
+		end
+		local src_f: u32 = grid.flags[tile_index(sx, sy)]
+		local dst_f: u32 = grid.flags[tile_index(nx_i as u32, ny_i as u32)]
+		if dx == -1 then
+			return (src_f & types.CLIP_WALL_W_PROJ) == 0 and (dst_f & types.CLIP_WALL_E_PROJ) == 0
+		elseif dx == 1 then
+			return (src_f & types.CLIP_WALL_E_PROJ) == 0 and (dst_f & types.CLIP_WALL_W_PROJ) == 0
+		elseif dy == -1 then
+			return (src_f & types.CLIP_WALL_S_PROJ) == 0 and (dst_f & types.CLIP_WALL_N_PROJ) == 0
+		else
+			return (src_f & types.CLIP_WALL_N_PROJ) == 0 and (dst_f & types.CLIP_WALL_S_PROJ) == 0
+		end
+	end
+
 	// Cardinal wall normal for RS2 ltype==0 rot (0=W, 1=N, 2=E, 3=S).
 	export function clip_wall_rot_dx(rot: u8): i32
 		local r: u8 = rot & 3

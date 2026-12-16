@@ -1124,7 +1124,7 @@ region text
 		if not col.clip_edge_clear(pg, px as u32, py as u32, dx, dy) then
 			return false
 		end
-		return col.clip_has_los(pg, px as u32, py as u32, nx as u32, ny as u32)
+		return col.clip_edge_proj_clear(pg, px as u32, py as u32, dx, dy)
 	end
 
 	// Queues shortest BFS path to any unobstructed cardinal neighbor of NPC nidx; returns false if unreachable.

@@ -2496,8 +2496,16 @@ region text
 			local rot: u32 = (fl & 3) as u32
 			local ltype: u32 = ((fl >> 2) & 31) as u32
 
+			local is_bridge_p1: bool = false
+			if pl == 1 and sc.flags_raw ~= (0 as *u8) then
+				local bfi: usize = (1 << 12) | (((loc.y as usize) & 63) << 6) | ((loc.x as usize) & 63)
+				if (sc.flags_raw[bfi] & 0x0A) ~= 0 then
+					// Authentic RS2 TileSettings: bit 1 (0x02) = BRIDGE, bit 3 (0x08) = FORCE_LOWEST_PLANE (bridge parapets)
+					is_bridge_p1 = true
+				end
+			end
 			local visible: bool = false
-			if not under_roof then
+			if not under_roof or is_bridge_p1 then
 				visible = (pl <= 3)
 			else
 				visible = (pl <= active_plane) and not (ltype >= 12 and ltype <= 21)
