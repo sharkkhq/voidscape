@@ -6725,6 +6725,7 @@ region text
                             if vpak_scene.vpak_scene_load_region(vsc, 12850, chunk, bank as *const assets.Rs578AssetBank) then
                                 chunk_is_rs578 = 1
                                 vpak_active = true
+                                login_mod.login_load_sprites(login_st, vsc as *const vpak_scene.VpakScene)
                             else
                                 write_stderr("[WARN] failed to load Lumbridge (12850) from --assets; using procedural fallback\n")
                             end
@@ -7982,6 +7983,7 @@ region text
             netc.net_client_disconnect(nc)
             vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
         end
+        login_mod.login_free_sprites(login_st)
         login_mod.login_scrub_password(login_st)
         vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
         return 0
