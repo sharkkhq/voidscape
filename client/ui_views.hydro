@@ -5390,8 +5390,8 @@ region text
 		draw_btn(fb, r.x + 20 + mbw, y_m, mbw, 24, f_bg)
 		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 20 + mbw, y_m), assets.assets_pack_wh(mbw, 24), "Fullscreen", f_tc)
 
-		// Section 2: Window / Resolution Presets
-		ui_text_bold(fb, bank, r.x + 12, r.y + 88, "Window Size / Resolution", COL_TEXT_ORANGE)
+		// Section 2: Windowed Size Presets (Fullscreen & manual resize always adapt to full aspect ratio)
+		ui_text_bold(fb, bank, r.x + 12, r.y + 88, "Windowed Size Presets", COL_TEXT_ORANGE)
 		local pi: u8 = 0
 		while pi < RES_PRESET_COUNT do
 			local pr: Rect

@@ -457,103 +457,223 @@ region text
         pb.cap = 0
     end
 
-    function resolve_render_dims(preset: u8, win_w: u32, win_h: u32, out_w: *u32, out_h: *u32)
-        local rw: u32 = win_w
-        local rh: u32 = win_h
+    const CSD_BAR_H: u32     = 28
+    const CSD_BORDER_PX: u32 = 6
+
+    function csd_chrome_h(window: *const wabi.Window): u32
+        if (window.state & wabi.WIN_STATE_CSD) ~= 0 and (window.state & wabi.WIN_STATE_FULLSCREEN) == 0 then
+            return CSD_BAR_H
+        end
+        return 0
+    end
+
+    // Adaptive render dimensions for viewport (vp_w x vp_h) at HiDPI scale_q8 (256=1.0x):
+    // Always matches viewport aspect ratio (zero black bars in fullscreen or arbitrary window sizes),
+    // renders 1:1 native up to 1080p, and halves ultra-high-DPI / >1080p fullscreen (e.g. 2496x1664 -> 1248x832) for crisp 2x HUD & ~32 FPS.
+    function resolve_adaptive_dims(vp_w: u32, vp_h: u32, scale_q8: u32, out_w: *u32, out_h: *u32)
+        local rw: u32 = vp_w
+        local rh: u32 = vp_h
         if rw == 0 then rw = 1280 end
         if rh == 0 then rh = 720 end
-        local pw: u32 = 0
-        local ph: u32 = 0
-        if uiviews.ui_res_preset_wh(preset, &pw, &ph) then
-            rw = pw
-            rh = ph
+        local sq: u32 = scale_q8
+        if sq < 256 then sq = 256 end
+        if sq > 256 then
+            rw = (((rw as u64) * 256 + ((sq as u64) / 2)) / (sq as u64)) as u32
+            rh = (((rh as u64) * 256 + ((sq as u64) / 2)) / (sq as u64)) as u32
+        elseif (rw as u64) * (rh as u64) > 2073600 then
+            rw = rw / 2
+            rh = rh / 2
         end
+        if rw < 64 then rw = 64 end
+        if rh < 64 then rh = 64 end
         out_w[0] = rw
         out_h[0] = rh
     end
 
-    // Aspect-preserving letterbox/pillarbox destination rect inside (win_w, win_h) using u64 cross-multiply (no 4K overflow).
-    // Writes [dx, dy, dw, dh] into out_xywh[0..3].
-    function compute_letterbox_rect(render_w: u32, render_h: u32, win_w: u32, win_h: u32, out_xywh: *u32)
-        if render_w == 0 or render_h == 0 or win_w == 0 or win_h == 0 then
-            out_xywh[0] = 0; out_xywh[1] = 0; out_xywh[2] = win_w; out_xywh[3] = win_h
-            return
+    function match_window_preset(vp_w: u32, vp_h: u32): u8
+        local pi: u8 = 1
+        while pi < uiviews.RES_PRESET_COUNT do
+            local pw: u32 = 0
+            local ph: u32 = 0
+            if uiviews.ui_res_preset_wh(pi, &pw, &ph) and pw == vp_w and ph == vp_h then
+                return pi
+            end
+            pi += 1
         end
-        local lhs: u64 = (win_w as u64) * (render_h as u64)
-        local rhs: u64 = (win_h as u64) * (render_w as u64)
-        local dw: u32 = win_w
-        local dh: u32 = win_h
-        if lhs >= rhs then
-            dh = win_h
-            dw = (rhs / (render_h as u64)) as u32
-            if dw < 1 then dw = 1 end
-            if dw > win_w then dw = win_w end
-        else
-            dw = win_w
-            dh = (lhs / (render_w as u64)) as u32
-            if dh < 1 then dh = 1 end
-            if dh > win_h then dh = win_h end
-        end
-        out_xywh[0] = (win_w - dw) / 2
-        out_xywh[1] = (win_h - dh) / 2
-        out_xywh[2] = dw
-        out_xywh[3] = dh
+        return 0
     end
 
-    // Remaps window-space pointer coordinates inside ev into render-space (r_wh = rw | (rh << 32), w_wh = ww | (wh << 32)).
-    // Drops EVF_PRESS events on letterbox black bars (returns false) while clamping MOTION/RELEASE so drags never snag.
-    function remap_pointer_ev(ev: *wabi.InputEvent, r_wh: u64, w_wh: u64, raw_xy: *u64): bool
+    // Draws a 28px dark-stone Voidscape CSD titlebar at y=0..27 of PresentBuf (active when WIN_STATE_CSD && !FULLSCREEN, e.g. WSLg Wayland).
+    function render_csd_titlebar(pbuf: *PresentBuf, ww: u32, bank: *const assets.Rs578AssetBank, is_max: bool)
+        if ww < 120 or (pbuf.pixels as u64) == 0 then
+            return
+        end
+        local sfb: fb.SwFb
+        sfb.pixels    = pbuf.pixels as *u32
+        sfb.w         = ww
+        sfb.h         = CSD_BAR_H
+        sfb.stride_px = ww
+        sfb._pad      = 0
+        local iw: i32 = ww as i32
+        local ih: i32 = CSD_BAR_H as i32
+
+        fb.draw_rect_filled(&sfb, 0, 0, iw, ih, 0xFF28231D)
+        fb.draw_rect_filled(&sfb, 0, 0, iw, 1, 0xFF4A4032)
+        fb.draw_rect_filled(&sfb, 0, ih - 2, iw, 1, 0xFF4A4032)
+        fb.draw_rect_filled(&sfb, 0, ih - 1, iw, 1, 0xFF14110E)
+
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
+            local fy: i32 = assets.assets_center_y(&bank.font_b12, 0, ih - 2)
+            assets.assets_draw_text(&sfb, &bank.font_b12, 10, fy, "Voidscape - Build 1", 0xFFFFD868)
+        else
+            fb.draw_text_5x7(&sfb, 10, 10, "Voidscape - Build 1", 0xFFFFD868)
+        end
+
+        // Right-aligned window controls: [-] [[]] [X]
+        local bx_cl: i32 = iw - 32
+        local bx_mx: i32 = iw - 64
+        local bx_mn: i32 = iw - 96
+        local by: i32 = 4
+        local bw: i32 = 28
+        local bh: i32 = 20
+
+        // Minimize [-]
+        fb.draw_rect_filled(&sfb, bx_mn, by, bw, bh, 0xFF3A332A)
+        fb.draw_rect_outline(&sfb, bx_mn, by, bw, bh, 0xFF5A5042)
+        fb.draw_rect_filled(&sfb, bx_mn + 9, by + 13, 10, 2, 0xFFE6DEC8)
+
+        // Maximize / Restore
+        fb.draw_rect_filled(&sfb, bx_mx, by, bw, bh, 0xFF3A332A)
+        fb.draw_rect_outline(&sfb, bx_mx, by, bw, bh, 0xFF5A5042)
+        if is_max then
+            fb.draw_rect_outline(&sfb, bx_mx + 10, by + 4, 9, 8, 0xFFE6DEC8)
+            fb.draw_rect_outline(&sfb, bx_mx + 8, by + 7, 9, 8, 0xFFE6DEC8)
+        else
+            fb.draw_rect_outline(&sfb, bx_mx + 9, by + 5, 10, 10, 0xFFE6DEC8)
+            fb.draw_rect_filled(&sfb, bx_mx + 9, by + 5, 10, 2, 0xFFE6DEC8)
+        end
+
+        // Close [X]
+        fb.draw_rect_filled(&sfb, bx_cl, by, bw, bh, 0xFF7A2424)
+        fb.draw_rect_outline(&sfb, bx_cl, by, bw, bh, 0xFFA44040)
+        local d: i32 = 0
+        while d < 9 do
+            fb.draw_rect_filled(&sfb, bx_cl + 9 + d, by + 5 + d, 2, 2, 0xFFFFFFFF)
+            fb.draw_rect_filled(&sfb, bx_cl + 17 - d, by + 5 + d, 2, 2, 0xFFFFFFFF)
+            d += 1
+        end
+    end
+
+    // Handles CSD titlebar controls, caption drag (WIN_OP_START_MOVE), and 6px border resize (WIN_OP_START_RESIZE + cursor shapes).
+    // Returns 0=pass to viewport, 1=consumed by chrome, 2=close requested.
+    function handle_csd_pointer(ev: *const wabi.InputEvent, window: *wabi.Window, router: *inp.InputRouter, last_cursor: *u32): i32
+        local ch: u32 = csd_chrome_h(window as *const wabi.Window)
+        if ch == 0 then
+            if last_cursor[0] ~= wabi.CURSOR_SHAPE_DEFAULT then
+                last_cursor[0] = wabi.CURSOR_SHAPE_DEFAULT
+                win.op(window, wabi.WIN_OP_SET_CURSOR, wabi.CURSOR_SHAPE_DEFAULT as u64)
+            end
+            return 0
+        end
+        local rx: i32 = ev.a
+        local ry: i32 = ev.b
+        local ww: i32 = window.client_w as i32
+        local hit: u32 = win.csd_hit_test(window as *const wabi.Window, rx, ry, CSD_BORDER_PX | (ch << 16))
+
+        // Update compositor resize cursor only when shape changes
+        local want_cur: u32 = wabi.CURSOR_SHAPE_DEFAULT
+        if hit == wabi.EDGE_LEFT or hit == wabi.EDGE_RIGHT then
+            want_cur = wabi.CURSOR_SHAPE_EW
+        elseif hit == wabi.EDGE_TOP or hit == wabi.EDGE_BOTTOM then
+            want_cur = wabi.CURSOR_SHAPE_NS
+        elseif hit == wabi.EDGE_TOP_LEFT or hit == wabi.EDGE_BOTTOM_RIGHT then
+            want_cur = wabi.CURSOR_SHAPE_NWSE
+        elseif hit == wabi.EDGE_TOP_RIGHT or hit == wabi.EDGE_BOTTOM_LEFT then
+            want_cur = wabi.CURSOR_SHAPE_NESW
+        end
+        if want_cur ~= last_cursor[0] then
+            last_cursor[0] = want_cur
+            win.op(window, wabi.WIN_OP_SET_CURSOR, want_cur as u64)
+        end
+
+        local is_lmb_press: bool = (ev.kind == wabi.EV_POINTER_BUTTON) and (ev.c == wabi.BTN_LEFT) and ((ev.flags & wabi.EVF_PRESS) ~= 0)
+        if is_lmb_press then
+            if ry >= 0 and ry < (ch as i32) and ww >= 120 then
+                if rx >= ww - 34 and rx < ww - 2 then
+                    return 2
+                elseif rx >= ww - 66 and rx < ww - 34 then
+                    inp.drag_abort(router)
+                    inp.ctx_menu_clear(router)
+                    win.op(window, wabi.WIN_OP_TOGGLE_MAX, 0)
+                    return 1
+                elseif rx >= ww - 98 and rx < ww - 66 then
+                    inp.drag_abort(router)
+                    inp.ctx_menu_clear(router)
+                    win.op(window, wabi.WIN_OP_MINIMIZE, 0)
+                    return 1
+                end
+            end
+            if hit >= 1 and hit <= 10 then
+                inp.drag_abort(router)
+                inp.ctx_menu_clear(router)
+                win.op(window, wabi.WIN_OP_START_RESIZE, hit as u64)
+                return 1
+            elseif hit == wabi.WIN_HIT_CAPTION or (ry >= 0 and ry < (ch as i32)) then
+                inp.drag_abort(router)
+                inp.ctx_menu_clear(router)
+                win.op(window, wabi.WIN_OP_START_MOVE, 0)
+                return 1
+            end
+        end
+        if ry < (ch as i32) then
+            return 1
+        end
+        return 0
+    end
+
+    // Remaps raw window-space pointer coordinates inside ev into adaptive render-space (offsetting by chrome_h).
+    function remap_pointer_ev(ev: *wabi.InputEvent, r_wh: u64, w_wh: u64, chrome_h: u32)
         local rx_w: i32 = ev.a
-        local ry_w: i32 = ev.b
-        raw_xy[0] = ((rx_w as u32) as u64) | (((ry_w as u32) as u64) << 32)
+        local ry_w: i32 = ev.b - (chrome_h as i32)
         local rw: u32 = (r_wh & 0xFFFFFFFF) as u32
         local rh: u32 = ((r_wh >> 32) & 0xFFFFFFFF) as u32
         local ww: u32 = (w_wh & 0xFFFFFFFF) as u32
         local wh: u32 = ((w_wh >> 32) & 0xFFFFFFFF) as u32
-        if rw == ww and rh == wh then
-            return true
+        local vp_h: u32 = wh
+        if wh > chrome_h then vp_h = wh - chrome_h end
+        if rw == 0 or rh == 0 or ww == 0 or vp_h == 0 then
+            return
         end
-        if rw == 0 or rh == 0 or ww == 0 or wh == 0 then
-            return true
+        if rx_w < 0 then rx_w = 0 elseif rx_w >= (ww as i32) then rx_w = (ww as i32) - 1 end
+        if ry_w < 0 then ry_w = 0 elseif ry_w >= (vp_h as i32) then ry_w = (vp_h as i32) - 1 end
+        if rw == ww and rh == vp_h then
+            ev.a = rx_w
+            ev.b = ry_w
+            return
         end
-        local lb: [4]u32
-        compute_letterbox_rect(rw, rh, ww, wh, &lb[0])
-        local dx: i32 = lb[0] as i32
-        local dy: i32 = lb[1] as i32
-        local dw: i32 = lb[2] as i32
-        local dh: i32 = lb[3] as i32
-        if dw <= 0 or dh <= 0 then
-            return true
-        end
-        local is_press: bool = (ev.kind == wabi.EV_POINTER_BUTTON) and ((ev.flags & wabi.EVF_PRESS) ~= 0)
-        if is_press and (rx_w < dx or rx_w >= dx + dw or ry_w < dy or ry_w >= dy + dh) then
-            return false
-        end
-        local lx: i64 = (rx_w - dx) as i64
-        local ly: i64 = (ry_w - dy) as i64
-        if lx < 0 then lx = 0 elseif lx >= (dw as i64) then lx = (dw - 1) as i64 end
-        if ly < 0 then ly = 0 elseif ly >= (dh as i64) then ly = (dh - 1) as i64 end
-        ev.a = ((lx * (rw as i64)) / (dw as i64)) as i32
-        ev.b = ((ly * (rh as i64)) / (dh as i64)) as i32
+        ev.a = (((rx_w as i64) * (rw as i64)) / (ww as i64)) as i32
+        ev.b = (((ry_w as i64) * (rh as i64)) / (vp_h as i64)) as i32
         if ev.a < 0 then ev.a = 0 elseif ev.a >= (rw as i32) then ev.a = (rw as i32) - 1 end
         if ev.b < 0 then ev.b = 0 elseif ev.b >= (rh as i32) then ev.b = (rh as i32) - 1 end
-        return true
     end
 
-    // Presents fbs.color (render_w x render_h) to window (client_w x client_h):
-    // - Zero-copy fast path when render dims match live OS window dims.
-    // - 16.16 fixed-point aspect-preserving letterbox blit into PresentBuf when a preset resolution differs.
-    function present_client_frame(window: *wabi.Window, fbs: *const FrameBuffers, pbuf: *PresentBuf, r_wh: u64)
+    // Presents fbs.color (rw x rh) to window (client_w x client_h) with optional 28px CSD titlebar and full-bleed adaptive scaling (zero black bars).
+    function present_client_frame(window: *wabi.Window, fbs: *const FrameBuffers, pbuf: *PresentBuf, bank: *const assets.Rs578AssetBank, r_wh: u64)
         local rw: u32 = (r_wh & 0xFFFFFFFF) as u32
         local rh: u32 = ((r_wh >> 32) & 0xFFFFFFFF) as u32
         local ww: u32 = window.client_w
         local wh: u32 = window.client_h
         if ww == 0 then ww = rw end
         if wh == 0 then wh = rh end
+        local ch: u32 = csd_chrome_h(window as *const wabi.Window)
+        if wh <= ch then
+            return
+        end
+        local vp_h: u32 = wh - ch
 
         local surf: wabi.Surface
         surf._reserved = 0
-        if rw == ww and rh == wh then
+        if ch == 0 and rw == ww and rh == vp_h then
             surf.pixels       = fbs.color as u64
             surf.width        = rw
             surf.height       = rh
@@ -566,58 +686,41 @@ region text
             return
         end
 
-        local lb: [4]u32
-        compute_letterbox_rect(rw, rh, ww, wh, &lb[0])
-        local dx0: u32 = lb[0]
-        local dy0: u32 = lb[1]
-        local dw: u32  = lb[2]
-        local dh: u32  = lb[3]
+        if ch > 0 then
+            render_csd_titlebar(pbuf, ww, bank, (window.state & wabi.WIN_STATE_MAXIMIZED) ~= 0)
+        end
+
         local dst_px: *u32 = pbuf.pixels as *u32
         local src_px: *const u32 = fbs.color as *const u32
         local ww_u: usize = ww as usize
         local rw_u: usize = rw as usize
+        local vp_off_bytes: usize = ((ch as usize) * ww_u) * 4
 
-        // Clear only the 2 black letterbox / pillarbox strips (never full buffer)
-        local black: u32 = 0xFF000000
-        if dy0 > 0 then
-            local top_n: usize = (dy0 as usize) * ww_u
-            local bi: usize = 0
-            while bi < top_n do dst_px[bi] = black; bi += 1 end
-            local bot_y: u32 = dy0 + dh
-            if bot_y < wh then
-                local b_off: usize = (bot_y as usize) * ww_u
-                local b_end: usize = (wh as usize) * ww_u
-                while b_off < b_end do dst_px[b_off] = black; b_off += 1 end
+        if rw == ww and rh == vp_h then
+            local dst_b: *u8 = ((pbuf.pixels as u64) + (vp_off_bytes as u64)) as *u8
+            mem.copy(dst_b, fbs.color as *const u8, (ww_u * (vp_h as usize)) * 4)
+        else
+            local step_x_q16: u64 = ((rw as u64) << 16) / (ww as u64)
+            local step_y_q16: u64 = ((rh as u64) << 16) / (vp_h as u64)
+            local v_q16: u64 = 0
+            local y: u32 = 0
+            while y < vp_h do
+                local sy: u32 = (v_q16 >> 16) as u32
+                if sy >= rh then sy = rh - 1 end
+                local s_row: usize = (sy as usize) * rw_u
+                local d_row: usize = ((ch + y) as usize) * ww_u
+                local u_q16: u64 = 0
+                local x: u32 = 0
+                while x < ww do
+                    local sx: u32 = (u_q16 >> 16) as u32
+                    if sx >= rw then sx = rw - 1 end
+                    dst_px[d_row + (x as usize)] = src_px[s_row + (sx as usize)]
+                    u_q16 += step_x_q16
+                    x += 1
+                end
+                v_q16 += step_y_q16
+                y += 1
             end
-        end
-
-        local step_x_q16: u64 = ((rw as u64) << 16) / (dw as u64)
-        local step_y_q16: u64 = ((rh as u64) << 16) / (dh as u64)
-        local v_q16: u64 = 0
-        local y: u32 = 0
-        while y < dh do
-            local sy: u32 = (v_q16 >> 16) as u32
-            if sy >= rh then sy = rh - 1 end
-            local s_row: usize = (sy as usize) * rw_u
-            local d_row: usize = ((dy0 + y) as usize) * ww_u
-            if dx0 > 0 then
-                local lx: usize = 0
-                while lx < (dx0 as usize) do dst_px[d_row + lx] = black; lx += 1 end
-                local rx0: usize = (dx0 + dw) as usize
-                while rx0 < ww_u do dst_px[d_row + rx0] = black; rx0 += 1 end
-            end
-            local u_q16: u64 = 0
-            local d_idx: usize = d_row + (dx0 as usize)
-            local x: u32 = 0
-            while x < dw do
-                local sx: u32 = (u_q16 >> 16) as u32
-                if sx >= rw then sx = rw - 1 end
-                dst_px[d_idx + (x as usize)] = src_px[s_row + (sx as usize)]
-                u_q16 += step_x_q16
-                x += 1
-            end
-            v_q16 += step_y_q16
-            y += 1
         end
 
         surf.pixels       = pbuf.pixels as u64
@@ -628,16 +731,17 @@ region text
         win.present(window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
     end
 
-    function handle_display_ui_act(ui_act: u32, ui_st: *uiviews.UiState, window: *wabi.Window, router: *inp.InputRouter, chat_log: *examine_mod.ChatLog)
+    function handle_display_ui_act(ui_act: u32, ui_st: *uiviews.UiState, window: *wabi.Window, router: *inp.InputRouter, chat_log: *examine_mod.ChatLog, pending_wh: *u64)
         local kind: u32 = ui_act & 0xFF
         inp.drag_abort(router)
         inp.ctx_menu_clear(router)
         if kind == uiviews.UI_ACT_TOGGLE_FS then
+            pending_wh[0] = 0
             win.op(window, wabi.WIN_OP_TOGGLE_FULLSCREEN, 0)
             if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then
                 ui_st.fullscreen = 1
                 if chat_log ~= (0 as *examine_mod.ChatLog) then
-                    examine_mod.chat_log_push(chat_log, "Display: Fullscreen enabled.", 0xFF103070)
+                    examine_mod.chat_log_push(chat_log, "Display: Fullscreen (adaptive resolution).", 0xFF103070)
                 end
             else
                 ui_st.fullscreen = 0
@@ -649,19 +753,75 @@ region text
             local pw: u32 = 0
             local ph: u32 = 0
             if uiviews.ui_res_preset_wh(ui_st.res_preset, &pw, &ph) then
-                local _rsz: i64 = win.op(window, wabi.WIN_OP_SET_SIZE, (pw as u64) | ((ph as u64) << 32))
+                if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then
+                    // Selecting a windowed preset while fullscreen exits fullscreen and applies the window size on windowed resize
+                    pending_wh[0] = (pw as u64) | ((ph as u64) << 32)
+                    win.op(window, wabi.WIN_OP_TOGGLE_FULLSCREEN, 0)
+                    ui_st.fullscreen = 0
+                else
+                    pending_wh[0] = 0
+                    local ch: u32 = csd_chrome_h(window as *const wabi.Window)
+                    local _rsz: i64 = win.op(window, wabi.WIN_OP_SET_SIZE, (pw as u64) | (((ph + ch) as u64) << 32))
+                end
+            else
+                pending_wh[0] = 0
             end
             if chat_log ~= (0 as *examine_mod.ChatLog) then
                 match ui_st.res_preset
-                when 1 then examine_mod.chat_log_push(chat_log, "Resolution: 765x503 (Classic Fixed).", 0xFF103070)
-                when 2 then examine_mod.chat_log_push(chat_log, "Resolution: 800x600.", 0xFF103070)
-                when 3 then examine_mod.chat_log_push(chat_log, "Resolution: 1024x768.", 0xFF103070)
-                when 4 then examine_mod.chat_log_push(chat_log, "Resolution: 1280x720.", 0xFF103070)
-                when 5 then examine_mod.chat_log_push(chat_log, "Resolution: 1600x900.", 0xFF103070)
-                when 6 then examine_mod.chat_log_push(chat_log, "Resolution: 1920x1080.", 0xFF103070)
-                else examine_mod.chat_log_push(chat_log, "Resolution: Auto (Window).", 0xFF103070)
+                when 1 then examine_mod.chat_log_push(chat_log, "Window size: 765x503 (Classic Fixed).", 0xFF103070)
+                when 2 then examine_mod.chat_log_push(chat_log, "Window size: 800x600.", 0xFF103070)
+                when 3 then examine_mod.chat_log_push(chat_log, "Window size: 1024x768.", 0xFF103070)
+                when 4 then examine_mod.chat_log_push(chat_log, "Window size: 1280x720.", 0xFF103070)
+                when 5 then examine_mod.chat_log_push(chat_log, "Window size: 1600x900.", 0xFF103070)
+                when 6 then examine_mod.chat_log_push(chat_log, "Window size: 1920x1080.", 0xFF103070)
+                else examine_mod.chat_log_push(chat_log, "Resolution: Adaptive (follows window).", 0xFF103070)
                 end
             end
+        end
+    end
+
+    // Syncs live OS window dimensions, applies any queued post-fullscreen windowed preset, and computes adaptive render dims.
+    function sync_adaptive_viewport(window: *wabi.Window, ui_st: *uiviews.UiState, fbs: *FrameBuffers, win_wh: *u64, cur_wh: *u64, scale_pending: *u64)
+        local ww: u32 = window.client_w
+        local wh: u32 = window.client_h
+        if ww == 0 then ww = (win_wh[0] & 0xFFFFFFFF) as u32 end
+        if wh == 0 then wh = ((win_wh[0] >> 32) & 0xFFFFFFFF) as u32 end
+        if ww == 0 then ww = 1280 end
+        if wh == 0 then wh = 720 end
+
+        // If a windowed preset was chosen while fullscreen, apply it as soon as windowed mode resumes
+        local pwh: u64 = scale_pending[1]
+        if pwh ~= 0 and (window.state & wabi.WIN_STATE_FULLSCREEN) == 0 then
+            scale_pending[1] = 0
+            local pw: u32 = (pwh & 0xFFFFFFFF) as u32
+            local ph: u32 = ((pwh >> 32) & 0xFFFFFFFF) as u32
+            local ch_p: u32 = csd_chrome_h(window as *const wabi.Window)
+            if win.op(window, wabi.WIN_OP_SET_SIZE, (pw as u64) | (((ph + ch_p) as u64) << 32)) >= 0 then
+                ww = window.client_w
+                wh = window.client_h
+            end
+        end
+
+        win_wh[0] = (ww as u64) | ((wh as u64) << 32)
+        local ch: u32 = csd_chrome_h(window as *const wabi.Window)
+        local vp_h: u32 = wh
+        if wh > ch then vp_h = wh - ch end
+        local sq: u32 = (scale_pending[0] & 0xFFFFFFFF) as u32
+        local bsq: u32 = win.backing_scale(window as *const wabi.Window)
+        if bsq >= 256 then sq = bsq end
+        if sq < 256 then sq = 256 end
+        scale_pending[0] = sq as u64
+
+        local rw: u32 = ww
+        local rh: u32 = vp_h
+        resolve_adaptive_dims(ww, vp_h, sq, &rw, &rh)
+        cur_wh[0] = (rw as u64) | ((rh as u64) << 32)
+        fb_ensure(fbs, rw, rh)
+        if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then
+            ui_st.fullscreen = 1
+        else
+            ui_st.fullscreen = 0
+            ui_st.res_preset = match_window_preset(ww, vp_h)
         end
     end
 
@@ -6113,14 +6273,14 @@ region text
 
         local wcfg: wabi.WinConfig
         wcfg.size          = 48
-        wcfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT
+        wcfg.flags         = wabi.WIN_CFG_DARK_MODE | wabi.WIN_CFG_NO_ESC_QUIT | wabi.WIN_CFG_SSD
         wcfg.width         = 1280
         wcfg.height        = 720
         wcfg.title_utf8_z  = ("Voidscape — Build 1" as *const u8) as u64
         wcfg.app_id_utf8_z = ("voidscape-client" as *const u8) as u64
         wcfg.platform_ctx  = platform_ctx
         wcfg.backdrop      = wabi.WIN_BLUR_NONE
-        wcfg.titlebar_h    = 0
+        wcfg.titlebar_h    = CSD_BAR_H
 
         local evq_mem: *u8 = vm.alloc_rw(4096)
         if (evq_mem as u64) == 0 then
@@ -6225,7 +6385,17 @@ region text
         end
         local cur_w: u32 = win_w
         local cur_h: u32 = win_h
-        local raw_win_xy: u64 = 0
+        local csd_cursor: u32 = wabi.CURSOR_SHAPE_DEFAULT
+        local scale_pending: [2]u64
+        scale_pending[0] = 256
+        scale_pending[1] = 0
+        local win_wh_pk: u64 = (win_w as u64) | ((win_h as u64) << 32)
+        local cur_wh_pk: u64 = (cur_w as u64) | ((cur_h as u64) << 32)
+        local init_ch: u32 = csd_chrome_h(&window as *const wabi.Window)
+        if init_ch > 0 and win_h > init_ch then
+            resolve_adaptive_dims(win_w, win_h - init_ch, win.backing_scale(&window as *const wabi.Window), &cur_w, &cur_h)
+            cur_wh_pk = (cur_w as u64) | ((cur_h as u64) << 32)
+        end
         local pbuf: PresentBuf
         pbuf.pixels = nil
         pbuf.cap    = 0
@@ -6560,23 +6730,29 @@ region text
                         end
                     end
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
-                    local _rm: bool = remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), &raw_win_xy)
-                    cursor_x = ev.a
-                    cursor_y = ev.b
-                    router.cursor_x = ev.a
-                    router.cursor_y = ev.b
-                    inp.drag_update(&router, ev.a, ev.b)
-                    if mmb_drag then
-                        local ddx: f32 = (ev.a - drag_x) as f32
-                        local ddy: f32 = (ev.b - drag_y) as f32
-                        cam_mod.camera_orbit(&cam, ddx * 0.006, ddy * 0.006)
-                        drag_x = ev.a
-                        drag_y = ev.b
+                    if handle_csd_pointer(&ev, &window, &router, &csd_cursor) == 0 then
+                        remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), csd_chrome_h(&window as *const wabi.Window))
+                        cursor_x = ev.a
+                        cursor_y = ev.b
+                        router.cursor_x = ev.a
+                        router.cursor_y = ev.b
+                        inp.drag_update(&router, ev.a, ev.b)
+                        if mmb_drag then
+                            local ddx: f32 = (ev.a - drag_x) as f32
+                            local ddy: f32 = (ev.b - drag_y) as f32
+                            cam_mod.camera_orbit(&cam, ddx * 0.006, ddy * 0.006)
+                            drag_x = ev.a
+                            drag_y = ev.b
+                        end
                     end
                 elseif ev.kind == wabi.EV_POINTER_BUTTON then
-                    if not remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), &raw_win_xy) then
+                    local csd_act: i32 = handle_csd_pointer(&ev, &window, &router, &csd_cursor)
+                    if csd_act == 2 then
+                        running = false
+                    elseif csd_act ~= 0 then
                         inp.ctx_menu_clear(&router)
                     else
+                    remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), csd_chrome_h(&window as *const wabi.Window))
                     cursor_x = ev.a
                     cursor_y = ev.b
                     router.cursor_x = ev.a
@@ -6727,13 +6903,12 @@ region text
                             elseif ui_st.modal_kind == uiviews.MODAL_DISPLAY then
                                 local d_act: u32 = uiviews.ui_click_display_modal(&hud, fb.pack_cursor(ev.a, ev.b), &ui_st)
                                 if d_act ~= uiviews.UI_ACT_NONE then
-                                    handle_display_ui_act(d_act, &ui_st, &window, &router, chat_log)
-                                    if window.client_w > 0 and window.client_h > 0 then
-                                        win_w = window.client_w
-                                        win_h = window.client_h
-                                    end
-                                    resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
-                                    fb_ensure(&fbs, cur_w, cur_h)
+                                    handle_display_ui_act(d_act, &ui_st, &window, &router, chat_log, &scale_pending[1])
+                                    sync_adaptive_viewport(&window, &ui_st, &fbs, &win_wh_pk, &cur_wh_pk, &scale_pending[0])
+                                    win_w = (win_wh_pk & 0xFFFFFFFF) as u32
+                                    win_h = ((win_wh_pk >> 32) & 0xFFFFFFFF) as u32
+                                    cur_w = (cur_wh_pk & 0xFFFFFFFF) as u32
+                                    cur_h = ((cur_wh_pk >> 32) & 0xFFFFFFFF) as u32
                                     has_pick = false
                                 end
                             else
@@ -7136,10 +7311,13 @@ region text
                     inp.drag_abort(&router)
                     inp.ctx_menu_clear(&router)
                     if ev.a > 0 and ev.b > 0 then
-                        win_w = ev.a as u32
-                        win_h = ev.b as u32
-                        resolve_render_dims(ui_st.res_preset, win_w, win_h, &cur_w, &cur_h)
-                        fb_ensure(&fbs, cur_w, cur_h)
+                        win_wh_pk = ((ev.a as u32) as u64) | (((ev.b as u32) as u64) << 32)
+                        if ev.c >= 256 then scale_pending[0] = ev.c as u64 end
+                        sync_adaptive_viewport(&window, &ui_st, &fbs, &win_wh_pk, &cur_wh_pk, &scale_pending[0])
+                        win_w = (win_wh_pk & 0xFFFFFFFF) as u32
+                        win_h = ((win_wh_pk >> 32) & 0xFFFFFFFF) as u32
+                        cur_w = (cur_wh_pk & 0xFFFFFFFF) as u32
+                        cur_h = ((cur_wh_pk >> 32) & 0xFFFFFFFF) as u32
                         has_pick = false
                     end
                 end
@@ -7258,7 +7436,7 @@ region text
                 render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
                 has_pick = true
 
-                present_client_frame(&window, &fbs, &pbuf, (cur_w as u64) | ((cur_h as u64) << 32))
+                present_client_frame(&window, &fbs, &pbuf, bank as *const assets.Rs578AssetBank, (cur_w as u64) | ((cur_h as u64) << 32))
             end
 
             if audio_host ~= (0 as *audio_mod.AudioHost) then
