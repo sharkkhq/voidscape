@@ -1866,8 +1866,12 @@ region text
 									nc.npcs[fi as usize].prev_y = nd.y
 									nc.npcs[fi as usize].curr_x = nd.x
 									nc.npcs[fi as usize].curr_y = nd.y
-									nc.npcs[fi as usize].yaw = 0.0
-									nc.npcs[fi as usize].target_yaw = 0.0
+									local init_yaw: f32 = 0.0
+									if nd.npc_type == 2244 then
+										init_yaw = -1.5707963 // Lumbridge Sage faces West toward Lumbridge road
+									end
+									nc.npcs[fi as usize].yaw = init_yaw
+									nc.npcs[fi as usize].target_yaw = init_yaw
 									nc.npcs[fi as usize].anim_kind = 0
 									nc.npcs[fi as usize].anim_start_ns = 0
 									nc.npcs[fi as usize].hit_active = 0

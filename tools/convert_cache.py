@@ -190,7 +190,7 @@ NPC_ANIM_PROFILES: Dict[int, Tuple[int, int, int, int]] = {
     705:  (9868, 9869,  422, 7185),  # Melee instructor (Harlan)
     741:  (9870, 9869,  422, 7185),  # Duke Horacio
     2238: (4857, 4858,  422, 7185),  # Donie
-    2244: (12295, 12294, 12295, 12295), # Lumbridge Sage (BASType 1627, AnimBase 2616)
+    2244: (12296, 12296, 12296, 12296), # Lumbridge Sage (BASType 1627, AnimBase 2616 — stationary expressive idle)
     4707: (9119, 9676,  422, 7185),  # Magic instructor (Mikasi)
     4906: (9870, 9869,  422, 7185),  # Wilfred
     5913: ( 808,  819,  422, 7185),  # Banker
@@ -314,7 +314,8 @@ BUILD578_ANIM_SPECS: Tuple[Tuple[int, int, str], ...] = (
     (12290, 0, "bob_stand"),
     (12291, 0, "bob_walk"),
     (12295, 2616, "sage_stand"),
-    (12294, 2616, "sage_walk"),
+    (12294, 2616, "sage_blink"),
+    (12296, 2616, "sage_gesture"),
     # Goblin (base_id = 1415)
     (6181, 1415, "goblin_stand"),
     (6180, 1415, "goblin_walk"),
@@ -1393,7 +1394,15 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
             pos += 3
         elif op == 106:
             cnt = buf[pos]
-            pos += 1 + cnt * 3
+            pos += 1
+            best_aid = -1
+            for _ in range(cnt):
+                aid_106, _wt = struct.unpack_from(">HB", buf, pos)
+                pos += 3
+                if aid_106 != 0xFFFF:
+                    best_aid = aid_106
+            if d.anim_id < 0 and best_aid >= 0:
+                d.anim_id = best_aid
         elif 150 <= op < 155:
             pos = buf.index(0, pos) + 1
         elif op == 160:
@@ -4183,9 +4192,10 @@ def _pack_regions_and_scenery(
         else:
             vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
 
-        # Skin-preserving spatial vertex welding for oversized (>1024v / >2048f) World NPC models
-        # (e.g., Lumbridge Sage 2244 / model 49374: 1409v/2658f -> 955v/1896f with 100% vskin bone groups intact)
-        if (NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE) and (len(vx) > LOC_ANIM_MAX_VERTS or len(fa) > 2048):
+        # Skin-preserving spatial vertex welding for oversized (>1024v / >2048f) World NPC & animated scenery models
+        # (e.g., Lumbridge Sage 2244 / 49374 -> 955v/1896f; Owl & Carpet display 33512 / 46794 -> 978v/1610f)
+        is_anim_target = (NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE) or (vmodel_id in candidate_loc_anims)
+        if is_anim_target and (len(vx) > LOC_ANIM_MAX_VERTS or len(fa) > 2048):
             for wstep in range(4, 33):
                 buckets = {}
                 vmap = [0] * len(vx)
