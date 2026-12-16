@@ -27,6 +27,33 @@ export const C2S_ITEM_ON_ITEM: u16 = 0x0013
 export const C2S_ITEM_ON_LOC: u16  = 0x0014
 export const C2S_MAKE_X: u16       = 0x0015
 export const C2S_SHOP_OP: u16      = 0x0016
+export const C2S_SOCIAL_CMD: u16   = 0x0017
+export const C2S_SOCIAL_MSG: u16   = 0x0018
+
+// ---- Social / Friends / Ignore / Clan Constants ----
+
+export const SOCIAL_MAX_FRIENDS: u32 = 16
+export const SOCIAL_MAX_IGNORES: u32 = 16
+export const SOCIAL_NAME_CAP: u32    = 16
+export const CLAN_MAX_MEMBERS: u32   = 15
+
+export const SOCIAL_OP_SET_NAME: u8       = 0
+export const SOCIAL_OP_ADD_FRIEND: u8     = 1
+export const SOCIAL_OP_DEL_FRIEND: u8     = 2
+export const SOCIAL_OP_ADD_IGNORE: u8     = 3
+export const SOCIAL_OP_DEL_IGNORE: u8     = 4
+export const SOCIAL_OP_CLAN_JOIN: u8      = 5
+export const SOCIAL_OP_CLAN_LEAVE: u8     = 6
+export const SOCIAL_OP_CLAN_KICK: u8      = 7
+export const SOCIAL_OP_CLAN_LOOTSHARE: u8 = 8
+
+export const C2S_SMSG_PM: u8   = 0
+export const C2S_SMSG_CLAN: u8 = 1
+
+export const S2C_SMSG_PM_FROM: u8 = 0
+export const S2C_SMSG_PM_TO: u8   = 1
+export const S2C_SMSG_CLAN: u8    = 2
+export const S2C_SMSG_PUBLIC: u8  = 3
 
 // ---- Shop Operation Codes (C2S_SHOP_OP.op) ----
 
@@ -79,6 +106,9 @@ export const S2C_COMBAT_HIT_EX: u16     = 0x0110
 export const S2C_SKILL_MENU: u16        = 0x0111
 export const S2C_SHOP_OPEN: u16         = 0x0112
 export const S2C_SHOP_SLOT: u16         = 0x0113
+export const S2C_SOCIAL_SYNC: u16       = 0x0114
+export const S2C_CLAN_SYNC: u16         = 0x0115
+export const S2C_SOCIAL_MSG: u16        = 0x0116
 
 // ---- Canonical Combat Varp IDs (S2C_VARP_UPDATE) ----
 

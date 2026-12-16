@@ -186,9 +186,10 @@ struct ChatInputState
     shift_down:        u8
     ctrl_down:         u8
     active_tab:        u8
-    _pad0:             u8
+    prompt_mode:       u8 // 0=normal, 1=JoinClan, 2=AddFriend, 3=DelFriend, 4=AddIgnore, 5=DelIgnore, 6=PM
     local_ov_until_ns: u64
     local_ov_buf:      [80]u8
+    prompt_target:     [16]u8
 end
 
 struct WorldState
@@ -1764,6 +1765,20 @@ region text
         end
     end
 
+    function str_append_cstr(dst: *u8, cap: usize, pos: usize, src: *const u8): usize
+        local p: usize = pos
+        local i: usize = 0
+        if src ~= (0 as *const u8) then
+            while src[i] ~= 0 and p + 1 < cap do
+                dst[p] = src[i]
+                p += 1
+                i += 1
+            end
+        end
+        if p < cap then dst[p] = 0 end
+        return p
+    end
+
     function draw_chat_chrome(sfb: *fb.SwFb, hud: *const fb.HudLayout, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, ws: *const WorldState, nc: *const netc.NetClient)
         local cx: i32 = hud.chat_x as i32
         local cy: i32 = hud.chat_y as i32
@@ -1859,13 +1874,41 @@ region text
             end
         end
 
-        // Authentic RS2 chat input prompt line ("Adventurer: <typed>*") right above the chat tab bar
+        // Authentic RS2 chat input prompt line ("<DisplayName>: <typed>*" or active social prompt) right above the chat tab bar
         if bg_h >= 40 then
             local sep_y: i32 = bar_y - 19
             fb.draw_rect_filled(sfb, cx + 6, sep_y, cw - 12, 1, 0xFF8B7B60)
             local prompt_y: i32 = sep_y + 4
-            assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, prompt_y), chat_max_x, "Adventurer: ", 0xFF000000)
-            local pw_pr: i32 = assets.assets_measure_text(f_p12, "Adventurer: ")
+            local plbl: [36]u8
+            local plen_p: usize = 0
+            local pmode: u8 = 0
+            if ws ~= (0 as *const WorldState) and ws.chat_input ~= (0 as *const ChatInputState) then
+                pmode = ws.chat_input.prompt_mode
+            end
+            if pmode == 1 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Join clan: ")
+            elseif pmode == 2 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Add friend: ")
+            elseif pmode == 3 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Del friend: ")
+            elseif pmode == 4 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Add ignore: ")
+            elseif pmode == 5 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Del ignore: ")
+            elseif pmode == 6 and ws ~= (0 as *const WorldState) and ws.chat_input ~= (0 as *const ChatInputState) then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "PM ")
+                plen_p = str_append_cstr(&plbl[0], 36, plen_p, &ws.chat_input.prompt_target[0] as *const u8)
+                plen_p = str_append_cstr(&plbl[0], 36, plen_p, ": ")
+            elseif nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and nc.my_name[0] ~= 0 then
+                plen_p = str_append_cstr(&plbl[0], 36, 0, &nc.my_name[0] as *const u8)
+                plen_p = str_append_cstr(&plbl[0], 36, plen_p, ": ")
+            else
+                plen_p = str_append_cstr(&plbl[0], 36, 0, "Player: ")
+            end
+            local pcol: u32 = 0xFF000000
+            if pmode ~= 0 then pcol = 0xFF801010 end
+            assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, prompt_y), chat_max_x, &plbl[0] as *const u8, pcol)
+            local pw_pr: i32 = assets.assets_measure_text(f_p12, &plbl[0] as *const u8)
             local cur_x: i32 = tx + pw_pr
             if ws ~= (0 as *const WorldState) and ws.chat_input ~= (0 as *const ChatInputState) and ws.chat_input.len > 0 then
                 assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(cur_x, prompt_y), chat_max_x - 8, &ws.chat_input.buf[0] as *const u8, 0xFF0000FF)
@@ -3608,7 +3651,105 @@ region text
         end
     end
 
-    // Handles live RuneScape chatbox typing (Shift/Ctrl, Backspace, Enter -> C2S_CHAT + overhead yellow text, XKB/ASCII input).
+    function chat_starts_with(s: *const u8, pfx: *const u8): bool
+        local i: usize = 0
+        while pfx[i] ~= 0 do
+            local a: u8 = s[i]
+            local b: u8 = pfx[i]
+            if a >= 65 and a <= 90 then a += 32 end
+            if b >= 65 and b <= 90 then b += 32 end
+            if a ~= b then return false end
+            i += 1
+        end
+        return true
+    end
+
+    function dispatch_chat_submit(ci: *ChatInputState, nc: *netc.NetClient, chat_log: *examine_mod.ChatLog, now_ns: u64)
+        local s: *const u8 = &ci.buf[0] as *const u8
+        local online: bool = nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0
+        if ci.prompt_mode ~= 0 then
+            local pm: u8 = ci.prompt_mode
+            ci.prompt_mode = 0
+            if online then
+                if pm == 1 then local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_CLAN_JOIN, s)
+                elseif pm == 2 then local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_ADD_FRIEND, s)
+                elseif pm == 3 then local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_DEL_FRIEND, s)
+                elseif pm == 4 then local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_ADD_IGNORE, s)
+                elseif pm == 5 then local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_DEL_IGNORE, s)
+                elseif pm == 6 then local _ = netc.net_client_send_social_msg(nc, proto.C2S_SMSG_PM, &ci.prompt_target[0] as *const u8, s)
+                end
+            end
+            return
+        end
+        if online then
+            if chat_starts_with(s, "//") and s[2] ~= 0 then
+                local _ = netc.net_client_send_social_msg(nc, proto.C2S_SMSG_CLAN, "", ((s as u64) + 2) as *const u8)
+                return
+            elseif chat_starts_with(s, "/c ") and s[3] ~= 0 then
+                local _ = netc.net_client_send_social_msg(nc, proto.C2S_SMSG_CLAN, "", ((s as u64) + 3) as *const u8)
+                return
+            elseif chat_starts_with(s, "/name ") and s[6] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_SET_NAME, ((s as u64) + 6) as *const u8)
+                return
+            elseif chat_starts_with(s, "/addfriend ") and s[11] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_ADD_FRIEND, ((s as u64) + 11) as *const u8)
+                return
+            elseif chat_starts_with(s, "/delfriend ") and s[11] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_DEL_FRIEND, ((s as u64) + 11) as *const u8)
+                return
+            elseif chat_starts_with(s, "/ignore ") and s[8] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_ADD_IGNORE, ((s as u64) + 8) as *const u8)
+                return
+            elseif chat_starts_with(s, "/unignore ") and s[10] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_DEL_IGNORE, ((s as u64) + 10) as *const u8)
+                return
+            elseif chat_starts_with(s, "/joinclan ") and s[10] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_CLAN_JOIN, ((s as u64) + 10) as *const u8)
+                return
+            elseif chat_starts_with(s, "/leaveclan") then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_CLAN_LEAVE, "")
+                return
+            elseif chat_starts_with(s, "/kick ") and s[6] ~= 0 then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_CLAN_KICK, ((s as u64) + 6) as *const u8)
+                return
+            elseif chat_starts_with(s, "/lootshare") then
+                local _ = netc.net_client_send_social_cmd(nc, proto.SOCIAL_OP_CLAN_LOOTSHARE, "")
+                return
+            elseif chat_starts_with(s, "/pm ") and s[4] ~= 0 then
+                local tname: [16]u8
+                local ti: usize = 0
+                local p: usize = 4
+                while s[p] ~= 0 and s[p] ~= 32 and ti < 15 do
+                    tname[ti] = s[p]
+                    ti += 1
+                    p += 1
+                end
+                tname[ti] = 0
+                while s[p] == 32 do p += 1 end
+                if ti > 0 and s[p] ~= 0 then
+                    local _ = netc.net_client_send_social_msg(nc, proto.C2S_SMSG_PM, &tname[0] as *const u8, ((s as u64) + (p as u64)) as *const u8)
+                    return
+                end
+            elseif ci.active_tab == 4 and nc.clan_in ~= 0 then
+                local _ = netc.net_client_send_social_msg(nc, proto.C2S_SMSG_CLAN, "", s)
+                return
+            end
+            local _s: bool = netc.net_client_send_chat(nc, s)
+        else
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                examine_mod.chat_log_push(chat_log, s, 0xFF0000FF)
+            end
+            local k: usize = 0
+            while k < 79 and ci.buf[k] ~= 0 do
+                ci.local_ov_buf[k] = ci.buf[k]
+                k += 1
+            end
+            ci.local_ov_buf[k] = 0
+            ci.local_ov_until_ns = now_ns + 3_500_000_000
+        end
+    end
+
+    // Handles live RuneScape chatbox typing (Shift/Ctrl, Backspace, Enter -> C2S_CHAT / Social commands, Esc cancels prompt).
     // key_pk = (evdev_code & 0xFFFF) | ((unicode_scalar & 0xFFFF) << 16)
     // Returns true if key event was consumed by chat typing.
     function handle_chat_key(ci: *ChatInputState, key_pk: u32, pressed: bool, nc: *netc.NetClient, chat_log: *examine_mod.ChatLog, now_ns: u64): bool
@@ -3627,6 +3768,12 @@ region text
         if not pressed or ci.ctrl_down ~= 0 then
             return false
         end
+        if code == 1 and ci.prompt_mode ~= 0 then // Esc cancels active social prompt
+            ci.prompt_mode = 0
+            ci.len = 0
+            ci.buf[0] = 0
+            return true
+        end
         if code == 14 or uni == 8 or uni == 127 then // Backspace
             if ci.len > 0 then
                 ci.len -= 1
@@ -3636,22 +3783,11 @@ region text
         elseif code == 28 or code == 96 or uni == 13 or uni == 10 then // Enter / KP_Enter
             if ci.len > 0 then
                 ci.buf[ci.len as usize] = 0
-                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                    local _s: bool = netc.net_client_send_chat(nc, &ci.buf[0] as *const u8)
-                else
-                    if chat_log ~= (0 as *examine_mod.ChatLog) then
-                        examine_mod.chat_log_push(chat_log, &ci.buf[0] as *const u8, 0xFF0000FF)
-                    end
-                    local k: usize = 0
-                    while k < 79 and ci.buf[k] ~= 0 do
-                        ci.local_ov_buf[k] = ci.buf[k]
-                        k += 1
-                    end
-                    ci.local_ov_buf[k] = 0
-                    ci.local_ov_until_ns = now_ns + 3_500_000_000
-                end
+                dispatch_chat_submit(ci, nc, chat_log, now_ns)
                 ci.len = 0
                 ci.buf[0] = 0
+            elseif ci.prompt_mode ~= 0 then
+                ci.prompt_mode = 0
             end
             return true
         end
@@ -5700,27 +5836,40 @@ region text
             end
         elseif kind == uiviews.UI_ACT_CHAT_NOTICE and chat_log ~= (0 as *examine_mod.ChatLog) then
             match arg
-            when 1 then
-                if (ui_st.ui_flags & 0x20) ~= 0 then
-                    examine_mod.chat_log_push(chat_log, "You have left the clan chat channel.", 0xFF3A2814)
-                else
-                    examine_mod.chat_log_push(chat_log, "Now talking in clan channel Voidscape.", 0xFF005000)
-                end
-            when 2 then
-                if (ui_st.ui_flags & 0x40) ~= 0 then
-                    examine_mod.chat_log_push(chat_log, "LootShare is now active.", 0xFF005000)
-                else
-                    examine_mod.chat_log_push(chat_log, "LootShare is now off.", 0xFF3A2814)
-                end
-            when 3 then examine_mod.chat_log_push(chat_log, "Friends List: All Lumbridge citizens are online on World 1.", 0xFF103070)
-            when 4 then examine_mod.chat_log_push(chat_log, "Friends List: Select a friend to remove.", 0xFF3A2814)
-            when 5 then examine_mod.chat_log_push(chat_log, "Ignore List: No players are currently ignored.", 0xFF3A2814)
             when 6 then examine_mod.chat_log_push(chat_log, "Options: Mouse button mode toggled.", 0xFF103070)
             when 7 then examine_mod.chat_log_push(chat_log, "Options: Chat effects toggled.", 0xFF103070)
             when 8 then examine_mod.chat_log_push(chat_log, "Options: Split private chat toggled.", 0xFF103070)
+            when 9 then examine_mod.chat_log_push(chat_log, "Options: Accept Aid toggled.", 0xFF103070)
             when 10 then examine_mod.chat_log_push(chat_log, "Your Magic level is not high enough for this spell.", 0xFF801010)
             when 11 then examine_mod.chat_log_push(chat_log, "You do not have enough runes to cast this spell.", 0xFF801010)
-            else examine_mod.chat_log_push(chat_log, "Options: Accept Aid toggled.", 0xFF103070)
+            else
+            end
+        end
+    end
+
+    function apply_social_ui_prompt(ui_act: u32, ci: *ChatInputState, nc: *const netc.NetClient)
+        if ci == (0 as *ChatInputState) or (ui_act & 0xFF) ~= uiviews.UI_ACT_CHAT_NOTICE then
+            return
+        end
+        local arg: u32 = (ui_act >> 8) & 0xFF
+        if arg == 1 then
+            ci.prompt_mode = 1; ci.len = 0; ci.buf[0] = 0 // Join Clan
+        elseif arg == 3 then
+            ci.prompt_mode = 2; ci.len = 0; ci.buf[0] = 0 // Add Friend
+        elseif arg == 4 then
+            ci.prompt_mode = 3; ci.len = 0; ci.buf[0] = 0 // Del Friend
+        elseif arg == 5 then
+            ci.prompt_mode = 4; ci.len = 0; ci.buf[0] = 0 // Add Ignore
+        elseif arg == 12 then
+            ci.prompt_mode = 5; ci.len = 0; ci.buf[0] = 0 // Del Ignore
+        elseif arg >= 32 and arg < 48 and nc ~= (0 as *const netc.NetClient) then
+            local fidx: u32 = arg - 32
+            if fidx < (nc.friend_count as u32) and fidx < 16 then
+                ci.prompt_mode = 6
+                ci.len = 0
+                ci.buf[0] = 0
+                mem.copy(&ci.prompt_target[0], &nc.friend_names[(fidx * 16) as usize], 16)
+                ci.prompt_target[15] = 0
             end
         end
     end
@@ -5999,13 +6148,15 @@ region text
     end
 
     struct NetEventDrain
-        router:        *inp.InputRouter
-        ui_st:         *uiviews.UiState
-        hud_state:     *hud_mod.HudState
-        vsc:           *vpak_scene.VpakScene
-        chat_log:      *examine_mod.ChatLog
-        last_chat_seq: u32
-        last_loc_seq:  u32
+        router:          *inp.InputRouter
+        ui_st:           *uiviews.UiState
+        hud_state:       *hud_mod.HudState
+        vsc:             *vpak_scene.VpakScene
+        chat_log:        *examine_mod.ChatLog
+        last_chat_seq:   u32
+        last_loc_seq:    u32
+        last_social_seq: u32
+        _drain_pad:      u32
     end
 
     function drain_net_events(nc: *netc.NetClient, d: *NetEventDrain)
@@ -6022,6 +6173,44 @@ region text
                     examine_mod.chat_log_push(d.chat_log, &nc.chat_msgs[cbase] as *const u8, 0xFF000000)
                 end
                 d.last_chat_seq += 1
+            end
+        end
+        if nc.social_msg_seq ~= d.last_social_seq then
+            if nc.social_msg_seq - d.last_social_seq > netc.NET_SOCIAL_MSG_CAP then
+                d.last_social_seq = nc.social_msg_seq - netc.NET_SOCIAL_MSG_CAP
+            end
+            while d.last_social_seq ~= nc.social_msg_seq do
+                local sm: *const netc.NetSocialMsg = &nc.social_msgs[(d.last_social_seq & 3) as usize]
+                if d.chat_log ~= (0 as *examine_mod.ChatLog) then
+                    local line: [96]u8
+                    local lp: usize = 0
+                    local col: u32 = 0xFF000080
+                    if sm.kind == proto.S2C_SMSG_PM_FROM then
+                        col = 0xFF007070
+                        lp = str_append_cstr(&line[0], 96, 0, "From ")
+                        lp = str_append_cstr(&line[0], 96, lp, &sm.peer[0] as *const u8)
+                        lp = str_append_cstr(&line[0], 96, lp, ": ")
+                    elseif sm.kind == proto.S2C_SMSG_PM_TO then
+                        col = 0xFF007070
+                        lp = str_append_cstr(&line[0], 96, 0, "To ")
+                        lp = str_append_cstr(&line[0], 96, lp, &sm.peer[0] as *const u8)
+                        lp = str_append_cstr(&line[0], 96, lp, ": ")
+                    elseif sm.kind == proto.S2C_SMSG_CLAN then
+                        col = 0xFF005000
+                        lp = str_append_cstr(&line[0], 96, 0, "[")
+                        lp = str_append_cstr(&line[0], 96, lp, &nc.clan_name[0] as *const u8)
+                        lp = str_append_cstr(&line[0], 96, lp, "] ")
+                        lp = str_append_cstr(&line[0], 96, lp, &sm.peer[0] as *const u8)
+                        lp = str_append_cstr(&line[0], 96, lp, ": ")
+                    else
+                        col = 0xFF000080
+                        lp = str_append_cstr(&line[0], 96, 0, &sm.peer[0] as *const u8)
+                        lp = str_append_cstr(&line[0], 96, lp, ": ")
+                    end
+                    local _lp2: usize = str_append_cstr(&line[0], 96, lp, &sm.text[0] as *const u8)
+                    examine_mod.chat_log_push(d.chat_log, &line[0] as *const u8, col)
+                end
+                d.last_social_seq += 1
             end
         end
         if nc.pending_dialogue_open ~= 0 then
@@ -6539,8 +6728,9 @@ region text
         net_drain.hud_state     = hud_state
         net_drain.vsc           = vsc
         net_drain.chat_log      = chat_log
-        net_drain.last_chat_seq = 0
-        net_drain.last_loc_seq  = 0
+        net_drain.last_chat_seq   = 0
+        net_drain.last_loc_seq    = 0
+        net_drain.last_social_seq = 0
         local click_cross: ClickCross
         click_cross.x = 0; click_cross.y = 0; click_cross.kind = 0; click_cross.start_ns = 0
         local walk_pred: wpred.WalkPredState
@@ -7074,6 +7264,7 @@ region text
                                         handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
                                     elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
                                         handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
+                                        apply_social_ui_prompt(ui_act, &chat_in, nc as *const netc.NetClient)
                                     elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
                                         local spell_id: u16 = (ui_act >> 8) as u16
                                         local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64

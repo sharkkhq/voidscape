@@ -2131,6 +2131,7 @@ region text
 		if s.players[pid].active == 0 or w.players[pid].active == 0 then
 			return false
 		end
+		smem.zero(out_blob as *u8, sizeof(persist.PlayerSaveBlob))
 		local p: *const PlayerSim = &s.players[pid]
 		out_blob.magic = 0
 		out_blob.version = 0

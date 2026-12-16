@@ -451,9 +451,9 @@ region text
 		smem.zero(&ps as *u8, sizeof(persist.PersistStore))
 		if not persist.persist_open(&ps, fuzz_path) then return 70 end
 
+		local blob: persist.PlayerSaveBlob
 		local id: u64 = 1
 		while id <= 8 do
-			local blob: persist.PlayerSaveBlob
 			smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
 			blob.x = 32
 			blob.y = 32
@@ -479,16 +479,15 @@ region text
 		end
 
 		// Append 9th WAL record overwriting account_id = 1 with xp[0] = 999999
-		local ov: persist.PlayerSaveBlob
-		smem.zero(&ov as *u8, sizeof(persist.PlayerSaveBlob))
-		ov.x = 32
-		ov.y = 32
-		ov.plane = 0
-		ov.hp_cur = 10
-		ov.pray_cur = 1
-		ov.run_energy = 100
-		ov.xp[0] = 999999
-		if not persist.persist_save_blob(&ps, 1, &ov) then
+		smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
+		blob.x = 32
+		blob.y = 32
+		blob.plane = 0
+		blob.hp_cur = 10
+		blob.pray_cur = 1
+		blob.run_energy = 100
+		blob.xp[0] = 999999
+		if not persist.persist_save_blob(&ps, 1, &blob) then
 			persist.persist_close(&ps)
 			osfs.unlink(fuzz_path)
 			return 73
@@ -522,10 +521,9 @@ region text
 		end
 		id = 1
 		while id <= 8 do
-			local loaded: persist.PlayerSaveBlob
-			smem.zero(&loaded as *u8, sizeof(persist.PlayerSaveBlob))
-			local st: i32 = persist.persist_load_blob_status(&ps, id, &loaded)
-			if st ~= 1 or loaded.xp[0] ~= (id as u32) * 1000 then
+			smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
+			local st: i32 = persist.persist_load_blob_status(&ps, id, &blob)
+			if st ~= 1 or blob.xp[0] ~= (id as u32) * 1000 then
 				persist.persist_close(&ps)
 				osfs.unlink(fuzz_path)
 				return 78
@@ -534,16 +532,15 @@ region text
 		end
 
 		// Post-recovery append: save account_id = 9 (xp[0] = 9000), close, reopen, verify
-		local blob9: persist.PlayerSaveBlob
-		smem.zero(&blob9 as *u8, sizeof(persist.PlayerSaveBlob))
-		blob9.x = 32
-		blob9.y = 32
-		blob9.plane = 0
-		blob9.hp_cur = 10
-		blob9.pray_cur = 1
-		blob9.run_energy = 100
-		blob9.xp[0] = 9000
-		if not persist.persist_save_blob(&ps, 9, &blob9) then
+		smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
+		blob.x = 32
+		blob.y = 32
+		blob.plane = 0
+		blob.hp_cur = 10
+		blob.pray_cur = 1
+		blob.run_energy = 100
+		blob.xp[0] = 9000
+		if not persist.persist_save_blob(&ps, 9, &blob) then
 			persist.persist_close(&ps)
 			osfs.unlink(fuzz_path)
 			return 79
@@ -555,9 +552,8 @@ region text
 			osfs.unlink(fuzz_path)
 			return 80
 		end
-		local loaded9: persist.PlayerSaveBlob
-		smem.zero(&loaded9 as *u8, sizeof(persist.PlayerSaveBlob))
-		if persist.persist_load_blob_status(&ps, 9, &loaded9) ~= 1 or loaded9.xp[0] ~= 9000 then
+		smem.zero(&blob as *u8, sizeof(persist.PlayerSaveBlob))
+		if persist.persist_load_blob_status(&ps, 9, &blob) ~= 1 or blob.xp[0] ~= 9000 then
 			persist.persist_close(&ps)
 			osfs.unlink(fuzz_path)
 			return 81

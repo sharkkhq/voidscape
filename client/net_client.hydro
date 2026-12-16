@@ -121,10 +121,19 @@ const assert(offsetof(NetEntity, hit_until_ns) == 48)
 
 // ---- NetClient (<= 49152 bytes, C-aligned; caller allocates via vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)) ----
 
-export const NET_CLIENT_ALLOC_BYTES: usize = 49152
+export const NET_CLIENT_ALLOC_BYTES: usize = 65536
 export const NET_CHAT_RING_CAP: u32        = 4
+export const NET_SOCIAL_MSG_CAP: u32       = 4
 export const NET_LOC_RING_CAP: u32         = 64
 export const MAX_UNACKED_WALK_SEQS: u32    = 254 // strict bound on 1..255 ring: mathematically guarantees 0 sequence aliasing!
+
+export struct NetSocialMsg
+	kind: u8
+	_pad: [3]u8
+	peer: [16]u8
+	text: [84]u8
+end
+const assert(sizeof(NetSocialMsg) == 104)
 
 const PEND_TX_NONE: u8         = 0
 const PEND_TX_WALK: u8         = 1
@@ -301,6 +310,26 @@ export struct NetClient
 	ghost_stage:           u32
 	rune_stage:            u32
 	quest_points:          u32
+	// Real Multi-Client Social State (Friends, Ignore, Clan Chat)
+	my_name:               [16]u8
+	friend_count:          u8
+	ignore_count:          u8
+	clan_in:               u8
+	clan_lootshare:        u8
+	clan_my_rank:          u8
+	clan_member_count:     u8
+	_soc_pad:              [2]u8
+	friend_names:          [256]u8
+	friend_online:         [16]u8
+	ignore_names:          [256]u8
+	clan_name:             [16]u8
+	clan_owner:            [16]u8
+	clan_member_names:     [240]u8
+	clan_member_ranks:     [15]u8
+	_cm_pad:               u8
+	social_msg_seq:        u32
+	_smsg_pad:             u32
+	social_msgs:           [4]NetSocialMsg
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -670,6 +699,22 @@ region text
 		nc.ghost_stage = 0
 		nc.rune_stage = 0
 		nc.quest_points = 0
+		smem.zero(&nc.my_name[0], 16)
+		nc.friend_count = 0
+		nc.ignore_count = 0
+		nc.clan_in = 0
+		nc.clan_lootshare = 0
+		nc.clan_my_rank = 0
+		nc.clan_member_count = 0
+		smem.zero(&nc.friend_names[0], 256)
+		smem.zero(&nc.friend_online[0], 16)
+		smem.zero(&nc.ignore_names[0], 256)
+		smem.zero(&nc.clan_name[0], 16)
+		smem.zero(&nc.clan_owner[0], 16)
+		smem.zero(&nc.clan_member_names[0], 240)
+		smem.zero(&nc.clan_member_ranks[0], 15)
+		nc.social_msg_seq = 0
+		smem.zero(&nc.social_msgs[0] as *u8, sizeof(NetSocialMsg) * 4)
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -1501,6 +1546,57 @@ region text
 			return false
 		end
 		if not send_noise_pkt(nc, proto.C2S_SHOP_OP, &payload[0], n) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_social_cmd(nc: *NetClient, op: u8, name: *const u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 then
+			return false
+		end
+		local payload: [18]u8
+		smem.zero(&payload[0], 18)
+		payload[0] = op
+		local nlen: usize = 0
+		if name ~= (0 as *const u8) then
+			while nlen < 15 and name[nlen] ~= 0 do
+				payload[2 + nlen] = name[nlen]
+				nlen += 1
+			end
+		end
+		payload[1] = nlen as u8
+		if not send_noise_pkt(nc, proto.C2S_SOCIAL_CMD, &payload[0], 18) then
+			disconnect_internal(nc, false)
+			return false
+		end
+		return true
+	end
+
+	export function net_client_send_social_msg(nc: *NetClient, kind: u8, target: *const u8, msg: *const u8): bool
+		if nc == (0 as *NetClient) or nc.connected == 0 or nc.logged_in == 0 or msg == (0 as *const u8) then
+			return false
+		end
+		local payload: [104]u8
+		smem.zero(&payload[0], 20)
+		payload[0] = kind
+		local tlen: usize = 0
+		if target ~= (0 as *const u8) then
+			while tlen < 15 and target[tlen] ~= 0 do
+				payload[4 + tlen] = target[tlen]
+				tlen += 1
+			end
+		end
+		local mlen: usize = 0
+		while mlen < 80 and msg[mlen] ~= 0 do
+			payload[20 + mlen] = msg[mlen]
+			mlen += 1
+		end
+		if mlen == 0 then return false end
+		payload[1] = tlen as u8
+		payload[2] = mlen as u8
+		if not send_noise_pkt(nc, proto.C2S_SOCIAL_MSG, &payload[0], 20 + mlen) then
 			disconnect_internal(nc, false)
 			return false
 		end
@@ -2430,17 +2526,22 @@ region text
 						if mlen > 95 then
 							mlen = 95
 						end
+						local is_player_ov: bool = (hdr.length as usize) >= 1 + mlen + 2 and nc.rx_pt[poff + 1 + mlen] == OVERHEAD_KIND_PLAYER
 						local cbase: usize = ((nc.chat_msg_seq & 3) as usize) * 96
 						local ci: usize = 0
 						while ci < mlen do
 							local b: u8 = nc.rx_pt[poff + 1 + ci]
 							nc.chat_msg_buf[ci] = b
-							nc.chat_msgs[cbase + ci] = b
+							if not is_player_ov then
+								nc.chat_msgs[cbase + ci] = b
+							end
 							ci += 1
 						end
 						nc.chat_msg_buf[mlen] = 0
-						nc.chat_msgs[cbase + mlen] = 0
-						nc.chat_msg_seq += 1
+						if not is_player_ov then
+							nc.chat_msgs[cbase + mlen] = 0
+							nc.chat_msg_seq += 1
+						end
 						if (hdr.length as usize) >= 1 + mlen + 2 then
 							local spk_kind: u8 = nc.rx_pt[poff + 1 + mlen]
 							local spk_idx: u8  = nc.rx_pt[poff + 1 + mlen + 1]
@@ -2515,6 +2616,79 @@ region text
 							nc.shop_item_id[ss.slot as usize] = ss.item_id
 							nc.shop_stock[ss.slot as usize] = ss.stock
 							nc.shop_buy_price[ss.slot as usize] = ss.buy_price
+						end
+					end
+				elseif hdr.opcode == proto.S2C_SOCIAL_SYNC then
+					if (hdr.length as usize) >= 20 then
+						smem.copy(&nc.my_name[0], &nc.rx_pt[poff], 16)
+						nc.my_name[15] = 0
+						local fcnt: u32 = nc.rx_pt[poff + 16] as u32
+						local icnt: u32 = nc.rx_pt[poff + 17] as u32
+						if fcnt > proto.SOCIAL_MAX_FRIENDS then fcnt = proto.SOCIAL_MAX_FRIENDS end
+						if icnt > proto.SOCIAL_MAX_IGNORES then icnt = proto.SOCIAL_MAX_IGNORES end
+						local need: usize = 20 + (fcnt as usize) * 20 + (icnt as usize) * 16
+						if need <= (hdr.length as usize) then
+							nc.friend_count = fcnt as u8
+							nc.ignore_count = icnt as u8
+							local soff: usize = 20
+							local fi: u32 = 0
+							while fi < fcnt do
+								smem.copy(&nc.friend_names[(fi * 16) as usize], &nc.rx_pt[poff + soff], 16)
+								nc.friend_names[(fi * 16 + 15) as usize] = 0
+								nc.friend_online[fi as usize] = nc.rx_pt[poff + soff + 16]
+								soff += 20
+								fi += 1
+							end
+							local ii: u32 = 0
+							while ii < icnt do
+								smem.copy(&nc.ignore_names[(ii * 16) as usize], &nc.rx_pt[poff + soff], 16)
+								nc.ignore_names[(ii * 16 + 15) as usize] = 0
+								soff += 16
+								ii += 1
+							end
+						end
+					end
+				elseif hdr.opcode == proto.S2C_CLAN_SYNC then
+					if (hdr.length as usize) >= 36 then
+						nc.clan_in = nc.rx_pt[poff + 0]
+						nc.clan_lootshare = nc.rx_pt[poff + 1]
+						local mcnt: u32 = nc.rx_pt[poff + 2] as u32
+						if mcnt > proto.CLAN_MAX_MEMBERS then mcnt = proto.CLAN_MAX_MEMBERS end
+						nc.clan_my_rank = nc.rx_pt[poff + 3]
+						smem.copy(&nc.clan_name[0], &nc.rx_pt[poff + 4], 16)
+						nc.clan_name[15] = 0
+						smem.copy(&nc.clan_owner[0], &nc.rx_pt[poff + 20], 16)
+						nc.clan_owner[15] = 0
+						if 36 + (mcnt as usize) * 20 <= (hdr.length as usize) then
+							nc.clan_member_count = mcnt as u8
+							local coff: usize = 36
+							local mi: u32 = 0
+							while mi < mcnt do
+								smem.copy(&nc.clan_member_names[(mi * 16) as usize], &nc.rx_pt[poff + coff], 16)
+								nc.clan_member_names[(mi * 16 + 15) as usize] = 0
+								nc.clan_member_ranks[mi as usize] = nc.rx_pt[poff + coff + 16]
+								coff += 20
+								mi += 1
+							end
+						else
+							nc.clan_member_count = 0
+						end
+					end
+				elseif hdr.opcode == proto.S2C_SOCIAL_MSG then
+					if (hdr.length as usize) >= 20 then
+						local mkind: u8 = nc.rx_pt[poff + 0]
+						local mlen: usize = nc.rx_pt[poff + 2] as usize
+						if mlen > 80 then mlen = 80 end
+						if 20 + mlen <= (hdr.length as usize) then
+							local slot_s: usize = (nc.social_msg_seq & 3) as usize
+							nc.social_msgs[slot_s].kind = mkind
+							smem.copy(&nc.social_msgs[slot_s].peer[0], &nc.rx_pt[poff + 4], 16)
+							nc.social_msgs[slot_s].peer[15] = 0
+							if mlen > 0 then
+								smem.copy(&nc.social_msgs[slot_s].text[0], &nc.rx_pt[poff + 20], mlen)
+							end
+							nc.social_msgs[slot_s].text[mlen] = 0
+							nc.social_msg_seq += 1
 						end
 					end
 				end

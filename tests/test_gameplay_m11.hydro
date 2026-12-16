@@ -280,6 +280,47 @@ region text
 			return 66
 		end
 
+		// ---- 3c. Real Multi-Client Friends, PM, Ignore Filtering & Clan Chat (Zero NPC Placeholders!) ----
+		if not netc.net_client_send_social_cmd(c1, 0, "Zezima") then return 80 end
+		if not netc.net_client_send_social_cmd(c2, 0, "N0valyfe") then return 81 end
+		pump_pair(c1, c2, r, now_ns + 41_850_000)
+		if c1.my_name[0] ~= 90 or c2.my_name[0] ~= 78 then return 82 end
+		// c1 adds N0valyfe as Friend -> must immediately show online (world 1)
+		if not netc.net_client_send_social_cmd(c1, 1, "N0valyfe") then return 83 end
+		pump_pair(c1, c2, r, now_ns + 41_900_000)
+		if c1.friend_count ~= 1 or c1.friend_online[0] ~= 1 then return 84 end
+		// Private Message c1 -> c2
+		local c2_sseq0: u32 = c2.social_msg_seq
+		if not netc.net_client_send_social_msg(c1, 0, "N0valyfe", "Meet at Lumbridge!") then return 85 end
+		pump_pair(c1, c2, r, now_ns + 41_950_000)
+		if c2.social_msg_seq ~= c2_sseq0 + 1 or c2.social_msgs[(c2_sseq0 & 3) as usize].kind ~= 0 then return 86 end
+		// Clan Chat: both join "VoidClan" -> owner=Zezima, 2 live members, LootShare sync, clan message broadcast
+		if not netc.net_client_send_social_cmd(c1, 5, "VoidClan") then return 87 end
+		pump_pair(c1, c2, r, now_ns + 42_000_000)
+		if not netc.net_client_send_social_cmd(c2, 5, "voidclan") then return 88 end
+		pump_pair(c1, c2, r, now_ns + 42_050_000)
+		if c1.clan_in == 0 or c2.clan_in == 0 or c1.clan_member_count ~= 2 or c2.clan_member_count ~= 2 or c1.clan_my_rank ~= 7 then return 89 end
+		if not netc.net_client_send_social_cmd(c1, 8, "") then return 90 end
+		pump_pair(c1, c2, r, now_ns + 42_100_000)
+		if c1.clan_lootshare ~= 1 or c2.clan_lootshare ~= 1 then return 91 end
+		local c2_sseq1: u32 = c2.social_msg_seq
+		if not netc.net_client_send_social_msg(c1, 1, "", "Clan raid!") then return 92 end
+		pump_pair(c1, c2, r, now_ns + 42_150_000)
+		if c2.social_msg_seq ~= c2_sseq1 + 1 or c2.social_msgs[(c2_sseq1 & 3) as usize].kind ~= 2 then return 93 end
+		// Ignore enforcement: c2 ignores Zezima -> c1 now sees N0valyfe offline AND PM/Clan from Zezima are blocked for c2!
+		if not netc.net_client_send_social_cmd(c2, 3, "Zezima") then return 94 end
+		pump_pair(c1, c2, r, now_ns + 42_200_000)
+		if c2.ignore_count ~= 1 or c1.friend_online[0] ~= 0 then return 95 end
+		local c2_sseq2: u32 = c2.social_msg_seq
+		if not netc.net_client_send_social_msg(c1, 0, "N0valyfe", "Blocked PM") then return 96 end
+		if not netc.net_client_send_social_msg(c1, 1, "", "Blocked Clan") then return 97 end
+		pump_pair(c1, c2, r, now_ns + 42_250_000)
+		if c2.social_msg_seq ~= c2_sseq2 then return 98 end
+		// Owner Zezima kicks N0valyfe from VoidClan -> c2.clan_in == 0, c1.clan_member_count == 1
+		if not netc.net_client_send_social_cmd(c1, 7, "N0valyfe") then return 99 end
+		pump_pair(c1, c2, r, now_ns + 42_300_000)
+		if c2.clan_in ~= 0 or c1.clan_member_count ~= 1 then return 100 end
+
 		// ---- 4. Live Prayer Toggle (Mutual Exclusion & Invalid Guard) + Melee Combat -> Kill, Broadcast & Respawn ----
 		// Toggle Protect from Melee (book=0, prayer_idx=19)
 		if not netc.net_client_send_toggle_prayer(c1, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MELEE as u8) then
@@ -394,25 +435,24 @@ region text
 			osfs.unlink(save_path)
 			return 35
 		end
-		local blob_in: persist.PlayerSaveBlob
-		smem.zero(&blob_in as *u8, sizeof(persist.PlayerSaveBlob))
-		if not persist.persist_load_blob(&ps2, 1001, &blob_in) then
+		smem.zero(&blob_out as *u8, sizeof(persist.PlayerSaveBlob))
+		if not persist.persist_load_blob(&ps2, 1001, &blob_out) then
 			persist.persist_close(&ps2)
 			osfs.unlink(save_path)
 			return 36
 		end
-		if blob_in.quest_points ~= 1 or blob_in.cook_stage ~= 2 or blob_in.xp[7] ~= 300 or blob_in.xp[0] ~= p1.xp[0] then
+		if blob_out.quest_points ~= 1 or blob_out.cook_stage ~= 2 or blob_out.xp[7] ~= 300 or blob_out.xp[0] ~= p1.xp[0] then
 			persist.persist_close(&ps2)
 			osfs.unlink(save_path)
 			return 37
 		end
-		// Delete tombstone test + verify non-existent account does not taint blob_in
+		// Delete tombstone test + verify non-existent account does not taint blob_out
 		if not persist.persist_delete_blob(&ps2, 1001) then
 			persist.persist_close(&ps2)
 			osfs.unlink(save_path)
 			return 53
 		end
-		if persist.persist_load_blob(&ps2, 1001, &blob_in) then
+		if persist.persist_load_blob(&ps2, 1001, &blob_out) then
 			persist.persist_close(&ps2)
 			osfs.unlink(save_path)
 			return 54

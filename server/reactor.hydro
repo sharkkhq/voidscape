@@ -115,6 +115,32 @@ const assert(offsetof(ConnSlot, tx_len) == 1076)
 const assert(offsetof(ConnSlot, want_write) == 1080)
 const assert(offsetof(ConnSlot, tx_buf) == 1088)
 
+export struct ConnSocial
+	display_name: [16]u8
+	last_clan:    [16]u8
+	friends:      [256]u8
+	ignores:      [256]u8
+	friend_count: u8
+	ignore_count: u8
+	clan_idx:     i8
+	clan_rank:    u8
+	lootshare:    u8
+	_soc_pad:     [3]u8
+end
+const assert(sizeof(ConnSocial) == 552)
+
+export struct ClanChannel
+	active:       u8
+	lootshare:    u8
+	member_count: u8
+	owner_slot:   u8
+	name:         [16]u8
+	owner:        [16]u8
+	members:      [15]u8
+	_c_pad:       u8
+end
+const assert(sizeof(ClanChannel) == 52)
+
 export struct Reactor
 	world:              *world.WorldState
 	sim:                *gameplay.SimWorld
@@ -144,8 +170,11 @@ export struct Reactor
 	region_req_pl:      u8
 	region_req_on:      u8
 	_rreq_pad:          [6]u8
+	social:             [15]ConnSocial
+	clans:              [15]ClanChannel
+	_cl_pad:            [4]u8
+	save_scratch:       persist.PlayerSaveBlob
 end
-const assert(sizeof(Reactor) == 146224)
 const assert(sizeof(Reactor) <= 262144)
 const assert(alignof(Reactor) == 8)
 const assert(offsetof(Reactor, world) == 0)
@@ -348,9 +377,9 @@ region text
 	end
 
 	function send_noise_pkt(r: *Reactor, slot: *ConnSlot, slot_idx: u32, opcode: u16, payload: *const u8, plen: usize): bool
-		local pt: [512]u8
-		local wire: [544]u8
-		local flen: usize = proto.frame_write(&pt[0], 512, opcode, payload, plen)
+		local pt: [768]u8
+		local wire: [800]u8
+		local flen: usize = proto.frame_write(&pt[0], 768, opcode, payload, plen)
 		if flen == 0 then
 			return false
 		end
@@ -359,7 +388,7 @@ region text
 				return false
 			end
 		end
-		local wlen: usize = proto.noise_seal_frame(&slot.tx, &pt[0], flen, &wire[0], 544)
+		local wlen: usize = proto.noise_seal_frame(&slot.tx, &pt[0], flen, &wire[0], 800)
 		if wlen == 0 then
 			return false
 		end
@@ -979,17 +1008,17 @@ region text
 			osnet.close(slot.fd as i32)
 			slot.fd = -1
 		end
+		local old_name: [16]u8
+		smem.copy(&old_name[0], &r.social[idx as usize].display_name[0], 16)
 		if slot.pid ~= 0 and r.world ~= (0 as *world.WorldState) then
 			if r.sim ~= (0 as *gameplay.SimWorld) then
 				if slot.account_id ~= 0 and r.persist ~= (0 as *persist.PersistStore) then
 					gameplay.sim_player_cancel_ge(r.sim, slot.pid)
-					local blob: persist.PlayerSaveBlob
-					if gameplay.sim_player_export_blob_crashsafe(r.sim, r.world, slot.pid, &blob) then
-						persist.persist_save_blob_nosync(r.persist, slot.account_id, &blob)
-					end
+					reactor_save_slot_blob(r, idx)
 				end
 				gameplay.sim_player_clear(r.sim, slot.pid)
 			end
+			clan_leave_slot(r, idx, false)
 			local gone_bit: u16 = ((1 as u32) << slot.pid) as u16
 			local clear_mask: u16 = gone_bit ^ 0xFFFF
 			local j: u32 = 0
@@ -1002,6 +1031,8 @@ region text
 			slot.pid = 0
 		end
 		tx_free_dyn(slot)
+		smem.zero(&r.social[idx as usize] as *u8, sizeof(ConnSocial))
+		r.social[idx as usize].clan_idx = -1
 		smem.secure_zero(&slot.hs as *u8, 328)
 		smem.secure_zero(&slot.tx as *u8, 48)
 		smem.secure_zero(&slot.rx as *u8, 48)
@@ -1033,6 +1064,9 @@ region text
 		slot.state = CONN_FREE
 		if r.active_conns > 0 then
 			r.active_conns -= 1
+		end
+		if old_name[0] ~= 0 then
+			social_refresh_watchers(r, &old_name[0])
 		end
 	end
 
@@ -1272,21 +1306,22 @@ region text
 			return -1
 		end
 		local pid: u32 = added as u32
+		local loaded_social: bool = false
 		if r.sim ~= (0 as *gameplay.SimWorld) then
 			gameplay.sim_player_init(r.sim, r.world, pid)
 			if acct_id ~= 0 and r.persist ~= (0 as *persist.PersistStore) then
-				local blob: persist.PlayerSaveBlob
-				local st_load: i32 = persist.persist_load_blob_status(r.persist, acct_id, &blob)
+				local st_load: i32 = persist.persist_load_blob_status(r.persist, acct_id, &r.save_scratch)
 				if st_load < 0 then
 					gameplay.sim_player_clear(r.sim, pid)
 					world.world_remove_player(r.world, pid)
 					return -1
 				elseif st_load == 1 then
-					if not gameplay.sim_player_import_blob(r.sim, r.world, pid, &blob) then
+					if not gameplay.sim_player_import_blob(r.sim, r.world, pid, &r.save_scratch) then
 						gameplay.sim_player_clear(r.sim, pid)
 						world.world_remove_player(r.world, pid)
 						return -1
 					end
+					loaded_social = true
 				end
 			end
 		end
@@ -1406,6 +1441,7 @@ region text
 		slot.known_players = new_pmask
 		slot.known_npcs = new_nmask
 		slot.state = CONN_IN_WORLD
+		social_init_on_login(r, slot_idx, acct_id, pid, loaded_social)
 
 		if r.sim ~= (0 as *gameplay.SimWorld) and pid < gameplay.SIM_MAX_PLAYERS and r.sim.players[pid as usize].appearance[13] ~= 0 then
 			local ci: u32 = 0
@@ -1970,6 +2006,622 @@ region text
 		return 0
 	end
 
+	// ---- Real Multi-Client Friends, Ignore & Clan Chat System ----
+
+	function ascii_lower(ch: u8): u8
+		if ch >= 65 and ch <= 90 then
+			return ch + 32
+		end
+		return ch
+	end
+
+	function social_name_eq(a: *const u8, b: *const u8): bool
+		if a == (0 as *const u8) or b == (0 as *const u8) then
+			return false
+		end
+		local i: usize = 0
+		while i < 16 do
+			local ca: u8 = ascii_lower(a[i])
+			local cb: u8 = ascii_lower(b[i])
+			if ca ~= cb then return false end
+			if ca == 0 then return true end
+			i += 1
+		end
+		return true
+	end
+
+	function social_name_norm(src: *const u8, slen: usize, dst16: *u8): usize
+		smem.zero(dst16, 16)
+		if src == (0 as *const u8) or slen == 0 then return 0 end
+		local s: usize = 0
+		local e: usize = slen
+		if e > 15 then e = 15 end
+		while s < e and src[s] == 32 do s += 1 end
+		while e > s and (src[e - 1] == 32 or src[e - 1] == 0) do e -= 1 end
+		local n: usize = 0
+		while s < e and n < 12 do
+			local ch: u8 = src[s]
+			if ch == 0 then break end
+			local ok: bool = (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 32 or ch == 95 or ch == 45
+			if not ok then return 0 end
+			dst16[n] = ch
+			n += 1
+			s += 1
+		end
+		while n > 0 and dst16[n - 1] == 32 do
+			n -= 1
+			dst16[n] = 0
+		end
+		dst16[n] = 0
+		return n
+	end
+
+	function social_cstr_len(s: *const u8, cap: usize): usize
+		local n: usize = 0
+		while n < cap and s[n] ~= 0 do n += 1 end
+		return n
+	end
+
+	function social_set_default_name(dst16: *u8, acct_id: u64, pid: u32)
+		smem.zero(dst16, 16)
+		if acct_id ~= 0 then
+			local p: usize = append_cstr_lit(dst16, 16, 0, "Player")
+			local _ = append_cstr_u32(dst16, 16, p, (acct_id & 0xFFFFFFFF) as u32)
+		else
+			local p: usize = append_cstr_lit(dst16, 16, 0, "Guest")
+			local _ = append_cstr_u32(dst16, 16, p, pid)
+		end
+	end
+
+	function social_has_ignore(soc: *const ConnSocial, name: *const u8): bool
+		if soc == (0 as *const ConnSocial) or name == (0 as *const u8) or name[0] == 0 then
+			return false
+		end
+		local cnt: u32 = soc.ignore_count as u32
+		if cnt > proto.SOCIAL_MAX_IGNORES then cnt = proto.SOCIAL_MAX_IGNORES end
+		local i: u32 = 0
+		while i < cnt do
+			local ent: *const u8 = &soc.ignores[(i * 16) as usize]
+			if ent[0] ~= 0 and social_name_eq(ent, name) then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function social_has_friend(soc: *const ConnSocial, name: *const u8): bool
+		if soc == (0 as *const ConnSocial) or name == (0 as *const u8) or name[0] == 0 then
+			return false
+		end
+		local cnt: u32 = soc.friend_count as u32
+		if cnt > proto.SOCIAL_MAX_FRIENDS then cnt = proto.SOCIAL_MAX_FRIENDS end
+		local i: u32 = 0
+		while i < cnt do
+			local ent: *const u8 = &soc.friends[(i * 16) as usize]
+			if ent[0] ~= 0 and social_name_eq(ent, name) then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function social_find_online_by_name(r: *const Reactor, name: *const u8): i32
+		if name == (0 as *const u8) or name[0] == 0 then return -1 end
+		local i: u32 = 0
+		while i < MAX_CONNS do
+			if r.conns[i as usize].state == CONN_IN_WORLD and r.conns[i as usize].pid ~= 0 then
+				if social_name_eq(&r.social[i as usize].display_name[0], name) then
+					return i as i32
+				end
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	function reactor_save_slot_blob(r: *Reactor, slot_idx: u32)
+		if r.sim == (0 as *gameplay.SimWorld) or r.persist == (0 as *persist.PersistStore) or slot_idx >= MAX_CONNS then
+			return
+		end
+		local slot: *ConnSlot = &r.conns[slot_idx as usize]
+		if slot.account_id == 0 or slot.pid == 0 then
+			return
+		end
+		if gameplay.sim_player_export_blob_crashsafe(r.sim, r.world, slot.pid, &r.save_scratch) then
+			local soc: *const ConnSocial = &r.social[slot_idx as usize]
+			smem.copy(&r.save_scratch.display_name[0], &soc.display_name[0], 16)
+			smem.copy(&r.save_scratch.last_clan[0], &soc.last_clan[0], 16)
+			r.save_scratch.friend_count = soc.friend_count
+			r.save_scratch.ignore_count = soc.ignore_count
+			r.save_scratch.social_flags = soc.lootshare
+			smem.copy(&r.save_scratch.friends[0], &soc.friends[0], 256)
+			smem.copy(&r.save_scratch.ignores[0], &soc.ignores[0], 256)
+			persist.persist_save_blob_nosync(r.persist, slot.account_id, &r.save_scratch)
+		end
+	end
+
+	function send_social_sync(r: *Reactor, slot_idx: u32): bool
+		if slot_idx >= MAX_CONNS or r.conns[slot_idx as usize].state ~= CONN_IN_WORLD then
+			return true
+		end
+		local slot: *ConnSlot = &r.conns[slot_idx as usize]
+		local soc: *const ConnSocial = &r.social[slot_idx as usize]
+		local fcnt: u32 = soc.friend_count as u32
+		if fcnt > proto.SOCIAL_MAX_FRIENDS then fcnt = proto.SOCIAL_MAX_FRIENDS end
+		local icnt: u32 = soc.ignore_count as u32
+		if icnt > proto.SOCIAL_MAX_IGNORES then icnt = proto.SOCIAL_MAX_IGNORES end
+
+		local buf: [608]u8
+		smem.zero(&buf[0], 20)
+		smem.copy(&buf[0], &soc.display_name[0], 16)
+		buf[16] = fcnt as u8
+		buf[17] = icnt as u8
+		local off: usize = 20
+		local fi: u32 = 0
+		while fi < fcnt do
+			local fname: *const u8 = &soc.friends[(fi * 16) as usize]
+			smem.copy(&buf[off], fname, 16)
+			local world_id: u8 = 0
+			local online_idx: i32 = social_find_online_by_name(r as *const Reactor, fname)
+			if online_idx >= 0 then
+				// Hide online presence if target has us on their Ignore list!
+				if not social_has_ignore(&r.social[online_idx as usize], &soc.display_name[0]) then
+					world_id = 1
+				end
+			end
+			buf[off + 16] = world_id
+			buf[off + 17] = 0
+			buf[off + 18] = 0
+			buf[off + 19] = 0
+			off += 20
+			fi += 1
+		end
+		local ii: u32 = 0
+		while ii < icnt do
+			smem.copy(&buf[off], &soc.ignores[(ii * 16) as usize], 16)
+			off += 16
+			ii += 1
+		end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_SOCIAL_SYNC, &buf[0], off)
+	end
+
+	function send_clan_sync(r: *Reactor, slot_idx: u32): bool
+		if slot_idx >= MAX_CONNS or r.conns[slot_idx as usize].state ~= CONN_IN_WORLD then
+			return true
+		end
+		local slot: *ConnSlot = &r.conns[slot_idx as usize]
+		local soc: *const ConnSocial = &r.social[slot_idx as usize]
+		local buf: [352]u8
+		smem.zero(&buf[0], 36)
+		local off: usize = 36
+		if soc.clan_idx >= 0 and (soc.clan_idx as u32) < MAX_CONNS then
+			local ch: *const ClanChannel = &r.clans[soc.clan_idx as usize]
+			if ch.active ~= 0 then
+				buf[0] = 1
+				buf[1] = ch.lootshare
+				local mcnt: u32 = ch.member_count as u32
+				if mcnt > proto.CLAN_MAX_MEMBERS then mcnt = proto.CLAN_MAX_MEMBERS end
+				buf[2] = mcnt as u8
+				buf[3] = soc.clan_rank
+				smem.copy(&buf[4], &ch.name[0], 16)
+				smem.copy(&buf[20], &ch.owner[0], 16)
+				local mi: u32 = 0
+				while mi < mcnt do
+					local mslot: u32 = ch.members[mi as usize] as u32
+					smem.zero(&buf[off], 20)
+					if mslot < MAX_CONNS and r.conns[mslot as usize].state == CONN_IN_WORLD then
+						smem.copy(&buf[off], &r.social[mslot as usize].display_name[0], 16)
+						buf[off + 16] = r.social[mslot as usize].clan_rank
+						buf[off + 17] = 1
+					end
+					off += 20
+					mi += 1
+				end
+			end
+		end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_CLAN_SYNC, &buf[0], off)
+	end
+
+	function send_social_msg(r: *Reactor, slot_idx: u32, kind: u8, peer: *const u8, msg: *const u8): bool
+		if slot_idx >= MAX_CONNS or r.conns[slot_idx as usize].state ~= CONN_IN_WORLD then
+			return true
+		end
+		local slot: *ConnSlot = &r.conns[slot_idx as usize]
+		local plen: usize = social_cstr_len(peer, 15)
+		local mlen: usize = social_cstr_len(msg, 80)
+		local buf: [104]u8
+		smem.zero(&buf[0], 20)
+		buf[0] = kind
+		buf[1] = plen as u8
+		buf[2] = mlen as u8
+		buf[3] = 0
+		if plen > 0 then smem.copy(&buf[4], peer, plen) end
+		if mlen > 0 then smem.copy(&buf[20], msg, mlen) end
+		return send_noise_pkt(r, slot, slot_idx, proto.S2C_SOCIAL_MSG, &buf[0], 20 + mlen)
+	end
+
+	function social_refresh_watchers(r: *Reactor, target_name: *const u8)
+		local i: u32 = 0
+		while i < MAX_CONNS do
+			if r.conns[i as usize].state == CONN_IN_WORLD and r.conns[i as usize].pid ~= 0 then
+				if social_has_friend(&r.social[i as usize], target_name) then
+					local _ = send_social_sync(r, i)
+				end
+			end
+			i += 1
+		end
+	end
+
+	function clan_broadcast_sync(r: *Reactor, cid: u32)
+		if cid >= MAX_CONNS or r.clans[cid as usize].active == 0 then return end
+		local ch: *const ClanChannel = &r.clans[cid as usize]
+		local mi: u32 = 0
+		while mi < (ch.member_count as u32) and mi < proto.CLAN_MAX_MEMBERS do
+			local mslot: u32 = ch.members[mi as usize] as u32
+			if mslot < MAX_CONNS and r.conns[mslot as usize].state == CONN_IN_WORLD then
+				local _ = send_clan_sync(r, mslot)
+			end
+			mi += 1
+		end
+	end
+
+	function clan_leave_slot(r: *Reactor, slot_idx: u32, clear_saved: bool)
+		if slot_idx >= MAX_CONNS then return end
+		local soc: *ConnSocial = &r.social[slot_idx as usize]
+		if clear_saved then
+			smem.zero(&soc.last_clan[0], 16)
+		end
+		if soc.clan_idx < 0 or (soc.clan_idx as u32) >= MAX_CONNS then
+			soc.clan_idx = -1
+			soc.clan_rank = 0
+			return
+		end
+		local cid: u32 = soc.clan_idx as u32
+		soc.clan_idx = -1
+		soc.clan_rank = 0
+		local ch: *ClanChannel = &r.clans[cid as usize]
+		if ch.active == 0 then return end
+		local mcnt: u32 = ch.member_count as u32
+		local out: u32 = 0
+		local mi: u32 = 0
+		while mi < mcnt and mi < proto.CLAN_MAX_MEMBERS do
+			if (ch.members[mi as usize] as u32) ~= slot_idx then
+				ch.members[out as usize] = ch.members[mi as usize]
+				out += 1
+			end
+			mi += 1
+		end
+		ch.member_count = out as u8
+		if out == 0 then
+			smem.zero(ch as *u8, sizeof(ClanChannel))
+			return
+		end
+		// If owner left, promote first remaining member to Owner
+		if (ch.owner_slot as u32) == slot_idx then
+			local new_owner: u32 = ch.members[0] as u32
+			ch.owner_slot = new_owner as u8
+			if new_owner < MAX_CONNS then
+				smem.copy(&ch.owner[0], &r.social[new_owner as usize].display_name[0], 16)
+				r.social[new_owner as usize].clan_rank = 7
+			end
+		end
+		clan_broadcast_sync(r, cid)
+	end
+
+	function clan_join_slot(r: *Reactor, slot_idx: u32, raw_name: *const u8, rlen: usize): bool
+		local cname: [16]u8
+		if social_name_norm(raw_name, rlen, &cname[0]) == 0 then
+			return false
+		end
+		if slot_idx >= MAX_CONNS then return false end
+		clan_leave_slot(r, slot_idx, false)
+		// Find existing active channel (case-insensitive) or allocate free slot
+		local target_cid: i32 = -1
+		local free_cid: i32 = -1
+		local ci: u32 = 0
+		while ci < MAX_CONNS do
+			if r.clans[ci as usize].active ~= 0 then
+				if social_name_eq(&r.clans[ci as usize].name[0], &cname[0]) then
+					target_cid = ci as i32
+					break
+				end
+			elseif free_cid < 0 then
+				free_cid = ci as i32
+			end
+			ci += 1
+		end
+		local soc: *ConnSocial = &r.social[slot_idx as usize]
+		if target_cid < 0 then
+			if free_cid < 0 then return false end
+			target_cid = free_cid
+			local ch: *ClanChannel = &r.clans[target_cid as usize]
+			smem.zero(ch as *u8, sizeof(ClanChannel))
+			ch.active = 1
+			ch.lootshare = 0
+			ch.member_count = 1
+			ch.owner_slot = slot_idx as u8
+			smem.copy(&ch.name[0], &cname[0], 16)
+			smem.copy(&ch.owner[0], &soc.display_name[0], 16)
+			ch.members[0] = slot_idx as u8
+			soc.clan_idx = target_cid as i8
+			soc.clan_rank = 7 // Owner
+		else
+			local ch: *ClanChannel = &r.clans[target_cid as usize]
+			if (ch.member_count as u32) >= proto.CLAN_MAX_MEMBERS then
+				return false
+			end
+			ch.members[ch.member_count as usize] = slot_idx as u8
+			ch.member_count += 1
+			soc.clan_idx = target_cid as i8
+			soc.clan_rank = 1 // Recruit/Member
+		end
+		smem.copy(&soc.last_clan[0], &r.clans[target_cid as usize].name[0], 16)
+		clan_broadcast_sync(r, target_cid as u32)
+		return true
+	end
+
+	function social_init_on_login(r: *Reactor, slot_idx: u32, acct_id: u64, pid: u32, loaded_blob: bool)
+		local soc: *ConnSocial = &r.social[slot_idx as usize]
+		smem.zero(soc as *u8, sizeof(ConnSocial))
+		soc.clan_idx = -1
+		if loaded_blob then
+			local nbuf: [16]u8
+			if social_name_norm(&r.save_scratch.display_name[0], 15, &nbuf[0]) > 0 and social_find_online_by_name(r as *const Reactor, &nbuf[0]) < 0 then
+				smem.copy(&soc.display_name[0], &nbuf[0], 16)
+			end
+			local fc: u8 = r.save_scratch.friend_count
+			if (fc as u32) > proto.SOCIAL_MAX_FRIENDS then fc = proto.SOCIAL_MAX_FRIENDS as u8 end
+			local ic: u8 = r.save_scratch.ignore_count
+			if (ic as u32) > proto.SOCIAL_MAX_IGNORES then ic = proto.SOCIAL_MAX_IGNORES as u8 end
+			soc.friend_count = fc
+			soc.ignore_count = ic
+			soc.lootshare = r.save_scratch.social_flags
+			smem.copy(&soc.friends[0], &r.save_scratch.friends[0], 256)
+			smem.copy(&soc.ignores[0], &r.save_scratch.ignores[0], 256)
+			smem.copy(&soc.last_clan[0], &r.save_scratch.last_clan[0], 16)
+		end
+		if soc.display_name[0] == 0 then
+			social_set_default_name(&soc.display_name[0], acct_id, pid)
+		end
+		// Auto-rejoin persisted clan channel if saved
+		if soc.last_clan[0] ~= 0 then
+			local lc_copy: [16]u8
+			smem.copy(&lc_copy[0], &soc.last_clan[0], 16)
+			local _ = clan_join_slot(r, slot_idx, &lc_copy[0], social_cstr_len(&lc_copy[0], 15))
+		end
+		local _s1: bool = send_social_sync(r, slot_idx)
+		local _s2: bool = send_clan_sync(r, slot_idx)
+		social_refresh_watchers(r, &soc.display_name[0])
+	end
+
+	function handle_social_cmd(r: *Reactor, slot: *ConnSlot, idx: u32, payload: *const u8): i32
+		local op: u8 = payload[0]
+		local nlen: usize = payload[1] as usize
+		if nlen > 15 then nlen = 15 end
+		local name: [16]u8
+		local norm_len: usize = social_name_norm(((payload as u64) + 2) as *const u8, nlen, &name[0])
+		local soc: *ConnSocial = &r.social[idx as usize]
+
+		if op == proto.SOCIAL_OP_SET_NAME then
+			if norm_len == 0 then
+				if not send_chat_msg(r, slot, idx, "Invalid display name (use 1-12 letters, numbers, spaces).") then return -1 end
+				return 1
+			end
+			local existing: i32 = social_find_online_by_name(r as *const Reactor, &name[0])
+			if existing >= 0 and (existing as u32) ~= idx then
+				if not send_chat_msg(r, slot, idx, "That display name is already in use online.") then return -1 end
+				return 1
+			end
+			local old_n: [16]u8
+			smem.copy(&old_n[0], &soc.display_name[0], 16)
+			smem.copy(&soc.display_name[0], &name[0], 16)
+			// If owner of a clan channel, update owner name too
+			if soc.clan_idx >= 0 and (soc.clan_idx as u32) < MAX_CONNS then
+				local ch: *ClanChannel = &r.clans[soc.clan_idx as usize]
+				if ch.active ~= 0 and (ch.owner_slot as u32) == idx then
+					smem.copy(&ch.owner[0], &name[0], 16)
+				end
+				clan_broadcast_sync(r, soc.clan_idx as u32)
+			end
+			if not send_social_sync(r, idx) then return -1 end
+			social_refresh_watchers(r, &old_n[0])
+			social_refresh_watchers(r, &name[0])
+			return 1
+		elseif op == proto.SOCIAL_OP_ADD_FRIEND then
+			if norm_len == 0 or social_name_eq(&name[0], &soc.display_name[0]) then
+				if not send_chat_msg(r, slot, idx, "You cannot add yourself to your friends list.") then return -1 end
+				return 1
+			end
+			if social_has_friend(soc as *const ConnSocial, &name[0]) then
+				if not send_chat_msg(r, slot, idx, "That player is already on your friends list.") then return -1 end
+				return 1
+			end
+			if social_has_ignore(soc as *const ConnSocial, &name[0]) then
+				if not send_chat_msg(r, slot, idx, "Please remove that player from your ignore list first.") then return -1 end
+				return 1
+			end
+			if (soc.friend_count as u32) >= proto.SOCIAL_MAX_FRIENDS then
+				if not send_chat_msg(r, slot, idx, "Your friends list is full.") then return -1 end
+				return 1
+			end
+			// If target is currently online, adopt their canonical casing!
+			local oidx: i32 = social_find_online_by_name(r as *const Reactor, &name[0])
+			if oidx >= 0 then
+				smem.copy(&soc.friends[(soc.friend_count as usize) * 16], &r.social[oidx as usize].display_name[0], 16)
+			else
+				smem.copy(&soc.friends[(soc.friend_count as usize) * 16], &name[0], 16)
+			end
+			soc.friend_count += 1
+			if not send_social_sync(r, idx) then return -1 end
+			return 1
+		elseif op == proto.SOCIAL_OP_DEL_FRIEND then
+			if norm_len == 0 then return 1 end
+			local cnt: u32 = soc.friend_count as u32
+			local out: u32 = 0
+			local fi: u32 = 0
+			while fi < cnt and fi < proto.SOCIAL_MAX_FRIENDS do
+				if not social_name_eq(&soc.friends[(fi * 16) as usize], &name[0]) then
+					if out ~= fi then
+						smem.copy(&soc.friends[(out * 16) as usize], &soc.friends[(fi * 16) as usize], 16)
+					end
+					out += 1
+				end
+				fi += 1
+			end
+			soc.friend_count = out as u8
+			if not send_social_sync(r, idx) then return -1 end
+			return 1
+		elseif op == proto.SOCIAL_OP_ADD_IGNORE then
+			if norm_len == 0 or social_name_eq(&name[0], &soc.display_name[0]) then
+				if not send_chat_msg(r, slot, idx, "You cannot add yourself to your ignore list.") then return -1 end
+				return 1
+			end
+			if social_has_ignore(soc as *const ConnSocial, &name[0]) then
+				return 1
+			end
+			if social_has_friend(soc as *const ConnSocial, &name[0]) then
+				if not send_chat_msg(r, slot, idx, "Please remove that player from your friends list first.") then return -1 end
+				return 1
+			end
+			if (soc.ignore_count as u32) >= proto.SOCIAL_MAX_IGNORES then
+				if not send_chat_msg(r, slot, idx, "Your ignore list is full.") then return -1 end
+				return 1
+			end
+			smem.copy(&soc.ignores[(soc.ignore_count as usize) * 16], &name[0], 16)
+			soc.ignore_count += 1
+			if not send_social_sync(r, idx) then return -1 end
+			// Refresh ignored player's friend list so we now appear offline to them!
+			local oidx: i32 = social_find_online_by_name(r as *const Reactor, &name[0])
+			if oidx >= 0 then
+				local _ = send_social_sync(r, oidx as u32)
+			end
+			return 1
+		elseif op == proto.SOCIAL_OP_DEL_IGNORE then
+			if norm_len == 0 then return 1 end
+			local cnt: u32 = soc.ignore_count as u32
+			local out: u32 = 0
+			local ii: u32 = 0
+			while ii < cnt and ii < proto.SOCIAL_MAX_IGNORES do
+				if not social_name_eq(&soc.ignores[(ii * 16) as usize], &name[0]) then
+					if out ~= ii then
+						smem.copy(&soc.ignores[(out * 16) as usize], &soc.ignores[(ii * 16) as usize], 16)
+					end
+					out += 1
+				end
+				ii += 1
+			end
+			soc.ignore_count = out as u8
+			if not send_social_sync(r, idx) then return -1 end
+			local oidx: i32 = social_find_online_by_name(r as *const Reactor, &name[0])
+			if oidx >= 0 then
+				local _ = send_social_sync(r, oidx as u32)
+			end
+			return 1
+		elseif op == proto.SOCIAL_OP_CLAN_JOIN then
+			if norm_len == 0 then
+				if not send_chat_msg(r, slot, idx, "Enter a clan channel name to join.") then return -1 end
+				return 1
+			end
+			if clan_join_slot(r, idx, &name[0], norm_len) then
+				if not send_chat_msg(r, slot, idx, "Now talking in clan chat channel.") then return -1 end
+			else
+				if not send_chat_msg(r, slot, idx, "Could not join clan chat channel.") then return -1 end
+			end
+			return 1
+		elseif op == proto.SOCIAL_OP_CLAN_LEAVE then
+			clan_leave_slot(r, idx, true)
+			if not send_clan_sync(r, idx) then return -1 end
+			if not send_chat_msg(r, slot, idx, "You have left the clan chat channel.") then return -1 end
+			return 1
+		elseif op == proto.SOCIAL_OP_CLAN_KICK then
+			if soc.clan_idx < 0 or (soc.clan_idx as u32) >= MAX_CONNS then return 1 end
+			local ch: *ClanChannel = &r.clans[soc.clan_idx as usize]
+			if ch.active == 0 or (ch.owner_slot as u32) ~= idx then
+				if not send_chat_msg(r, slot, idx, "Only the clan channel owner can kick members.") then return -1 end
+				return 1
+			end
+			local tidx: i32 = social_find_online_by_name(r as *const Reactor, &name[0])
+			if tidx < 0 or (tidx as u32) == idx or r.social[tidx as usize].clan_idx ~= soc.clan_idx then
+				if not send_chat_msg(r, slot, idx, "That player is not in your clan channel.") then return -1 end
+				return 1
+			end
+			clan_leave_slot(r, tidx as u32, true)
+			local _1 = send_clan_sync(r, tidx as u32)
+			local _2 = send_chat_msg(r, &r.conns[tidx as usize], tidx as u32, "You have been kicked from the clan channel.")
+			return 1
+		elseif op == proto.SOCIAL_OP_CLAN_LOOTSHARE then
+			if soc.clan_idx < 0 or (soc.clan_idx as u32) >= MAX_CONNS then
+				if not send_chat_msg(r, slot, idx, "Join a clan channel first to toggle LootShare.") then return -1 end
+				return 1
+			end
+			local ch: *ClanChannel = &r.clans[soc.clan_idx as usize]
+			if ch.active ~= 0 then
+				if ch.lootshare ~= 0 then ch.lootshare = 0 else ch.lootshare = 1 end
+				soc.lootshare = ch.lootshare
+				clan_broadcast_sync(r, soc.clan_idx as u32)
+			end
+			return 1
+		end
+		return 1
+	end
+
+	function handle_social_msg(r: *Reactor, slot: *ConnSlot, idx: u32, payload: *const u8, plen: usize): i32
+		local kind: u8 = payload[0]
+		local tlen: usize = payload[1] as usize
+		local mlen: usize = payload[2] as usize
+		if tlen > 15 then tlen = 15 end
+		if mlen == 0 or mlen > 80 or 20 + mlen > plen then
+			return 1
+		end
+		local msg: [84]u8
+		local mi: usize = 0
+		while mi < mlen do
+			local ch: u8 = payload[20 + mi]
+			if ch < 32 or ch > 126 then ch = 32 end
+			msg[mi] = ch
+			mi += 1
+		end
+		msg[mlen] = 0
+		local soc: *const ConnSocial = &r.social[idx as usize]
+
+		if kind == proto.C2S_SMSG_PM then
+			local target: [16]u8
+			if social_name_norm(((payload as u64) + 4) as *const u8, tlen, &target[0]) == 0 then
+				return 1
+			end
+			local tidx: i32 = social_find_online_by_name(r as *const Reactor, &target[0])
+			if tidx < 0 or (tidx as u32) == idx or social_has_ignore(&r.social[tidx as usize], &soc.display_name[0]) then
+				if not send_chat_msg(r, slot, idx, "That player is currently offline.") then return -1 end
+				return 1
+			end
+			local tname: *const u8 = &r.social[tidx as usize].display_name[0]
+			if not send_social_msg(r, idx, proto.S2C_SMSG_PM_TO, tname, &msg[0]) then return -1 end
+			local _ = send_social_msg(r, tidx as u32, proto.S2C_SMSG_PM_FROM, &soc.display_name[0], &msg[0])
+			return 1
+		elseif kind == proto.C2S_SMSG_CLAN then
+			if soc.clan_idx < 0 or (soc.clan_idx as u32) >= MAX_CONNS then
+				if not send_chat_msg(r, slot, idx, "You are not currently in a clan chat channel.") then return -1 end
+				return 1
+			end
+			local ch: *const ClanChannel = &r.clans[soc.clan_idx as usize]
+			if ch.active == 0 then return 1 end
+			local ci: u32 = 0
+			while ci < (ch.member_count as u32) and ci < proto.CLAN_MAX_MEMBERS do
+				local mslot: u32 = ch.members[ci as usize] as u32
+				if mslot < MAX_CONNS and r.conns[mslot as usize].state == CONN_IN_WORLD then
+					if mslot == idx or not social_has_ignore(&r.social[mslot as usize], &soc.display_name[0]) then
+						local _ = send_social_msg(r, mslot, proto.S2C_SMSG_CLAN, &soc.display_name[0], &msg[0])
+					end
+				end
+				ci += 1
+			end
+			return 1
+		end
+		return 1
+	end
+
 	function resolve_npc_shop_id(r: *const Reactor, ntype: u16, op: u8): i32
 		if ntype == 519 then
 			if op == 0 or op == 2 then return 1 end // Bob's Brilliant Axes
@@ -2265,10 +2917,7 @@ region text
 						if sslot.state == CONN_IN_WORLD and sslot.pid ~= 0 and sslot.pid < gameplay.SIM_MAX_PLAYERS and sslot.account_id ~= 0 then
 							local spid: u32 = sslot.pid
 							if pi_sv == idx or r.sim.players[spid as usize].inv.revision ~= prev_inv_rev[spid as usize] or r.sim.players[spid as usize].bank.revision ~= prev_bank_rev[spid as usize] then
-								local gblob: persist.PlayerSaveBlob
-								if gameplay.sim_player_export_blob_crashsafe(r.sim, r.world, spid, &gblob) then
-									persist.persist_save_blob_nosync(r.persist, sslot.account_id, &gblob)
-								end
+								reactor_save_slot_blob(r, pi_sv)
 							end
 						end
 						pi_sv += 1
@@ -3192,6 +3841,7 @@ region text
 						return 1
 					end
 				end
+				local sender_name: *const u8 = &r.social[idx as usize].display_name[0]
 				local peer_i: u32 = 0
 				while peer_i < MAX_CONNS do
 					if r.conns[peer_i as usize].state == CONN_IN_WORLD and r.conns[peer_i as usize].pid ~= 0 then
@@ -3200,8 +3850,12 @@ region text
 							if not send_chat_msg_overhead(r, pslot, peer_i, &cbuf[0], 1, slot.pid as u8) then
 								return -1
 							end
-						elseif (pslot.tx_len as usize) < 4096 then
-							local _ = send_chat_msg_overhead(r, pslot, peer_i, &cbuf[0], 1, slot.pid as u8)
+							if not send_social_msg(r, peer_i, proto.S2C_SMSG_PUBLIC, sender_name, &cbuf[0]) then
+								return -1
+							end
+						elseif (pslot.tx_len as usize) < 4096 and not social_has_ignore(&r.social[peer_i as usize], sender_name) then
+							local _1 = send_chat_msg_overhead(r, pslot, peer_i, &cbuf[0], 1, slot.pid as u8)
+							local _2 = send_social_msg(r, peer_i, proto.S2C_SMSG_PUBLIC, sender_name, &cbuf[0])
 						end
 					end
 					peer_i += 1
@@ -3617,6 +4271,18 @@ region text
 					return -1
 				end
 				return handle_shop_op(r, slot, idx, &spkt)
+			elseif hdr.opcode == proto.C2S_SOCIAL_CMD then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length ~= 18 then
+					return -1
+				end
+				local sc_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				return handle_social_cmd(r, slot, idx, sc_ptr)
+			elseif hdr.opcode == proto.C2S_SOCIAL_MSG then
+				if st ~= CONN_IN_WORLD or slot.pid == 0 or hdr.length < 20 or hdr.length > 100 then
+					return -1
+				end
+				local sm_ptr: *const u8 = ((&rx_pt[0] as u64) + (poff as u64)) as *const u8
+				return handle_social_msg(r, slot, idx, sm_ptr, hdr.length as usize)
 			elseif hdr.opcode == proto.C2S_LOGOUT then
 				return -1
 			else
@@ -3728,6 +4394,9 @@ region text
 			smem.secure_zero(&r.conns[i as usize].hs as *u8, 328)
 			smem.secure_zero(&r.conns[i as usize].tx as *u8, 48)
 			smem.secure_zero(&r.conns[i as usize].rx as *u8, 48)
+			smem.zero(&r.social[i as usize] as *u8, sizeof(ConnSocial))
+			r.social[i as usize].clan_idx = -1
+			smem.zero(&r.clans[i as usize] as *u8, sizeof(ClanChannel))
 			i += 1
 		end
 

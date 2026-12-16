@@ -10,13 +10,16 @@ import "std/os/vm.asm" as vm
 import "std/mem.asm" as smem
 
 export const PLAYER_SAVE_MAGIC: u32      = 0x56534156  // "VSAV" LE
-export const PLAYER_SAVE_VERSION: u16    = 3
+export const PLAYER_SAVE_VERSION: u16    = 4
 const PLAYER_SAVE_V1_VERSION: u16        = 1
 const PLAYER_SAVE_V1_SIZE: usize         = 688
 const PLAYER_SAVE_V1_CRC_LEN: usize      = 684
 const PLAYER_SAVE_V2_VERSION: u16        = 2
 const PLAYER_SAVE_V2_SIZE: usize         = 704
 const PLAYER_SAVE_V2_CRC_LEN: usize      = 700
+const PLAYER_SAVE_V3_VERSION: u16        = 3
+const PLAYER_SAVE_V3_SIZE: usize         = 712
+const PLAYER_SAVE_V3_CRC_LEN: usize      = 708
 
 export const PERSIST_INDEX_CAP: usize       = 1024
 export const PERSIST_ENTRIES_BYTES: usize   = 24576   // 1024 * sizeof(hm.HmEntry) (24B)
@@ -51,9 +54,18 @@ export struct PlayerSaveBlob, packed
 	ghost_stage:   u8
 	rune_stage:    u8
 	_q_pad:        [5]u8
+	display_name:  [16]u8
+	last_clan:     [16]u8
+	friend_count:  u8
+	ignore_count:  u8
+	social_flags:  u8
+	_soc_pad:      u8
+	friends:       [256]u8
+	ignores:       [256]u8
+	_v4_pad:       [4]u8
 	crc32c:        u32
 end
-const assert(sizeof(PlayerSaveBlob) == 712)
+const assert(sizeof(PlayerSaveBlob) == 1264)
 const assert(alignof(PlayerSaveBlob) == 1)
 const assert(offsetof(PlayerSaveBlob, magic) == 0)
 const assert(offsetof(PlayerSaveBlob, version) == 4)
@@ -77,9 +89,14 @@ const assert(offsetof(PlayerSaveBlob, appearance) == 684)
 const assert(offsetof(PlayerSaveBlob, sheep_stage) == 700)
 const assert(offsetof(PlayerSaveBlob, ghost_stage) == 701)
 const assert(offsetof(PlayerSaveBlob, rune_stage) == 702)
-const assert(offsetof(PlayerSaveBlob, crc32c) == 708)
+const assert(offsetof(PlayerSaveBlob, display_name) == 708)
+const assert(offsetof(PlayerSaveBlob, last_clan) == 724)
+const assert(offsetof(PlayerSaveBlob, friend_count) == 740)
+const assert(offsetof(PlayerSaveBlob, friends) == 744)
+const assert(offsetof(PlayerSaveBlob, ignores) == 1000)
+const assert(offsetof(PlayerSaveBlob, crc32c) == 1260)
 
-export const PLAYER_SAVE_CRC_LEN: usize = 708
+export const PLAYER_SAVE_CRC_LEN: usize = 1260
 
 // ---- Caller-Owned Persistence Store Handle (120 bytes) ----
 
@@ -365,6 +382,18 @@ region text
 			if expected ~= tmp.crc32c then
 				return -1
 			end
+		elseif got_len == PLAYER_SAVE_V3_SIZE then
+			if tmp.magic ~= PLAYER_SAVE_MAGIC or tmp.version ~= PLAYER_SAVE_V3_VERSION then
+				return -1
+			end
+			local v3_crc: u32 = (tmp_ptr[708] as u32) | ((tmp_ptr[709] as u32) << 8) | ((tmp_ptr[710] as u32) << 16) | ((tmp_ptr[711] as u32) << 24)
+			local expected_v3: u32 = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_V3_CRC_LEN)
+			if expected_v3 ~= v3_crc then
+				return -1
+			end
+			smem.zero(((tmp_ptr as u64) + 708) as *u8, PLAYER_SAVE_CRC_LEN - 708)
+			tmp.version = PLAYER_SAVE_VERSION
+			tmp.crc32c = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_CRC_LEN)
 		elseif got_len == PLAYER_SAVE_V2_SIZE then
 			if tmp.magic ~= PLAYER_SAVE_MAGIC or tmp.version ~= PLAYER_SAVE_V2_VERSION then
 				return -1
@@ -374,11 +403,7 @@ region text
 			if expected_v2 ~= v2_crc then
 				return -1
 			end
-			tmp.sheep_stage = 0
-			tmp.ghost_stage = 0
-			tmp.rune_stage = 0
-			local qp_i: usize = 0
-			while qp_i < 5 do tmp._q_pad[qp_i] = 0; qp_i += 1 end
+			smem.zero(((tmp_ptr as u64) + 700) as *u8, PLAYER_SAVE_CRC_LEN - 700)
 			tmp.version = PLAYER_SAVE_VERSION
 			tmp.crc32c = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_CRC_LEN)
 		elseif got_len == PLAYER_SAVE_V1_SIZE then
@@ -390,17 +415,8 @@ region text
 			if expected_v1 ~= v1_crc then
 				return -1
 			end
-			local ai: usize = 0
-			while ai < 16 do
-				tmp.appearance[ai] = 0
-				ai += 1
-			end
+			smem.zero(((tmp_ptr as u64) + 684) as *u8, PLAYER_SAVE_CRC_LEN - 684)
 			tmp.appearance[2] = 1
-			tmp.sheep_stage = 0
-			tmp.ghost_stage = 0
-			tmp.rune_stage = 0
-			local qp_i: usize = 0
-			while qp_i < 5 do tmp._q_pad[qp_i] = 0; qp_i += 1 end
 			tmp.version = PLAYER_SAVE_VERSION
 			tmp.crc32c = crc32c.hash(tmp_ptr as *const u8, PLAYER_SAVE_CRC_LEN)
 		else

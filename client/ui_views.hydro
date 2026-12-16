@@ -2363,26 +2363,35 @@ region text
 			local _ls: bool = assets.assets_blit_ui_sprite_centered(fb, bank, 1070, assets.assets_pack_xy(r.x + r.w - 30, r.y + 1), assets.assets_pack_wh(26, 22))
 		end
 		draw_stone_divider(fb, bank, r.x + 2, r.y + 22, r.w - 4)
-		local in_clan: bool = true
-		if ui ~= nil and (ui.ui_flags & 0x20) ~= 0 then in_clan = false end
+		local in_clan: bool = is_online(nc) and nc.clan_in ~= 0
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
 		if in_clan then
 			ui_text(fb, bank, r.x + 6, r.y + 28, "Talking in: ", COL_TEXT_MUTED)
-			ui_text_bold(fb, bank, r.x + 6 + assets.assets_measure_text(fp, "Talking in: "), r.y + 28, "Voidscape", COL_TEXT_GOLD)
-			ui_text(fb, bank, r.x + 6, r.y + 44, "Owner: Duke Horacio", COL_TEXT_WHITE)
+			ui_text_bold(fb, bank, r.x + 6 + assets.assets_measure_text(fp, "Talking in: "), r.y + 28, &nc.clan_name[0], COL_TEXT_GOLD)
+			ui_text(fb, bank, r.x + 6, r.y + 44, "Owner: ", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 6 + assets.assets_measure_text(fp, "Owner: "), r.y + 44, &nc.clan_owner[0], COL_TEXT_WHITE)
 			draw_stone_divider(fb, bank, r.x + 2, r.y + 60, r.w - 4)
 			swfb.draw_rect_filled(fb, r.x + 4, r.y + 66, r.w - 8, r.h - 96, 0xFF28221A)
 			swfb.draw_rect_outline(fb, r.x + 4, r.y + 66, r.w - 8, r.h - 96, COL_BORDER)
-			ui_text(fb, bank, r.x + 10, r.y + 72, "Adventurer", COL_TEXT_YELLOW)
-			ui_text(fb, bank, r.x + r.w - 48, r.y + 72, "W1", COL_TEXT_GREEN)
-			if is_online(nc) then
-				ui_text(fb, bank, r.x + 10, r.y + 88, "Lumbridge Cook", COL_TEXT_WHITE)
-				ui_text(fb, bank, r.x + r.w - 48, r.y + 88, "W1", COL_TEXT_GREEN)
-				ui_text(fb, bank, r.x + 10, r.y + 104, "Lumbridge Sage", COL_TEXT_WHITE)
-				ui_text(fb, bank, r.x + r.w - 48, r.y + 104, "W1", COL_TEXT_GREEN)
+			local mcnt: u32 = nc.clan_member_count as u32
+			if mcnt > 15 then mcnt = 15 end
+			local max_rows: i32 = (r.h - 104) / 15
+			if max_rows < 0 then max_rows = 0 end
+			local mi: u32 = 0
+			while mi < mcnt and (mi as i32) < max_rows do
+				local ry: i32 = r.y + 70 + (mi as i32) * 15
+				local col: u32 = COL_TEXT_WHITE
+				if nc.clan_member_ranks[mi as usize] >= 7 then col = COL_TEXT_YELLOW end
+				ui_text(fb, bank, r.x + 10, ry, &nc.clan_member_names[(mi * 16) as usize], col)
+				ui_text(fb, bank, r.x + r.w - 34, ry, "W1", COL_TEXT_GREEN)
+				mi += 1
 			end
 		else
-			ui_text(fb, bank, r.x + 6, r.y + 32, "Not in a clan chat.", COL_TEXT_MUTED)
+			swfb.draw_rect_filled(fb, r.x + 4, r.y + 28, r.w - 8, r.h - 58, 0xFF28221A)
+			swfb.draw_rect_outline(fb, r.x + 4, r.y + 28, r.w - 8, r.h - 58, COL_BORDER)
+			ui_text(fb, bank, r.x + 10, r.y + 36, "Not in a clan chat.", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 10, r.y + 54, "Click Join Chat or type", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 10, r.y + 70, "/joinclan <name>", COL_TEXT_GOLD)
 		end
 		local by: i32 = r.y + r.h - 24
 		local hw: i32 = (r.w - 12) / 2
@@ -2392,7 +2401,7 @@ region text
 		else
 			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(hw, 20), "Join Chat", COL_TEXT_GREEN)
 		end
-		local ls_on: bool = ui ~= nil and (ui.ui_flags & 0x40) ~= 0
+		local ls_on: bool = in_clan and nc.clan_lootshare ~= 0
 		local ls_bg: u32 = COL_BTN_BG; if ls_on then ls_bg = COL_BTN_ACTIVE end
 		draw_btn(fb, r.x + 8 + hw, by, r.w - 12 - hw, 20, ls_bg)
 		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "LootShare", COL_TEXT_GOLD)
@@ -2400,19 +2409,37 @@ region text
 
 	function draw_tab_friends(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
 		ui_text_bold(fb, bank, r.x + 6, r.y + 4, "Friends List", COL_TEXT_ORANGE)
-		ui_text(fb, bank, r.x + r.w - 58, r.y + 4, "World 1", COL_TEXT_GOLD)
+		if is_online(nc) and nc.my_name[0] ~= 0 then
+			ui_text(fb, bank, r.x + r.w - 64, r.y + 4, &nc.my_name[0], COL_TEXT_GOLD)
+		else
+			ui_text(fb, bank, r.x + r.w - 58, r.y + 4, "World 1", COL_TEXT_GOLD)
+		end
 		draw_stone_divider(fb, bank, r.x + 2, r.y + 20, r.w - 4)
 		swfb.draw_rect_filled(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, 0xFF28221A)
 		swfb.draw_rect_outline(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, COL_BORDER)
-		ui_text(fb, bank, r.x + 10, r.y + 32, "Lumbridge Cook", COL_TEXT_WHITE)
-		ui_text(fb, bank, r.x + r.w - 56, r.y + 32, "World 1", COL_TEXT_GREEN)
-		ui_text(fb, bank, r.x + 10, r.y + 48, "Lumbridge Sage", COL_TEXT_WHITE)
-		ui_text(fb, bank, r.x + r.w - 56, r.y + 48, "World 1", COL_TEXT_GREEN)
-		ui_text(fb, bank, r.x + 10, r.y + 64, "Hans", COL_TEXT_WHITE)
+		local fcnt: u32 = 0
 		if is_online(nc) then
-			ui_text(fb, bank, r.x + r.w - 56, r.y + 64, "World 1", COL_TEXT_GREEN)
+			fcnt = nc.friend_count as u32
+			if fcnt > 16 then fcnt = 16 end
+		end
+		if fcnt == 0 then
+			ui_text(fb, bank, r.x + 10, r.y + 34, "Friends list: 0/16", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 10, r.y + 52, "Click Add Friend or type", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 10, r.y + 68, "/addfriend <name>", COL_TEXT_GOLD)
 		else
-			ui_text(fb, bank, r.x + r.w - 56, r.y + 64, "Offline", COL_TEXT_RED)
+			local max_rows: i32 = (r.h - 64) / 15
+			if max_rows < 0 then max_rows = 0 end
+			local fi: u32 = 0
+			while fi < fcnt and (fi as i32) < max_rows do
+				local ry: i32 = r.y + 30 + (fi as i32) * 15
+				ui_text(fb, bank, r.x + 10, ry, &nc.friend_names[(fi * 16) as usize], COL_TEXT_WHITE)
+				if nc.friend_online[fi as usize] ~= 0 then
+					ui_text(fb, bank, r.x + r.w - 54, ry, "World 1", COL_TEXT_GREEN)
+				else
+					ui_text(fb, bank, r.x + r.w - 54, ry, "Offline", COL_TEXT_RED)
+				end
+				fi += 1
+			end
 		end
 		local by: i32 = r.y + r.h - 24
 		local hw: i32 = (r.w - 12) / 2
@@ -2422,12 +2449,31 @@ region text
 		ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 8 + hw, by), assets.assets_pack_wh(r.w - 12 - hw, 20), "Del Friend", COL_TEXT_MUTED)
 	end
 
-	function draw_tab_ignore(fb: *swfb.SwFb, r: *const Rect, bank: *const assets.Rs578AssetBank)
+	function draw_tab_ignore(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
 		ui_text_bold(fb, bank, r.x + 6, r.y + 4, "Ignore List", COL_TEXT_ORANGE)
 		draw_stone_divider(fb, bank, r.x + 2, r.y + 20, r.w - 4)
 		swfb.draw_rect_filled(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, 0xFF28221A)
 		swfb.draw_rect_outline(fb, r.x + 4, r.y + 26, r.w - 8, r.h - 56, COL_BORDER)
-		ui_text(fb, bank, r.x + 10, r.y + 34, "Ignore list: 0/100", COL_TEXT_MUTED)
+		local icnt: u32 = 0
+		if is_online(nc) then
+			icnt = nc.ignore_count as u32
+			if icnt > 16 then icnt = 16 end
+		end
+		if icnt == 0 then
+			ui_text(fb, bank, r.x + 10, r.y + 34, "Ignore list: 0/16", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 10, r.y + 52, "Click Add Name or type", COL_TEXT_WHITE)
+			ui_text(fb, bank, r.x + 10, r.y + 68, "/ignore <name>", COL_TEXT_GOLD)
+		else
+			local max_rows: i32 = (r.h - 64) / 15
+			if max_rows < 0 then max_rows = 0 end
+			local ii: u32 = 0
+			while ii < icnt and (ii as i32) < max_rows do
+				local ry: i32 = r.y + 30 + (ii as i32) * 15
+				ui_text(fb, bank, r.x + 10, ry, &nc.ignore_names[(ii * 16) as usize], COL_TEXT_RED)
+				ui_text(fb, bank, r.x + r.w - 50, ry, "[Del]", COL_TEXT_MUTED)
+				ii += 1
+			end
+		end
 		local by: i32 = r.y + r.h - 24
 		local hw: i32 = (r.w - 12) / 2
 		draw_btn(fb, r.x + 4, by, hw, 20, COL_BTN_BG)
@@ -2744,7 +2790,7 @@ region text
 		when 8 then
 			draw_tab_friends(fb, &r, nc, bank)
 		when 9 then
-			draw_tab_ignore(fb, &r, bank)
+			draw_tab_ignore(fb, &r, nc, bank)
 		when 10 then
 			draw_tab_logout(fb, &r, bank)
 		when 11 then
@@ -3294,27 +3340,51 @@ region text
 			local by: i32 = r.y + r.h - 24
 			local hw: i32 = (r.w - 12) / 2
 			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
-				ui.ui_flags = ui.ui_flags ^ 0x20
-				return UI_ACT_CHAT_NOTICE | (1 << 8)
+				if is_online(nc) and nc.clan_in ~= 0 then
+					netc.net_client_send_social_cmd(nc, 6, "") // CLAN_LEAVE
+					return UI_ACT_NONE
+				end
+				return UI_ACT_CHAT_NOTICE | (1 << 8) // prompt to join clan
 			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
-				ui.ui_flags = ui.ui_flags ^ 0x40
-				return UI_ACT_CHAT_NOTICE | (2 << 8)
+				if is_online(nc) then
+					netc.net_client_send_social_cmd(nc, 8, "") // CLAN_LOOTSHARE
+				end
+				return UI_ACT_NONE
+			elseif is_online(nc) and nc.clan_in ~= 0 and nc.clan_my_rank >= 7 and pt_in_rect(mx, my, r.x + 4, r.y + 68, r.w - 8, r.h - 98) then
+				local row: i32 = (my - (r.y + 70)) / 15
+				if row >= 0 and (row as u32) < (nc.clan_member_count as u32) and row < 15 then
+					if nc.clan_member_ranks[row as usize] < 7 then
+						netc.net_client_send_social_cmd(nc, 7, &nc.clan_member_names[(row * 16) as usize]) // CLAN_KICK
+					end
+				end
 			end
 			return UI_ACT_NONE
 		when 8 then
 			local by: i32 = r.y + r.h - 24
 			local hw: i32 = (r.w - 12) / 2
 			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
-				return UI_ACT_CHAT_NOTICE | (3 << 8)
+				return UI_ACT_CHAT_NOTICE | (3 << 8) // prompt Add Friend
 			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
-				return UI_ACT_CHAT_NOTICE | (4 << 8)
+				return UI_ACT_CHAT_NOTICE | (4 << 8) // prompt Del Friend
+			elseif is_online(nc) and pt_in_rect(mx, my, r.x + 4, r.y + 28, r.w - 8, r.h - 58) then
+				local row: i32 = (my - (r.y + 30)) / 15
+				if row >= 0 and (row as u32) < (nc.friend_count as u32) and row < 16 then
+					return UI_ACT_CHAT_NOTICE | (((32 + row) as u32) << 8) // PM friend[row]
+				end
 			end
 			return UI_ACT_NONE
 		when 9 then
 			local by: i32 = r.y + r.h - 24
 			local hw: i32 = (r.w - 12) / 2
-			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) or pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
-				return UI_ACT_CHAT_NOTICE | (5 << 8)
+			if pt_in_rect(mx, my, r.x + 4, by, hw, 20) then
+				return UI_ACT_CHAT_NOTICE | (5 << 8) // prompt Add Ignore
+			elseif pt_in_rect(mx, my, r.x + 8 + hw, by, r.w - 12 - hw, 20) then
+				return UI_ACT_CHAT_NOTICE | (12 << 8) // prompt Del Ignore
+			elseif is_online(nc) and pt_in_rect(mx, my, r.x + 4, r.y + 28, r.w - 8, r.h - 58) then
+				local row: i32 = (my - (r.y + 30)) / 15
+				if row >= 0 and (row as u32) < (nc.ignore_count as u32) and row < 16 then
+					netc.net_client_send_social_cmd(nc, 4, &nc.ignore_names[(row * 16) as usize]) // DEL_IGNORE
+				end
 			end
 			return UI_ACT_NONE
 		when 10 then

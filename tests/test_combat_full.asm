@@ -76,9 +76,6 @@ emit script_host.rodata
 emit content.rodata
 emit qvm_mod.rodata
 emit region_vm.rodata
-emit reactor.rodata
-emit netc.rodata
-emit tmain.rodata
 
 emit osfs.text
 emit ostime.text
@@ -137,9 +134,12 @@ emit region_vm.text
 emit persist.text
 emit auth.text
 emit reactor.text
+emit reactor.rodata
 emit netc.text
+emit netc.rodata
 emit wpred.text
 emit tmain.text
+emit tmain.rodata
 
 align host.PAGE_SIZE
 text_end:
