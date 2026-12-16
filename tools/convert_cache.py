@@ -72,11 +72,14 @@ WORLD_NPC_IDS: Tuple[int, ...] = (
     521,   # Shop assistant
     705,   # Melee instructor (Harlan)
     741,   # Duke Horacio
+    1861,  # Ranged instructor (Nemarti)
     2238,  # Donie
     2244,  # Lumbridge Sage
+    4474,  # Magic dummy (Combat training)
     4707,  # Magic instructor (Mikasi)
     4906,  # Wilfred (Woodcutting tutor)
     5913,  # Banker
+    7891,  # Melee dummy (Combat training)
 )
 
 # Canonical Dec 2009 Lumbridge ground, starter, combat, equipment & skilling items packed with Build 578 3D models & defs
@@ -190,6 +193,7 @@ NPC_ANIM_PROFILES: Dict[int, Tuple[int, int, int, int]] = {
     521:  (9870, 9869,  422, 7185),  # Shop assistant
     705:  (9868, 9869,  422, 7185),  # Melee instructor (Harlan)
     741:  (9870, 9869,  422, 7185),  # Duke Horacio
+    1861: (9870, 9869,  422, 7185),  # Ranged instructor (Nemarti)
     2238: (4857, 4858,  422, 7185),  # Donie
     2244: (12296, 12296, 12296, 12296), # Lumbridge Sage (BASType 1627, AnimBase 2616 — stationary expressive idle)
     4707: (9119, 9676,  422, 7185),  # Magic instructor (Mikasi)
@@ -1935,7 +1939,8 @@ def enhance_head_eyes(
     face_argb: List[int],
     vgroups: List[int],
 ) -> None:
-    """Replace pitch-black (#000000) RS2 eye-socket voids on player/NPC heads with warm-white sclera + shaded dark iris."""
+    """Keep authentic Build 578 head eye geometry intact (no synthetic white sclera or protruding pupils),
+    softening pure #000000 eye sockets slightly to warm dark espresso (#1A1410) for clean flat shading."""
     eye_tris = []
     for fi, col in enumerate(face_argb):
         if col == 0xFF000000:
@@ -1945,51 +1950,8 @@ def enhance_head_eyes(
                 eye_tris.append(fi)
     if not eye_tris or len(eye_tris) > 8:
         return
-    sides: Dict[str, List[int]] = {"L": [], "R": []}
     for fi in eye_tris:
-        a, b, c = fa[fi], fb[fi], fc_arr[fi]
-        cx = (vx[a] + vx[b] + vx[c]) / 3.0
-        sides["L" if cx < 0.0 else "R"].append(fi)
-    for flist in sides.values():
-        if not flist:
-            continue
-        verts: Set[int] = set()
-        nx_s, ny_s, nz_s = 0.0, 0.0, 0.0
-        for fi in flist:
-            face_argb[fi] = 0xFFEAE6DC  # Warm off-white sclera
-            a, b, c = fa[fi], fb[fi], fc_arr[fi]
-            verts.update((a, b, c))
-            e1 = (vx[b] - vx[a], vy[b] - vy[a], vz[b] - vz[a])
-            e2 = (vx[c] - vx[a], vy[c] - vy[a], vz[c] - vz[a])
-            nx_s += e1[1] * e2[2] - e1[2] * e2[1]
-            ny_s += e1[2] * e2[0] - e1[0] * e2[2]
-            nz_s += e1[0] * e2[1] - e1[1] * e2[0]
-        nlen = (nx_s * nx_s + ny_s * ny_s + nz_s * nz_s) ** 0.5
-        if nlen < 1e-6:
-            nlen = 1.0
-        nx, ny, nz = nx_s / nlen, ny_s / nlen, nz_s / nlen
-        vlist = list(verts)
-        if len(vx) + len(vlist) > RS578_MAX_VERTS or len(fa) + len(flist) > RS578_MAX_FACES:
-            continue
-        ecx = sum(vx[v] for v in vlist) / len(vlist)
-        ecy = sum(vy[v] for v in vlist) / len(vlist)
-        ecz = sum(vz[v] for v in vlist) / len(vlist)
-        vmap: Dict[int, int] = {}
-        for v in vlist:
-            new_idx = len(vx)
-            vx.append(int(round(ecx + (vx[v] - ecx) * 0.54 + nx * 1.0)))
-            vy.append(int(round(ecy + (vy[v] - ecy) * 0.72 + ny * 1.0)))
-            vz.append(int(round(ecz + (vz[v] - ecz) * 0.54 + nz * 1.0)))
-            if v < len(vgroups):
-                vgroups.append(vgroups[v])
-            else:
-                vgroups.append(255)
-            vmap[v] = new_idx
-        for fi in flist:
-            fa.append(vmap[fa[fi]])
-            fb.append(vmap[fb[fi]])
-            fc_arr.append(vmap[fc_arr[fi]])
-            face_argb.append(0xFF282018)  # Shaded warm dark-brown iris/pupil
+        face_argb[fi] = 0xFF1A1410
 
 
 def merge_model_parts(
@@ -4582,6 +4544,115 @@ def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
 
     if idk_blob:
         pak.put_chunk_replace(RPAK_TYPE_IDK, 0, idk_blob, "identikit_catalog")
+
+    # 1b. Repack default merged player (900001) + ALL WORLD_NPC_IDS (including Combat Dummies 4474/7891, Nemarti 1861, and fixed eyes!)
+    extra_npc_models: Dict[int, tuple] = {
+        MERGED_PLAYER_MODEL_ID: (PLAYER_PART_IDS, (), (), False, (128, 128, 128), (0, 0, 0), False),
+    }
+    npc_def_records: List[bytes] = []
+    ref18_p = os.path.join(cache_dir, "255", "18.dat")
+    if os.path.exists(ref18_p):
+        _, _, fids18 = parse_ref_table(js5_decompress(open(ref18_p, "rb").read()))
+        arch18_cache: Dict[int, Dict[int, bytes]] = {}
+        for nid in sorted(set(WORLD_NPC_IDS)):
+            arch_id, fid = nid >> 7, nid & 0x7F
+            if arch_id not in fids18 or fid not in fids18[arch_id]:
+                continue
+            if arch_id not in arch18_cache:
+                ap = os.path.join(cache_dir, "18", f"{arch_id}.dat")
+                if not os.path.exists(ap):
+                    continue
+                arch18_cache[arch_id] = unpack_js5_archive(js5_decompress(open(ap, "rb").read()), fids18[arch_id])
+            nbuf = arch18_cache[arch_id].get(fid)
+            if not nbuf:
+                continue
+            nd = parse_npc_def(nid, nbuf)
+            mids = tuple(nd["models"])
+            if not mids:
+                continue
+            vid_npc = NPC_MODEL_ID_BASE + nid
+            sx = max(32, min(255, int(nd.get("width_scale", 128))))
+            sy = max(32, min(255, int(nd.get("height_scale", 128))))
+            extra_npc_models[vid_npc] = (mids, tuple(nd["recol"]), tuple(nd["retex"]), False, (sx, sy, sx), (0, 0, 0), False)
+            acts = nd["actions"]
+            nflags = 0
+            act0 = ""
+            for a in acts:
+                al = a.lower()
+                if not act0 and a:
+                    act0 = a
+                if al == "attack": nflags |= 1
+                elif al == "talk-to": nflags |= 2
+                elif al == "trade": nflags |= 4
+                elif al == "bank": nflags |= 8
+                elif al == "shear": nflags |= 16
+            if nd["combat_level"] > 0 and (nflags & 1) == 0 and any(a.lower() == "attack" for a in acts):
+                nflags |= 1
+            name_b = nd["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
+            act0_b = act0.encode("latin1", errors="ignore")[:15].ljust(16, b"\x00")
+            sa_id, wa_id, aa_id, da_id = NPC_ANIM_PROFILES.get(nid, (0, 0, 0, 0))
+            anim_pk = (sa_id & 0xFFFF) | ((wa_id & 0xFFFF) << 16)
+            anim_cb = (aa_id & 0xFFFF) | ((da_id & 0xFFFF) << 16)
+            npc_def_records.append(struct.pack(
+                "<HHBBBBII28s16sI",
+                nid & 0xFFFF, nd["combat_level"] & 0xFFFF, max(1, min(8, int(nd["size"]))),
+                nflags & 0xFF, sx & 0xFF, sy & 0xFF, vid_npc, anim_pk, name_b, act0_b, anim_cb,
+            ))
+    for vid, spec in sorted(extra_npc_models.items()):
+        base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = spec
+        decoded_parts = []
+        for mid in base_mids:
+            rm = get_raw_m(mid)
+            if rm is None:
+                continue
+            part = decode_model_parts(
+                rm, recolors=recol_t, retex=retex_t, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail,
+                mirror=mirror, scale=scale_t, offset=offset_t, z_mirror=z_mirror,
+            )
+            if part is not None:
+                if mid in extra_heads or mid in IDENTIKIT_HEAD_MODEL_IDS or vid >= NPC_MODEL_ID_BASE:
+                    enhance_head_eyes(*part)
+                decoded_parts.append(part)
+        if not decoded_parts:
+            continue
+        if len(decoded_parts) > 1:
+            vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = merge_model_parts(decoded_parts)
+        else:
+            vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
+        if vid >= NPC_MODEL_ID_BASE and (len(vx) > LOC_ANIM_MAX_VERTS or len(fa) > 2048):
+            for wstep in range(4, 33):
+                buckets = {}
+                vmap = [0] * len(vx)
+                for vi in range(len(vx)):
+                    key = (vx[vi] // wstep, vy[vi] // wstep, vz[vi] // wstep, vgroups[vi])
+                    ent = buckets.get(key)
+                    if ent is None:
+                        idx_b = len(buckets)
+                        buckets[key] = [idx_b, vx[vi], vy[vi], vz[vi], 1, vgroups[vi]]
+                        vmap[vi] = idx_b
+                    else:
+                        ent[1] += vx[vi]; ent[2] += vy[vi]; ent[3] += vz[vi]; ent[4] += 1
+                        vmap[vi] = ent[0]
+                if len(buckets) > LOC_ANIM_MAX_VERTS:
+                    continue
+                nfa, nfb, nfc, nargb = [], [], [], []
+                for ai, bi, ci, co in zip(fa, fb, fc_arr, face_argb):
+                    na, nb, nc = vmap[ai], vmap[bi], vmap[ci]
+                    if na != nb and nb != nc and nc != na:
+                        nfa.append(na); nfb.append(nb); nfc.append(nc); nargb.append(co)
+                if len(nfa) <= 2048:
+                    nb_cnt = len(buckets)
+                    nvx, nvy, nvz, nvg = [0]*nb_cnt, [0]*nb_cnt, [0]*nb_cnt, [255]*nb_cnt
+                    for idx_b, sx_b, sy_b, sz_b, cnt_b, sk_b in buckets.values():
+                        nvx[idx_b] = round(sx_b / cnt_b); nvy[idx_b] = round(sy_b / cnt_b); nvz[idx_b] = round(sz_b / cnt_b); nvg[idx_b] = sk_b
+                    vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = nvx, nvy, nvz, nfa, nfb, nfc, nargb, nvg
+                    break
+        mblob = pack_model_parts(vid, vx, vy, vz, fa, fb, fc_arr, face_argb)
+        pak.put_chunk_replace(RPAK_TYPE_MODEL, vid, mblob, f"npc_model_{vid}")
+        if len(vx) <= LOC_ANIM_MAX_VERTS and sum(1 for g in vgroups if 0 <= g <= 254) > 0:
+            pak.put_chunk_replace(RPAK_TYPE_VSKIN, vid, pack_vskin_chunk(vgroups), f"npc_vskin_{vid}")
+    if npc_def_records:
+        pak.put_chunk_replace(RPAK_TYPE_NPC_DEFS, 0, struct.pack("<I", len(npc_def_records)) + b"".join(npc_def_records), "npc_defs")
 
     # 2. Pack all 22 authentic Build 578 Interface 744 Login Screen sprites
     packed_login_sprites = 0

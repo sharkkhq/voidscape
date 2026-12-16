@@ -1767,7 +1767,9 @@ region text
 				elseif ntype == 2238 then
 					line = "Donie: Beautiful day in Lumbridge Courtyard, isn't it?"
 				elseif ntype == 705 then
-					line = "Harlan: Keep your sword sharp and your shield raised, adventurer!"
+					line = "Harlan: Keep your sword sharp and practice on the melee dummies!"
+				elseif ntype == 1861 then
+					line = "Nemarti: Draw your bow and practice on the archery targets!"
 				elseif ntype == 4707 then
 					line = "Mikasi: Mind and Water runes can be found around Lumbridge Castle."
 				elseif ntype == 4906 then

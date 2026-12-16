@@ -459,8 +459,8 @@ region text
 		world_set_npc(w, 12,  519, pack_npc_loc(31,  3, 0, 1, 2)) // Bob (Bob's Brilliant Axes)
 		world_set_npc(w, 13,  520, pack_npc_loc(12, 41, 0, 1, 2)) // Shopkeeper (General Store)
 		world_set_npc(w, 14,  521, pack_npc_loc(12, 43, 0, 1, 2)) // Shop assistant (General Store)
-		world_set_npc(w, 15,  705, pack_npc_loc(19, 38, 0, 1, 1)) // Melee instructor (Harlan)
-		world_set_npc(w, 16, 4707, pack_npc_loc(19, 44, 0, 1, 1)) // Magic instructor (Mikasi)
+		world_set_npc(w, 15,  705, pack_npc_loc(10, 53, 0, 1, 1)) // Melee instructor (Harlan, Combat Training Building)
+		world_set_npc(w, 16, 4707, pack_npc_loc( 8, 53, 0, 1, 1)) // Magic instructor (Mikasi, Combat Training Building)
 		world_set_npc(w, 17, 4906, pack_npc_loc(28, 48, 0, 1, 2)) // Wilfred (Woodcutting tutor)
 		world_set_npc(w, 18,  100, pack_npc_loc(52, 41, 0, 1, 5)) // Goblin lv2 (East River)
 		world_set_npc(w, 19,  101, pack_npc_loc(56, 33, 0, 1, 5)) // Goblin lv5 (East Camp)
@@ -474,6 +474,14 @@ region text
 		world_set_npc(w, 27,   43, pack_npc_loc( 7, 56, 0, 1, 4)) // Sheep (NW Pen)
 		world_set_npc(w, 28,   86, pack_npc_loc(18,  2, 0, 2, 4)) // Giant rat (South Swamp)
 		world_set_npc(w, 29,   86, pack_npc_loc( 2, 32, 0, 2, 4)) // Giant rat (West Castle)
+		// Lumbridge Combat Training Building (NW x=1..15, y=49..57): Ranged instructor + 3 Magic dummies + 3 Melee dummies
+		world_set_npc(w, 30, 1861, pack_npc_loc( 8, 55, 0, 1, 1)) // Ranged instructor (Nemarti)
+		world_set_npc(w, 31, 4474, pack_npc_loc( 7, 51, 0, 1, 0)) // Magic dummy (South bay W)
+		world_set_npc(w, 32, 4474, pack_npc_loc( 8, 51, 0, 1, 0)) // Magic dummy (South bay C)
+		world_set_npc(w, 33, 4474, pack_npc_loc( 9, 51, 0, 1, 0)) // Magic dummy (South bay E)
+		world_set_npc(w, 34, 7891, pack_npc_loc(13, 52, 0, 1, 0)) // Melee dummy (East bay S)
+		world_set_npc(w, 35, 7891, pack_npc_loc(13, 53, 0, 1, 0)) // Melee dummy (East bay C)
+		world_set_npc(w, 36, 7891, pack_npc_loc(13, 54, 0, 1, 0)) // Melee dummy (East bay N)
 
 		// 23 Canonical Lumbridge Ground Items (respawn in 50 ticks = 30s)
 		world_set_ground_item(w,  0, 1205,  1, pack_gi_loc(23, 19, 0, 50)) // Bronze dagger (Courtyard)
@@ -854,7 +862,7 @@ region text
 			if w.npcs[ni].active ~= 0 then
 				w.npcs[ni].move_kind = sync.MOVE_NONE
 				w.npcs[ni].dir1 = 0
-				if ni ~= 1 and w.tick_count >= w.npc_freeze_until[ni] then
+				if ni ~= 1 and w.npcs[ni].npc_type ~= 4474 and w.npcs[ni].npc_type ~= 7891 and w.tick_count >= w.npc_freeze_until[ni] then
 					local tpid: u32 = w.npcs[ni].target_player as u32
 					local in_npc_rng: bool = false
 					if tpid >= 1 and tpid < MAX_PLAYERS then

@@ -2695,9 +2695,14 @@ region text
 							elseif ltype == 1 then
 								// Corner pillars (e.g., Castle 33886) sit 0.3% outside adjacent wall planes to prevent coplanar Z-fighting
 								xf.scale = 1.003
-							elseif ltype == 22 and pl >= 1 then
-								// Keep upper-plane ground decorations cleanly above the +0.004 upper-floor slab lift
-								xf.wy += 0.008
+							elseif ltype == 22 then
+								// Lift all ground decorations above coplanar Plane-0 terrain (e.g. Combat Training floor marks
+								// 45302-45304 & Church decals) and above the +0.004 upper-floor slab lift on Plane >= 1
+								if pl >= 1 then
+									xf.wy += 0.012
+								else
+									xf.wy += 0.008
+								end
 							end
 							local yaw: f32 = (rot as f32) * 1.57079632
 							if ltype == 11 then

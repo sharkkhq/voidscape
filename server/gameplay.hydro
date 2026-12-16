@@ -1833,6 +1833,8 @@ region text
 				elseif nt == 172 or nt == 174 then // Dark Wizard lv7/lv20 (Magic ranged attacker)
 					s.npcs[ni].hp_cur = 13; s.npcs[ni].hp_max = 13; s.npcs[ni].def_lvl = 5; s.npcs[ni].max_hit = 4; s.npcs[ni].attackable = 1
 					s.npcs[ni].atk_style = 2; s.npcs[ni].atk_speed = 4; s.npcs[ni].atk_range = 8; s.npcs[ni].magic_def = 10
+				elseif nt == 4474 or nt == 7891 then // Lumbridge Combat Training Dummies (attackable, stationary, never hit back!)
+					s.npcs[ni].hp_cur = 100; s.npcs[ni].hp_max = 100; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 0; s.npcs[ni].attackable = 1
 				else // Friendly town/castle/quest/shop/bank/tutor NPC
 					s.npcs[ni].hp_cur = 10; s.npcs[ni].hp_max = 10; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 0; s.npcs[ni].attackable = 0
 				end
