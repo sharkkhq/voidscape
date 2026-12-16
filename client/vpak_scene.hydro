@@ -2685,12 +2685,28 @@ region text
 								end
 							end
 							xf.wz = wz
+							xf.scale = 1.0
+							if ltype == 5 then
+								// Nudge wall decorations slightly inward along their facing normal so thick castle walls never Z-fight them
+								if rot == 0 then xf.wx += 0.022
+								elseif rot == 1 then xf.wz -= 0.022
+								elseif rot == 2 then xf.wx -= 0.022
+								else xf.wz += 0.022 end
+							elseif ltype == 1 then
+								// Corner pillars (e.g., Castle 33886) sit 0.3% outside adjacent wall planes to prevent coplanar Z-fighting
+								xf.scale = 1.003
+							elseif ltype == 22 and pl >= 1 then
+								// Keep upper-plane ground decorations cleanly above the +0.004 upper-floor slab lift
+								xf.wy += 0.008
+							end
 							local yaw: f32 = (rot as f32) * 1.57079632
 							if ltype == 11 then
 								yaw = yaw + 0.78539816
 							end
 							xf.yaw_rad = yaw
-							if ltype <= 9 then
+							// Restore backface culling on closed wall decors (ltype 4..8, e.g. kitchen hook bar 36828 & torches)
+							// and corner pillars (ltype 1) to prevent opposite-winding intra-model Z-fighting!
+							if ltype == 0 or ltype == 2 or ltype == 3 or ltype == 9 then
 								xf.two_sided = 1
 							else
 								xf.two_sided = 0

@@ -1931,10 +1931,12 @@ region text
 							end
 
 							if draw_kind ~= 0 then
-								local h00: f32 = (heights[hbase | idx] as f32) * 0.00390625
-								local h10: f32 = (heights[hbase | (z_row | ((tx + 1) as usize))] as f32) * 0.00390625
-								local h01: f32 = (heights[hbase | (zp_row | (tx as usize))] as f32) * 0.00390625
-								local h11: f32 = (heights[hbase | (zp_row | ((tx + 1) as usize))] as f32) * 0.00390625
+								// Lift upper-plane floor slabs +0.004 world tiles (~0.5 RS2 unit) above coplanar lower-plane
+								// wall top caps (vy = -240, exact upper-floor Y) while staying 6x below rugs (vy = -3 = +0.0234).
+								local h00: f32 = (heights[hbase | idx] as f32) * 0.00390625 + 0.004
+								local h10: f32 = (heights[hbase | (z_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
+								local h01: f32 = (heights[hbase | (zp_row | (tx as usize))] as f32) * 0.00390625 + 0.004
+								local h11: f32 = (heights[hbase | (zp_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
 								local fx0: f32 = tx as f32
 								local fx1: f32 = (tx + 1) as f32
 
