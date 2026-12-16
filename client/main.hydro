@@ -6498,7 +6498,7 @@ region text
         local act: u32 = login_mod.LOGIN_ACT_NONE
         if ev.kind == wabi.EV_KEY then
             local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
-            local kpk: u32 = ((ev.a as u32) & 0xFFFF) | (((ev.b as u32) & 0xFFFF) << 16)
+            local kpk: u32 = ((ev.a as u32) & 0xFFFF) | (((ev.c as u32) & 0xFFFF) << 16)
             act = login_mod.login_handle_key(lst, kpk, pressed)
         elseif ev.kind == wabi.EV_POINTER_BUTTON then
             if (ev.flags & wabi.EVF_PRESS) ~= 0 and ev.c == wabi.BTN_LEFT then
@@ -7069,12 +7069,11 @@ region text
             while win.next_event(&window, &ev) > 0 do
                 if ev.kind == wabi.EV_CLOSE then
                     running = false
-                elseif login_st.active ~= 0 and (ev.kind == wabi.EV_KEY or ev.kind == wabi.EV_POINTER_BUTTON) then
-                    local lrc: i32 = login_handle_ev(login_st, &ev, nc, &ui_st, (cur_w as u64) | ((cur_h as u64) << 32), now_ns)
-                    if lrc < 0 then
-                        running = false
-                    end
                 elseif ev.kind == wabi.EV_KEY then
+                    if login_st.active ~= 0 then
+                        local lrc: i32 = login_handle_ev(login_st, &ev, nc, &ui_st, (cur_w as u64) | ((cur_h as u64) << 32), now_ns)
+                        if lrc < 0 then running = false end
+                    else
                     local pressed: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
                     local released: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
                     local key_pk: u32 = ((ev.a as u32) & 0xFFFF) | (((ev.c as u32) & 0xFFFF) << 16)
@@ -7147,6 +7146,7 @@ region text
                             key_down = false
                         end
                     end
+                    end
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
                     if handle_csd_pointer(&ev, &window, &router, &csd_cursor) == 0 then
                         remap_pointer_ev(&ev, (cur_w as u64) | ((cur_h as u64) << 32), (win_w as u64) | ((win_h as u64) << 32), csd_chrome_h(&window as *const wabi.Window))
@@ -7175,6 +7175,10 @@ region text
                     cursor_y = ev.b
                     router.cursor_x = ev.a
                     router.cursor_y = ev.b
+                    if login_st.active ~= 0 then
+                        local lrc: i32 = login_handle_ev(login_st, &ev, nc, &ui_st, (cur_w as u64) | ((cur_h as u64) << 32), now_ns)
+                        if lrc < 0 then running = false end
+                    else
                     local is_press: bool = (ev.flags & wabi.EVF_PRESS) ~= 0
                     local is_release: bool = (ev.flags & wabi.EVF_RELEASE) ~= 0
                     if ev.c == wabi.BTN_MIDDLE then
@@ -7713,6 +7717,7 @@ region text
                                 end
                             end
                         end
+                    end
                     end
                     end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
