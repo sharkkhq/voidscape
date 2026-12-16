@@ -336,6 +336,10 @@ export struct NetClient
 	login_resp_is_new:     u8
 	_lr_pad:               u16
 	login_resp_acct_id:    u64
+	// Per-Remote-Player Custom Appearances (indexed by server pid 0..15)
+	remote_appearance:     [256]u8
+	remote_app_dirty:      u16
+	_ra_pad:               [6]u8
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -733,6 +737,8 @@ region text
 		nc.varp_count = 0
 		nc.container_count = 0
 		nc.hit_count = 0
+		smem.zero(&nc.remote_appearance[0], 256)
+		nc.remote_app_dirty = 0
 		if send_logout then
 			nc.login_resp_seq = 0
 			nc.login_resp_status = 0
@@ -2058,6 +2064,13 @@ region text
 					si = 0
 					while si < MAX_NET_PLAYERS do
 						if seen[si as usize] == 0 then
+							if nc.remote_players[si as usize].active ~= 0 then
+								local old_p: u16 = nc.remote_players[si as usize].entity_id
+								if old_p > 0 and old_p < 16 then
+									smem.zero(&nc.remote_appearance[(old_p as usize) * 16], 16)
+									nc.remote_app_dirty = nc.remote_app_dirty | (((1 as u32) << (old_p as u32)) as u16)
+								end
+							end
 							nc.remote_players[si as usize].active = 0
 						end
 						si += 1
@@ -2599,6 +2612,14 @@ region text
 							ai += 1
 						end
 						nc.appearance_dirty = 1
+					elseif pid > 0 and pid < 16 then
+						local rbase: usize = (pid as usize) * 16
+						local ai: usize = 0
+						while ai < 16 do
+							nc.remote_appearance[rbase + ai] = nc.rx_pt[poff + 4 + ai]
+							ai += 1
+						end
+						nc.remote_app_dirty = nc.remote_app_dirty | (((1 as u32) << (pid as u32)) as u16)
 					end
 				elseif hdr.opcode == proto.S2C_CHAT_MSG then
 					if hdr.length >= 1 then

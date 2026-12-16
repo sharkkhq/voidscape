@@ -1240,15 +1240,15 @@ region text
 		local feet: u8 = src[7]
 		if feet > 1 then feet = 0 end
 		local col_hair: u8 = src[8]
-		if col_hair > 11 then col_hair = 0 end
+		if col_hair > 24 then col_hair = 0 end
 		local col_torso: u8 = src[9]
-		if col_torso > 11 then col_torso = 0 end
+		if col_torso > 28 then col_torso = 0 end
 		local col_legs: u8 = src[10]
-		if col_legs > 11 then col_legs = 0 end
+		if col_legs > 28 then col_legs = 0 end
 		local col_feet: u8 = src[11]
-		if col_feet > 7 then col_feet = 0 end
+		if col_feet > 5 then col_feet = 0 end
 		local col_skin: u8 = src[12]
-		if col_skin > 7 then col_skin = 0 end
+		if col_skin > 9 then col_skin = 0 end
 
 		dst[0] = gender
 		dst[1] = hair

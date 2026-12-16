@@ -321,6 +321,29 @@ region text
 		pump_pair(c1, c2, r, now_ns + 42_300_000)
 		if c2.clan_in ~= 0 or c1.clan_member_count ~= 1 then return 100 end
 
+		// ---- 3d. Full Build 578 IdentiKit Palettes (25/29/29/6/10) + Live Remote Appearance Broadcast ----
+		local app_c1: [16]u8
+		smem.zero(&app_c1[0], 16)
+		app_c1[0] = 1  // Female
+		app_c1[1] = 6  // Hair style 6
+		app_c1[3] = 4  // Torso style 4
+		app_c1[8] = 24 // Hair color max (25 colors)
+		app_c1[9] = 28 // Torso color max (29 colors)
+		app_c1[10] = 28 // Legs color max (29 colors)
+		app_c1[11] = 5  // Feet color max (6 colors)
+		app_c1[12] = 9  // Skin tone max (10 tones)
+		app_c1[13] = 1
+		if not netc.net_client_send_appearance(c1, &app_c1[0]) then return 101 end
+		pump_pair(c1, c2, r, now_ns + 42_350_000)
+		if c1.local_appearance[0] ~= 1 or c1.local_appearance[8] ~= 24 or c1.local_appearance[9] ~= 28 or c1.local_appearance[12] ~= 9 then
+			return 102
+		end
+		// Peer c2 MUST receive c1's exact custom IdentiKit appearance into remote_appearance[c1.local_pid]!
+		local rbase_c1: usize = (c1.local_pid as usize) * 16
+		if c2.remote_appearance[rbase_c1 + 0] ~= 1 or c2.remote_appearance[rbase_c1 + 8] ~= 24 or c2.remote_appearance[rbase_c1 + 12] ~= 9 or c2.remote_appearance[rbase_c1 + 13] ~= 1 then
+			return 103
+		end
+
 		// ---- 4. Live Prayer Toggle (Mutual Exclusion & Invalid Guard) + Melee Combat -> Kill, Broadcast & Respawn ----
 		// Toggle Protect from Melee (book=0, prayer_idx=19)
 		if not netc.net_client_send_toggle_prayer(c1, pray_mod.BOOK_STANDARD, pray_mod.PRAY_PROTECT_MELEE as u8) then

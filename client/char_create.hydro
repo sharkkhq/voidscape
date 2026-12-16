@@ -231,19 +231,19 @@ region text
 		if app.feet_idx > 1 then
 			app.feet_idx = 0
 		end
-		if app.col_hair > 11 then
+		if app.col_hair > 24 then
 			app.col_hair = 0
 		end
-		if app.col_torso > 11 then
+		if app.col_torso > 28 then
 			app.col_torso = 0
 		end
-		if app.col_legs > 11 then
+		if app.col_legs > 28 then
 			app.col_legs = 0
 		end
-		if app.col_feet > 7 then
+		if app.col_feet > 5 then
 			app.col_feet = 0
 		end
-		if app.col_skin > 7 then
+		if app.col_skin > 9 then
 			app.col_skin = 0
 		end
 		if app.customized > 1 then
@@ -275,11 +275,11 @@ region text
 		s = lcg_next(s); app.hands_idx = ((s >> 33) % 2) as u8
 		s = lcg_next(s); app.legs_idx  = ((s >> 33) % 6) as u8
 		s = lcg_next(s); app.feet_idx  = ((s >> 33) % 2) as u8
-		s = lcg_next(s); app.col_hair  = ((s >> 33) % 12) as u8
-		s = lcg_next(s); app.col_torso = ((s >> 33) % 12) as u8
-		s = lcg_next(s); app.col_legs  = ((s >> 33) % 12) as u8
-		s = lcg_next(s); app.col_feet  = ((s >> 33) % 8) as u8
-		s = lcg_next(s); app.col_skin  = ((s >> 33) % 8) as u8
+		s = lcg_next(s); app.col_hair  = ((s >> 33) % 25) as u8
+		s = lcg_next(s); app.col_torso = ((s >> 33) % 29) as u8
+		s = lcg_next(s); app.col_legs  = ((s >> 33) % 29) as u8
+		s = lcg_next(s); app.col_feet  = ((s >> 33) % 6) as u8
+		s = lcg_next(s); app.col_skin  = ((s >> 33) % 10) as u8
 		app.customized = 1
 		char_appearance_sanitize(app)
 	end
@@ -399,73 +399,130 @@ region text
 		return male_model_id(slot, idx)
 	end
 
-	// ---- 5-Zone RS2 Color Palettes (0 = Original untouched) ----
+	// ---- Full Authentic RS2 2009 Build 578 5-Zone Makeover Color Palettes (0 = Original untouched) ----
 
 	function palette_hair(idx: u8): u32
-		if idx == 0 then return 0
-		elseif idx == 1 then return 0xFF6B4423  // Chestnut
-		elseif idx == 2 then return 0xFFE2C258  // Blonde
-		elseif idx == 3 then return 0xFF242228  // Raven
-		elseif idx == 4 then return 0xFFB84A24  // Ginger
-		elseif idx == 5 then return 0xFFC8CCD2  // Silver
-		elseif idx == 6 then return 0xFF9E2424  // Crimson
-		elseif idx == 7 then return 0xFF2B7A3B  // Emerald
-		elseif idx == 8 then return 0xFF28549C  // Royal Blue
-		elseif idx == 9 then return 0xFF6A3A8C  // Violet
-		elseif idx == 10 then return 0xFFECEAE4 // White
-		else return 0xFF3E2818 end              // Dark Brown
+		match idx
+		when 0  then return 0
+		when 1  then return 0xFF6B4423 // Chestnut
+		when 2  then return 0xFFE2C258 // Blonde
+		when 3  then return 0xFF242228 // Raven Black
+		when 4  then return 0xFFB84A24 // Ginger
+		when 5  then return 0xFFC8CCD2 // Silver
+		when 6  then return 0xFF9E2424 // Crimson
+		when 7  then return 0xFF2B7A3B // Emerald
+		when 8  then return 0xFF28549C // Royal Blue
+		when 9  then return 0xFF6A3A8C // Violet
+		when 10 then return 0xFFECEAE4 // White
+		when 11 then return 0xFF3E2818 // Dark Brown
+		when 12 then return 0xFF8C6239 // Light Brown
+		when 13 then return 0xFF808088 // Ash Grey
+		when 14 then return 0xFFD99838 // Honey Gold
+		when 15 then return 0xFF7B2828 // Auburn
+		when 16 then return 0xFF28968C // Turquoise
+		when 17 then return 0xFF56B868 // Mint Green
+		when 18 then return 0xFF1C3566 // Midnight Blue
+		when 19 then return 0xFF9E4884 // Plum
+		when 20 then return 0xFFD87898 // Rose Pink
+		when 21 then return 0xFFDCE4EC // Platinum
+		when 22 then return 0xFFC46428 // Copper
+		when 23 then return 0xFF525A34 // Moss
+		else return 0xFF4A3428         // Espresso
+		end
 	end
 
 	function palette_torso(idx: u8): u32
-		if idx == 0 then return 0
-		elseif idx == 1 then return 0xFF386E2E  // Forest Green
-		elseif idx == 2 then return 0xFF264B82  // Navy
-		elseif idx == 3 then return 0xFF8E2828  // Crimson
-		elseif idx == 4 then return 0xFFC8A030  // Gold
-		elseif idx == 5 then return 0xFF38383E  // Charcoal
-		elseif idx == 6 then return 0xFFDDD6C2  // Ivory
-		elseif idx == 7 then return 0xFF22747A  // Teal
-		elseif idx == 8 then return 0xFF6B2D6E  // Plum
-		elseif idx == 9 then return 0xFF9E4C24  // Rust
-		elseif idx == 10 then return 0xFF4E8EC8 // Sky
-		else return 0xFF7A7234 end              // Olive
+		match idx
+		when 0  then return 0
+		when 1  then return 0xFF386E2E // Forest Green
+		when 2  then return 0xFF264B82 // Navy
+		when 3  then return 0xFF8E2828 // Crimson
+		when 4  then return 0xFFC8A030 // Gold
+		when 5  then return 0xFF38383E // Charcoal
+		when 6  then return 0xFFDDD6C2 // Ivory
+		when 7  then return 0xFF22747A // Teal
+		when 8  then return 0xFF6B2D6E // Plum
+		when 9  then return 0xFF9E4C24 // Rust
+		when 10 then return 0xFF4E8EC8 // Sky Blue
+		when 11 then return 0xFF7A7234 // Olive
+		when 12 then return 0xFF5E4228 // Saddle Brown
+		when 13 then return 0xFF8A7A64 // Stone
+		when 14 then return 0xFFB83838 // Scarlet
+		when 15 then return 0xFF2E8857 // Sea Green
+		when 16 then return 0xFF3C5E96 // Steel Blue
+		when 17 then return 0xFF8A3A7C // Orchid
+		when 18 then return 0xFFD47B2A // Amber
+		when 19 then return 0xFF586842 // Sage
+		when 20 then return 0xFF22242A // Pitch Black
+		when 21 then return 0xFFAAB4BC // Silver Grey
+		when 22 then return 0xFF6E242C // Maroon
+		when 23 then return 0xFF2A6278 // Deep Cyan
+		when 24 then return 0xFFB89E68 // Sand
+		when 25 then return 0xFF4C3E7A // Indigo
+		when 26 then return 0xFF8C5A34 // Ochre
+		when 27 then return 0xFF5C8E3E // Leaf Green
+		else return 0xFF946478         // Mauve
+		end
 	end
 
 	function palette_legs(idx: u8): u32
-		if idx == 0 then return 0
-		elseif idx == 1 then return 0xFF2A5826  // Dark Forest
-		elseif idx == 2 then return 0xFF2C4E7C  // Denim
-		elseif idx == 3 then return 0xFF34343C  // Charcoal
-		elseif idx == 4 then return 0xFFB09E74  // Khaki
-		elseif idx == 5 then return 0xFF74242C  // Burgundy
-		elseif idx == 6 then return 0xFF5E4228  // Brown
-		elseif idx == 7 then return 0xFF5A6470  // Slate
-		elseif idx == 8 then return 0xFFD6CEB8  // Cream
-		elseif idx == 9 then return 0xFF1E3254  // Navy
-		elseif idx == 10 then return 0xFF64622E // Olive
-		else return 0xFF222226 end              // Black
+		match idx
+		when 0  then return 0
+		when 1  then return 0xFF2A5826 // Dark Forest
+		when 2  then return 0xFF2C4E7C // Denim
+		when 3  then return 0xFF34343C // Charcoal
+		when 4  then return 0xFFB09E74 // Khaki
+		when 5  then return 0xFF74242C // Burgundy
+		when 6  then return 0xFF5E4228 // Brown
+		when 7  then return 0xFF5A6470 // Slate
+		when 8  then return 0xFFD6CEB8 // Cream
+		when 9  then return 0xFF1E3254 // Navy
+		when 10 then return 0xFF64622E // Olive
+		when 11 then return 0xFF222226 // Black
+		when 12 then return 0xFF4E3422 // Dark Leather
+		when 13 then return 0xFF7E684C // Tan
+		when 14 then return 0xFF3B6E5C // Pine
+		when 15 then return 0xFF485A78 // Storm Blue
+		when 16 then return 0xFF5A345C // Dark Plum
+		when 17 then return 0xFF8C4626 // Terracotta
+		when 18 then return 0xFF7C848C // Pewter
+		when 19 then return 0xFF3E4E34 // Moss
+		when 20 then return 0xFF962E32 // Brick Red
+		when 21 then return 0xFF265A6C // Ocean
+		when 22 then return 0xFFC2AE84 // Linen
+		when 23 then return 0xFF3C3858 // Nightshade
+		when 24 then return 0xFF745836 // Bronze
+		when 25 then return 0xFF4A6E38 // Meadow
+		when 26 then return 0xFF6E505A // Dusky Rose
+		when 27 then return 0xFF989488 // Ash
+		else return 0xFF46423A         // Peat
+		end
 	end
 
 	function palette_feet(idx: u8): u32
-		if idx == 0 then return 0
-		elseif idx == 1 then return 0xFF46301E  // Dark Leather
-		elseif idx == 2 then return 0xFF8C663C  // Tan
-		elseif idx == 3 then return 0xFF222228  // Black
-		elseif idx == 4 then return 0xFF78808A  // Steel
-		elseif idx == 5 then return 0xFF7A2424  // Crimson
-		elseif idx == 6 then return 0xFF2B542A  // Forest
-		else return 0xFFB8A27A end              // Sand
+		match idx
+		when 0 then return 0
+		when 1 then return 0xFF46301E // Dark Leather
+		when 2 then return 0xFF8C663C // Tan
+		when 3 then return 0xFF222228 // Charcoal
+		when 4 then return 0xFF2B4666 // Navy
+		else return 0xFF2B542A        // Forest
+		end
 	end
 
 	function palette_skin(idx: u8): u32
-		if idx == 0 then return 0
-		elseif idx == 1 then return 0xFFF2CCB0  // Fair
-		elseif idx == 2 then return 0xFFE4B28C  // Warm
-		elseif idx == 3 then return 0xFFC89064  // Tan
-		elseif idx == 4 then return 0xFFA46E46  // Bronze
-		elseif idx == 5 then return 0xFF744A2E  // Deep
-		elseif idx == 6 then return 0xFF523420  // Rich
-		else return 0xFFF4DED0 end              // Pale
+		match idx
+		when 0 then return 0
+		when 1 then return 0xFFF2CCB0 // Fair
+		when 2 then return 0xFFE4B28C // Warm
+		when 3 then return 0xFFC89064 // Tan
+		when 4 then return 0xFFA46E46 // Bronze
+		when 5 then return 0xFF744A2E // Deep
+		when 6 then return 0xFF523420 // Rich
+		when 7 then return 0xFFF4DED0 // Pale
+		when 8 then return 0xFF6A9E5A // Goblin Green
+		else return 0xFF7CA4C8        // Frost Blue
+		end
 	end
 
 	function recolor_argb(src: u32, target: u32): u32
@@ -538,7 +595,7 @@ region text
 		return iid == 1117 or iid == 1115 or iid == 1127
 	end
 
-	export function char_rebuild_player_mesh_equip(sc: *vpak_scene.VpakScene, app: *const CharAppearance, equip_ids: *const u32): bool
+	function char_rebuild_mesh_target(sc: *vpak_scene.VpakScene, app: *const CharAppearance, equip_ids: *const u32, target_pid: u32): bool
 		if sc == nil or app == nil or sc.loaded == 0 then
 			return false
 		end
@@ -750,25 +807,36 @@ region text
 
 		local ok: bool = false
 		if dst_vc > 0 and dst_fc > 0 then
-			if sc.player_merged == nil then
-				local pm_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
-				if pm_mem ~= (0 as *u8) then
-					sc.player_merged = (pm_mem as u64) as *rs578.Rs578Model
+			if target_pid == 0 then
+				if sc.player_merged == nil then
+					local pm_mem: *u8 = vm.alloc_rw(VPAK_TMP_MODEL_BYTES)
+					if pm_mem ~= (0 as *u8) then
+						sc.player_merged = (pm_mem as u64) as *rs578.Rs578Model
+					end
 				end
-			end
-			if sc.csr_player == nil then
-				local csr_mem: *u8 = vm.alloc_rw(VPAK_CSR_BYTES)
-				if csr_mem ~= (0 as *u8) then
-					sc.csr_player = (csr_mem as u64) as *skel.SkelMeshCsr
+				if sc.csr_player == nil then
+					local csr_mem: *u8 = vm.alloc_rw(VPAK_CSR_BYTES)
+					if csr_mem ~= (0 as *u8) then
+						sc.csr_player = (csr_mem as u64) as *skel.SkelMeshCsr
+					end
 				end
-			end
-			if sc.player_merged ~= nil and sc.csr_player ~= nil then
-				smem.copy(sc.player_merged as *u8, dst as *const u8, sizeof(rs578.Rs578Model))
+				if sc.player_merged ~= nil and sc.csr_player ~= nil then
+					smem.copy(sc.player_merged as *u8, dst as *const u8, sizeof(rs578.Rs578Model))
+					local csr_vc: u32 = dst_vc
+					if csr_vc > 1024 then csr_vc = 1024 end
+					skel.skel_build_csr(vskin_merged as *const u8, csr_vc as u16, sc.csr_player)
+					sc.player_prev_vc = 0
+					sc.player_weapon_id = eq[3]
+					ok = true
+				end
+			elseif target_pid < 16 and vpak_scene.vpak_scene_ensure_remote_pool(sc) then
+				local rdst: *rs578.Rs578Model = &sc.remote_models[target_pid as usize]
+				local rcsr: *skel.SkelMeshCsr = &sc.remote_csrs[target_pid as usize]
+				smem.copy(rdst as *u8, dst as *const u8, sizeof(rs578.Rs578Model))
 				local csr_vc: u32 = dst_vc
 				if csr_vc > 1024 then csr_vc = 1024 end
-				skel.skel_build_csr(vskin_merged as *const u8, csr_vc as u16, sc.csr_player)
-				sc.player_prev_vc = 0
-				sc.player_weapon_id = eq[3]
+				skel.skel_build_csr(vskin_merged as *const u8, csr_vc as u16, rcsr)
+				sc.remote_valid_mask = sc.remote_valid_mask | (((1 as u32) << target_pid) as u16)
 				ok = true
 			end
 		end
@@ -776,6 +844,15 @@ region text
 		vm.free(stage_mem, VPAK_TMP_MODEL_BYTES)
 		vm.free(scratch, REBUILD_SCRATCH_BYTES)
 		return ok
+	end
+
+	export function char_rebuild_player_mesh_equip(sc: *vpak_scene.VpakScene, app: *const CharAppearance, equip_ids: *const u32): bool
+		return char_rebuild_mesh_target(sc, app, equip_ids, 0)
+	end
+
+	export function char_rebuild_remote_mesh(sc: *vpak_scene.VpakScene, pid: u32, app: *const CharAppearance): bool
+		if pid == 0 or pid >= 16 then return false end
+		return char_rebuild_mesh_target(sc, app, 0 as *const u32, pid)
 	end
 
 	export function char_rebuild_player_mesh(sc: *vpak_scene.VpakScene, app: *const CharAppearance, weapon_id: u32): bool
@@ -1022,7 +1099,10 @@ region text
 	end
 
 	function color_count(row: u32): u8
-		if row <= 2 then return 12 else return 8 end
+		if row == 0 then return 25
+		elseif row <= 2 then return 29
+		elseif row == 3 then return 6
+		else return 10 end
 	end
 
 	function color_value(app: *const CharAppearance, row: u32): u8
@@ -1104,9 +1184,15 @@ region text
 		local cidx: u8 = color_value(app, row)
 		local sw: u32 = color_swatch(row, cidx)
 		if sw == 0 then
-			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, COL_SLOT_BG)
-			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER)
-			ui_text_centered(sfb, bank, assets.assets_pack_xy(cx + 72, ry), assets.assets_pack_wh(48, 24), "Orig", COL_TEXT_MUTED)
+			// Default original swatch color per zone so every index displays a crisp RGB chip
+			local dsw: u32 = 0xFF6B4E2E
+			if row == 1 then dsw = 0xFF5C6B38
+			elseif row == 2 then dsw = 0xFF4C5642
+			elseif row == 3 then dsw = 0xFF4E3824
+			elseif row == 4 then dsw = 0xFFE4B28C
+			end
+			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, dsw)
+			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER_HI)
 		else
 			swfb.draw_rect_filled(sfb, cx + 72, ry, 48, 24, sw)
 			swfb.draw_rect_outline(sfb, cx + 72, ry, 48, 24, COL_BORDER_HI)
@@ -1133,7 +1219,11 @@ region text
 		// Title bar (centered)
 		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 2, MODAL_W - 4, 26, COL_PANEL_MID)
 		swfb.draw_rect_filled(sfb, mx0 + 2, my0 + 28, MODAL_W - 4, 1, COL_BORDER_HI)
-		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 28, my0 + 2), assets.assets_pack_wh(MODAL_W - 56, 26), "Character Design", COL_TEXT_GOLD)
+		local ctitle: *const u8 = "Character Design"
+		if pv ~= nil and pv._pad[0] ~= 0 then
+			ctitle = "Create Your Adventurer"
+		end
+		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 28, my0 + 2), assets.assets_pack_wh(MODAL_W - 56, 26), ctitle, COL_TEXT_GOLD)
 
 		// Close [X]
 		draw_btn(sfb, mx0 + MODAL_W - 26, my0 + 5, 22, 20, COL_BTN_CRIMSON)

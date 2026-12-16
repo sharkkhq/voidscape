@@ -40,6 +40,7 @@ export const RPAK_TYPE_VSKIN: u16         = 30
 export const RPAK_TYPE_LOC_ANIMS: u16     = 31
 export const RPAK_TYPE_NPC_DEFS: u16      = 32
 export const RPAK_TYPE_ITEM_DEFS: u16     = 33
+export const RPAK_TYPE_IDK: u16           = 34
 
 export struct RpakHeader
 	magic: u32

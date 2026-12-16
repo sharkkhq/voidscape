@@ -74,6 +74,7 @@ export const VPAK_ACTOR_PLAYER:        u32 = 0
 export const VPAK_ACTOR_REMOTE_PLAYER: u32 = 1
 export const VPAK_ACTOR_COOK:          u32 = 2
 export const VPAK_ACTOR_GOBLIN:        u32 = 3
+export const VPAK_ACTOR_REMOTE_BASE:   u32 = 16 // 16 + pid (1..15) selects sc.remote_csrs[pid]
 
 const VPAK_POSE_BUF_BYTES: usize = 36864 // 3 * 3072 * 4 B (pose0, pose1, prev_pose)
 const VPAK_CSR_BYTES:      usize = 4096  // >= sizeof(SkelMeshCsr) == 3076
@@ -237,6 +238,13 @@ export struct VpakScene
 	ui_atlas_px:           *const u32
 	ui_atlas_count:        u32
 	ui_atlas_total_px:     u32
+	// Lazy 16-PID pool for per-remote-player custom IdentiKit meshes & CSRs
+	remote_models:         *rs578.Rs578Model
+	remote_models_alloc:   usize
+	remote_csrs:           *skel.SkelMeshCsr
+	remote_csrs_alloc:     usize
+	remote_valid_mask:     u16
+	_rm_pad:               [6]u8
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1232,6 +1240,26 @@ region text
 	end
 
 	// Frees all region buffers, chrome sprites, LocDefs, and the archive backing memory.
+	// Lazily allocates the 16-PID remote player mesh & skeletal CSR pool (zero overhead in solo/offline sessions).
+	export function vpak_scene_ensure_remote_pool(sc: *VpakScene): bool
+		if sc == (0 as *VpakScene) then return false end
+		if sc.remote_models == (0 as *rs578.Rs578Model) then
+			local mbytes: usize = 524288 // 512 KiB (>= 16 * sizeof(Rs578Model) == 491520, 16 KiB aligned)
+			local mm: *u8 = vm.alloc_rw(mbytes)
+			if mm == (0 as *u8) then return false end
+			sc.remote_models = (mm as u64) as *rs578.Rs578Model
+			sc.remote_models_alloc = mbytes
+		end
+		if sc.remote_csrs == (0 as *skel.SkelMeshCsr) then
+			local cbytes: usize = 65536 // 64 KiB (>= 16 * sizeof(SkelMeshCsr) == 49216, 16 KiB aligned)
+			local cm: *u8 = vm.alloc_rw(cbytes)
+			if cm == (0 as *u8) then return false end
+			sc.remote_csrs = (cm as u64) as *skel.SkelMeshCsr
+			sc.remote_csrs_alloc = cbytes
+		end
+		return true
+	end
+
 	export function vpak_scene_close(sc: *VpakScene)
 		if sc == (0 as *VpakScene) then
 			return
@@ -1353,6 +1381,17 @@ region text
 		if sc.ui_atlas_raw ~= (0 as *u8) and sc.ui_atlas_alloc > 0 then
 			vm.free(sc.ui_atlas_raw, sc.ui_atlas_alloc)
 		end
+		if sc.remote_models ~= (0 as *rs578.Rs578Model) and sc.remote_models_alloc > 0 then
+			vm.free(sc.remote_models as *u8, sc.remote_models_alloc)
+		end
+		if sc.remote_csrs ~= (0 as *skel.SkelMeshCsr) and sc.remote_csrs_alloc > 0 then
+			vm.free(sc.remote_csrs as *u8, sc.remote_csrs_alloc)
+		end
+		sc.remote_models = 0 as *rs578.Rs578Model
+		sc.remote_models_alloc = 0
+		sc.remote_csrs = 0 as *skel.SkelMeshCsr
+		sc.remote_csrs_alloc = 0
+		sc.remote_valid_mask = 0
 		vpak.vpak_close(&sc.arc)
 		smem.zero(sc as *u8, sizeof(VpakScene))
 	end
@@ -3282,6 +3321,9 @@ region text
 			csr = sc.csr_cook as *const skel.SkelMeshCsr
 		elseif actor_kind == VPAK_ACTOR_GOBLIN then
 			csr = sc.csr_goblin as *const skel.SkelMeshCsr
+		elseif actor_kind >= VPAK_ACTOR_REMOTE_BASE and actor_kind < VPAK_ACTOR_REMOTE_BASE + 16 and sc.remote_csrs ~= nil then
+			local rpid: usize = (actor_kind - VPAK_ACTOR_REMOTE_BASE) as usize
+			csr = &sc.remote_csrs[rpid] as *const skel.SkelMeshCsr
 		end
 		if sbase.loaded == 0 or an.base_id ~= sbase.base_id or csr == (0 as *const skel.SkelMeshCsr) then
 			rast.render_rs578_model(rt, cam, base, xf)

@@ -3481,6 +3481,12 @@ region text
                 vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
                 return
             elseif vsc.remote_player_merged ~= nil then
+                local rpid: u32 = (ad.pick_id >> 12) & 0x1FFFF
+                if rpid > 0 and rpid < 16 and vsc.remote_models ~= nil and (vsc.remote_valid_mask & (((1 as u32) << rpid) as u16)) ~= 0 then
+                    local rc_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_REMOTE_BASE + rpid, 0, 0, wall_ms)
+                    vpak_scene.vpak_render_anim(rt, cam, vsc, &vsc.remote_models[rpid as usize], rc_key, &xf)
+                    return
+                end
                 local r_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_REMOTE_PLAYER, 0, 0, wall_ms)
                 vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.remote_player_merged, r_key, &xf)
                 return
@@ -6154,6 +6160,27 @@ region text
         if need_rebuild then
             rebuild_player_with_equip(nc as *const netc.NetClient, vsc, app as *const char_mod.CharAppearance)
         end
+        // Rebuild any remote players whose custom IdentiKit appearance changed (or clear departed PIDs)
+        if nc ~= (0 as *netc.NetClient) and nc.remote_app_dirty ~= 0 then
+            local dmask: u16 = nc.remote_app_dirty
+            nc.remote_app_dirty = 0
+            local rpid: u32 = 1
+            while rpid < 16 do
+                local bit: u16 = ((1 as u32) << rpid) as u16
+                if (dmask & bit) ~= 0 then
+                    local rbase: usize = (rpid as usize) * 16
+                    if nc.remote_appearance[rbase + 13] ~= 0 then
+                        local rapp: char_mod.CharAppearance
+                        mem.copy(&rapp as *u8, &nc.remote_appearance[rbase] as *const u8, sizeof(char_mod.CharAppearance))
+                        char_mod.char_appearance_sanitize(&rapp)
+                        local _rk: bool = char_mod.char_rebuild_remote_mesh(vsc, rpid, &rapp as *const char_mod.CharAppearance)
+                    else
+                        vsc.remote_valid_mask = vsc.remote_valid_mask & (bit ^ 0xFFFF)
+                    end
+                end
+                rpid += 1
+            end
+        end
     end
 
     struct NetEventDrain
@@ -6514,6 +6541,10 @@ region text
             end
             if d.hud_state ~= (0 as *hud_mod.HudState) then
                 d.hud_state.world_map.open = 0
+            end
+            if d.vsc ~= (0 as *vpak_scene.VpakScene) then
+                d.vsc.remote_valid_mask = 0
+                d.vsc.player_equip_hash = 0
             end
         end
         if ui_st ~= (0 as *uiviews.UiState) then
@@ -7290,6 +7321,9 @@ region text
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
                                 local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, now_ns)
+                                if cc_act == char_mod.CHAR_ACT_CONFIRM or cc_act == char_mod.CHAR_ACT_CANCEL then
+                                    char_preview._pad[0] = 0
+                                end
                                 handle_char_create_action(cc_act, vsc, nc, &char_app, &ui_st, chat_log)
                             elseif ui_st.modal_kind == uiviews.MODAL_DISPLAY then
                                 local d_act: u32 = uiviews.ui_click_display_modal(&hud, fb.pack_cursor(ev.a, ev.b), &ui_st)
