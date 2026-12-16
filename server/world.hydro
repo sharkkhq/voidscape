@@ -445,7 +445,7 @@ region text
 		world_set_npc(w,  0,  100, pack_npc_loc(48, 36, 0, 1, 5)) // Goblin lv2 (East River)
 		world_set_npc(w,  1,  278, pack_npc_loc( 7, 13, 0, 1, 0)) // Cook (Castle Kitchen)
 		world_set_npc(w,  2,    0, pack_npc_loc(21, 18, 0, 1, 5)) // Hans (Castle Courtyard)
-		world_set_npc(w,  3, 2244, pack_npc_loc(34, 21, 0, 1, 2)) // Lumbridge Sage (Town Square)
+		world_set_npc(w,  3, 2244, pack_npc_loc(34, 21, 0, 1, 0)) // Lumbridge Sage (Town Square, stationary: RS2 BAS 1627 has no walk anim)
 		world_set_npc(w,  4, 2238, pack_npc_loc(25, 22, 0, 1, 4)) // Donie (Courtyard)
 		world_set_npc(w,  5,    1, pack_npc_loc(20, 25, 0, 1, 4)) // Man (Courtyard)
 		world_set_npc(w,  6,    2, pack_npc_loc(30, 17, 0, 1, 5)) // Man (Town Road)
