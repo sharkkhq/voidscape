@@ -499,20 +499,108 @@ region text
         return true
     end
 
+    // Shared Build 578 Interface 746 minimap chrome geometry helpers (used by both draw & hit-test)
+    function hud_orb_bg_xy(hud: *const fb.HudLayout, oi: u32): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        local dx: i32 = -50
+        local dy: i32 = 33
+        if oi == 1 then
+            dx = -53; dy = 67
+        elseif oi == 2 then
+            dx = -41; dy = 101
+        elseif oi == 3 then
+            dx = -18; dy = 135
+        end
+        if mm_sz < 152 then
+            // Compact viewport scaling (e.g. 640x480): scale arc inset and preserve >=34px vertical spacing
+            dx = (dx * mm_sz) / 152 - 6
+            dy = 10 + (oi as i32) * 34
+        end
+        local bx: i32 = mm_x + dx
+        local by: i32 = mm_y + dy
+        if bx < 2 then bx = 2 end
+        if by < 2 then by = 2 end
+        return assets.assets_pack_xy(bx, by)
+    end
+
+    function hud_compass_center_xy(hud: *const fb.HudLayout): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        if mm_sz >= 148 then
+            // Exact Build 578 746[164..166]: bezel at (-10,-5), 33x33 rose at (-5,0) -> center (+11,+16)
+            return assets.assets_pack_xy(mm_x + 11, mm_y + 16)
+        end
+        local comp_r: i32 = mm_sz / 10
+        if comp_r < 8 then comp_r = 8 end
+        local cy: i32 = mm_y + comp_r
+        if cy < 21 then cy = 21 end
+        return assets.assets_pack_xy(mm_x + comp_r, cy)
+    end
+
+    function hud_worldmap_center_xy(hud: *const fb.HudLayout): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        if mm_sz >= 148 then
+            // Exact Build 578 746[173..174]: bezel at (+115,+124), 34x34 globe at (+120,+129) -> center (+137,+146)
+            return assets.assets_pack_xy(mm_x + 137, mm_y + 146)
+        end
+        return assets.assets_pack_xy(mm_x + mm_sz - 12, mm_y + mm_sz - 12)
+    end
+
+    function hud_help_btn_xy(hud: *const fb.HudLayout): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        local hy: i32 = mm_y - 5
+        if hy < 0 then hy = 0 end
+        if mm_sz >= 148 then
+            // Exact Build 578 746[167]: (+119, -5), 21x21
+            return assets.assets_pack_xy(mm_x + 119, hy)
+        end
+        return assets.assets_pack_xy(mm_x + mm_sz - 42, hy)
+    end
+
+    function hud_logout_btn_xy(hud: *const fb.HudLayout): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        local ly: i32 = mm_y - 5
+        if ly < 0 then ly = 0 end
+        if mm_sz >= 148 then
+            // Exact Build 578 746[168]: (+140, -5), 21x21 (right edge W - 1 < W, zero clipping)
+            return assets.assets_pack_xy(mm_x + 140, ly)
+        end
+        return assets.assets_pack_xy(mm_x + mm_sz - 21, ly)
+    end
+
+    function hud_xp_pill_xy(hud: *const fb.HudLayout): u64
+        local mm_x: i32 = hud.minimap_x as i32
+        local mm_y: i32 = hud.minimap_y as i32
+        local mm_sz: i32 = hud.minimap_size as i32
+        if mm_sz >= 148 then
+            // Exact Build 578 746[10]: (-21, +175), 52x20 neatly under Orb 3
+            return assets.assets_pack_xy(mm_x - 21, mm_y + 175)
+        end
+        return assets.assets_pack_xy(mm_x + (mm_sz / 2) - 26, mm_y + mm_sz + 6)
+    end
+
     function point_in_compass(px: i32, py: i32, hud: *const fb.HudLayout): bool
         if px < 0 or py < 0 or hud.minimap_size < 24 then
             return false
         end
-        local mm_r: i32 = (hud.minimap_size as i32) / 2
-        local comp_r: i32 = mm_r / 5
-        if comp_r < 6 then
-            comp_r = 6
-        end
-        local cx: i64 = ((hud.minimap_x as i32) + comp_r) as i64
-        local cy: i64 = ((hud.minimap_y as i32) + comp_r) as i64
+        local cxy: u64 = hud_compass_center_xy(hud)
+        local cx: i64 = ((cxy & 0xFFFFFFFF) as i32) as i64
+        local cy: i64 = (((cxy >> 32) & 0xFFFFFFFF) as i32) as i64
         local dx: i64 = (px as i64) - cx
         local dy: i64 = (py as i64) - cy
-        local hit_r: i64 = (comp_r + 2) as i64
+        local hit_r: i64 = 17
+        if hud.minimap_size < 148 then
+            hit_r = ((hud.minimap_size / 10) + 4) as i64
+        end
         return (dx * dx + dy * dy) <= (hit_r * hit_r)
     end
 
@@ -533,22 +621,12 @@ region text
         if px < 0 or py < 0 or hud.minimap_size < 24 then
             return false
         end
-        local mm_r: i32 = (hud.minimap_size as i32) / 2
-        local orb_r: i32 = mm_r / 6
-        if orb_r < 6 then
-            orb_r = 6
-        end
-        local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
-        local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
-        local cx: i64 = (mm_cx + mm_r - 10) as i64
-        local cy: i64 = (mm_cy + mm_r - 10) as i64
+        local wxy: u64 = hud_worldmap_center_xy(hud)
+        local cx: i64 = ((wxy & 0xFFFFFFFF) as i32) as i64
+        local cy: i64 = (((wxy >> 32) & 0xFFFFFFFF) as i32) as i64
         local dx: i64 = (px as i64) - cx
         local dy: i64 = (py as i64) - cy
-        local hit_r: i64 = (orb_r + 6) as i64
-        if hit_r < 16 then
-            hit_r = 16
-        end
-        return (dx * dx + dy * dy) <= (hit_r * hit_r)
+        return (dx * dx + dy * dy) <= (18 * 18)
     end
 
     function fill_rect_rt(rt: *rast.RenderTarget3D, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
@@ -589,6 +667,13 @@ region text
         end
     end
 
+    function hud_font_p11(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+        if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_quill_fonts ~= 0 then
+            return &bank.font_p11
+        end
+        return hud_font_p12(bank)
+    end
+
     function hud_font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
         if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
             return &bank.font_p12
@@ -615,7 +700,14 @@ region text
         assets.assets_draw_u32(sfb, hud_font_p12(bank), x, y, val, rgba)
     end
 
-    function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, ox: i32, oy: i32, oi: u32, val_pk: u32)
+    // Authentic Build 578 Interface 748/749/750/747 4-pass status orb renderer:
+    //   1) 1207 stone frame (57x34) at (bg_x, bg_y)
+    //   2) 1245 empty dark-glass sphere at (bg_x+25, bg_y+1)
+    //   3) Clipped liquid fill (active 1800/1801/1802 or normal 1208..1210/1244)
+    //   4) Canvas-centered icon (1197..1200) + font_p11 (494) counter centered in (bg_x+2, bg_y+15, 24, 14)
+    function draw_hud_orb(sfb: *fb.SwFb, bank: *const assets.Rs578AssetBank, bg_xy: u64, oi_act: u32, val_pk: u32)
+        local oi: u32 = oi_act & 0xFF
+        local active: u32 = (oi_act >> 8) & 1
         if oi >= 4 then
             return
         end
@@ -628,15 +720,20 @@ region text
         if pct > 100 then
             pct = 100
         end
-        // Sprite 1207 (57x34): right 27x27 socket center at local (40, 16), left number plaque at x=[3..26]
-        local bg_x: i32 = ox - 40
-        if bg_x < 2 then
-            bg_x = 2
-        end
-        local bg_y: i32 = oy - 16
+        local bg_x: i32 = (bg_xy & 0xFFFFFFFF) as i32
+        local bg_y: i32 = ((bg_xy >> 32) & 0xFFFFFFFF) as i32
+        local sock_x: i32 = bg_x + 25
+        local sock_y: i32 = bg_y + 1
         local cx: i32 = bg_x + 40
         local cy: i32 = bg_y + 16
+
+        // 1. Stone plaque & circular socket frame (1207, 57x34)
         assets.assets_blit_sprite(sfb, bg_x, bg_y, &bank.sp_orb_bg)
+
+        // 2. Empty dark-glass sphere backdrop (1245) so drained orbs keep glass specular & depth
+        local _eb: bool = assets.assets_blit_ui_sprite(sfb, bank, 1245, sock_x, sock_y)
+
+        // 3. Liquid fill clipped vertically from bottom (active state uses 1800/1801/1802)
         local fill_sp: *const rs578.Rs578Sprite = &bank.sp_orb_fills[oi as usize]
         local fw: i32 = fill_sp.w as i32
         local fh: i32 = fill_sp.h as i32
@@ -648,23 +745,49 @@ region text
                 vis_h = fh
             end
             local top_y: i32 = (cy - (fh / 2)) + (fh - vis_h)
-            assets.assets_blit_sprite_clipped(sfb, cx, cy, fill_sp, assets.assets_pack_xy(cx - (fw / 2), top_y), assets.assets_pack_wh(fw, vis_h))
+            local clip_xy: u64 = assets.assets_pack_xy(cx - (fw / 2), top_y)
+            local clip_wh: u64 = assets.assets_pack_wh(fw, vis_h)
+            local drew_act: bool = false
+            if active ~= 0 then
+                local act_sid: u32 = 1802
+                if oi == 0 then
+                    act_sid = 1801
+                elseif oi == 2 then
+                    act_sid = 1800
+                end
+                drew_act = assets.assets_blit_ui_sprite_clipped(sfb, bank, act_sid, assets.assets_pack_xy(sock_x, sock_y), clip_xy, clip_wh)
+            end
+            if not drew_act then
+                assets.assets_blit_sprite_clipped(sfb, cx, cy, fill_sp, clip_xy, clip_wh)
+            end
         end
-        assets.assets_blit_sprite_centered(sfb, cx, cy, &bank.sp_orb_icons[oi as usize])
+
+        // 4. Icon canvas-centered inside the 31x31 socket honoring RS2 off_x/off_y
+        local isp: *const rs578.Rs578Sprite = &bank.sp_orb_icons[oi as usize]
+        if isp.loaded ~= 0 then
+            local icw: i32 = isp.max_w as i32
+            local ich: i32 = isp.max_h as i32
+            if icw < (isp.w as i32) then icw = isp.w as i32 end
+            if ich < (isp.h as i32) then ich = isp.h as i32 end
+            local ix: i32 = sock_x + (31 - icw) / 2 + (isp.off_x as i32)
+            local iy: i32 = sock_y + (31 - ich) / 2 + (isp.off_y as i32)
+            assets.assets_blit_sprite(sfb, ix, iy, isp)
+        end
+
+        // 5. Numeric counter in authentic Build 578 font_p11 (494) centered in plaque rect (bg_x+2, bg_y+15, 24, 14)
         local col: u32 = 0xFFFF3830
         if pct >= 75 then
+            col = 0xFF00FF00
             if oi == 1 or oi == 3 then
                 col = 0xFF60F0FF
-            else
-                col = 0xFF50FF70
             end
-        elseif pct >= 40 then
-            col = 0xFFFFE040
-        elseif pct >= 20 then
-            col = 0xFFFF9028
+        elseif pct >= 50 then
+            col = 0xFFFFFF00
+        elseif pct >= 25 then
+            col = 0xFFFF981F
         end
-        local f_p12: *const rs578.Rs578Font = hud_font_p12(bank)
-        assets.assets_draw_u32_centered(sfb, f_p12, assets.assets_pack_xy(bg_x + 2, bg_y + 7), assets.assets_pack_wh(26, 20), cur, col)
+        local f_p11: *const rs578.Rs578Font = hud_font_p11(bank)
+        assets.assets_draw_u32_centered(sfb, f_p11, assets.assets_pack_xy(bg_x + 2, bg_y + 15), assets.assets_pack_wh(24, 14), cur, col)
     end
 
     function loc_fallback_verb(oid: u32): *const u8
@@ -1476,13 +1599,17 @@ region text
         local p_dy: i32 = mm_cy - ((vsc.sp_mapdots[0].h as i32) / 2)
         vpak_scene.vpak_blit_big(sfb, p_dx, p_dy, &vsc.sp_mapdots[0])
 
-        // Minimap brass/stone bezel (1130, 164x164) stretch-blitted centered over disc
-        local bz_sz: i32 = mm_r * 2 + 12
-        local bz_x: i32 = mm_cx - (bz_sz / 2)
-        local bz_y: i32 = mm_cy - (bz_sz / 2)
-        local bz_xy: u64 = ((bz_x as u32) as u64) | (((bz_y as u32) as u64) << 32)
-        local bz_wh: u64 = ((bz_sz as u32) as u64) | (((bz_sz as u32) as u64) << 32)
-        vpak_scene.vpak_blit_big_scaled(sfb, bz_xy, bz_wh, &vsc.sp_minimap_bezel)
+        // Minimap brass/stone bezel (1130, 164x164): 1:1 native blit at 152x152 (exact 746[163]), scaled when compact
+        if hud.minimap_size == 152 and vsc.sp_minimap_bezel.w == 164 and vsc.sp_minimap_bezel.h == 164 then
+            vpak_scene.vpak_blit_big(sfb, (hud.minimap_x as i32) - 5, (hud.minimap_y as i32) - 5, &vsc.sp_minimap_bezel)
+        else
+            local bz_sz: i32 = mm_r * 2 + 12
+            local bz_x: i32 = mm_cx - (bz_sz / 2)
+            local bz_y: i32 = mm_cy - (bz_sz / 2)
+            local bz_xy: u64 = ((bz_x as u32) as u64) | (((bz_y as u32) as u64) << 32)
+            local bz_wh: u64 = ((bz_sz as u32) as u64) | (((bz_sz as u32) as u64) << 32)
+            vpak_scene.vpak_blit_big_scaled(sfb, bz_xy, bz_wh, &vsc.sp_minimap_bezel)
+        end
     end
 
     function draw_live_hud_details(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)
@@ -1534,26 +1661,23 @@ region text
             end
         end
 
-        // 2. Minimap, Rotating Compass, 4 Data Orbs & World Map Orb
+        // 2. Minimap, Rotating Compass, 4 Data Orbs & World Map Orb (exact Build 578 Interface 746)
         if hud.minimap_size >= 48 then
             local mm_r: i32 = (hud.minimap_size as i32) / 2
-            local orb_r: i32 = mm_r / 6
-            if orb_r < 6 then
-                orb_r = 6
-            end
-            local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
-            if orb_x < orb_r + 2 then
-                orb_x = orb_r + 2
-            end
-            local step_y: i32 = (hud.minimap_size as i32) / 4
-            local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
-
             local hp_val: u32 = 10
             local hp_max: u32 = 10
             local pry_val: u32 = 1
             local pry_max: u32 = 1
             local run_val: u32 = 100
             local spec_val: u32 = 100
+            local hp_act: u32 = 0
+            local pry_act: u32 = 0
+            local run_act: u32 = 1
+            local spec_act: u32 = 0
+            if ui_state ~= (0 as *const uiviews.UiState) then
+                run_act = ui_state.run_mode as u32
+                spec_act = ui_state.spec_armed as u32
+            end
             if online_ready then
                 hp_val = nc.hp_cur as u32
                 hp_max = nc.hp_max as u32
@@ -1563,6 +1687,8 @@ region text
                 if pry_max == 0 then pry_max = 1 end
                 run_val = nc.run_energy as u32
                 spec_val = nc.spec_energy as u32
+                if nc.pray_active_mask ~= 0 then pry_act = 1 end
+                if nc.spec_armed ~= 0 then spec_act = 1 end
             end
             local hp_pk: u32   = (hp_val & 0xFFFF) | ((hp_max & 0xFFFF) << 16)
             local pry_pk: u32  = (pry_val & 0xFFFF) | ((pry_max & 0xFFFF) << 16)
@@ -1572,56 +1698,66 @@ region text
             if has_chrome then
                 draw_real_minimap(&sfb, &hud, cam, chunk, ws, nc)
 
-                local comp_r: i32 = mm_r / 5
-                if comp_r < 6 then
-                    comp_r = 6
+                // Compass (746[164..166]): bezel at (-10,-5), rotating rose centered at (+11,+16), r=16
+                local cxy: u64 = hud_compass_center_xy(&hud)
+                local comp_cx: i32 = (cxy & 0xFFFFFFFF) as i32
+                local comp_cy: i32 = ((cxy >> 32) & 0xFFFFFFFF) as i32
+                local comp_r: i32 = 16
+                if hud.minimap_size < 148 then
+                    comp_r = (hud.minimap_size as i32) / 10
+                    if comp_r < 8 then comp_r = 8 end
                 end
-                local comp_cx: i32 = (hud.minimap_x as i32) + comp_r
-                local comp_cy: i32 = (hud.minimap_y as i32) + comp_r
-                vpak_scene.vpak_blit_compass_rot(&sfb, comp_cx, comp_cy, &bank.sp_compass, -cam.yaw_rad, comp_r + 2)
+                vpak_scene.vpak_blit_compass_rot(&sfb, comp_cx, comp_cy, &bank.sp_compass, -cam.yaw_rad, comp_r)
                 vpak_scene.vpak_blit_big(&sfb, comp_cx - 21, comp_cy - 21, &vsc.sp_compass_bezel)
 
+                // 4 Status Orbs hugging the minimap left arc (746[169..172])
                 if has_hud_sprites then
-                    draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_pk)
-                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_pk)
-                    draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_pk)
-                    draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, spec_pk)
+                    draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 0), 0 | (hp_act << 8),   hp_pk)
+                    draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 1), 1 | (pry_act << 8),  pry_pk)
+                    draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 2), 2 | (run_act << 8),  run_pk)
+                    draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 3), 3 | (spec_act << 8), spec_pk)
                 end
 
-                local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
-                local mm_cy: i32 = (hud.minimap_y as i32) + mm_r
-                local wm_cx: i32 = mm_cx + mm_r - 10
-                local wm_cy: i32 = mm_cy + mm_r - 10
+                // World Map Orb (746[173..174]): bezel 1129 drawn BEHIND globe 1776!
+                local wxy: u64 = hud_worldmap_center_xy(&hud)
+                local wm_cx: i32 = (wxy & 0xFFFFFFFF) as i32
+                local wm_cy: i32 = ((wxy >> 32) & 0xFFFFFFFF) as i32
+                vpak_scene.vpak_blit_big(&sfb, wm_cx - 22, wm_cy - 22, &vsc.sp_compass_bezel)
                 local wm_x: i32 = wm_cx - ((vsc.sp_worldmap_orb.w as i32) / 2)
                 local wm_y: i32 = wm_cy - ((vsc.sp_worldmap_orb.h as i32) / 2)
                 vpak_scene.vpak_blit_big(&sfb, wm_x, wm_y, &vsc.sp_worldmap_orb)
-                vpak_scene.vpak_blit_big(&sfb, wm_cx - 21, wm_cy - 21, &vsc.sp_compass_bezel)
 
-                // Top-right minimap stone buttons: Help (2198), Logout (2201), and XP Counter pill (2204)
+                // Top-right minimap stone buttons: Help (2198) at (+119,-5), Logout (2201) at (+140,-5)
                 if vsc.sp_btn_help.loaded ~= 0 then
-                    vpak_scene.vpak_blit_big(&sfb, mm_cx + mm_r - 32, (hud.minimap_y as i32) - 4, &vsc.sp_btn_help)
+                    local hxy: u64 = hud_help_btn_xy(&hud)
+                    vpak_scene.vpak_blit_big(&sfb, (hxy & 0xFFFFFFFF) as i32, ((hxy >> 32) & 0xFFFFFFFF) as i32, &vsc.sp_btn_help)
                 end
                 if vsc.sp_btn_logout.loaded ~= 0 then
-                    vpak_scene.vpak_blit_big(&sfb, mm_cx + mm_r - 8, (hud.minimap_y as i32) - 4, &vsc.sp_btn_logout)
+                    local lxy: u64 = hud_logout_btn_xy(&hud)
+                    vpak_scene.vpak_blit_big(&sfb, (lxy & 0xFFFFFFFF) as i32, ((lxy >> 32) & 0xFFFFFFFF) as i32, &vsc.sp_btn_logout)
                 end
+
+                // XP Counter pill (746[10]: 2204, 52x20) cleanly guarded above stone panel
                 if vsc.sp_xp_pill.loaded ~= 0 then
-                    local xpx: i32 = mm_cx - 26
-                    local xpy: i32 = mm_cy + mm_r + 6
-                    if xpx >= 2 and xpy + 20 < (sfb.h as i32) then
+                    local xpxy: u64 = hud_xp_pill_xy(&hud)
+                    local xpx: i32 = (xpxy & 0xFFFFFFFF) as i32
+                    local xpy: i32 = ((xpxy >> 32) & 0xFFFFFFFF) as i32
+                    if xpx >= 2 and xpy + 22 < (hud.panel_y as i32) then
                         vpak_scene.vpak_blit_big(&sfb, xpx, xpy, &vsc.sp_xp_pill)
                         local pw_xp: i32 = vsc.sp_xp_pill.w as i32
                         local ph_xp: i32 = vsc.sp_xp_pill.h as i32
                         if pw_xp < 32 then pw_xp = 52 end
                         if ph_xp < 14 then ph_xp = 20 end
-                        local fp_xp: *const rs578.Rs578Font = hud_font_p12(bank)
-                        if online_ready then
+                        local fp_xp: *const rs578.Rs578Font = hud_font_p11(bank)
+                        local xp_hide: bool = ui_state ~= (0 as *const uiviews.UiState) and ((ui_state.ui_flags & 1) ~= 0)
+                        if online_ready and not xp_hide then
                             local total_xp: u32 = 0
                             local xsi: usize = 0
                             while xsi < 24 do
                                 total_xp = total_xp + nc.skill_xp[xsi]
                                 xsi = xsi + 1
                             end
-                            assets.assets_draw_u32_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), total_xp, 0xFFFFE8A0)
+                            assets.assets_draw_u32_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx + 2, xpy + 2), assets.assets_pack_wh(pw_xp - 4, ph_xp - 2), total_xp, 0xFFFFE8A0)
                             local xd_row: i32 = 0
                             local xdi: usize = 0
                             while xdi < 4 do
@@ -1641,7 +1777,7 @@ region text
                                 xdi += 1
                             end
                         else
-                            assets.assets_draw_text_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx, xpy), assets.assets_pack_wh(pw_xp, ph_xp), "XP", 0xFFFFE8A0)
+                            assets.assets_draw_text_centered(&sfb, fp_xp, assets.assets_pack_xy(xpx + 2, xpy + 2), assets.assets_pack_wh(pw_xp - 4, ph_xp - 2), "XP", 0xFFFFE8A0)
                         end
                     end
                 end
@@ -1658,19 +1794,18 @@ region text
                 end
                 assets.assets_blit_sprite_circle(&sfb, comp_cx, comp_cy, &bank.sp_compass, comp_clip)
 
-                draw_hud_orb(&sfb, bank, orb_x,     base_oy,              0, hp_pk)
-                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y,     1, pry_pk)
-                draw_hud_orb(&sfb, bank, orb_x - 4, base_oy + step_y * 2, 2, run_pk)
-                draw_hud_orb(&sfb, bank, orb_x + 2, base_oy + step_y * 3, 3, spec_pk)
+                draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 0), 0 | (hp_act << 8),   hp_pk)
+                draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 1), 1 | (pry_act << 8),  pry_pk)
+                draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 2), 2 | (run_act << 8),  run_pk)
+                draw_hud_orb(&sfb, bank, hud_orb_bg_xy(&hud, 3), 3 | (spec_act << 8), spec_pk)
             else
-                local tx_orb: i32 = orb_x - orb_r - 24
-                if tx_orb < 2 then
-                    tx_orb = 2
-                end
-                local fp: *const rs578.Rs578Font = hud_font_p12(bank)
-                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb, base_oy - 8), assets.assets_pack_wh(24, 16), hp_val, 0xFFFF8080)
-                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb - 4, base_oy + step_y - 8), assets.assets_pack_wh(24, 16), pry_val, 0xFF70F0FF)
-                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(tx_orb - 4, base_oy + step_y * 2 - 8), assets.assets_pack_wh(24, 16), run_val, 0xFFFFE060)
+                local fp: *const rs578.Rs578Font = hud_font_p11(bank)
+                local o0: u64 = hud_orb_bg_xy(&hud, 0)
+                local o1: u64 = hud_orb_bg_xy(&hud, 1)
+                local o2: u64 = hud_orb_bg_xy(&hud, 2)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(((o0 & 0xFFFFFFFF) as i32) + 2, (((o0 >> 32) & 0xFFFFFFFF) as i32) + 15), assets.assets_pack_wh(24, 14), hp_val, 0xFFFF8080)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(((o1 & 0xFFFFFFFF) as i32) + 2, (((o1 >> 32) & 0xFFFFFFFF) as i32) + 15), assets.assets_pack_wh(24, 14), pry_val, 0xFF70F0FF)
+                assets.assets_draw_u32_centered(&sfb, fp, assets.assets_pack_xy(((o2 & 0xFFFFFFFF) as i32) + 2, (((o2 >> 32) & 0xFFFFFFFF) as i32) + 15), assets.assets_pack_wh(24, 14), run_val, 0xFFFFE060)
             end
         end
 
@@ -2378,11 +2513,39 @@ region text
         if ux >= hud.panel_x and ux < hud.panel_x + hud.panel_w and uy >= hud.panel_y and uy < hud.panel_y + hud.panel_h then
             return true
         end
-        local mm_left: u32 = 0
-        if hud.minimap_x > 68 then
-            mm_left = hud.minimap_x - 68
+        // Minimap disc + bezel
+        local mm_x0: i32 = (hud.minimap_x as i32) - 8
+        local mm_y0: i32 = (hud.minimap_y as i32) - 6
+        local mm_x1: i32 = ((hud.minimap_x + hud.minimap_size) as i32) + 8
+        local mm_y1: i32 = ((hud.minimap_y + hud.minimap_size) as i32) + 12
+        if px >= mm_x0 and px < mm_x1 and py >= mm_y0 and py < mm_y1 then
+            return true
         end
-        if ux >= mm_left and ux < hud.minimap_x + hud.minimap_size and uy >= hud.minimap_y and uy < hud.minimap_y + hud.minimap_size then
+        // All 4 status orbs (57x34 each)
+        local oi: u32 = 0
+        while oi < 4 do
+            local oxy: u64 = hud_orb_bg_xy(hud, oi)
+            local bx: i32 = (oxy & 0xFFFFFFFF) as i32
+            local by: i32 = ((oxy >> 32) & 0xFFFFFFFF) as i32
+            if px >= bx and px < bx + 57 and py >= by and py < by + 34 then
+                return true
+            end
+            oi += 1
+        end
+        // Help (?), Logout (X), World Map orb, XP Counter pill
+        local hxy: u64 = hud_help_btn_xy(hud)
+        local hx: i32 = (hxy & 0xFFFFFFFF) as i32
+        local hy: i32 = ((hxy >> 32) & 0xFFFFFFFF) as i32
+        if px >= hx and px < hx + 44 and py >= hy and py < hy + 22 then
+            return true
+        end
+        local xpxy: u64 = hud_xp_pill_xy(hud)
+        local xpx: i32 = (xpxy & 0xFFFFFFFF) as i32
+        local xpy: i32 = ((xpxy >> 32) & 0xFFFFFFFF) as i32
+        if xpy + 22 < (hud.panel_y as i32) and px >= xpx and px < xpx + 52 and py >= xpy and py < xpy + 20 then
+            return true
+        end
+        if point_in_compass(px, py, hud) or point_in_world_map_orb(px, py, hud) then
             return true
         end
         return false
@@ -5032,40 +5195,43 @@ region text
     end
 
     function handle_minimap_chrome_click(mx: i32, my: i32, hud: *const fb.HudLayout, pa: *PlayerAnimCtrl, chat_log: *examine_mod.ChatLog): i32
-        // Returns: 0 = not handled, 1 = handled, 2 = logout, 3 = run orb, 4 = prayer orb, 5 = spec orb
-        local mm_r: i32 = (hud.minimap_size as i32) / 2
-        local mm_cx: i32 = (hud.minimap_x as i32) + mm_r
-        local top_y: i32 = (hud.minimap_y as i32) - 4
+        // Returns: 0 = not handled, 1 = handled, 2 = logout, 3 = run orb, 4 = prayer orb, 5 = spec orb, 6 = hp orb, 7 = xp pill
+        local hxy: u64 = hud_help_btn_xy(hud)
+        local hx: i32 = (hxy & 0xFFFFFFFF) as i32
+        local hy: i32 = ((hxy >> 32) & 0xFFFFFFFF) as i32
         // Help (?) button (2198, 21x21)
-        if mx >= mm_cx + mm_r - 32 and mx < mm_cx + mm_r - 11 and my >= top_y and my < top_y + 21 then
+        if mx >= hx and mx < hx + 21 and my >= hy and my < hy + 21 then
             if chat_log ~= (0 as *examine_mod.ChatLog) then
                 examine_mod.chat_log_push(chat_log, "Controls: Arrows/MMB=Orbit, Left=Walk/Use, Right=Examine, F1-F5=Tabs.", 0xFF103070)
             end
             return 1
         end
         // Logout (X) button (2201, 21x21)
-        if mx >= mm_cx + mm_r - 8 and mx < mm_cx + mm_r + 13 and my >= top_y and my < top_y + 21 then
+        local lxy: u64 = hud_logout_btn_xy(hud)
+        local lx: i32 = (lxy & 0xFFFFFFFF) as i32
+        local ly: i32 = ((lxy >> 32) & 0xFFFFFFFF) as i32
+        if mx >= lx and mx < lx + 21 and my >= ly and my < ly + 21 then
             return 2
         end
-        // Data Orbs on left of minimap (exact geometry from draw_live_hud_details / draw_hud_orb)
-        local orb_r: i32 = mm_r / 6
-        if orb_r < 6 then orb_r = 6 end
-        local orb_x: i32 = (hud.minimap_x as i32) - orb_r - 4
-        if orb_x < orb_r + 2 then orb_x = orb_r + 2 end
-        local step_y: i32 = (hud.minimap_size as i32) / 4
-        local base_oy: i32 = (hud.minimap_y as i32) + (step_y / 2)
+        // Orb 0: Hitpoints Orb
+        local o0: u64 = hud_orb_bg_xy(hud, 0)
+        local o0x: i32 = (o0 & 0xFFFFFFFF) as i32
+        local o0y: i32 = ((o0 >> 32) & 0xFFFFFFFF) as i32
+        if mx >= o0x and mx < o0x + 57 and my >= o0y and my < o0y + 34 then
+            return 6
+        end
         // Orb 1: Prayer Orb (quick-prayer toggle)
-        local p_bgx: i32 = (orb_x - 4) - 40
-        if p_bgx < 2 then p_bgx = 2 end
-        local p_bgy: i32 = (base_oy + step_y) - 16
-        if mx >= p_bgx and mx < p_bgx + 57 and my >= p_bgy and my < p_bgy + 34 then
+        local o1: u64 = hud_orb_bg_xy(hud, 1)
+        local o1x: i32 = (o1 & 0xFFFFFFFF) as i32
+        local o1y: i32 = ((o1 >> 32) & 0xFFFFFFFF) as i32
+        if mx >= o1x and mx < o1x + 57 and my >= o1y and my < o1y + 34 then
             return 4
         end
         // Orb 2: Run Orb (walk/run toggle)
-        local r_bgx: i32 = (orb_x - 4) - 40
-        if r_bgx < 2 then r_bgx = 2 end
-        local r_bgy: i32 = (base_oy + step_y * 2) - 16
-        if mx >= r_bgx and mx < r_bgx + 57 and my >= r_bgy and my < r_bgy + 34 then
+        local o2: u64 = hud_orb_bg_xy(hud, 2)
+        local o2x: i32 = (o2 & 0xFFFFFFFF) as i32
+        local o2y: i32 = ((o2 >> 32) & 0xFFFFFFFF) as i32
+        if mx >= o2x and mx < o2x + 57 and my >= o2y and my < o2y + 34 then
             if pa.run_mode ~= 0 then
                 pa.run_mode = 0
                 if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "Run mode: Off (Walking).", 0xFF3A2814) end
@@ -5076,11 +5242,18 @@ region text
             return 3
         end
         // Orb 3: Special Attack Orb
-        local s_bgx: i32 = (orb_x + 2) - 40
-        if s_bgx < 2 then s_bgx = 2 end
-        local s_bgy: i32 = (base_oy + step_y * 3) - 16
-        if mx >= s_bgx and mx < s_bgx + 57 and my >= s_bgy and my < s_bgy + 34 then
+        local o3: u64 = hud_orb_bg_xy(hud, 3)
+        local o3x: i32 = (o3 & 0xFFFFFFFF) as i32
+        local o3y: i32 = ((o3 >> 32) & 0xFFFFFFFF) as i32
+        if mx >= o3x and mx < o3x + 57 and my >= o3y and my < o3y + 34 then
             return 5
+        end
+        // XP Counter Pill (2204, 52x20)
+        local xpxy: u64 = hud_xp_pill_xy(hud)
+        local xpx: i32 = (xpxy & 0xFFFFFFFF) as i32
+        local xpy: i32 = ((xpxy >> 32) & 0xFFFFFFFF) as i32
+        if xpy + 22 < (hud.panel_y as i32) and mx >= xpx and mx < xpx + 52 and my >= xpy and my < xpy + 20 then
+            return 7
         end
         return 0
     end
@@ -6049,7 +6222,8 @@ region text
                             elseif mm_act == 1 then
                                 // Help (?) handled
                             elseif mm_act == 3 then
-                                // Sync live Run Orb toggle into both client prediction and server run_enabled immediately
+                                // Sync live Run Orb toggle into UI, client prediction, and server run_enabled immediately
+                                ui_st.run_mode = anim_ctrl.run_mode
                                 if walk_pred.is_interact == 0 then
                                     walk_pred.run_mode = anim_ctrl.run_mode
                                     if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
@@ -6072,6 +6246,12 @@ region text
                                     nc.spec_armed = ui_st.spec_armed
                                     local _sp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_SPEC_TOGGLE, ui_st.spec_armed, 0)
                                 end
+                            elseif mm_act == 6 then
+                                if chat_log ~= (0 as *examine_mod.ChatLog) then
+                                    examine_mod.chat_log_push(chat_log, "Hitpoints orb: Eat food to restore Hitpoints.", 0xFF3A2814)
+                                end
+                            elseif mm_act == 7 then
+                                ui_st.ui_flags = ui_st.ui_flags ^ 1
                             elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then

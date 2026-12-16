@@ -57,7 +57,8 @@ export struct UiState
 	autocast_select_mode:  u8
 	spec_armed:            u8
 	spec_energy:           u8
-	_pad0:                 u16
+	run_mode:              u8
+	ui_flags:              u8
 	quest_subtab:          u8
 	guide_skill_id:        u8
 	guide_scroll:          u8
@@ -88,7 +89,8 @@ const assert(offsetof(UiState, magic_page) == 22)
 const assert(offsetof(UiState, autocast_select_mode) == 23)
 const assert(offsetof(UiState, spec_armed) == 24)
 const assert(offsetof(UiState, spec_energy) == 25)
-const assert(offsetof(UiState, _pad0) == 26)
+const assert(offsetof(UiState, run_mode) == 26)
+const assert(offsetof(UiState, ui_flags) == 27)
 const assert(offsetof(UiState, quest_subtab) == 28)
 const assert(offsetof(UiState, guide_skill_id) == 29)
 const assert(offsetof(UiState, guide_scroll) == 30)
@@ -529,7 +531,8 @@ region text
 		u.autocast_select_mode = 0
 		u.spec_armed = 0
 		u.spec_energy = 100
-		u._pad0 = 0
+		u.run_mode = 1
+		u.ui_flags = 0
 		u.quest_subtab = 0
 		u.guide_skill_id = 0
 		u.guide_scroll = 0
