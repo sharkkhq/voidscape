@@ -16,7 +16,7 @@ export const ASSET_ICON_PIXELS: usize = 896
 export const ASSET_VPAK_ICON_W: u32 = 36
 export const ASSET_VPAK_ICON_H: u32 = 32
 export const ASSET_VPAK_ICON_PIXELS: usize = 1152
-export const ASSET_BANK_ALLOC_BYTES: usize = 2097152
+export const ASSET_BANK_ALLOC_BYTES: usize = 2621440
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
@@ -80,8 +80,15 @@ export struct Rs578AssetBank
 	sp_equip_box:     rs578.Rs578Sprite
 	sp_equip_vline:   rs578.Rs578Sprite
 	sp_equip_hline:   rs578.Rs578Sprite
-	sp_equip_icons:   [11]rs578.Rs578Sprite
-	vpak_icon_ids:    *const u32
+	sp_equip_icons:      [11]rs578.Rs578Sprite
+	sp_parch_close:      rs578.Rs578Sprite
+	sp_scroll_up:        rs578.Rs578Sprite
+	sp_scroll_down:      rs578.Rs578Sprite
+	sp_scroll_thumb_top: rs578.Rs578Sprite
+	sp_scroll_thumb_mid: rs578.Rs578Sprite
+	sp_scroll_thumb_bot: rs578.Rs578Sprite
+	sp_scroll_track:     rs578.Rs578Sprite
+	vpak_icon_ids:       *const u32
 	vpak_icon_px:     *const u32
 	vpak_icon_count:  u32
 	_vpak_icon_pad:   u32

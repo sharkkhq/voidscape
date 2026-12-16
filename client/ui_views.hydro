@@ -65,7 +65,7 @@ export struct UiState
 	make_sub_tier:         u8
 	make_qty:              u8
 	make_aux:              u8
-	_pad1:                 u8
+	guide_subtab:          u8
 end
 const assert(sizeof(UiState) == 36)
 const assert(alignof(UiState) == 4)
@@ -96,7 +96,7 @@ const assert(offsetof(UiState, make_menu_kind) == 31)
 const assert(offsetof(UiState, make_sub_tier) == 32)
 const assert(offsetof(UiState, make_qty) == 33)
 const assert(offsetof(UiState, make_aux) == 34)
-const assert(offsetof(UiState, _pad1) == 35)
+const assert(offsetof(UiState, guide_subtab) == 35)
 
 // ---- Combat Command, Weapon Category & Spell Constants (mirrors net/proto.hydro, engine/sim/combat.hydro & skilling.hydro) ----
 const COMBAT_CMD_STYLE: u8        = 1
@@ -192,6 +192,47 @@ const COL_TEXT_BLUE:   u32 = 0xFF1A3A9C
 const COL_PARCHMENT:   u32 = 0xFFD8C49E
 const COL_PARCH_DARK:  u32 = 0xFF6B5438
 const COL_PARCH_INK:   u32 = 0xFF221A10
+
+const SKILL_GUIDE_VIS_ROWS: u32 = 6
+const COL_SG_INK:        u32 = 0xFF46320A
+const COL_SG_INK_SUB:    u32 = 0xFF6B4F1C
+const COL_SG_PARCH_BG:   u32 = 0xFFD9C393
+const COL_SG_PARCH_ALT:  u32 = 0xFFD0B884
+const COL_SG_PARCH_EDGE: u32 = 0xFFB89B63
+const COL_SG_PARCH_DARK: u32 = 0xFF6E5327
+const COL_SG_PARCH_OUT:  u32 = 0xFF3E2B11
+const COL_SG_WOOD_MID:   u32 = 0xFF734D25
+const COL_SG_WOOD_HI:    u32 = 0xFF9E703B
+const COL_SG_WOOD_DARK:  u32 = 0xFF3B240E
+const COL_SG_TAB_ACT:    u32 = 0xFFE9D8AE
+
+struct SkillGuideLayout
+	r:        Rect
+	hdr_x:    i32
+	hdr_y:    i32
+	hdr_w:    i32
+	hdr_h:    i32
+	main_x:   i32
+	main_y:   i32
+	main_w:   i32
+	main_h:   i32
+	list_x:   i32
+	list_y:   i32
+	list_w:   i32
+	list_h:   i32
+	sb_x:     i32
+	sb_y:     i32
+	sb_h:     i32
+	right_x:  i32
+	right_y:  i32
+	right_w:  i32
+	right_h:  i32
+	close_x:  i32
+	close_y:  i32
+	cape_x:   i32
+	cape_y:   i32
+	cape_w:   i32
+end
 
 region text
 
@@ -445,7 +486,7 @@ region text
 		u.make_sub_tier = 0
 		u.make_qty = 28
 		u.make_aux = 0
-		u._pad1 = 0
+		u.guide_subtab = 0
 	end
 
 	export function ui_weapon_category(wid: u32): u32
@@ -2231,6 +2272,7 @@ region text
 						if idx < 24 then
 							ui.guide_skill_id = idx as u8
 							ui.guide_scroll = 0
+							ui.guide_subtab = 0
 							ui.modal_kind = MODAL_SKILL_GUIDE
 							ui.use_active = 0
 							ui.use_slot = 0xFF
@@ -3186,16 +3228,551 @@ region text
 		end
 	end
 
+	function skill_guide_item_icon(sid: u32, idx: u32): u32
+		match sid
+		when 0 then // Attack
+			match idx
+			when 0 then return 1321
+			when 1 then return 1323
+			when 2 then return 1325
+			when 3 then return 1205
+			when 4 then return 1329
+			when 5 then return 1331
+			when 6 then return 1333
+			when 7 then return 14484
+			when 8 then return 4151
+			else return 1052
+			end
+		when 1 then // Defence
+			match idx
+			when 0 then return 1117
+			when 1 then return 1193
+			when 2 then return 1191
+			when 3 then return 1163
+			when 4 then return 1127
+			when 5 then return 1201
+			when 6 then return 1079
+			else return 1052
+			end
+		when 2 then // Strength
+			match idx
+			when 0 then return 1277
+			when 1 then return 1329
+			when 2 then return 1331
+			when 3 then return 1333
+			when 4 then return 14484
+			else return 1052
+			end
+		when 3 then // Hitpoints
+			match idx
+			when 0 then return 2309
+			when 1 then return 379
+			when 2 then return 385
+			else return 15272
+			end
+		when 4 then // Ranged
+			match idx
+			when 0 then return 841
+			when 1 then return 843
+			when 2 then return 1129
+			when 3 then return 849
+			when 4 then return 853
+			when 5 then return 857
+			when 6 then return 861
+			when 7 then return 9185
+			else return 1052
+			end
+		when 5 then // Prayer
+			match idx
+			when 0 then return 526
+			when 1 then return 536
+			else return 0
+			end
+		when 6 then // Magic
+			match idx
+			when 0 then return 556
+			when 1 then return 555
+			when 2 then return 557
+			when 3 then return 554
+			when 4 then return 562
+			when 5 then return 560
+			when 6 then return 561
+			when 7 then return 565
+			when 8 then return 9075
+			when 9 then return 1381
+			when 10 then return 4675
+			else return 1052
+			end
+		when 7 then // Cooking
+			match idx
+			when 0 then return 315
+			when 1 then return 2309
+			when 2 then return 333
+			when 3 then return 379
+			when 4 then return 1891
+			when 5 then return 385
+			when 6 then return 15272
+			else return 1052
+			end
+		when 8 then // Woodcutting
+			match idx
+			when 0 then return 1511
+			when 1 then return 1521
+			when 2 then return 1519
+			when 3 then return 1351
+			when 4 then return 1515
+			when 5 then return 1513
+			else return 1052
+			end
+		when 9 then // Fletching
+			match idx
+			when 0 then return 882
+			when 1 then return 841
+			when 2 then return 843
+			when 3 then return 849
+			when 4 then return 853
+			when 5 then return 857
+			when 6 then return 861
+			when 7 then return 892
+			else return 1052
+			end
+		when 10 then // Fishing
+			match idx
+			when 0 then return 317
+			when 1 then return 335
+			when 2 then return 377
+			when 3 then return 383
+			when 4 then return 15270
+			else return 1052
+			end
+		when 11 then // Firemaking
+			match idx
+			when 0 then return 590
+			when 1 then return 1511
+			when 2 then return 1521
+			when 3 then return 1519
+			when 4 then return 1515
+			when 5 then return 1513
+			else return 1052
+			end
+		when 12 then // Crafting
+			match idx
+			when 0 then return 1059
+			when 1 then return 1061
+			when 2 then return 1129
+			when 3 then return 1735
+			when 4 then return 1725
+			when 5 then return 1731
+			when 6 then return 2550
+			when 7 then return 1704
+			else return 1052
+			end
+		when 13 then // Smithing
+			match idx
+			when 0 then return 2347
+			when 1 then return 2351
+			when 2 then return 1117
+			when 3 then return 1115
+			when 4 then return 1325
+			when 5 then return 1329
+			when 6 then return 1331
+			when 7 then return 1333
+			else return 1052
+			end
+		when 14 then // Mining
+			match idx
+			when 0 then return 1265
+			when 1 then return 436
+			when 2 then return 438
+			when 3 then return 440
+			else return 1052
+			end
+		when 15 then return 1935 // Herblore
+		when 17 then return 995  // Thieving
+		when 19 then return 1965 // Farming
+		when 20 then // Runecrafting
+			match idx
+			when 0 then return 556
+			when 1 then return 558
+			when 2 then return 555
+			when 3 then return 557
+			when 4 then return 554
+			when 5 then return 562
+			when 6 then return 561
+			when 7 then return 560
+			when 8 then return 565
+			else return 1052
+			end
+		else
+			return 0
+		end
+	end
+
+	function skill_guide_matches_subtab(req_lvl: u32, subtab: u8): bool
+		if subtab == 1 then
+			return req_lvl <= 29
+		elseif subtab == 2 then
+			return req_lvl >= 30 and req_lvl <= 59
+		elseif subtab == 3 then
+			return req_lvl >= 60
+		end
+		return true
+	end
+
+	function skill_guide_filtered_count(sid: u32, subtab: u8): u32
+		local total: u32 = skill_guide_count(sid)
+		if subtab == 0 then
+			return total
+		end
+		local cnt: u32 = 0
+		local i: u32 = 0
+		local req: u32 = 1
+		local xp: u32 = 0
+		while i < total do
+			local _n: *const u8 = skill_guide_entry(sid, i, &req, &xp)
+			if skill_guide_matches_subtab(req, subtab) then
+				cnt += 1
+			end
+			i += 1
+		end
+		return cnt
+	end
+
+	function skill_guide_filtered_nth(sid: u32, subtab: u8, nth: u32): u32
+		local total: u32 = skill_guide_count(sid)
+		if subtab == 0 then
+			return nth
+		end
+		local seen: u32 = 0
+		local i: u32 = 0
+		local req: u32 = 1
+		local xp: u32 = 0
+		while i < total do
+			local _n: *const u8 = skill_guide_entry(sid, i, &req, &xp)
+			if skill_guide_matches_subtab(req, subtab) then
+				if seen == nth then
+					return i
+				end
+				seen += 1
+			end
+			i += 1
+		end
+		return total
+	end
+
+	function skill_guide_subtab_label(subtab: u32): *const u8
+		match subtab
+		when 0 then return "All Milestones"
+		when 1 then return "Levels 1-29"
+		when 2 then return "Levels 30-59"
+		else return "Levels 60-99"
+		end
+	end
+
+	function skill_guide_cluster_id(sid: u32): u32
+		if sid <= 6 then
+			return 0 // Combat (Atk, Def, Str, HP, Rng, Pry, Mag)
+		elseif sid == 8 or sid == 10 or sid == 14 or sid == 19 or sid == 21 then
+			return 1 // Gathering (WC, Fish, Mine, Farm, Hunt)
+		elseif sid == 7 or sid == 9 or sid == 11 or sid == 12 or sid == 13 or sid == 15 or sid == 20 or sid == 22 then
+			return 2 // Artisan (Cook, Fletch, FM, Craft, Smith, Herb, RC, Con)
+		end
+		return 3 // Support (Agil, Thiev, Slay, Summon)
+	end
+
+	function skill_guide_cluster_count(cid: u32): u32
+		match cid
+		when 0 then return 7
+		when 1 then return 5
+		when 2 then return 8
+		else return 4
+		end
+	end
+
+	function skill_guide_cluster_skill(cid: u32, slot: u32): u32
+		if cid == 0 then
+			match slot
+			when 0 then return 0
+			when 1 then return 2
+			when 2 then return 1
+			when 3 then return 3
+			when 4 then return 4
+			when 5 then return 5
+			else return 6
+			end
+		elseif cid == 1 then
+			match slot
+			when 0 then return 8
+			when 1 then return 10
+			when 2 then return 14
+			when 3 then return 19
+			else return 21
+			end
+		elseif cid == 2 then
+			match slot
+			when 0 then return 7
+			when 1 then return 11
+			when 2 then return 13
+			when 3 then return 12
+			when 4 then return 9
+			when 5 then return 15
+			when 6 then return 20
+			else return 22
+			end
+		end
+		match slot
+		when 0 then return 16
+		when 1 then return 17
+		when 2 then return 18
+		else return 23
+		end
+	end
+
+	export function ui_skill_guide_scroll_by(ui: *UiState, delta: i32)
+		if ui == nil then
+			return
+		end
+		local sid: u32 = ui.guide_skill_id as u32
+		if sid >= 24 then sid = 0 end
+		local total: u32 = skill_guide_filtered_count(sid, ui.guide_subtab)
+		local max_sc: i32 = 0
+		if total > SKILL_GUIDE_VIS_ROWS then
+			max_sc = (total - SKILL_GUIDE_VIS_ROWS) as i32
+		end
+		local cur: i32 = ui.guide_scroll as i32
+		if cur > max_sc then cur = max_sc end
+		cur += delta
+		if cur < 0 then
+			cur = 0
+		elseif cur > max_sc then
+			cur = max_sc
+		end
+		ui.guide_scroll = cur as u8
+	end
+
+	function skill_guide_compute_layout(hud: *const swfb.HudLayout, out: *SkillGuideLayout): bool
+		if not centered_modal_rect(hud, 512, 334, &out.r) then
+			return false
+		end
+		local r: Rect = out.r
+		out.close_x = r.x + r.w - 30
+		out.close_y = r.y + 6
+		if r.w >= 460 then
+			local rw: i32 = 142
+			if r.w < 500 then rw = 116 end
+			out.right_w = rw
+			out.right_x = r.x + r.w - rw - 11
+			out.right_y = r.y + 38
+			out.right_h = r.h - 56
+			out.main_x  = r.x + 2
+			out.main_y  = r.y + 64
+			out.main_w  = out.right_x - r.x - 6
+			out.main_h  = r.h - 68
+			out.hdr_x   = r.x + 11
+			out.hdr_y   = r.y + 6
+			out.hdr_w   = out.main_w - 18
+			out.hdr_h   = 52
+			out.cape_w  = out.close_x - (out.right_x - 4) - 4
+			if out.cape_w > 128 then out.cape_w = 128 end
+			out.cape_x  = out.close_x - out.cape_w - 4
+			out.cape_y  = r.y + 7
+		else
+			out.right_w = 0
+			out.right_x = r.x + r.w
+			out.right_y = r.y + 38
+			out.right_h = 0
+			out.main_x  = r.x + 2
+			out.main_y  = r.y + 64
+			out.main_w  = r.w - 4
+			out.main_h  = r.h - 68
+			out.hdr_x   = r.x + 6
+			out.hdr_y   = r.y + 6
+			out.hdr_w   = r.w - 42
+			out.hdr_h   = 52
+			out.cape_w  = 0
+			out.cape_x  = out.close_x
+			out.cape_y  = r.y + 7
+		end
+		out.sb_x   = out.main_x + out.main_w - 26
+		out.sb_y   = out.main_y + 10
+		out.sb_h   = out.main_h - 20
+		out.list_x = out.main_x + 12
+		out.list_y = out.sb_y
+		out.list_w = out.sb_x - out.list_x - 4
+		out.list_h = out.sb_h
+		return true
+	end
+
+	// Authentic warm RS2 unrolled parchment surface with subtle curled-paper shading
+	function draw_parchment_scroll_box(fb: *swfb.SwFb, x: i32, y: i32, w: i32, h: i32)
+		if w < 8 or h < 8 then return end
+		// Soft drop shadow (2px right/bottom)
+		swfb.draw_rect_filled(fb, x + 3, y + 3, w, h, 0xFF281C0D)
+		// Outer dark ink outline + aged bevel
+		swfb.draw_rect_filled(fb, x, y, w, h, COL_SG_PARCH_BG)
+		swfb.draw_rect_filled(fb, x + 1, y + 1, w - 2, 4, COL_SG_PARCH_EDGE)
+		swfb.draw_rect_filled(fb, x + 1, y + h - 5, w - 2, 4, COL_SG_PARCH_EDGE)
+		swfb.draw_rect_filled(fb, x + 1, y + 1, 3, h - 2, COL_SG_PARCH_EDGE)
+		swfb.draw_rect_filled(fb, x + w - 4, y + 1, 3, h - 2, COL_SG_PARCH_EDGE)
+		swfb.draw_rect_outline(fb, x + 2, y + 2, w - 4, h - 4, COL_SG_PARCH_DARK)
+		swfb.draw_rect_outline(fb, x, y, w, h, COL_SG_PARCH_OUT)
+	end
+
+	// Authentic RS2 Build 578 Interface 499 wooden scroll roller (models 20837 top & bottom)
+	function draw_scroll_roller(fb: *swfb.SwFb, x: i32, y: i32, w: i32, h: i32)
+		if w < 16 or h < 8 then return end
+		// Wooden finials at left & right ends
+		swfb.draw_rect_filled(fb, x, y + 1, 7, h - 2, COL_SG_WOOD_MID)
+		swfb.draw_rect_filled(fb, x + w - 7, y + 1, 7, h - 2, COL_SG_WOOD_MID)
+		swfb.draw_rect_outline(fb, x, y + 1, 7, h - 2, COL_SG_WOOD_DARK)
+		swfb.draw_rect_outline(fb, x + w - 7, y + 1, 7, h - 2, COL_SG_WOOD_DARK)
+		// Main cylindrical wooden barrel
+		swfb.draw_rect_filled(fb, x + 6, y, w - 12, h, COL_SG_WOOD_MID)
+		swfb.draw_rect_filled(fb, x + 7, y + 1, w - 14, 3, COL_SG_WOOD_HI)
+		swfb.draw_rect_filled(fb, x + 7, y + h - 3, w - 14, 2, COL_SG_WOOD_DARK)
+		swfb.draw_rect_outline(fb, x + 6, y, w - 12, h, COL_SG_WOOD_DARK)
+	end
+
+	// Authentic Build 578 CS2 Script 23 parchment scrollbar using real idx 8 sprites 793..798
+	function draw_parchment_scrollbar(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, lay: *const SkillGuideLayout, scroll: u32, total: u32)
+		local sb_x: i32 = lay.sb_x
+		local sb_y: i32 = lay.sb_y
+		local sb_h: i32 = lay.sb_h
+		if sb_h < 48 then return end
+		local has_sp: bool = bank ~= nil and bank.sp_scroll_up.loaded ~= 0 and bank.sp_scroll_down.loaded ~= 0 and bank.sp_scroll_track.loaded ~= 0 and bank.sp_scroll_thumb_mid.loaded ~= 0
+		local track_y: i32 = sb_y + 16
+		local track_h: i32 = sb_h - 32
+
+		// 1. Track (tile 798 BEFORE blitting opaque 794 down arrow so 5px tiling overhang is cleanly covered)
+		if has_sp then
+			local ty: i32 = track_y
+			local tend: i32 = track_y + track_h
+			while ty < tend do
+				assets.assets_blit_sprite(fb, sb_x, ty, &bank.sp_scroll_track)
+				ty += 5
+			end
+			assets.assets_blit_sprite(fb, sb_x, sb_y, &bank.sp_scroll_up)
+			assets.assets_blit_sprite(fb, sb_x, sb_y + sb_h - 16, &bank.sp_scroll_down)
+		else
+			swfb.draw_rect_filled(fb, sb_x, track_y, 16, track_h, COL_SG_PARCH_EDGE)
+			swfb.draw_rect_outline(fb, sb_x, sb_y, 16, sb_h, COL_SG_PARCH_DARK)
+			swfb.draw_rect_filled(fb, sb_x, sb_y, 16, 16, COL_SG_WOOD_MID)
+			swfb.draw_rect_outline(fb, sb_x, sb_y, 16, 16, COL_SG_WOOD_DARK)
+			swfb.draw_rect_filled(fb, sb_x, sb_y + sb_h - 16, 16, 16, COL_SG_WOOD_MID)
+			swfb.draw_rect_outline(fb, sb_x, sb_y + sb_h - 16, 16, 16, COL_SG_WOOD_DARK)
+		end
+
+		// 2. Proportional draggable-style thumb (clamped >= 14px, centered with sp.off_x)
+		local thumb_h: i32 = track_h
+		local thumb_y: i32 = track_y
+		if total > SKILL_GUIDE_VIS_ROWS then
+			thumb_h = (track_h * (SKILL_GUIDE_VIS_ROWS as i32)) / (total as i32)
+			if thumb_h < 16 then thumb_h = 16 end
+			if thumb_h > track_h then thumb_h = track_h end
+			local max_sc: i32 = (total - SKILL_GUIDE_VIS_ROWS) as i32
+			local travel: i32 = track_h - thumb_h
+			if max_sc > 0 and travel > 0 then
+				thumb_y = track_y + ((scroll as i32) * travel) / max_sc
+			end
+		end
+		if has_sp and bank.sp_scroll_thumb_top.loaded ~= 0 and bank.sp_scroll_thumb_bot.loaded ~= 0 then
+			local tx: i32 = sb_x + (bank.sp_scroll_thumb_mid.off_x as i32)
+			assets.assets_blit_sprite(fb, sb_x + (bank.sp_scroll_thumb_top.off_x as i32), thumb_y, &bank.sp_scroll_thumb_top)
+			local my: i32 = thumb_y + 5
+			local mend: i32 = thumb_y + thumb_h - 5
+			while my + 5 <= mend do
+				assets.assets_blit_sprite(fb, tx, my, &bank.sp_scroll_thumb_mid)
+				my += 5
+			end
+			if my < mend and thumb_h >= 10 then
+				assets.assets_blit_sprite(fb, tx, mend - 5, &bank.sp_scroll_thumb_mid)
+			end
+			assets.assets_blit_sprite(fb, sb_x + (bank.sp_scroll_thumb_bot.off_x as i32), mend, &bank.sp_scroll_thumb_bot)
+		else
+			swfb.draw_rect_filled(fb, sb_x + 2, thumb_y + 1, 12, thumb_h - 2, COL_SG_PARCH_DARK)
+			swfb.draw_rect_outline(fb, sb_x + 2, thumb_y + 1, 12, thumb_h - 2, COL_SG_PARCH_OUT)
+		end
+	end
+
+	function draw_skill_guide_right_scroll(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, lay: *const SkillGuideLayout, sid: u32, subtab: u8)
+		if lay.right_w <= 0 then return end
+		local rx: i32 = lay.right_x
+		local ry: i32 = lay.right_y
+		local rw: i32 = lay.right_w
+		local rh: i32 = lay.right_h
+		// Vertical parchment scroll with top & bottom wooden rollers (Interface 499:3, 499:4, 499:5)
+		draw_parchment_scroll_box(fb, rx, ry, rw, rh)
+		draw_scroll_roller(fb, rx - 6, ry - 6, rw + 12, 12)
+		draw_scroll_roller(fb, rx - 6, ry + rh - 6, rw + 12, 12)
+
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local row_x: i32 = rx + 7
+		local row_w: i32 = rw - 14
+		// 4 tier/filter tabs matching Interface 499's 17px category rows
+		local ti: u32 = 0
+		while ti < 4 do
+			local ty: i32 = ry + 11 + (ti as i32) * 18
+			local is_sel: bool = (ti as u8) == subtab
+			if is_sel then
+				swfb.draw_rect_filled(fb, row_x, ty, row_w, 16, COL_SG_TAB_ACT)
+				swfb.draw_rect_outline(fb, row_x, ty, row_w, 16, COL_SG_PARCH_DARK)
+				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), COL_SG_INK)
+			else
+				ui_text_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), COL_SG_INK_SUB)
+			end
+			ti += 1
+		end
+
+		// Divider + Related Skills quick-jump list (same RS2 skill cluster)
+		local div_y: i32 = ry + 86
+		swfb.draw_rect_filled(fb, row_x + 2, div_y, row_w - 4, 1, COL_SG_PARCH_DARK)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(row_x, div_y + 3), assets.assets_pack_wh(row_w, 14), "Related Skills", COL_SG_INK)
+
+		local cid: u32 = skill_guide_cluster_id(sid)
+		local ccnt: u32 = skill_guide_cluster_count(cid)
+		local ci: u32 = 0
+		while ci < ccnt and ci < 8 do
+			local csid: u32 = skill_guide_cluster_skill(cid, ci)
+			local cy: i32 = div_y + 20 + (ci as i32) * 20
+			if cy + 18 <= ry + rh - 10 then
+				if csid == sid then
+					swfb.draw_rect_filled(fb, row_x, cy, row_w, 18, COL_SG_TAB_ACT)
+					swfb.draw_rect_outline(fb, row_x, cy, row_w, 18, COL_SG_PARCH_DARK)
+				end
+				local tx_s: i32 = row_x + 28
+				if bank ~= nil and bank.has_hud_sprites ~= 0 and bank.sp_skill_icons[csid as usize].loaded ~= 0 then
+					local sp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[csid as usize]
+					local iw: i32 = sp.w as i32
+					local ih: i32 = sp.h as i32
+					if iw <= 28 and ih <= 28 then
+						assets.assets_blit_sprite(fb, row_x + 1 + (24 - iw) / 2, cy + (18 - ih) / 2, sp)
+					end
+				else
+					tx_s = row_x + 6
+				end
+				local tty: i32 = assets.assets_center_y(fp, cy, 18)
+				if csid == sid then
+					ui_text_bold(fb, bank, tx_s, tty, skill_full_name(csid), COL_SG_INK)
+				else
+					ui_text(fb, bank, tx_s, tty, skill_full_name(csid), COL_SG_INK_SUB)
+				end
+			end
+			ci += 1
+		end
+	end
+
 	function draw_modal_skill_guide(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
-		local r: Rect
-		if not centered_modal_rect(hud, 460, 300, &r) then
+		local lay: SkillGuideLayout
+		if not skill_guide_compute_layout(hud, &lay) then
 			return
 		end
 		local sid: u32 = 0
 		local scroll: u32 = 0
+		local subtab: u8 = 0
 		if ui ~= nil then
 			sid = ui.guide_skill_id as u32
 			scroll = ui.guide_scroll as u32
+			subtab = ui.guide_subtab
 		end
 		if sid >= 24 then sid = 0 end
 
@@ -3217,153 +3794,207 @@ region text
 		end
 
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
-		// Outer stone panel
-		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
-		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
-		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
-		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 28, r.y + 2), assets.assets_pack_wh(r.w - 56, 24), skill_guide_title(sid), COL_TEXT_GOLD)
 
-		// Close [X]
-		draw_btn(fb, r.x + r.w - 26, r.y + 5, 20, 18, COL_BTN_CRIMSON)
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
+		// 1. Header parchment scroll banner (Interface 499:1, 499:6, 499:9)
+		draw_parchment_scroll_box(fb, lay.hdr_x, lay.hdr_y, lay.hdr_w, lay.hdr_h)
+		if bank ~= nil and bank.has_hud_sprites ~= 0 and bank.sp_skill_icons[sid as usize].loaded ~= 0 then
+			local isp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[sid as usize]
+			local iy: i32 = lay.hdr_y + (lay.hdr_h - (isp.h as i32)) / 2
+			assets.assets_blit_sprite(fb, lay.hdr_x + 12, iy, isp)
+		end
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.hdr_x + 36, lay.hdr_y + 5), assets.assets_pack_wh(lay.hdr_w - 48, 22), skill_guide_title(sid), COL_SG_INK)
 
-		// Top summary strip
-		local sy: i32 = r.y + 30
-		local sh: i32 = 20
-		local ty: i32 = assets.assets_center_y(fp, sy, sh)
-		local cx: i32 = r.x + 10
-		ui_text(fb, bank, cx, ty, "Lvl: ", COL_TEXT_ORANGE)
-		cx += assets.assets_measure_text(fp, "Lvl: ")
-		ui_u32(fb, bank, cx, ty, cur_lvl, COL_TEXT_WHITE)
+		// Subtitle: Lvl X/99 | XP ... | Next ...
+		local sub_y: i32 = assets.assets_center_y(fp, lay.hdr_y + 28, 18)
+		local cx: i32 = lay.hdr_x + 42
+		ui_text(fb, bank, cx, sub_y, "Lvl ", COL_SG_INK_SUB)
+		cx += assets.assets_measure_text(fp, "Lvl ")
+		ui_u32(fb, bank, cx, sub_y, cur_lvl, COL_SG_INK)
 		cx += assets.assets_measure_u32(fp, cur_lvl)
-
-		ui_text(fb, bank, cx, ty, " | XP: ", COL_TEXT_MUTED)
-		cx += assets.assets_measure_text(fp, " | XP: ")
-		ui_u32(fb, bank, cx, ty, cur_xp, COL_TEXT_GOLD)
+		ui_text(fb, bank, cx, sub_y, "/99  |  XP: ", COL_SG_INK_SUB)
+		cx += assets.assets_measure_text(fp, "/99  |  XP: ")
+		ui_u32(fb, bank, cx, sub_y, cur_xp, COL_SG_INK)
 		cx += assets.assets_measure_u32(fp, cur_xp)
-
-		if r.w >= 340 then
-			ui_text(fb, bank, cx, ty, " | Next: ", COL_TEXT_MUTED)
-			cx += assets.assets_measure_text(fp, " | Next: ")
-			ui_u32(fb, bank, cx, ty, xp_next, COL_TEXT_CYAN)
+		if lay.hdr_w >= 290 then
+			ui_text(fb, bank, cx, sub_y, "  |  Next: ", COL_SG_INK_SUB)
+			cx += assets.assets_measure_text(fp, "  |  Next: ")
+			ui_u32(fb, bank, cx, sub_y, xp_next, COL_SG_INK)
 		end
 
-		// Scroll [<] [>] buttons
-		local btn_next_x: i32 = r.x + r.w - 10 - 22
-		local btn_prev_x: i32 = btn_next_x - 24
-		draw_btn(fb, btn_prev_x, sy + 1, 22, 18, COL_BTN_BG)
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(btn_prev_x, sy + 1), assets.assets_pack_wh(22, 18), "<", COL_TEXT_GOLD)
-		draw_btn(fb, btn_next_x, sy + 1, 22, 18, COL_BTN_BG)
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(btn_next_x, sy + 1), assets.assets_pack_wh(22, 18), ">", COL_TEXT_GOLD)
-
-		if cur_lvl >= 99 then
-			local cape_w: i32 = 104
-			local cape_x: i32 = btn_prev_x - cape_w - 6
-			if cape_x > r.x + 100 then
-				draw_btn(fb, cape_x, sy + 1, cape_w, 18, COL_BTN_ACTIVE)
-				ui_text_centered(fb, bank, assets.assets_pack_xy(cape_x, sy + 1), assets.assets_pack_wh(cape_w, 18), "Claim 99 Cape", COL_TEXT_GOLD)
+		// 2. Top-right parchment badge / "Claim 99 Cape" button (Interface 499:26..28) + Close [X] (sprite 541)
+		if lay.cape_w >= 88 then
+			if cur_lvl >= 99 then
+				draw_parchment_scroll_box(fb, lay.cape_x, lay.cape_y, lay.cape_w, 22)
+				swfb.draw_rect_outline(fb, lay.cape_x + 2, lay.cape_y + 2, lay.cape_w - 4, 18, 0xFFB8860B)
+				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 22), "Claim 99 Cape", 0xFF7A1C0A)
+			else
+				draw_parchment_scroll_box(fb, lay.cape_x, lay.cape_y, lay.cape_w, 22)
+				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 22), "Skill Guide", COL_SG_INK)
 			end
 		end
-
-		// Parchment milestone list
-		local lx: i32 = r.x + 10
-		local ly: i32 = r.y + 54
-		local lw: i32 = r.w - 20
-		local lh: i32 = r.h - 64
-		if lw < 40 or lh < 40 then
-			return
+		if bank ~= nil and bank.sp_parch_close.loaded ~= 0 then
+			assets.assets_blit_sprite(fb, lay.close_x + (bank.sp_parch_close.off_x as i32), lay.close_y, &bank.sp_parch_close)
+		else
+			draw_parchment_scroll_box(fb, lay.close_x, lay.close_y, 24, 23)
+			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.close_x, lay.close_y), assets.assets_pack_wh(24, 23), "X", 0xFF7A1610)
 		end
-		swfb.draw_rect_filled(fb, lx, ly, lw, lh, COL_PARCHMENT)
-		swfb.draw_rect_outline(fb, lx, ly, lw, lh, COL_PARCH_DARK)
 
-		local total: u32 = skill_guide_count(sid)
-		local vis_rows: u32 = 7
-		if scroll + vis_rows > total then
-			if total > vis_rows then
-				scroll = total - vis_rows
+		// 3. Main left parchment scroll body (Interface 499:2, 499:7, 499:8)
+		draw_parchment_scroll_box(fb, lay.main_x, lay.main_y, lay.main_w, lay.main_h)
+
+		local total: u32 = skill_guide_filtered_count(sid, subtab)
+		if scroll + SKILL_GUIDE_VIS_ROWS > total then
+			if total > SKILL_GUIDE_VIS_ROWS then
+				scroll = total - SKILL_GUIDE_VIS_ROWS
 			else
 				scroll = 0
 			end
 		end
-		local row_h: i32 = (lh - 8) / (vis_rows as i32)
-		if row_h < 14 then row_h = 14 end
 
-		local ri: u32 = 0
-		while ri < vis_rows and (scroll + ri) < total do
-			local ry: i32 = ly + 4 + (ri as i32) * row_h
-			if ri > 0 then
-				swfb.draw_rect_filled(fb, lx + 6, ry, lw - 12, 1, COL_PARCH_DARK)
-			end
-			local req_lvl: u32 = 1
-			local xp_hint: u32 = 0
-			local mname: *const u8 = skill_guide_entry(sid, scroll + ri, &req_lvl, &xp_hint)
-			local rty: i32 = assets.assets_center_y(fp, ry, row_h)
+		// Authentic Build 578 vertical parchment scrollbar (sprites 793..798)
+		draw_parchment_scrollbar(fb, bank, &lay, scroll, total)
 
-			local lvl_col: u32 = 0xFFA81C1C
-			if cur_lvl >= req_lvl then
-				lvl_col = 0xFF1A7A28
-			end
-			ui_text_bold(fb, bank, lx + 8, rty, "Lvl ", lvl_col)
-			local lw_px: i32 = assets.assets_measure_text(ui_font_b12(bank), "Lvl ")
-			ui_u32(fb, bank, lx + 8 + lw_px, rty, req_lvl, lvl_col)
+		// 4. Scrollable unlock rows with 36x32 3D item icons + level + title + XP hint
+		local row_h: i32 = lay.list_h / (SKILL_GUIDE_VIS_ROWS as i32)
+		if row_h < 28 then row_h = 28 end
+		local icon_wh: u64 = assets.assets_pack_wh(36, 32)
 
-			ui_text(fb, bank, lx + 64, rty, mname, COL_PARCH_INK)
-
-			if xp_hint > 0 then
-				local xpw: i32 = assets.assets_measure_u32(fp, xp_hint) + assets.assets_measure_text(fp, " XP")
-				local xpx: i32 = lx + lw - 10 - xpw
-				if xpx > lx + 120 then
-					ui_u32(fb, bank, xpx, rty, xp_hint, COL_PARCH_DARK)
-					ui_text(fb, bank, xpx + assets.assets_measure_u32(fp, xp_hint), rty, " XP", COL_PARCH_DARK)
+		if total == 0 then
+			ui_text_centered(fb, bank, assets.assets_pack_xy(lay.list_x, lay.list_y + 20), assets.assets_pack_wh(lay.list_w, 24), "No unlocks in this level range.", COL_SG_INK_SUB)
+		else
+			local ri: u32 = 0
+			while ri < SKILL_GUIDE_VIS_ROWS and (scroll + ri) < total do
+				local ry: i32 = lay.list_y + (ri as i32) * row_h
+				if (ri & 1) == 1 then
+					swfb.draw_rect_filled(fb, lay.list_x, ry, lay.list_w, row_h, COL_SG_PARCH_ALT)
 				end
+				if ri > 0 then
+					swfb.draw_rect_filled(fb, lay.list_x + 4, ry, lay.list_w - 8, 1, COL_SG_PARCH_EDGE)
+				end
+
+				local orig_idx: u32 = skill_guide_filtered_nth(sid, subtab, scroll + ri)
+				local req_lvl: u32 = 1
+				local xp_hint: u32 = 0
+				local mname: *const u8 = skill_guide_entry(sid, orig_idx, &req_lvl, &xp_hint)
+				local iid: u32 = skill_guide_item_icon(sid, orig_idx)
+
+				// 36x32 3D item icon slot (or skill icon fallback for non-item unlocks)
+				local ix: i32 = lay.list_x + 4
+				local iy: i32 = ry + (row_h - 32) / 2
+				local drew_icon: bool = false
+				if bank ~= nil and iid > 0 then
+					drew_icon = assets.assets_blit_item_icon(bank, fb, iid, ix, iy, icon_wh)
+				end
+				if not drew_icon then
+					if bank ~= nil and bank.has_hud_sprites ~= 0 and bank.sp_skill_icons[sid as usize].loaded ~= 0 then
+						local sp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[sid as usize]
+						assets.assets_blit_sprite(fb, ix + (36 - (sp.w as i32)) / 2, ry + (row_h - (sp.h as i32)) / 2, sp)
+					else
+						swfb.draw_rect_filled(fb, ix + 6, ry + (row_h - 20) / 2, 24, 20, COL_SG_PARCH_EDGE)
+						swfb.draw_rect_outline(fb, ix + 6, ry + (row_h - 20) / 2, 24, 20, COL_SG_PARCH_DARK)
+					end
+				end
+
+				// Level number (green if unlocked, dark crimson if locked)
+				local lvl_col: u32 = 0xFF8E1B16
+				if cur_lvl >= req_lvl then
+					lvl_col = 0xFF1A6B1E
+				end
+				local rty: i32 = assets.assets_center_y(fp, ry, row_h)
+				local lx_lvl: i32 = lay.list_x + 44
+				ui_u32(fb, bank, lx_lvl, rty, req_lvl, lvl_col)
+
+				// Unlock name & right-aligned XP hint
+				local tx_name: i32 = lay.list_x + 70
+				ui_text_bold(fb, bank, tx_name, rty, mname, COL_SG_INK)
+				if xp_hint > 0 then
+					local xpw: i32 = assets.assets_measure_u32(fp, xp_hint) + assets.assets_measure_text(fp, " XP")
+					local xpx: i32 = lay.list_x + lay.list_w - 6 - xpw
+					if xpx > tx_name + 88 then
+						ui_u32(fb, bank, xpx, rty, xp_hint, COL_SG_INK_SUB)
+						ui_text(fb, bank, xpx + assets.assets_measure_u32(fp, xp_hint), rty, " XP", COL_SG_INK_SUB)
+					end
+				end
+				ri += 1
 			end
-			ri += 1
 		end
+
+		// 5. Right-hand vertical parchment tab scroll with top & bottom wooden rollers
+		draw_skill_guide_right_scroll(fb, bank, &lay, sid, subtab)
 	end
 
 	function click_modal_skill_guide(hud: *const swfb.HudLayout, mx: i32, my: i32, nc: *netc.NetClient, ui: *UiState): bool
-		local r: Rect
-		if not centered_modal_rect(hud, 460, 300, &r) then
+		local lay: SkillGuideLayout
+		if not skill_guide_compute_layout(hud, &lay) then
 			ui.modal_kind = MODAL_NONE
 			return true
 		end
-		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) or pt_in_rect(mx, my, r.x + r.w - 26, r.y + 5, 20, 18) then
+		// Outside modal or Close [X] sprite (541) closes cleanly
+		if not pt_in_rect(mx, my, lay.r.x, lay.r.y, lay.r.w, lay.r.h) or pt_in_rect(mx, my, lay.close_x, lay.close_y, 26, 23) then
 			ui.modal_kind = MODAL_NONE
 			return true
 		end
+
 		local sid: u32 = ui.guide_skill_id as u32
 		if sid >= 24 then sid = 0 end
-		local total: u32 = skill_guide_count(sid)
-		local sy: i32 = r.y + 30
-		local btn_next_x: i32 = r.x + r.w - 10 - 22
-		local btn_prev_x: i32 = btn_next_x - 24
 
-		if pt_in_rect(mx, my, btn_prev_x, sy + 1, 22, 18) then
-			if ui.guide_scroll > 0 then
-				ui.guide_scroll -= 1
-			end
+		// Scrollbar up arrow, down arrow, and track page-up/page-down
+		if pt_in_rect(mx, my, lay.sb_x, lay.sb_y, 16, 16) then
+			ui_skill_guide_scroll_by(ui, -1)
 			return true
-		elseif pt_in_rect(mx, my, btn_next_x, sy + 1, 22, 18) then
-			if (ui.guide_scroll as u32) + 7 < total then
-				ui.guide_scroll += 1
+		elseif pt_in_rect(mx, my, lay.sb_x, lay.sb_y + lay.sb_h - 16, 16, 16) then
+			ui_skill_guide_scroll_by(ui, 1)
+			return true
+		elseif pt_in_rect(mx, my, lay.sb_x, lay.sb_y + 16, 16, lay.sb_h - 32) then
+			local mid_y: i32 = lay.sb_y + lay.sb_h / 2
+			if my < mid_y then
+				ui_skill_guide_scroll_by(ui, -3)
+			else
+				ui_skill_guide_scroll_by(ui, 3)
 			end
 			return true
 		end
 
+		// Top-right "Claim 99 Cape" parchment button
 		local cur_lvl: u32 = 1
 		if sid == 3 then cur_lvl = 10 end
 		if nc ~= nil and nc.skill_lvl[sid as usize] > 0 then
 			cur_lvl = nc.skill_lvl[sid as usize] as u32
 		end
-		if cur_lvl >= 99 then
-			local cape_w: i32 = 104
-			local cape_x: i32 = btn_prev_x - cape_w - 6
-			if cape_x > r.x + 100 and pt_in_rect(mx, my, cape_x, sy + 1, cape_w, 18) then
-				if is_online(nc) then
-					netc.net_client_send_make_x(nc, SKILL_MENU_SKILLCAPE, ui.guide_skill_id, 1, 0)
+		if cur_lvl >= 99 and lay.cape_w >= 88 and pt_in_rect(mx, my, lay.cape_x, lay.cape_y, lay.cape_w, 22) then
+			if is_online(nc) then
+				netc.net_client_send_make_x(nc, SKILL_MENU_SKILLCAPE, ui.guide_skill_id, 1, 0)
+			end
+			return true
+		end
+
+		// Right-hand parchment scroll tabs (4 tier filters + Related Skills quick-jump)
+		if lay.right_w > 0 and pt_in_rect(mx, my, lay.right_x, lay.right_y, lay.right_w, lay.right_h) then
+			local row_x: i32 = lay.right_x + 7
+			local row_w: i32 = lay.right_w - 14
+			local ti: u32 = 0
+			while ti < 4 do
+				local ty: i32 = lay.right_y + 11 + (ti as i32) * 18
+				if pt_in_rect(mx, my, row_x, ty, row_w, 16) then
+					ui.guide_subtab = ti as u8
+					ui.guide_scroll = 0
+					return true
 				end
-				return true
+				ti += 1
+			end
+			local div_y: i32 = lay.right_y + 86
+			local cid: u32 = skill_guide_cluster_id(sid)
+			local ccnt: u32 = skill_guide_cluster_count(cid)
+			local ci: u32 = 0
+			while ci < ccnt and ci < 8 do
+				local cy: i32 = div_y + 20 + (ci as i32) * 20
+				if cy + 18 <= lay.right_y + lay.right_h - 10 and pt_in_rect(mx, my, row_x, cy, row_w, 18) then
+					ui.guide_skill_id = skill_guide_cluster_skill(cid, ci) as u8
+					ui.guide_subtab = 0
+					ui.guide_scroll = 0
+					return true
+				end
+				ci += 1
 			end
 		end
 		return true

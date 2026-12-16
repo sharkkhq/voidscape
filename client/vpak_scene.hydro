@@ -1439,6 +1439,14 @@ region text
 			local _eqs: bool = load_sprite_chunk(arc, eq_sids[eqi], 0, &bank.sp_equip_icons[eqi])
 			eqi += 1
 		end
+		// Build 578 Interface 499 (Skill Guide) parchment close [X] & CS2 Script 23 scrollbar sprites (optional)
+		local _sg0: bool = load_sprite_chunk(arc, 541, 0, &bank.sp_parch_close)
+		local _sg1: bool = load_sprite_chunk(arc, 793, 0, &bank.sp_scroll_up)
+		local _sg2: bool = load_sprite_chunk(arc, 794, 0, &bank.sp_scroll_down)
+		local _sg3: bool = load_sprite_chunk(arc, 795, 0, &bank.sp_scroll_thumb_top)
+		local _sg4: bool = load_sprite_chunk(arc, 796, 0, &bank.sp_scroll_thumb_mid)
+		local _sg5: bool = load_sprite_chunk(arc, 797, 0, &bank.sp_scroll_thumb_bot)
+		local _sg6: bool = load_sprite_chunk(arc, 798, 0, &bank.sp_scroll_track)
 
 		// 4. Core 3D NPC, player, weapon, spell VFX, and fallback scenery models
 		if vpak_unpack_model(arc, 49838, &bank.cook_model, scratch, VPAK_SCRATCH_BYTES) then
@@ -3101,6 +3109,14 @@ region text
 			return &sc.atk_anims[slot - VPAK_ANIM_COUNT]
 		end
 		return 0 as *const skel.SkelAnim
+	end
+
+	export function vpak_anim_loaded(sc: *const VpakScene, slot: u32): bool
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 then
+			return false
+		end
+		local an: *const skel.SkelAnim = scene_anim_ptr(sc, slot as usize)
+		return an ~= (0 as *const skel.SkelAnim) and an.loaded ~= 0
 	end
 
 	// bits 0..7 = anim_slot, 8..15 = actor_kind, 16..23 = blend_q8, 24..31 = save_prev, 32..63 = time_ms.

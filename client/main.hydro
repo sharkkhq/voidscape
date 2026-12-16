@@ -2782,7 +2782,7 @@ region text
 
         if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_anims ~= 0 and vsc.player_merged ~= nil then
             local slot: u32 = anim_slot
-            if slot >= (vpak_scene.VPAK_ANIM_COUNT as u32) or vsc.anims[slot as usize].loaded == 0 then
+            if not vpak_scene.vpak_anim_loaded(vsc, slot) then
                 slot = vpak_scene.VPAK_ANIM_PLAYER_STAND
             end
             local wall_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
@@ -6402,13 +6402,9 @@ region text
                         end
                     elseif ui_st.modal_kind == uiviews.MODAL_SKILL_GUIDE then
                         if ev.a < 0 then
-                            if ui_st.guide_scroll > 0 then
-                                ui_st.guide_scroll -= 1
-                            end
+                            uiviews.ui_skill_guide_scroll_by(&ui_st, -1)
                         elseif ev.a > 0 then
-                            if ui_st.guide_scroll < 16 then
-                                ui_st.guide_scroll += 1
-                            end
+                            uiviews.ui_skill_guide_scroll_by(&ui_st, 1)
                         end
                     elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X then
                         // Lock 3D camera zoom while Bank, Grand Exchange, or Make-X modal is open
