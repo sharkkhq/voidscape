@@ -1,0 +1,23 @@
+# content/quests/sheep_shearer/quest.toml
+# Voidscape Quest Metadata: Sheep Shearer (2009 F2P)
+
+[quest]
+id = 2
+slug = "sheep_shearer"
+name = "Sheep Shearer"
+difficulty = "Novice"
+members = false
+varp_id = 179
+start_npc = 4906
+quest_points = 1
+
+[requirements]
+balls_of_wool = 5
+
+[rewards]
+quest_points = 1
+crafting_xp = 150
+coins = 60
+
+[script]
+entry = "content/quests/sheep_shearer/script.lua"

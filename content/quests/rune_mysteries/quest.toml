@@ -1,0 +1,19 @@
+# content/quests/rune_mysteries/quest.toml
+# Voidscape Quest Metadata: Rune Mysteries (2009 F2P)
+
+[quest]
+id = 4
+slug = "rune_mysteries"
+name = "Rune Mysteries"
+difficulty = "Novice"
+members = false
+varp_id = 63
+start_npc = 741
+quest_points = 1
+
+[rewards]
+quest_points = 1
+runecrafting_xp = 250
+
+[script]
+entry = "content/quests/rune_mysteries/script.lua"

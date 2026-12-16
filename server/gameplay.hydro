@@ -53,8 +53,22 @@ const assert(sizeof(ShopState) == 488)
 // ---- Canonical 2009 RS2 Quest Varps ----
 // Cook's Assistant Varp 29: 0 = not started, 1 = started, 2 = complete.
 export const VARP_COOKS_ASSISTANT: u32 = 29
+export const VARP_RUNE_MYSTERIES: u32  = 63
+export const VARP_RESTLESS_GHOST: u32  = 120
+export const VARP_QUEST_POINTS: u32    = 121
+export const VARP_SHEEP_SHEARER: u32   = 179
 
 // ---- Canonical 2009 RS2 Item IDs ----
+
+export const ITEM_SHEARS: u32           = 1735
+export const ITEM_WOOL: u32             = 1737
+export const ITEM_BALL_OF_WOOL: u32     = 1759
+export const ITEM_GHOSTSPEAK_AMULET: u32 = 552
+export const ITEM_GHOST_SKULL: u32      = 553
+export const ITEM_AIR_TALISMAN: u32     = 1438
+export const ITEM_RESEARCH_PACKAGE: u32 = 290
+export const ITEM_RESEARCH_NOTES: u32   = 291
+export const ITEM_AIR_RUNE: u32         = 556
 
 export const ITEM_COINS: u32           = 995
 export const ITEM_BRONZE_SCIMITAR: u32 = 1321
@@ -703,6 +717,7 @@ region text
 		when 1727 then return EQUIP_NECK as i32 // Amulet of magic
 		when 1731 then return EQUIP_NECK as i32 // Amulet of power
 		when 4081 then return EQUIP_NECK as i32 // Salve amulet
+		when 552 then return EQUIP_NECK as i32   // Ghostspeak amulet
 		when 10588 then return EQUIP_NECK as i32 // Salve amulet (e)
 		// Weapon (3)
 		when 1205 then return EQUIP_WEAPON as i32 // Bronze dagger
@@ -2128,6 +2143,9 @@ region text
 		out_blob.run_energy = w.players[pid].run_energy
 		out_blob.quest_points = p.quest_points
 		out_blob.cook_stage = varp.varp_get(&p.varps, VARP_COOKS_ASSISTANT) as u16
+		out_blob.sheep_stage = varp.varp_get(&p.varps, VARP_SHEEP_SHEARER) as u8
+		out_blob.ghost_stage = varp.varp_get(&p.varps, VARP_RESTLESS_GHOST) as u8
+		out_blob.rune_stage = varp.varp_get(&p.varps, VARP_RUNE_MYSTERIES) as u8
 
 		local si: u32 = 0
 		while si < types.SKILL_COUNT do
@@ -2181,7 +2199,7 @@ region text
 		if blob.x >= 64 or blob.y >= 64 or blob.plane >= 4 then
 			return false
 		end
-		if blob.cook_stage > 2 then
+		if blob.cook_stage > 2 or blob.sheep_stage > 2 or blob.ghost_stage > 5 or blob.rune_stage > 4 then
 			return false
 		end
 
@@ -2311,6 +2329,10 @@ region text
 		p.quest_points = blob.quest_points
 		varp.varp_init(&p.varps)
 		varp.varp_set(&p.varps, VARP_COOKS_ASSISTANT, blob.cook_stage as u32)
+		varp.varp_set(&p.varps, VARP_SHEEP_SHEARER, blob.sheep_stage as u32)
+		varp.varp_set(&p.varps, VARP_RESTLESS_GHOST, blob.ghost_stage as u32)
+		varp.varp_set(&p.varps, VARP_RUNE_MYSTERIES, blob.rune_stage as u32)
+		varp.varp_set(&p.varps, VARP_QUEST_POINTS, blob.quest_points as u32)
 
 		container.container_init(&p.inv, &p.inv_slots[0], container.INV_SLOTS, 0)
 		local ii: u32 = 0

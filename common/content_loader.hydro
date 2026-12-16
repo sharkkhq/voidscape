@@ -28,12 +28,16 @@ export const EQUIP_SLOT_RING: u8   = 9
 export const EQUIP_SLOT_AMMO: u8   = 10
 export const EQUIP_SLOT_NONE: u8   = 255
 
-const SCRATCH_TOTAL_BYTES: usize  = 32768
+const SCRATCH_TOTAL_BYTES: usize  = 49152
 const SCRATCH_ITEMS_OFF: u64      = 16384
 const SCRATCH_NPCS_OFF: u64       = 17920
 const SCRATCH_LUA_OFF: u64        = 18688
 const SCRATCH_REGION_LUA_OFF: u64 = 22784
-const assert(SCRATCH_REGION_LUA_OFF + (CONTENT_REGION_LUA_CAP as u64) <= (SCRATCH_TOTAL_BYTES as u64))
+const SCRATCH_SHEEP_LUA_OFF: u64  = 30976
+const SCRATCH_GHOST_LUA_OFF: u64  = 35072
+const SCRATCH_RUNE_LUA_OFF: u64   = 39168
+const QUEST_EXTRA_ARENA_BYTES: usize = 16384
+const assert(SCRATCH_RUNE_LUA_OFF + (CONTENT_LUA_CAP as u64) <= (SCRATCH_TOTAL_BYTES as u64))
 
 // ---- Public Structs ----
 
@@ -115,8 +119,12 @@ export struct ContentStore
 	cook_lua:          [4096]u8
 	lumbridge_lua_len: usize
 	lumbridge_lua:     *u8
+	quest_extra_buf:   *u8
+	sheep_lua_len:     usize
+	ghost_lua_len:     usize
+	rune_lua_len:      usize
 end
-const assert(sizeof(ContentStore) == 6496)
+const assert(sizeof(ContentStore) == 6528)
 const assert(alignof(ContentStore) == 8)
 const assert(offsetof(ContentStore, rpak_buf) == 0)
 const assert(offsetof(ContentStore, rpak_cap) == 8)
@@ -515,6 +523,12 @@ region text
 			local _ = vm.free(buf, cap)
 			return false
 		end
+		local qx_buf: *u8 = vm.alloc_rw(QUEST_EXTRA_ARENA_BYTES)
+		if qx_buf == (0 as *u8) then
+			local _1 = vm.free(reg_buf, CONTENT_REGION_LUA_CAP)
+			local _2 = vm.free(buf, cap)
+			return false
+		end
 		cs.rpak_buf = buf
 		cs.rpak_cap = cap
 		cs.rpak_len = 0
@@ -522,6 +536,10 @@ region text
 		cs.loaded = 0
 		cs.lumbridge_lua_len = 0
 		cs.lumbridge_lua = reg_buf
+		cs.quest_extra_buf = qx_buf
+		cs.sheep_lua_len = 0
+		cs.ghost_lua_len = 0
+		cs.rune_lua_len = 0
 		return true
 	end
 
@@ -536,6 +554,9 @@ region text
 		if cs.lumbridge_lua ~= (0 as *u8) then
 			local _ = vm.free(cs.lumbridge_lua, CONTENT_REGION_LUA_CAP)
 		end
+		if cs.quest_extra_buf ~= (0 as *u8) then
+			local _ = vm.free(cs.quest_extra_buf, QUEST_EXTRA_ARENA_BYTES)
+		end
 		cs.rpak_buf = 0 as *u8
 		cs.rpak_cap = 0
 		cs.rpak_len = 0
@@ -545,6 +566,10 @@ region text
 		cs.cook_lua_len = 0
 		cs.lumbridge_lua_len = 0
 		cs.lumbridge_lua = 0 as *u8
+		cs.quest_extra_buf = 0 as *u8
+		cs.sheep_lua_len = 0
+		cs.ghost_lua_len = 0
+		cs.rune_lua_len = 0
 	end
 
 	// Validates an in-memory .rpak archive, extracts & parses all required chunks into a
@@ -625,6 +650,26 @@ region text
 			end
 		end
 
+		// 5. Optional: Extract extra quest Lua scripts (chunk_id = 2 Sheep Shearer, 3 Restless Ghost, 4 Rune Mysteries)
+		local staged_sheep: *u8 = ((scratch as u64) + SCRATCH_SHEEP_LUA_OFF) as *u8
+		local staged_ghost: *u8 = ((scratch as u64) + SCRATCH_GHOST_LUA_OFF) as *u8
+		local staged_rune:  *u8 = ((scratch as u64) + SCRATCH_RUNE_LUA_OFF) as *u8
+		local sheep_raw: i64 = 0
+		local ghost_raw: i64 = 0
+		local rune_raw:  i64 = 0
+		if rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_KAHLUA_SRC, 2, &entry) then
+			sheep_raw = rpak.rpak_extract_chunk(buf, len, &entry, staged_sheep, CONTENT_LUA_CAP)
+			if sheep_raw <= 0 then local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES); return false end
+		end
+		if rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_KAHLUA_SRC, 3, &entry) then
+			ghost_raw = rpak.rpak_extract_chunk(buf, len, &entry, staged_ghost, CONTENT_LUA_CAP)
+			if ghost_raw <= 0 then local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES); return false end
+		end
+		if rpak.rpak_find_chunk(buf, len, rpak.RPAK_TYPE_KAHLUA_SRC, 4, &entry) then
+			rune_raw = rpak.rpak_extract_chunk(buf, len, &entry, staged_rune, CONTENT_LUA_CAP)
+			if rune_raw <= 0 then local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES); return false end
+		end
+
 		if cs.rpak_buf ~= (0 as *u8) and len > cs.rpak_cap then
 			local _ = vm.free(scratch, SCRATCH_TOTAL_BYTES)
 			return false
@@ -645,6 +690,31 @@ region text
 			end
 		else
 			cs.lumbridge_lua_len = 0
+		end
+		if cs.quest_extra_buf ~= (0 as *u8) then
+			local qb: u64 = cs.quest_extra_buf as u64
+			if sheep_raw > 0 then
+				smem.copy(qb as *u8, staged_sheep as *const u8, sheep_raw as usize)
+				cs.sheep_lua_len = sheep_raw as usize
+			else
+				cs.sheep_lua_len = 0
+			end
+			if ghost_raw > 0 then
+				smem.copy((qb + 4096) as *u8, staged_ghost as *const u8, ghost_raw as usize)
+				cs.ghost_lua_len = ghost_raw as usize
+			else
+				cs.ghost_lua_len = 0
+			end
+			if rune_raw > 0 then
+				smem.copy((qb + 8192) as *u8, staged_rune as *const u8, rune_raw as usize)
+				cs.rune_lua_len = rune_raw as usize
+			else
+				cs.rune_lua_len = 0
+			end
+		else
+			cs.sheep_lua_len = 0
+			cs.ghost_lua_len = 0
+			cs.rune_lua_len = 0
 		end
 
 		cs.item_count = item_cnt as u32

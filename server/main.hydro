@@ -691,6 +691,29 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		else
 			qvm_mod.quest_vm_load_file(qvm, "content/quests/cook_assistant/script.lua")
 		end
+		// Load extra F2P Lumbridge quests (Sheep Shearer, The Restless Ghost, Rune Mysteries)
+		if cs_loaded and cs.quest_extra_buf ~= (0 as *u8) then
+			local qb: u64 = cs.quest_extra_buf as u64
+			if cs.sheep_lua_len > 0 then
+				qvm_mod.quest_vm_load_named(qvm, "Q_SHEEP", 7, qb as *const u8, cs.sheep_lua_len)
+			else
+				qvm_mod.quest_vm_load_named_file(qvm, "Q_SHEEP", 7, "content/quests/sheep_shearer/script.lua")
+			end
+			if cs.ghost_lua_len > 0 then
+				qvm_mod.quest_vm_load_named(qvm, "Q_GHOST", 7, (qb + 4096) as *const u8, cs.ghost_lua_len)
+			else
+				qvm_mod.quest_vm_load_named_file(qvm, "Q_GHOST", 7, "content/quests/restless_ghost/script.lua")
+			end
+			if cs.rune_lua_len > 0 then
+				qvm_mod.quest_vm_load_named(qvm, "Q_RUNE", 6, (qb + 8192) as *const u8, cs.rune_lua_len)
+			else
+				qvm_mod.quest_vm_load_named_file(qvm, "Q_RUNE", 6, "content/quests/rune_mysteries/script.lua")
+			end
+		else
+			qvm_mod.quest_vm_load_named_file(qvm, "Q_SHEEP", 7, "content/quests/sheep_shearer/script.lua")
+			qvm_mod.quest_vm_load_named_file(qvm, "Q_GHOST", 7, "content/quests/restless_ghost/script.lua")
+			qvm_mod.quest_vm_load_named_file(qvm, "Q_RUNE", 6, "content/quests/rune_mysteries/script.lua")
+		end
 		reactor.reactor_attach_sim(r, sim, qvm)
 	else
 		reactor.reactor_attach_sim(r, sim, 0 as *qvm_mod.QuestVm)

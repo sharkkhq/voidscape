@@ -27,6 +27,12 @@ npcs_table = "content/npcs/lumbridge.toml"
 quests_root = "content/quests"
 cook_assistant_meta = "content/quests/cook_assistant/quest.toml"
 cook_assistant_script = "content/quests/cook_assistant/script.lua"
+sheep_shearer_meta = "content/quests/sheep_shearer/quest.toml"
+sheep_shearer_script = "content/quests/sheep_shearer/script.lua"
+restless_ghost_meta = "content/quests/restless_ghost/quest.toml"
+restless_ghost_script = "content/quests/restless_ghost/script.lua"
+rune_mysteries_meta = "content/quests/rune_mysteries/quest.toml"
+rune_mysteries_script = "content/quests/rune_mysteries/script.lua"
 lumbridge_script = "content/regions/lumbridge/script.lua"
 
 [paths]

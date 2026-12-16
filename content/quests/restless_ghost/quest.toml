@@ -1,0 +1,19 @@
+# content/quests/restless_ghost/quest.toml
+# Voidscape Quest Metadata: The Restless Ghost (2009 F2P)
+
+[quest]
+id = 3
+slug = "restless_ghost"
+name = "The Restless Ghost"
+difficulty = "Novice"
+members = false
+varp_id = 120
+start_npc = 456
+quest_points = 1
+
+[rewards]
+quest_points = 1
+prayer_xp = 1125
+
+[script]
+entry = "content/quests/restless_ghost/script.lua"

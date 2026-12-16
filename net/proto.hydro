@@ -101,6 +101,14 @@ export const VARP_FARM_PATCHES: u16   = 112
 export const VARP_RANDOM_EVENT: u16   = 113
 export const VARP_SKILL_UNLOCKS: u16  = 114
 
+// ---- Canonical Quest Varp IDs (S2C_VARP_UPDATE) ----
+
+export const VARP_COOKS_ASSISTANT: u16 = 29
+export const VARP_RUNE_MYSTERIES: u16  = 63
+export const VARP_RESTLESS_GHOST: u16  = 120
+export const VARP_QUEST_POINTS: u16    = 121
+export const VARP_SHEEP_SHEARER: u16   = 179
+
 // ---- Framing & AEAD Record Limits ----
 
 export const PKT_HEADER_SIZE: usize     = 4

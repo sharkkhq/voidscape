@@ -12,13 +12,13 @@ import "std/compress/lz4.asm" as lz4
 import "build/gen/common/rpak.hydro.asm" as rpak
 
 export const PACKER_MIN_WORK_BYTES: usize = 131072
-export const PACKER_CHUNK_COUNT: u32 = 10
+export const PACKER_CHUNK_COUNT: u32 = 16
 
 const RAW_BUF_CAP: usize = 32768
 const LZ4_SCRATCH_OFF: u64 = 32768
 const ARCHIVE_BUF_OFF: u64 = 36864
 const TOC_OFFSET: u64 = 64
-const DATA_START_OFF: u64 = 544
+const DATA_START_OFF: u64 = 832
 
 const assert(DATA_START_OFF == TOC_OFFSET + (PACKER_CHUNK_COUNT as u64) * 48)
 const assert(ARCHIVE_BUF_OFF == (RAW_BUF_CAP as u64) + 4096)
@@ -245,6 +245,60 @@ export function rpak_pack_content(out_path: *const u8, work_buf: *u8, work_cap: 
 	local slot9: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 432) as *rpak.RpakTocEntry
 	local meta9: u64 = ((12850 as u64) << 16) | (rpak.RPAK_TYPE_REGION_SCRIPT as u64)
 	next_off = pack_one_chunk("content/regions/lumbridge/script.lua", meta9, slot9, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 10: content/quests/sheep_shearer/quest.toml (RPAK_TYPE_QUEST_META, id=2, TOML)
+	local slot10: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 480) as *rpak.RpakTocEntry
+	local meta10: u64 = (1 << 48) | ((2 as u64) << 16) | (rpak.RPAK_TYPE_QUEST_META as u64)
+	next_off = pack_one_chunk("content/quests/sheep_shearer/quest.toml", meta10, slot10, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 11: content/quests/sheep_shearer/script.lua (RPAK_TYPE_KAHLUA_SRC, id=2, Lua)
+	local slot11: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 528) as *rpak.RpakTocEntry
+	local meta11: u64 = ((2 as u64) << 16) | (rpak.RPAK_TYPE_KAHLUA_SRC as u64)
+	next_off = pack_one_chunk("content/quests/sheep_shearer/script.lua", meta11, slot11, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 12: content/quests/restless_ghost/quest.toml (RPAK_TYPE_QUEST_META, id=3, TOML)
+	local slot12: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 576) as *rpak.RpakTocEntry
+	local meta12: u64 = (1 << 48) | ((3 as u64) << 16) | (rpak.RPAK_TYPE_QUEST_META as u64)
+	next_off = pack_one_chunk("content/quests/restless_ghost/quest.toml", meta12, slot12, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 13: content/quests/restless_ghost/script.lua (RPAK_TYPE_KAHLUA_SRC, id=3, Lua)
+	local slot13: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 624) as *rpak.RpakTocEntry
+	local meta13: u64 = ((3 as u64) << 16) | (rpak.RPAK_TYPE_KAHLUA_SRC as u64)
+	next_off = pack_one_chunk("content/quests/restless_ghost/script.lua", meta13, slot13, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 14: content/quests/rune_mysteries/quest.toml (RPAK_TYPE_QUEST_META, id=4, TOML)
+	local slot14: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 672) as *rpak.RpakTocEntry
+	local meta14: u64 = (1 << 48) | ((4 as u64) << 16) | (rpak.RPAK_TYPE_QUEST_META as u64)
+	next_off = pack_one_chunk("content/quests/rune_mysteries/quest.toml", meta14, slot14, work_buf, cur_off, archive_cap)
+	if next_off < 0 then
+		return next_off
+	end
+	cur_off = next_off as u64
+
+	// Chunk 15: content/quests/rune_mysteries/script.lua (RPAK_TYPE_KAHLUA_SRC, id=4, Lua)
+	local slot15: *rpak.RpakTocEntry = (archive_base + TOC_OFFSET + 720) as *rpak.RpakTocEntry
+	local meta15: u64 = ((4 as u64) << 16) | (rpak.RPAK_TYPE_KAHLUA_SRC as u64)
+	next_off = pack_one_chunk("content/quests/rune_mysteries/script.lua", meta15, slot15, work_buf, cur_off, archive_cap)
 	if next_off < 0 then
 		return next_off
 	end

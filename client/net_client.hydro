@@ -296,6 +296,11 @@ export struct NetClient
 	shop_item_id:          [24]u32
 	shop_stock:            [24]u32
 	shop_buy_price:        [24]u32
+	// Additional Quest Varps (Sheep Shearer 179, The Restless Ghost 120, Rune Mysteries 63, Quest Points 121)
+	sheep_stage:           u32
+	ghost_stage:           u32
+	rune_stage:            u32
+	quest_points:          u32
 end
 const assert(sizeof(NetClient) <= NET_CLIENT_ALLOC_BYTES)
 const assert(alignof(NetClient) == 8)
@@ -661,6 +666,10 @@ region text
 		smem.zero(&nc.shop_item_id[0] as *u8, 24 * 4)
 		smem.zero(&nc.shop_stock[0] as *u8, 24 * 4)
 		smem.zero(&nc.shop_buy_price[0] as *u8, 24 * 4)
+		nc.sheep_stage = 0
+		nc.ghost_stage = 0
+		nc.rune_stage = 0
+		nc.quest_points = 0
 		smem.zero(&nc.local_player as *u8, sizeof(NetEntity))
 		smem.zero(&nc.remote_players[0] as *u8, sizeof(NetEntity) * (MAX_NET_PLAYERS as usize))
 		smem.zero(&nc.npcs[0] as *u8, sizeof(NetEntity) * (MAX_NET_NPCS as usize))
@@ -1993,6 +2002,14 @@ region text
 					nc.last_varp_val = vval
 					if vid == 29 then
 						nc.cook_stage = vval
+					elseif vid == proto.VARP_SHEEP_SHEARER then
+						nc.sheep_stage = vval
+					elseif vid == proto.VARP_RESTLESS_GHOST then
+						nc.ghost_stage = vval
+					elseif vid == proto.VARP_RUNE_MYSTERIES then
+						nc.rune_stage = vval
+					elseif vid == proto.VARP_QUEST_POINTS then
+						nc.quest_points = vval
 					elseif vid == proto.VARP_COMBAT_STYLE then
 						nc.combat_style   = (vval & 7) as u8
 						nc.auto_retaliate = ((vval >> 4) & 1) as u8

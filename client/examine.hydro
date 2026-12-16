@@ -818,6 +818,12 @@ region text
 		// Crafting & Gems
 		when 1737  then return "Wool"
 		when 1759  then return "Ball of wool"
+		// Quest Items (The Restless Ghost & Rune Mysteries)
+		when 552   then return "Ghostspeak amulet"
+		when 553   then return "Ghost's skull"
+		when 1438  then return "Air talisman"
+		when 290   then return "Research package"
+		when 291   then return "Research notes"
 		when 1741  then return "Leather"
 		when 1761  then return "Soft clay"
 		when 1787  then return "Unfired pot"
@@ -930,6 +936,7 @@ region text
 		when 7409  then return "Wield"
 		when 10034 then return "Wield"
 		// Armor, Helm, Cape, Amulet, Gloves, Boots, Ring (Wear)
+		when 552   then return "Wear"
 		when 1139  then return "Wear"
 		when 1155  then return "Wear"
 		when 1153  then return "Wear"

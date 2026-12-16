@@ -5273,7 +5273,7 @@ region text
         local npc_id: u32 = npc_id_run & 0xFFFF
         local rm: u32 = (npc_id_run >> 16) & 1
         local ntype: u16 = find_online_npc_type(nc, npc_id)
-        if ntype == NPC_TYPE_COOK then
+        if ntype == NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 then
             local npk: u32 = (npc_id & 0xFFFF) | (1 << 16) | (rm << 22)
             begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
         elseif ntype == 519 or ntype == 520 or ntype == 521 then
@@ -6871,7 +6871,7 @@ region text
                                             local nop: u32 = 0
                                             if talk_sub == 2 then
                                                 nop = 2
-                                            elseif ntype == NPC_TYPE_COOK then
+                                            elseif ntype == NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 then
                                                 nop = 1
                                             end
                                             local npk: u32 = (talk_id & 0xFFFF) | (nop << 16) | ((anim_ctrl.run_mode as u32) << 22)

@@ -297,4 +297,172 @@ region text
 		return true
 	end
 
+	// Compiles & executes a named quest script module (`return { on_step = function(stage, flags) ... end }`)
+	// and stores its module table in `global_name` on the shared Kahlua ScriptDomain without disturbing Q_COOK.
+	export function quest_vm_load_named(q: *QuestVm, global_name: *const u8, gname_len: usize, src: *const u8, len: usize): bool
+		if q == (0 as *QuestVm) or global_name == (0 as *const u8) or gname_len == 0 or src == (0 as *const u8) or len == 0 or len > QUEST_SCRIPT_CAP then
+			return false
+		end
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+		local chunk_val: [2]u64
+		local chunk_ptr: *u8 = (&chunk_val[0] as u64) as *u8
+		local lerr: i32 = klua.kahlua_load_buffer(dom, src, len as u64, global_name, gname_len as u64, chunk_ptr)
+		if lerr ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+		local err: i32 = klua.kahlua_call_val(dom, chunk_ptr as *const u8, 0 as *const u8, 0, QUEST_LOAD_FUEL)
+		if err ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+		local mod_val: [2]u64
+		local mod_ptr: *u8 = (&mod_val[0] as u64) as *u8
+		if not klua.kahlua_get_result(dom, 0, mod_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(mod_ptr as *const u8) ~= klua.KAHLUA_TAG_TABLE then
+			return false
+		end
+		local tbl: *u8 = klua.kahlua_val_as_table(mod_ptr as *const u8)
+		if tbl == (0 as *u8) then
+			return false
+		end
+		local fn_val: [2]u64
+		local fn_ptr: *u8 = (&fn_val[0] as u64) as *u8
+		if not klua.kahlua_table_get_cstr(tbl, "on_step", 7, fn_ptr) then
+			return false
+		end
+		local fn_tag: u32 = klua.kahlua_val_tag(fn_ptr as *const u8)
+		if fn_tag ~= klua.KAHLUA_TAG_CLOSURE and fn_tag ~= klua.KAHLUA_TAG_NATIVE then
+			return false
+		end
+		local gerr: i32 = klua.kahlua_set_global(dom, global_name, gname_len as u64, mod_ptr as *const u8)
+		return gerr == klua.KAHLUA_ERR_OK
+	end
+
+	export function quest_vm_load_named_file(q: *QuestVm, global_name: *const u8, gname_len: usize, path: *const u8): bool
+		if q == (0 as *QuestVm) or global_name == (0 as *const u8) or path == (0 as *const u8) then
+			return false
+		end
+		local fd: i64 = osfs.open_ro(path)
+		if fd < 0 then
+			return false
+		end
+		local total: usize = 0
+		while total < QUEST_SCRIPT_CAP do
+			local n: isize = osfs.read(fd, &q.script_buf[total], QUEST_SCRIPT_CAP - total)
+			if n < 0 then
+				osfs.close(fd)
+				return false
+			end
+			if n == 0 then
+				break
+			end
+			total += n as usize
+		end
+		osfs.close(fd)
+		if total == 0 then
+			return false
+		end
+		return quest_vm_load_named(q, global_name, gname_len, &q.script_buf[0], total)
+	end
+
+	// Invokes `<global_name>.on_step(stage, flags)` with bounded fuel (100_000).
+	// `stage_flags_max` = (stage & 0xFF) | ((flags & 0xFF) << 8) | ((max_stage & 0xFF) << 16).
+	// Copies optional dialogue string into `out_msg[0..128)` (NUL-terminated) if `out_msg ~= nil`.
+	export function quest_vm_run_stage(q: *QuestVm, global_name: *const u8, gname_len: usize, stage_flags_max: u32, out: *QuestResult, out_msg: *u8): bool
+		local stage: u32     = stage_flags_max & 0xFF
+		local flags: u32     = (stage_flags_max >> 8) & 0xFF
+		local max_stage: u32 = (stage_flags_max >> 16) & 0xFF
+		if out ~= (0 as *QuestResult) then
+			out.new_stage = stage
+			out.reward_xp = 0
+			out.reward_qp = 0
+			out.ok = 0
+			out._pad[0] = 0
+			out._pad[1] = 0
+			out._pad[2] = 0
+		end
+		if out_msg ~= (0 as *u8) then
+			out_msg[0] = 0
+		end
+		if q == (0 as *QuestVm) or global_name == (0 as *const u8) or gname_len == 0 or out == (0 as *QuestResult) or max_stage == 0 then
+			return false
+		end
+		local dom: *u8 = (&q.domain_mem[0] as u64) as *u8
+		local mod_val: [2]u64
+		local mod_ptr: *u8 = (&mod_val[0] as u64) as *u8
+		if not klua.kahlua_get_global(dom, global_name, gname_len as u64, mod_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(mod_ptr as *const u8) ~= klua.KAHLUA_TAG_TABLE then
+			return false
+		end
+		local tbl: *u8 = klua.kahlua_val_as_table(mod_ptr as *const u8)
+		if tbl == (0 as *u8) then
+			return false
+		end
+		local fn_val: [2]u64
+		local fn_ptr: *u8 = (&fn_val[0] as u64) as *u8
+		if not klua.kahlua_table_get_cstr(tbl, "on_step", 7, fn_ptr) then
+			return false
+		end
+		local args: [4]u64
+		local base: u64 = &args[0] as u64
+		klua.kahlua_val_set_int(base as *u8, stage as i64)
+		klua.kahlua_val_set_int((base + 16) as *u8, flags as i64)
+		local err: i32 = klua.kahlua_call_val(dom, fn_ptr as *const u8, base as *const u8, 2, QUEST_RUN_FUEL)
+		if err ~= klua.KAHLUA_ERR_OK then
+			return false
+		end
+		local r0: [2]u64
+		local r0_ptr: *u8 = (&r0[0] as u64) as *u8
+		if not klua.kahlua_get_result(dom, 0, r0_ptr) then
+			return false
+		end
+		if klua.kahlua_val_tag(r0_ptr as *const u8) ~= klua.KAHLUA_TAG_INT then
+			return false
+		end
+		local new_stage_i: i64 = klua.kahlua_val_as_int(r0_ptr as *const u8)
+		if new_stage_i < 0 or new_stage_i > (max_stage as i64) then
+			return false
+		end
+		local new_stage: u32 = new_stage_i as u32
+		local nret: u32 = klua.kahlua_get_last_nret(dom)
+		if out_msg ~= (0 as *u8) and nret >= 2 then
+			local rm: [2]u64
+			local rm_ptr: *u8 = (&rm[0] as u64) as *u8
+			if klua.kahlua_get_result(dom, 1, rm_ptr) and klua.kahlua_val_tag(rm_ptr as *const u8) == klua.KAHLUA_TAG_STR then
+				local sptr, slen = klua.kahlua_val_as_str(rm_ptr as *const u8)
+				if sptr ~= (0 as *const u8) and slen > 0 then
+					local cp: usize = slen as usize
+					if cp > 127 then cp = 127 end
+					smem.copy(out_msg, sptr, cp)
+					out_msg[cp] = 0
+				end
+			end
+		end
+		local reward_xp: u32 = 0
+		if nret >= 3 then
+			local rx: [2]u64
+			local rx_ptr: *u8 = (&rx[0] as u64) as *u8
+			if klua.kahlua_get_result(dom, 2, rx_ptr) and klua.kahlua_val_tag(rx_ptr as *const u8) == klua.KAHLUA_TAG_INT then
+				local xp_i: i64 = klua.kahlua_val_as_int(rx_ptr as *const u8)
+				if xp_i > 200_000_000 then
+					reward_xp = 200_000_000
+				elseif xp_i > 0 then
+					reward_xp = xp_i as u32
+				end
+			end
+		end
+		local reward_qp: u32 = 0
+		if stage < max_stage and new_stage == max_stage then
+			reward_qp = 1
+		end
+		out.new_stage = new_stage
+		out.reward_xp = reward_xp
+		out.reward_qp = reward_qp
+		out.ok = 1
+		return true
+	end
+
 end

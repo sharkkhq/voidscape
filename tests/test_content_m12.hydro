@@ -117,6 +117,29 @@ region text
 		if not qvm_mod.quest_vm_run_cook(qvm, 1, true, true, true, &qres) or qres.new_stage ~= 2 or qres.reward_xp ~= 300 or qres.reward_qp ~= 1 then
 			return 17
 		end
+		// 4b. Execute Sheep Shearer, The Restless Ghost & Rune Mysteries loaded from .rpak chunks 11, 13, 15
+		if cs.quest_extra_buf == (0 as *u8) or cs.sheep_lua_len == 0 or cs.ghost_lua_len == 0 or cs.rune_lua_len == 0 then
+			return 26
+		end
+		local qb: u64 = cs.quest_extra_buf as u64
+		if not qvm_mod.quest_vm_load_named(qvm, "Q_SHEEP", 7, qb as *const u8, cs.sheep_lua_len) then return 27 end
+		if not qvm_mod.quest_vm_load_named(qvm, "Q_GHOST", 7, (qb + 4096) as *const u8, cs.ghost_lua_len) then return 28 end
+		if not qvm_mod.quest_vm_load_named(qvm, "Q_RUNE", 6, (qb + 8192) as *const u8, cs.rune_lua_len) then return 29 end
+		local qmsg: [128]u8
+		// Sheep Shearer: 0->1->2 (+150 Crafting XP, 1 QP)
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_SHEEP", 7, (0) | (0 << 8) | (2 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 1 or qmsg[0] == 0 then return 30 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_SHEEP", 7, (1) | (1 << 8) | (2 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 2 or qres.reward_xp ~= 150 or qres.reward_qp ~= 1 then return 31 end
+		// The Restless Ghost: 0->1->2->3->4->5 (+1125 Prayer XP, 1 QP)
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_GHOST", 7, (0) | (0 << 8) | (5 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 1 then return 32 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_GHOST", 7, (1) | (1 << 8) | (5 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 2 then return 33 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_GHOST", 7, (2) | (2 << 8) | (5 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 3 then return 34 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_GHOST", 7, (3) | (3 << 8) | (5 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 4 then return 35 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_GHOST", 7, (4) | (4 << 8) | (5 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 5 or qres.reward_xp ~= 1125 or qres.reward_qp ~= 1 then return 36 end
+		// Rune Mysteries: 0->1->2->3->4 (+250 Runecrafting XP, 1 QP)
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_RUNE", 6, (0) | (0 << 8) | (4 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 1 then return 37 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_RUNE", 6, (1) | (1 << 8) | (4 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 2 then return 38 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_RUNE", 6, (2) | (2 << 8) | (4 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 3 then return 39 end
+		if not qvm_mod.quest_vm_run_stage(qvm, "Q_RUNE", 6, (3) | (3 << 8) | (4 << 16), &qres, &qmsg[0]) or qres.new_stage ~= 4 or qres.reward_xp ~= 250 or qres.reward_qp ~= 1 then return 40 end
 		qvm_mod.quest_vm_destroy(qvm)
 		vm.free(q_mem, 8192)
 

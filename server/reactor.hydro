@@ -731,6 +731,21 @@ region text
 		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_COOKS_ASSISTANT as u16, cook_val) then
 			return false
 		end
+		local sheep_val: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_SHEEP_SHEARER)
+		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_SHEEP_SHEARER as u16, sheep_val) then
+			return false
+		end
+		local ghost_val: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RESTLESS_GHOST)
+		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, ghost_val) then
+			return false
+		end
+		local rune_val: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RUNE_MYSTERIES)
+		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RUNE_MYSTERIES as u16, rune_val) then
+			return false
+		end
+		if not send_varp_update(r, slot, slot_idx, gameplay.VARP_QUEST_POINTS as u16, ps.quest_points as u32) then
+			return false
+		end
 
 		if not flush_combat_varps(r, slot, slot_idx, pid) then
 			return false
@@ -1413,8 +1428,8 @@ region text
 		if r.world ~= (0 as *world.WorldState) and (npc_idx as u32) < world.MAX_NPCS then
 			ntype = r.world.npcs[npc_idx as usize].npc_type
 		end
-		if op == 1 and ntype == world.NPC_TYPE_COOK then
-			// Approach/open Cook's Assistant dialogue without advancing quest stage
+		if op == 1 and (ntype == world.NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707) then
+			// Approach/open quest NPC dialogue modal without advancing quest stage
 			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_DIALOGUE) then
 				return -1
 			end
@@ -1441,6 +1456,22 @@ region text
 			end
 		end
 		if ntype == 43 then
+			if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+				local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+				if cont.container_count(&ps.inv, gameplay.ITEM_SHEARS) >= 1 then
+					local txw: cont.ContainerTx
+					cont.tx_begin(&txw)
+					cont.tx_stage_add(&txw, &ps.inv, gameplay.ITEM_WOOL, 1, false)
+					if cont.tx_commit(&txw) then
+						if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+						if not send_chat_msg(r, slot, slot_idx, "You shear the sheep and get some wool.") then return -1 end
+					else
+						if not send_chat_msg(r, slot, slot_idx, "Your inventory is too full to hold any wool.") then return -1 end
+					end
+					if not send_chat_msg_overhead(r, slot, slot_idx, "Sheep: Baa!", 2, npc_idx as u8) then return -1 end
+					return 1
+				end
+			end
 			if not send_chat_msg_overhead(r, slot, slot_idx, "Sheep: Baa!", 2, npc_idx as u8) then
 				return -1
 			end
@@ -1478,6 +1509,7 @@ region text
 						varp_mod.varp_set(&ps.varps, gameplay.VARP_COOKS_ASSISTANT, qres.new_stage)
 						if qres.reward_qp > 0 then
 							ps.quest_points += qres.reward_qp as u16
+							varp_mod.varp_set(&ps.varps, gameplay.VARP_QUEST_POINTS, ps.quest_points as u32)
 						end
 						if removed_items then
 							local qi: u32 = 0
@@ -1490,6 +1522,11 @@ region text
 									end
 								end
 								qi += 1
+							end
+						end
+						if qres.reward_qp > 0 then
+							if not send_varp_update(r, slot, slot_idx, gameplay.VARP_QUEST_POINTS as u16, ps.quest_points as u32) then
+								return -1
 							end
 						end
 						if not send_varp_update(r, slot, slot_idx, gameplay.VARP_COOKS_ASSISTANT as u16, qres.new_stage) then
@@ -1505,6 +1542,10 @@ region text
 				end
 			end
 		elseif ntype ~= world.NPC_TYPE_COOK then
+			local qrc: i32 = try_handle_quest_npc(r, slot, slot_idx, npc_idx, ntype)
+			if qrc ~= 0 then
+				return qrc
+			end
 			// Friendly Lumbridge NPC dialogue (Kahlua region_vm first, then authentic fallback greetings)
 			local said: bool = false
 			if r.rvm ~= (0 as *region_vm.RegionVm) and r.world ~= (0 as *world.WorldState) then
@@ -1644,6 +1685,289 @@ region text
 			end
 		end
 		return 1
+	end
+
+	function quest_player_has_item_anywhere(ps: *const gameplay.PlayerSim, iid: u32): bool
+		if cont.container_count(&ps.inv, iid) >= 1 then return true end
+		if cont.container_count(&ps.equip, iid) >= 1 then return true end
+		if cont.container_count(&ps.bank, iid) >= 1 then return true end
+		return false
+	end
+
+	function quest_commit_give_item(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ps: *gameplay.PlayerSim, iid: u32, amt: u32): i32
+		local stackable: bool = (iid == gameplay.ITEM_COINS or iid == gameplay.ITEM_AIR_RUNE)
+		local tx: cont.ContainerTx
+		cont.tx_begin(&tx)
+		cont.tx_stage_add(&tx, &ps.inv, iid, amt, stackable)
+		if not cont.tx_commit(&tx) then
+			if not send_chat_msg(r, slot, slot_idx, "You need a free inventory space first.") then return -1 end
+			return 0
+		end
+		if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+		return 1
+	end
+
+	function quest_award_xp_qp(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ps: *gameplay.PlayerSim, skill_idx: u8, rxp: u32): bool
+		if rxp > 0 then
+			local nl: u8 = gameplay.sim_add_xp(r.sim, slot.pid, skill_idx as u32, rxp)
+			if not send_skill_update(r, slot, slot_idx, skill_idx, nl, ps.xp[skill_idx as usize]) then
+				return false
+			end
+		end
+		ps.quest_points += 1
+		varp_mod.varp_set(&ps.varps, gameplay.VARP_QUEST_POINTS, ps.quest_points as u32)
+		return send_varp_update(r, slot, slot_idx, gameplay.VARP_QUEST_POINTS as u16, ps.quest_points as u32)
+	end
+
+	// Runs Kahlua quest scripts for Sheep Shearer (4906), The Restless Ghost (456, 2244), and Rune Mysteries (741, 4707, 2244).
+	// Returns 1 if handled, 0 to fall through to standard NPC dialogue, -1 on transport error.
+	function try_handle_quest_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, ntype: u16): i32
+		if r.sim == (0 as *gameplay.SimWorld) or r.qvm == (0 as *qvm_mod.QuestVm) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 0
+		end
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		local qres: qvm_mod.QuestResult
+		local qmsg: [128]u8
+		local tx: cont.ContainerTx
+
+		// 1. Sheep Shearer — Wilfred (4906)
+		if ntype == 4906 then
+			local st: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_SHEEP_SHEARER)
+			local has_wool: u32 = 0
+			if cont.container_count(&ps.inv, gameplay.ITEM_BALL_OF_WOOL) >= 5 then has_wool = 1 end
+			local pk: u32 = (st & 0xFF) | (has_wool << 8) | (2 << 16)
+			if not qvm_mod.quest_vm_run_stage(r.qvm, "Q_SHEEP", 7, pk, &qres, &qmsg[0]) or qres.ok == 0 then
+				return 0
+			end
+			if st < 2 and qres.new_stage == 2 then
+				cont.tx_begin(&tx)
+				cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_BALL_OF_WOOL, 5)
+				cont.tx_stage_add(&tx, &ps.inv, gameplay.ITEM_COINS, 60, true)
+				if not cont.tx_commit(&tx) then
+					if not send_chat_msg(r, slot, slot_idx, "Make space in your inventory for your reward.") then return -1 end
+					return 1
+				end
+				if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+				varp_mod.varp_set(&ps.varps, gameplay.VARP_SHEEP_SHEARER, 2)
+				if not send_varp_update(r, slot, slot_idx, gameplay.VARP_SHEEP_SHEARER as u16, 2) then return -1 end
+				if not quest_award_xp_qp(r, slot, slot_idx, ps, 12, qres.reward_xp) then return -1 end
+				if not send_chat_msg(r, slot, slot_idx, "Quest complete! You completed Sheep Shearer! (+150 Crafting XP, 60 coins, 1 QP)") then return -1 end
+			elseif qres.new_stage ~= st then
+				varp_mod.varp_set(&ps.varps, gameplay.VARP_SHEEP_SHEARER, qres.new_stage)
+				if not send_varp_update(r, slot, slot_idx, gameplay.VARP_SHEEP_SHEARER as u16, qres.new_stage) then return -1 end
+			end
+			if qmsg[0] ~= 0 then
+				if not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+			end
+			return 1
+		end
+
+		// 2. The Restless Ghost — Father Aereck (456)
+		if ntype == 456 then
+			local gst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RESTLESS_GHOST)
+			local pk: u32 = (gst & 0xFF) | (0 << 8) | (5 << 16)
+			if not qvm_mod.quest_vm_run_stage(r.qvm, "Q_GHOST", 7, pk, &qres, &qmsg[0]) or qres.ok == 0 then
+				return 0
+			end
+			if gst == 4 and qres.new_stage == 5 then
+				if cont.container_count(&ps.inv, gameplay.ITEM_GHOST_SKULL) < 1 then
+					if not send_chat_msg_overhead(r, slot, slot_idx, "Bring me the ghost's skull or place it on the churchyard grave!", 2, npc_idx as u8) then return -1 end
+					return 1
+				end
+				cont.tx_begin(&tx)
+				cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_GHOST_SKULL, 1)
+				if not cont.tx_commit(&tx) then return 1 end
+				if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+				varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, 5)
+				if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, 5) then return -1 end
+				if not quest_award_xp_qp(r, slot, slot_idx, ps, 5, qres.reward_xp) then return -1 end
+				if not send_chat_msg(r, slot, slot_idx, "Quest complete! You completed The Restless Ghost! (+1,125 Prayer XP, 1 QP)") then return -1 end
+			elseif qres.new_stage ~= gst then
+				varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, qres.new_stage)
+				if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, qres.new_stage) then return -1 end
+			end
+			if qmsg[0] ~= 0 then
+				if not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+			end
+			return 1
+		end
+
+		// 3. Rune Mysteries — Duke Horacio (741)
+		if ntype == 741 then
+			local rst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RUNE_MYSTERIES)
+			if rst == 1 and not quest_player_has_item_anywhere(ps, gameplay.ITEM_AIR_TALISMAN) then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_AIR_TALISMAN, 1)
+				if grc < 0 then return -1 end
+				if grc > 0 then
+					if not send_chat_msg_overhead(r, slot, slot_idx, "Here is another Air talisman. Take it to Mikasi in the courtyard.", 2, npc_idx as u8) then return -1 end
+				end
+				return 1
+			end
+			local pk: u32 = (rst & 0xFF) | (0 << 8) | (4 << 16)
+			if not qvm_mod.quest_vm_run_stage(r.qvm, "Q_RUNE", 6, pk, &qres, &qmsg[0]) or qres.ok == 0 then
+				return 0
+			end
+			if rst == 0 and qres.new_stage == 1 then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_AIR_TALISMAN, 1)
+				if grc < 0 then return -1 end
+				if grc == 0 then return 1 end
+				varp_mod.varp_set(&ps.varps, gameplay.VARP_RUNE_MYSTERIES, 1)
+				if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RUNE_MYSTERIES as u16, 1) then return -1 end
+			end
+			if qmsg[0] ~= 0 then
+				if not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+			end
+			return 1
+		end
+
+		// 4. Rune Mysteries — Mikasi (4707, Talk-to; op=2 stays Magic Shop!)
+		if ntype == 4707 then
+			local rst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RUNE_MYSTERIES)
+			if rst == 1 and cont.container_count(&ps.inv, gameplay.ITEM_AIR_TALISMAN) >= 1 then
+				local pk: u32 = (1) | (1 << 8) | (4 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_RUNE", 6, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 2 then
+					cont.tx_begin(&tx)
+					cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_AIR_TALISMAN, 1)
+					cont.tx_stage_add(&tx, &ps.inv, gameplay.ITEM_RESEARCH_PACKAGE, 1, false)
+					if cont.tx_commit(&tx) then
+						if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+						varp_mod.varp_set(&ps.varps, gameplay.VARP_RUNE_MYSTERIES, 2)
+						if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RUNE_MYSTERIES as u16, 2) then return -1 end
+						if qmsg[0] ~= 0 and not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+						return 1
+					end
+				end
+			elseif rst == 2 and not quest_player_has_item_anywhere(ps, gameplay.ITEM_RESEARCH_PACKAGE) then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_RESEARCH_PACKAGE, 1)
+				if grc < 0 then return -1 end
+				if grc > 0 and not send_chat_msg_overhead(r, slot, slot_idx, "Here is a replacement Research package for the Lumbridge Sage.", 2, npc_idx as u8) then return -1 end
+				return 1
+			elseif rst == 3 and cont.container_count(&ps.inv, gameplay.ITEM_RESEARCH_NOTES) >= 1 then
+				local pk: u32 = (3) | (3 << 8) | (4 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_RUNE", 6, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 4 then
+					cont.tx_begin(&tx)
+					cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_RESEARCH_NOTES, 1)
+					cont.tx_stage_add(&tx, &ps.inv, gameplay.ITEM_AIR_TALISMAN, 1, false)
+					cont.tx_stage_add(&tx, &ps.inv, gameplay.ITEM_AIR_RUNE, 10, true)
+					if not cont.tx_commit(&tx) then
+						if not send_chat_msg(r, slot, slot_idx, "Make 1 free inventory space for your Runecrafting reward.") then return -1 end
+						return 1
+					end
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+					varp_mod.varp_set(&ps.varps, gameplay.VARP_RUNE_MYSTERIES, 4)
+					if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RUNE_MYSTERIES as u16, 4) then return -1 end
+					if not quest_award_xp_qp(r, slot, slot_idx, ps, 20, qres.reward_xp) then return -1 end
+					if qmsg[0] ~= 0 and not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+					if not send_chat_msg(r, slot, slot_idx, "Quest complete! You completed Rune Mysteries! (+250 Runecrafting XP, Air talisman, 10 Air runes, 1 QP)") then return -1 end
+					return 1
+				end
+			end
+			return 0
+		end
+
+		// 5. Lumbridge Sage (2244) — Priority: Rune Mysteries (stage 2/3) then The Restless Ghost (stage 1..4)
+		if ntype == 2244 then
+			local rst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RUNE_MYSTERIES)
+			if rst == 2 and cont.container_count(&ps.inv, gameplay.ITEM_RESEARCH_PACKAGE) >= 1 then
+				local pk: u32 = (2) | (2 << 8) | (4 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_RUNE", 6, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 3 then
+					cont.tx_begin(&tx)
+					cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_RESEARCH_PACKAGE, 1)
+					cont.tx_stage_add(&tx, &ps.inv, gameplay.ITEM_RESEARCH_NOTES, 1, false)
+					if cont.tx_commit(&tx) then
+						if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+						varp_mod.varp_set(&ps.varps, gameplay.VARP_RUNE_MYSTERIES, 3)
+						if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RUNE_MYSTERIES as u16, 3) then return -1 end
+						if qmsg[0] ~= 0 and not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+						return 1
+					end
+				end
+			elseif rst == 3 and not quest_player_has_item_anywhere(ps, gameplay.ITEM_RESEARCH_NOTES) then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_RESEARCH_NOTES, 1)
+				if grc < 0 then return -1 end
+				if grc > 0 and not send_chat_msg_overhead(r, slot, slot_idx, "Here is another copy of my Research notes for Mikasi.", 2, npc_idx as u8) then return -1 end
+				return 1
+			end
+			local gst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RESTLESS_GHOST)
+			if gst == 1 then
+				local pk: u32 = (1) | (1 << 8) | (5 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_GHOST", 7, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 2 then
+					local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_GHOSTSPEAK_AMULET, 1)
+					if grc < 0 then return -1 end
+					if grc == 0 then return 1 end
+					varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, 2)
+					if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, 2) then return -1 end
+					if qmsg[0] ~= 0 and not send_chat_msg_overhead(r, slot, slot_idx, &qmsg[0], 2, npc_idx as u8) then return -1 end
+					return 1
+				end
+			elseif gst >= 2 and gst < 5 and not quest_player_has_item_anywhere(ps, gameplay.ITEM_GHOSTSPEAK_AMULET) then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_GHOSTSPEAK_AMULET, 1)
+				if grc < 0 then return -1 end
+				if grc > 0 and not send_chat_msg_overhead(r, slot, slot_idx, "Here is another Ghostspeak amulet. Try not to lose it!", 2, npc_idx as u8) then return -1 end
+				return 1
+			end
+		end
+
+		return 0
+	end
+
+	// Handles quest scenery interactions (The Restless Ghost gravestones 37005/37006, altar 36972, crate 21806).
+	function try_handle_quest_loc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32): i32
+		if r.sim == (0 as *gameplay.SimWorld) or r.qvm == (0 as *qvm_mod.QuestVm) or slot.pid == 0 or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 0
+		end
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		local gst: u32 = varp_mod.varp_get(&ps.varps, gameplay.VARP_RESTLESS_GHOST)
+		local qres: qvm_mod.QuestResult
+		local qmsg: [128]u8
+
+		if obj_id == 37005 or obj_id == 37006 then
+			if gst == 2 then
+				local has_ammy: bool = cont.container_count(&ps.inv, gameplay.ITEM_GHOSTSPEAK_AMULET) >= 1 or cont.container_count(&ps.equip, gameplay.ITEM_GHOSTSPEAK_AMULET) >= 1
+				if not has_ammy then
+					if not send_chat_msg(r, slot, slot_idx, "You hear eerie wailing, but cannot understand it without a Ghostspeak amulet.") then return -1 end
+					return 1
+				end
+				local pk: u32 = (2) | (2 << 8) | (5 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_GHOST", 7, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 3 then
+					varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, 3)
+					if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, 3) then return -1 end
+					if qmsg[0] ~= 0 and not send_chat_msg(r, slot, slot_idx, &qmsg[0]) then return -1 end
+					return 1
+				end
+			elseif gst == 4 and cont.container_count(&ps.inv, gameplay.ITEM_GHOST_SKULL) >= 1 then
+				local pk: u32 = (4) | (4 << 8) | (5 << 16)
+				if qvm_mod.quest_vm_run_stage(r.qvm, "Q_GHOST", 7, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 5 then
+					local tx: cont.ContainerTx
+					cont.tx_begin(&tx)
+					cont.tx_stage_remove(&tx, &ps.inv, gameplay.ITEM_GHOST_SKULL, 1)
+					if cont.tx_commit(&tx) then
+						if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+						varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, 5)
+						if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, 5) then return -1 end
+						if not quest_award_xp_qp(r, slot, slot_idx, ps, 5, qres.reward_xp) then return -1 end
+						if qmsg[0] ~= 0 and not send_chat_msg(r, slot, slot_idx, &qmsg[0]) then return -1 end
+						if not send_chat_msg(r, slot, slot_idx, "Quest complete! You completed The Restless Ghost! (+1,125 Prayer XP, 1 QP)") then return -1 end
+						return 1
+					end
+				end
+			end
+			return 0
+		elseif (obj_id == 36972 or obj_id == 21806) and gst == 3 then
+			local pk: u32 = (3) | (3 << 8) | (5 << 16)
+			if qvm_mod.quest_vm_run_stage(r.qvm, "Q_GHOST", 7, pk, &qres, &qmsg[0]) and qres.ok ~= 0 and qres.new_stage == 4 then
+				local grc: i32 = quest_commit_give_item(r, slot, slot_idx, ps, gameplay.ITEM_GHOST_SKULL, 1)
+				if grc < 0 then return -1 end
+				if grc > 0 then
+					varp_mod.varp_set(&ps.varps, gameplay.VARP_RESTLESS_GHOST, 4)
+					if not send_varp_update(r, slot, slot_idx, gameplay.VARP_RESTLESS_GHOST as u16, 4) then return -1 end
+					if qmsg[0] ~= 0 and not send_chat_msg(r, slot, slot_idx, &qmsg[0]) then return -1 end
+				end
+				// For Church Altar (36972), return 0 so normal prayer recharge also still runs!
+				if obj_id == 21806 then return 1 end
+			end
+		end
+		return 0
 	end
 
 	function resolve_npc_shop_id(r: *const Reactor, ntype: u16, op: u8): i32
@@ -2003,6 +2327,12 @@ region text
 		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
 		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
 		local xy_pl: u32 = (p.x as u32) | ((p.y as u32) << 8) | ((p.plane as u32) << 16)
+
+		// 0. Quest scenery interactions (The Restless Ghost gravestones / altar / castle crate)
+		local qlrc: i32 = try_handle_quest_loc(r, slot, slot_idx, obj_id)
+		if qlrc ~= 0 then
+			return qlrc
+		end
 
 		// 1. Trees -> Woodcutting
 		if obj_id == 1276 or obj_id == 1278 or obj_id == 1281 or obj_id == 1282 or obj_id == 1286 or obj_id == 1289
@@ -3528,6 +3858,12 @@ region text
 						r.cs.cook_lua_len = prev_len
 						qvm_mod.quest_vm_load_buf(r.qvm, &r.cs.cook_lua[0], prev_len)
 					end
+				end
+				if r.cs.quest_extra_buf ~= (0 as *u8) then
+					local qb: u64 = r.cs.quest_extra_buf as u64
+					if r.cs.sheep_lua_len > 0 then qvm_mod.quest_vm_load_named(r.qvm, "Q_SHEEP", 7, qb as *const u8, r.cs.sheep_lua_len) end
+					if r.cs.ghost_lua_len > 0 then qvm_mod.quest_vm_load_named(r.qvm, "Q_GHOST", 7, (qb + 4096) as *const u8, r.cs.ghost_lua_len) end
+					if r.cs.rune_lua_len > 0 then qvm_mod.quest_vm_load_named(r.qvm, "Q_RUNE", 6, (qb + 8192) as *const u8, r.cs.rune_lua_len) end
 				end
 			end
 			if r.rvm ~= (0 as *region_vm.RegionVm) and r.cs.lumbridge_lua ~= (0 as *u8) and r.cs.lumbridge_lua_len > 0 then
