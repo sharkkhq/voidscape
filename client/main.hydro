@@ -2402,8 +2402,12 @@ region text
         if found_n == 0 and not has_ent_hit then
             return false
         end
-        local nx: f32 = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, ws.now_ns)
-        local nz: f32 = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, ws.now_ns)
+        local nx: f32 = ws.player_x
+        local nz: f32 = ws.player_z
+        if kind ~= 0 then
+            nx = netc.net_client_interp_f32(ent.prev_x, ent.curr_x, ent.step_tick_ns, ws.now_ns)
+            nz = netc.net_client_interp_f32(ent.prev_y, ent.curr_y, ent.step_tick_ns, ws.now_ns)
+        end
         if nx < 0.0 or nz < 0.0 then
             return false
         end
@@ -2514,20 +2518,23 @@ region text
         local nx: f32 = nc.hitsplat_x
         local nz: f32 = nc.hitsplat_z
         if nc.hitsplat_kind == 1 then
+            local found_npc: bool = false
             ni = 0
             while ni < netc.MAX_NET_NPCS do
                 if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].entity_id as u8) == nc.hitsplat_npc then
                     nx = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
                     nz = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
+                    found_npc = true
                     break
                 end
                 ni = ni + 1
             end
-        elseif nc.hitsplat_kind == 0 then
-            if nc.local_player.active ~= 0 then
-                nx = netc.net_client_interp_f32(nc.local_player.prev_x, nc.local_player.curr_x, nc.local_player.step_tick_ns, ws.now_ns)
-                nz = netc.net_client_interp_f32(nc.local_player.prev_y, nc.local_player.curr_y, nc.local_player.step_tick_ns, ws.now_ns)
+            if not found_npc then
+                return
             end
+        elseif nc.hitsplat_kind == 0 then
+            nx = ws.player_x
+            nz = ws.player_z
         end
         if nx < 0.0 or nz < 0.0 then
             return

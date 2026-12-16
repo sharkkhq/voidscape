@@ -2057,7 +2057,7 @@ region text
 					nc.hitsplat_npc = tidx
 					nc.hitsplat_kind = tkind
 					nc.hitsplat_active = 1
-					nc.hitsplat_until_ns = now_ns + 1_800_000_000
+					nc.hitsplat_until_ns = now_ns + 1_600_000_000
 					nc.hitsplat_x = -1.0
 					nc.hitsplat_z = -1.0
 					nc.hitsplat_hp_max = hp_max
@@ -2122,6 +2122,22 @@ region text
 							end
 						else
 							nc.hitsplat_active = 0
+							local rpi: u32 = 0
+							while rpi < MAX_NET_PLAYERS do
+								if nc.remote_players[rpi as usize].active ~= 0 and nc.remote_players[rpi as usize].entity_id == (tidx as u16) then
+									nc.remote_players[rpi as usize].hit_dmg = hit_dmg
+									nc.remote_players[rpi as usize].hit_hp = hit_hp
+									nc.remote_players[rpi as usize].hit_max = hp_max
+									nc.remote_players[rpi as usize].hit_active = 1
+									nc.remote_players[rpi as usize].hit_until_ns = now_ns + 1_600_000_000
+									if hit_hp == 0 then
+										nc.remote_players[rpi as usize].anim_kind = 2
+										nc.remote_players[rpi as usize].anim_start_ns = now_ns
+									end
+									break
+								end
+								rpi += 1
+							end
 						end
 						if (src_pk & 0x80) ~= 0 then
 							local atk_id: u16 = (src_pk & 0x3F) as u16
@@ -2191,7 +2207,7 @@ region text
 							nc.hitsplat_npc      = (hx.target_idx & 0xFF) as u8
 							nc.hitsplat_kind     = hx.target_kind
 							nc.hitsplat_active   = 1
-							nc.hitsplat_until_ns = now_ns + 1_800_000_000
+							nc.hitsplat_until_ns = now_ns + 1_600_000_000
 							nc.hitsplat_x        = -1.0
 							nc.hitsplat_z        = -1.0
 							nc.hitsplat_hp_max   = hp_max
