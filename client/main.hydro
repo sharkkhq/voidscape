@@ -645,15 +645,22 @@ region text
                     examine_mod.chat_log_push(chat_log, "Display: Windowed mode.", 0xFF103070)
                 end
             end
-        elseif kind == uiviews.UI_ACT_SET_RES and chat_log ~= (0 as *examine_mod.ChatLog) then
-            match ui_st.res_preset
-            when 1 then examine_mod.chat_log_push(chat_log, "Resolution: 765x503 (Classic Fixed).", 0xFF103070)
-            when 2 then examine_mod.chat_log_push(chat_log, "Resolution: 800x600.", 0xFF103070)
-            when 3 then examine_mod.chat_log_push(chat_log, "Resolution: 1024x768.", 0xFF103070)
-            when 4 then examine_mod.chat_log_push(chat_log, "Resolution: 1280x720.", 0xFF103070)
-            when 5 then examine_mod.chat_log_push(chat_log, "Resolution: 1600x900.", 0xFF103070)
-            when 6 then examine_mod.chat_log_push(chat_log, "Resolution: 1920x1080.", 0xFF103070)
-            else examine_mod.chat_log_push(chat_log, "Resolution: Auto (Window).", 0xFF103070)
+        elseif kind == uiviews.UI_ACT_SET_RES then
+            local pw: u32 = 0
+            local ph: u32 = 0
+            if uiviews.ui_res_preset_wh(ui_st.res_preset, &pw, &ph) then
+                local _rsz: i64 = win.op(window, wabi.WIN_OP_SET_SIZE, (pw as u64) | ((ph as u64) << 32))
+            end
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                match ui_st.res_preset
+                when 1 then examine_mod.chat_log_push(chat_log, "Resolution: 765x503 (Classic Fixed).", 0xFF103070)
+                when 2 then examine_mod.chat_log_push(chat_log, "Resolution: 800x600.", 0xFF103070)
+                when 3 then examine_mod.chat_log_push(chat_log, "Resolution: 1024x768.", 0xFF103070)
+                when 4 then examine_mod.chat_log_push(chat_log, "Resolution: 1280x720.", 0xFF103070)
+                when 5 then examine_mod.chat_log_push(chat_log, "Resolution: 1600x900.", 0xFF103070)
+                when 6 then examine_mod.chat_log_push(chat_log, "Resolution: 1920x1080.", 0xFF103070)
+                else examine_mod.chat_log_push(chat_log, "Resolution: Auto (Window).", 0xFF103070)
+                end
             end
         end
     end
