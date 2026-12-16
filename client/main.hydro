@@ -1581,7 +1581,7 @@ region text
                                     if (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
                                         col = 0xFF285898
                                     elseif (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
-                                        col = 0xFF7A7265
+                                        col = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &bank.palette, tidx)
                                     elseif ov > 0 then
                                         local orgb: u32 = bank.palette.overlay_rgb[ov as usize]
                                         if orgb ~= 0 then
@@ -2492,10 +2492,13 @@ region text
                             tw = 1
                         end
                         local tidx: usize = row_base | (tx as usize)
+                        local flags_w: u8 = chunk.tiles[tidx].flags
                         local ov: u8 = chunk.tiles[tidx].overlay_id
                         local ul: u8 = chunk.tiles[tidx].underlay_id
                         local tcol: u32 = 0xFF3E6A30
-                        if ov > 0 and ws.assets.palette.overlay_rgb[ov as usize] ~= 0 then
+                        if (flags_w & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+                            tcol = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &ws.assets.palette, tidx)
+                        elseif ov > 0 and ws.assets.palette.overlay_rgb[ov as usize] ~= 0 then
                             tcol = ws.assets.palette.overlay_rgb[ov as usize] | 0xFF000000
                         elseif ul > 0 and ws.assets.palette.underlay_rgb[ul as usize] ~= 0 then
                             tcol = ws.assets.palette.underlay_rgb[ul as usize] | 0xFF000000
@@ -4972,6 +4975,27 @@ region text
         return nsz
     end
 
+    function begin_online_cast_spell_on_npc(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, spell_npc_rm: u64, now_ns: u64)
+        local spell_id: u16 = (spell_npc_rm & 0xFFFF) as u16
+        local npc_id: u32   = ((spell_npc_rm >> 16) & 0xFFFF) as u32
+        local rm: u32       = ((spell_npc_rm >> 32) & 1) as u32
+        local _cs: bool = netc.net_client_send_cast_spell(nc, spell_id, npc_id as u16)
+        local cnx: u32 = 0
+        local cnz: u32 = 0
+        if resolve_online_entity_tile(nc as *const netc.NetClient, terr_mod.PICK_NPC, npc_id, &cnx, &cnz) then
+            local ccg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
+            if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
+                ccg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
+            end
+            local crng: u32 = wpred.walk_pred_pack_range_code(10) & 7
+            local cnsz: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc, npc_id)
+            local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | ((cnsz & 15) << 16) | (rm << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
+            local _cok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, ccg, pm.x, pm.z, cnpc_pk)
+            wpred.walk_pred_set_start_ns(pred, now_ns)
+            turn_toward_pred(pred as *const wpred.WalkPredState, pm, (cnx as f32) + 0.5, (cnz as f32) + 0.5)
+        end
+    end
+
     function loc_allows_same_tile_client(obj_id: u32): u32
         if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return 1 end
         if obj_id >= 36773 and obj_id <= 36778 then return 1 end
@@ -6746,22 +6770,9 @@ region text
                                             click_cross.kind = 1 // Yellow cross for non-attack interactions (Talk-to, Bank, etc.)
                                         end
                                         if ui_st.cast_spell_id ~= 0 and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32 and atk_npc then
-                                            local _cs: bool = netc.net_client_send_cast_spell(nc, ui_st.cast_spell_id, (peid & 0xFFFF) as u16)
-                                            local cnx: u32 = 0
-                                            local cnz: u32 = 0
-                                            if resolve_online_entity_tile(nc as *const netc.NetClient, terr_mod.PICK_NPC, peid, &cnx, &cnz) then
-                                                local ccg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
-                                                if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_coll ~= 0 then
-                                                    ccg = vpak_scene.vpak_scene_coll_plane(vsc as *const vpak_scene.VpakScene, nc.local_player.plane)
-                                                end
-                                                local crng: u32 = wpred.walk_pred_pack_range_code(10) & 7
-                                                local cnsz: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, peid)
-                                                local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | ((cnsz & 15) << 16) | ((anim_ctrl.run_mode as u32) << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
-                                                local _cok: bool = wpred.walk_pred_begin_npc(&walk_pred, nc as *const netc.NetClient, ccg, pm.x, pm.z, cnpc_pk)
-                                                wpred.walk_pred_set_start_ns(&walk_pred, now_ns)
-                                                turn_toward_pred(&walk_pred as *const wpred.WalkPredState, &pm, (cnx as f32) + 0.5, (cnz as f32) + 0.5)
-                                                player_target_yaw = pm.target_yaw
-                                            end
+                                            local sp_pk: u64 = (ui_st.cast_spell_id as u64) | (((peid & 0xFFFF) as u64) << 16) | (((anim_ctrl.run_mode as u64) & 1) << 32)
+                                            begin_online_cast_spell_on_npc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, sp_pk, now_ns)
+                                            player_target_yaw = pm.target_yaw
                                             trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
                                             ui_st.cast_spell_id = 0
                                         else

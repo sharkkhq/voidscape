@@ -999,7 +999,7 @@ region text
 							end
 						elseif op <= 81 then
 							if plane == 0 then
-								out_chunk.tiles[idx].flags = op - 49
+								out_chunk.tiles[idx].flags = (op - 49) & (0xFF ^ terr.TILE_FLAG_BRIDGE)
 							elseif plane == 1 then
 								p1_flags = op - 49
 							end
@@ -1009,13 +1009,15 @@ region text
 							end
 						end
 					end
-					if plane == 1 and (p1_flags & 2) ~= 0 then
-						if p1_h_q8 < -32768 then p1_h_q8 = -32768 elseif p1_h_q8 > 32767 then p1_h_q8 = 32767 end
-						out_chunk.tiles[idx].height_q8 = p1_h_q8 as i16
-						out_chunk.tiles[idx].overlay_id = p1_ov
-						out_chunk.tiles[idx].shape = p1_shape
-						out_chunk.tiles[idx].rot = p1_rot
-						out_chunk.tiles[idx].flags = p1_flags | terr.TILE_FLAG_BRIDGE
+					if plane == 1 then
+						local dh: i32 = p1_h_q8 - (out_chunk.tiles[idx].height_q8 as i32)
+						if dh < 0 then dh = 0 end
+						local dh_q4: i32 = dh >> 4
+						if dh_q4 > 255 then dh_q4 = 255 end
+						out_chunk.tiles[idx].p1_dh_q4 = dh_q4 as u8
+						if (p1_flags & 2) ~= 0 then
+							out_chunk.tiles[idx].flags = out_chunk.tiles[idx].flags | terr.TILE_FLAG_BRIDGE
+						end
 					end
 					y += 1
 				end

@@ -42,7 +42,7 @@ export struct TerrainTile
 	shape: u8
 	rot: u8
 	flags: u8
-	_pad: u8
+	p1_dh_q4: u8
 end
 const assert(sizeof(TerrainTile) == 8)
 
@@ -174,7 +174,7 @@ region text
 				chunk.tiles[idx].shape = 0
 				chunk.tiles[idx].rot = rot
 				chunk.tiles[idx].flags = flags
-				chunk.tiles[idx]._pad = 0
+				chunk.tiles[idx].p1_dh_q4 = 0
 
 				tx += 1
 			end
@@ -254,7 +254,7 @@ region text
 				chunk.tiles[idx].shape = 0
 				chunk.tiles[idx].rot = rot
 				chunk.tiles[idx].flags = flags
-				chunk.tiles[idx]._pad = 0
+				chunk.tiles[idx].p1_dh_q4 = 0
 
 				tx += 1
 			end
@@ -337,7 +337,7 @@ region text
 				chunk.tiles[idx].shape = 0
 				chunk.tiles[idx].rot = rot
 				chunk.tiles[idx].flags = flags
-				chunk.tiles[idx]._pad = 0
+				chunk.tiles[idx].p1_dh_q4 = 0
 
 				tx += 1
 			end
@@ -401,7 +401,7 @@ region text
 				chunk.tiles[idx].shape = 0
 				chunk.tiles[idx].rot = rot
 				chunk.tiles[idx].flags = flags
-				chunk.tiles[idx]._pad = 0
+				chunk.tiles[idx].p1_dh_q4 = 0
 
 				tx += 1
 			end

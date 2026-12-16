@@ -640,6 +640,131 @@ region text
 		return rc
 	end
 
+	function test_bridge_river_separation_unit(): i64
+		local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
+		local h_mem: *u8     = vm.alloc_rw(32768)
+		local u_mem: *u8     = vm.alloc_rw(49152)
+		local rt_mem: *u8    = vm.alloc_rw(UNIT_RT_ALLOC_BYTES)
+		local pal_mem: *u8   = vm.alloc_rw(4096)
+		if (chunk_mem as u64) == 0 or (h_mem as u64) == 0 or (u_mem as u64) == 0 or (rt_mem as u64) == 0 or (pal_mem as u64) == 0 then
+			if (chunk_mem as u64) ~= 0 then vm.free(chunk_mem, CHUNK_ALLOC_BYTES) end
+			if (h_mem as u64) ~= 0 then vm.free(h_mem, 32768) end
+			if (u_mem as u64) ~= 0 then vm.free(u_mem, 49152) end
+			if (rt_mem as u64) ~= 0 then vm.free(rt_mem, UNIT_RT_ALLOC_BYTES) end
+			if (pal_mem as u64) ~= 0 then vm.free(pal_mem, 4096) end
+			return 70
+		end
+		smem.zero(chunk_mem, CHUNK_ALLOC_BYTES)
+		smem.zero(h_mem, 32768)
+		smem.zero(u_mem, 49152)
+		smem.zero(pal_mem, 4096)
+
+		local chunk: *terrain.TerrainChunk = (chunk_mem as u64) as *terrain.TerrainChunk
+		local heights: *i16 = (h_mem as u64) as *i16
+		local utiles: *u32  = (u_mem as u64) as *u32
+		local pal: *rs578.Rs578Palette = (pal_mem as u64) as *rs578.Rs578Palette
+		pal.loaded = 1
+		pal.overlay_rgb[112] = 0xFF285898 // River Lum water
+		pal.overlay_rgb[55]  = 0x00606058 // Lumbridge 3D-mesh bridge (alpha=0 in 3D, stone sec_rgb)
+		pal.overlay_rgb[171] = 0xFF787060 // Opaque 2D bridge/plinth deck
+		pal.underlay_rgb[62] = 0x00C4AC4E // Duel Arena sand underlay
+
+		// Reproduce exact Lumbridge Bridge crown geometry (x=44..47, y=24..27):
+		// Plane 0 river water is flat at height_q8=0 across y=24..27; Plane 1 arch is at height_q8=672 (p1_dh_q4=42) on y=25..27.
+		local y: usize = 24
+		while y <= 27 do
+			local x: usize = 44
+			while x <= 47 do
+				local ti: usize = (y << 6) | x
+				chunk.tiles[ti].height_q8  = 0
+				chunk.tiles[ti].overlay_id = 112
+				if y >= 25 then
+					chunk.tiles[ti].p1_dh_q4 = 42 // 42 * 16 = 672 Q8 = 2.625 tiles
+					heights[4096 + ti] = 672
+				end
+				if y == 25 or y == 26 then
+					chunk.tiles[ti].flags = terrain.TILE_FLAG_BRIDGE
+				end
+				x += 1
+			end
+			y += 1
+		end
+
+		local rc: i64 = 0
+		// A. South river tile (45.5, 24.5) adjacent to bridge MUST stay flat at 0.0 (never rise to meet bridge!)
+		local h_river_s: f32 = rast.terrain_surface_height(chunk, 45.5, 24.5)
+		if h_river_s < -0.01 or h_river_s > 0.01 then rc = 71 end
+
+		// B. Both south bridge lane (45.5, 25.5) and north bridge lane (45.5, 26.5) MUST stay level at 2.625 (no plunge into y=27 river!)
+		local h_br_s: f32 = rast.terrain_surface_height(chunk, 45.5, 25.5)
+		local h_br_n: f32 = rast.terrain_surface_height(chunk, 45.5, 26.5)
+		if rc == 0 and (h_br_s < 2.60 or h_br_s > 2.65) then rc = 72 end
+		if rc == 0 and (h_br_n < 2.60 or h_br_n > 2.65) then rc = 73 end
+
+		// C. render_upper_floors_ex under_roof=1, active_plane=0:
+		//    - (45,25): opaque 2D bridge/plinth (is_br=1, ov=171) -> MUST render & write PICK_TILE
+		//    - (45,26): 3D-mesh Lumbridge bridge (is_br=1, ov=55 alpha=0) -> MUST draw 0 pixels (no mud tent!)
+		//    - (46,25): underlay-only Duel Arena bridge (is_br=1, ov=0, ul=62) -> MUST render & write PICK_TILE
+		//    - (46,26): non-bridge Plane-1 roof (is_br=0, ov=171) -> MUST be culled when under_roof=1, active_plane=0
+		utiles[(25 << 6) | 45] = (171 << 8) | (1 << 22)
+		utiles[(26 << 6) | 45] = (55 << 8)  | (1 << 22)
+		utiles[(25 << 6) | 46] = 62         | (1 << 22)
+		utiles[(26 << 6) | 46] = (171 << 8)
+
+		local rt: rast.RenderTarget3D
+		init_rt(&rt, rt_mem, UNIT_RT_W, UNIT_RT_H, UNIT_RT_PLANE_STRIDE)
+		local desc: rast.UpperFloorsExDesc
+		desc.heights_raw   = heights as *const i16
+		desc.upper_tiles32 = utiles as *const u32
+		desc.pal           = pal as *const rs578.Rs578Palette
+		desc.active_plane  = 0
+		desc.under_roof    = 1
+
+		local cam: cam_mod.OrbitCamera
+		local sky: u32 = 0xFF87CEEB
+		local mid_idx: usize = ((UNIT_RT_H / 2) as usize) * (UNIT_RT_W as usize) + ((UNIT_RT_W / 2) as usize)
+
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 45.5, 2.625, 25.5)
+			cam.dist = 3.0; cam.pitch_rad = 1.15
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors_ex(&rt, &cam, &desc)
+			if rt.depth[mid_idx] >= 1.0 or rt.pick[mid_idx] == 0 then rc = 74 end
+		end
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 45.5, 2.625, 26.5)
+			cam.dist = 3.0; cam.pitch_rad = 1.15
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors_ex(&rt, &cam, &desc)
+			if rt.depth[mid_idx] < 1.0 then rc = 75 end
+		end
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 46.5, 2.625, 25.5)
+			cam.dist = 3.0; cam.pitch_rad = 1.15
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors_ex(&rt, &cam, &desc)
+			if rt.depth[mid_idx] >= 1.0 or rt.pick[mid_idx] == 0 then rc = 76 end
+		end
+		if rc == 0 then
+			cam_mod.camera_init(&cam, 46.5, 2.625, 26.5)
+			cam.dist = 3.0; cam.pitch_rad = 1.15
+			cam_mod.camera_update(&cam, UNIT_RT_W, UNIT_RT_H)
+			rast.rt3d_clear(&rt, sky)
+			rast.render_upper_floors_ex(&rt, &cam, &desc)
+			if rt.depth[mid_idx] < 1.0 then rc = 77 end
+		end
+
+		vm.free(pal_mem, 4096)
+		vm.free(rt_mem, UNIT_RT_ALLOC_BYTES)
+		vm.free(u_mem, 49152)
+		vm.free(h_mem, 32768)
+		vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
+		return rc
+	end
+
 	export function run_test(): i64
 		local fp_guard: f64 = 1.0
 		if fp_guard < 0.0 then
@@ -651,6 +776,10 @@ region text
 			return rc
 		end
 		rc = test_upper_floors_unit()
+		if rc ~= 0 then
+			return rc
+		end
+		rc = test_bridge_river_separation_unit()
 		if rc ~= 0 then
 			return rc
 		end

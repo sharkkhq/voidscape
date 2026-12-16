@@ -23,7 +23,7 @@ const VPAK_TMP_MODEL_BYTES: usize   = 32768
 const VPAK_REGION_MAP_BYTES: usize  = 114688
 const VPAK_HEIGHTS_BYTES: usize     = 32768
 const VPAK_FLAGS_BYTES: usize       = 16384
-const VPAK_UPPER_TILES_BYTES: usize = 24576
+const VPAK_UPPER_TILES_BYTES: usize = 49152
 const VPAK_BLENDED_UNDERLAY_BYTES: usize = 16384
 const VPAK_INVALID_MODEL_IDX: u32   = 0xFFFFFFFF
 
@@ -225,7 +225,7 @@ export struct VpakScene
 	item_icon_count:       u32
 	_item_icon_pad:        u32
 	player_equip_hash:     u64
-	upper_tiles:           *u16
+	upper_tiles:           *u32
 	upper_tiles_alloc:     usize
 	dep_loc_idx:           [64]u32
 	dep_orig_model:        [64]u32
@@ -980,7 +980,7 @@ region text
 		if sc.flags_raw ~= (0 as *u8) and sc.flags_alloc > 0 then
 			vm.free(sc.flags_raw, sc.flags_alloc)
 		end
-		if sc.upper_tiles ~= (0 as *u16) and sc.upper_tiles_alloc > 0 then
+		if sc.upper_tiles ~= (0 as *u32) and sc.upper_tiles_alloc > 0 then
 			vm.free(sc.upper_tiles as *u8, sc.upper_tiles_alloc)
 		end
 		if sc.model_bound_r ~= (0 as *u8) and sc.model_bound_alloc > 0 then
@@ -1019,7 +1019,7 @@ region text
 		sc.heights_alloc = 0
 		sc.flags_raw = 0 as *u8
 		sc.flags_alloc = 0
-		sc.upper_tiles = 0 as *u16
+		sc.upper_tiles = 0 as *u32
 		sc.upper_tiles_alloc = 0
 		sc.model_bound_r = 0 as *u8
 		sc.model_bound_alloc = 0
@@ -1598,7 +1598,7 @@ region text
 		end
 		local upper_mem: *u8 = vm.alloc_rw(VPAK_UPPER_TILES_BYTES)
 		if upper_mem ~= (0 as *u8) then
-			local ut: *u16 = (upper_mem as u64) as *u16
+			local ut: *u32 = (upper_mem as u64) as *u32
 			local usrc: *const u8 = scratch as *const u8
 			local up: usize = 1
 			while up < 4 do
@@ -1606,17 +1606,18 @@ region text
 				local dst_base: usize = (up - 1) << 12
 				local uidx: usize = 0
 				while uidx < 4096 do
-					if up == 1 and (usrc[102400 + uidx] & 2) ~= 0 then
-						ut[dst_base | uidx] = 0
-					else
-						local uov: u16 = usrc[49152 + pbase + uidx] as u16
-						if uov ~= 0 then
-							local ush: u16 = (usrc[65536 + pbase + uidx] & 15) as u16
-							local urt: u16 = (usrc[81920 + pbase + uidx] & 3) as u16
-							ut[dst_base | uidx] = uov | (ush << 8) | (urt << 12)
-						else
-							ut[dst_base | uidx] = 0
+					local uul: u32 = usrc[32768 + pbase + uidx] as u32
+					local uov: u32 = usrc[49152 + pbase + uidx] as u32
+					if uov ~= 0 or uul ~= 0 then
+						local ush: u32 = (usrc[65536 + pbase + uidx] & 15) as u32
+						local urt: u32 = (usrc[81920 + pbase + uidx] & 3) as u32
+						local is_br: u32 = 0
+						if (usrc[102400 + uidx] & 2) ~= 0 then
+							is_br = 1
 						end
+						ut[dst_base | uidx] = uul | (uov << 8) | (ush << 16) | (urt << 20) | (is_br << 22)
+					else
+						ut[dst_base | uidx] = 0
 					end
 					uidx += 1
 				end
@@ -1626,7 +1627,8 @@ region text
 			sc.upper_tiles_alloc = VPAK_UPPER_TILES_BYTES
 		end
 
-		// Populate TerrainChunk identically to rs578_decode_map_buf (including RS2 plane-1 bridge rule)
+		// Populate TerrainChunk with pure Plane-0 terrain so river water under bridges stays flat & continuous;
+		// encode Plane-1 height delta losslessly in p1_dh_q4 and preserve TILE_FLAG_BRIDGE strictly from flags[1] & 2.
 		smem.zero(chunk as *u8, sizeof(terr.TerrainChunk))
 		chunk.region_x = (region_id >> 8) as u16
 		chunk.region_y = (region_id & 0xFF) as u16
@@ -1636,25 +1638,28 @@ region text
 		local idx: usize = 0
 		while idx < 4096 do
 			local p0_h: i16 = rd_le16(msrc, idx * 2) as i16
+			local p1_h: i32 = (rd_le16(msrc, 8192 + idx * 2) as i16) as i32
 			local p0_ul: u8 = msrc[32768 + idx]
 			local p0_ov: u8 = msrc[49152 + idx]
 			local p0_sh: u8 = msrc[65536 + idx]
 			local p0_rt: u8 = msrc[81920 + idx]
-			local p0_fl: u8 = msrc[98304 + idx]
+			local p0_fl: u8 = msrc[98304 + idx] & (0xFF ^ terr.TILE_FLAG_BRIDGE)
 			local p1_fl: u8 = msrc[102400 + idx]
 
+			local dh: i32 = p1_h - (p0_h as i32)
+			if dh < 0 then dh = 0 end
+			local dh_q4: i32 = dh >> 4
+			if dh_q4 > 255 then dh_q4 = 255 end
+
+			chunk.tiles[idx].height_q8   = p0_h
 			chunk.tiles[idx].underlay_id = p0_ul
+			chunk.tiles[idx].overlay_id  = p0_ov
+			chunk.tiles[idx].shape       = p0_sh
+			chunk.tiles[idx].rot         = p0_rt
+			chunk.tiles[idx].p1_dh_q4    = dh_q4 as u8
 			if (p1_fl & 2) ~= 0 then
-				chunk.tiles[idx].height_q8 = rd_le16(msrc, 8192 + idx * 2) as i16
-				chunk.tiles[idx].overlay_id = msrc[53248 + idx]
-				chunk.tiles[idx].shape = msrc[69632 + idx]
-				chunk.tiles[idx].rot = msrc[86016 + idx]
-				chunk.tiles[idx].flags = p1_fl | terr.TILE_FLAG_BRIDGE
+				chunk.tiles[idx].flags = p0_fl | terr.TILE_FLAG_BRIDGE
 			else
-				chunk.tiles[idx].height_q8 = p0_h
-				chunk.tiles[idx].overlay_id = p0_ov
-				chunk.tiles[idx].shape = p0_sh
-				chunk.tiles[idx].rot = p0_rt
 				chunk.tiles[idx].flags = p0_fl
 			end
 			idx += 1
@@ -2393,32 +2398,48 @@ region text
 		return false
 	end
 
-	// Renders RS2 upper-story floor slabs (planes 1..3) respecting active_plane & roof visibility.
+	// Resolves authentic Build 578 Plane-1 minimap/world-map color for a bridge tile (TILE_FLAG_BRIDGE).
+	export function vpak_scene_bridge_minimap_rgb(sc: *const VpakScene, pal: *const rs578.Rs578Palette, tidx: usize): u32
+		if sc ~= (0 as *const VpakScene) and sc.upper_tiles ~= (0 as *u32) and pal ~= (0 as *const rs578.Rs578Palette) and tidx < 4096 then
+			local packed: u32 = sc.upper_tiles[tidx]
+			local uov: usize = ((packed >> 8) & 0xFF) as usize
+			if uov > 0 then
+				local orgb: u32 = pal.overlay_rgb[uov]
+				if (orgb & 0x00FFFFFF) ~= 0 then
+					return 0xFF000000 | (orgb & 0x00FFFFFF)
+				end
+			end
+			local uul: usize = (packed & 0xFF) as usize
+			if uul > 0 then
+				local urgb: u32 = pal.underlay_rgb[uul]
+				if (urgb & 0x00FFFFFF) ~= 0 then
+					return 0xFF000000 | (urgb & 0x00FFFFFF)
+				end
+			end
+		end
+		return 0xFF7A7265
+	end
+
+	// Renders RS2 upper-story & Plane-1 bridge/plinth floor slabs (planes 1..3) respecting active_plane & roof visibility.
 	export function vpak_scene_render_upper_floors(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, pal: *const rs578.Rs578Palette, center_packed: u64, active_plane: u32)
 		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.has_region == 0 then
 			return
 		end
-		if sc.heights_raw == (0 as *i16) or sc.upper_tiles == (0 as *u16) then
+		if sc.heights_raw == (0 as *i16) or sc.upper_tiles == (0 as *u32) then
 			return
 		end
 		local ap: u32 = active_plane & 3
 		local cx: f32 = (((center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local cz: f32 = ((((center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local under_roof: bool = scene_is_under_roof(sc, cam, cx, cz, ap)
-		local max_p: u32 = 3
-		if under_roof then
-			max_p = ap
-		end
-		if max_p == 0 then
-			return
-		end
-		local desc: rast.UpperFloorsDesc
-		desc.heights_raw  = sc.heights_raw as *const i16
-		desc.upper_tiles  = sc.upper_tiles as *const u16
-		desc.pal          = pal
-		desc.active_plane = ap
-		desc.max_plane    = max_p
-		rast.render_upper_floors(rt, cam, &desc)
+		local desc: rast.UpperFloorsExDesc
+		desc.heights_raw   = sc.heights_raw as *const i16
+		desc.upper_tiles32 = sc.upper_tiles as *const u32
+		desc.pal           = pal
+		desc.active_plane  = ap
+		desc.under_roof    = 0
+		if under_roof then desc.under_roof = 1 end
+		rast.render_upper_floors_ex(rt, cam, &desc)
 	end
 
 	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32)
@@ -2496,19 +2517,23 @@ region text
 			local rot: u32 = (fl & 3) as u32
 			local ltype: u32 = ((fl >> 2) & 31) as u32
 
-			local is_bridge_p1: bool = false
-			if pl == 1 and sc.flags_raw ~= (0 as *u8) then
+			local eff_pl: u32 = pl
+			local force_p0: bool = false
+			if sc.flags_raw ~= (0 as *u8) then
 				local bfi: usize = (1 << 12) | (((loc.y as usize) & 63) << 6) | ((loc.x as usize) & 63)
-				if (sc.flags_raw[bfi] & 0x0A) ~= 0 then
-					// Authentic RS2 TileSettings: bit 1 (0x02) = BRIDGE, bit 3 (0x08) = FORCE_LOWEST_PLANE (bridge parapets)
-					is_bridge_p1 = true
+				local bfl: u8 = sc.flags_raw[bfi]
+				if pl > 0 and (bfl & 2) ~= 0 then
+					eff_pl = pl - 1
+				end
+				if pl == 1 and (bfl & 8) ~= 0 then
+					force_p0 = true
 				end
 			end
 			local visible: bool = false
-			if not under_roof or is_bridge_p1 then
+			if not under_roof or force_p0 then
 				visible = (pl <= 3)
 			else
-				visible = (pl <= active_plane) and not (ltype >= 12 and ltype <= 21)
+				visible = (eff_pl <= active_plane) and not (ltype >= 12 and ltype <= 21)
 			end
 
 			if visible then
