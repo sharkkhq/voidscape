@@ -180,7 +180,8 @@ struct ChatInputState
     len:               u32
     shift_down:        u8
     ctrl_down:         u8
-    _pad0:             [2]u8
+    active_tab:        u8
+    _pad0:             u8
     local_ov_until_ns: u64
     local_ov_buf:      [80]u8
 end
@@ -1293,6 +1294,58 @@ region text
         end
     end
 
+    function chat_entry_matches_tab(ent: *const examine_mod.ChatLogEntry, tab: u8): bool
+        if tab == 0 or ent == (0 as *const examine_mod.ChatLogEntry) then
+            return true
+        end
+        // Public chat (tab 2): player speech lines use blue ink (0xFF000080 / 0xFF0000FF)
+        local is_pub: bool = ent.color == 0xFF000080 or ent.color == 0xFF0000FF
+        if tab == 2 then
+            return is_pub
+        elseif tab == 1 then
+            return not is_pub
+        elseif tab == 3 then
+            return ent.color == 0xFF007070 or ent.color == 0xFF103070
+        elseif tab == 4 then
+            return ent.color == 0xFF005000
+        elseif tab == 5 then
+            return ent.color == 0xFF703000 or ent.color == 0xFF005000
+        end
+        return true
+    end
+
+    function handle_chat_tab_click(mx: i32, my: i32, hud: *const fb.HudLayout, ci: *ChatInputState, chat_log: *examine_mod.ChatLog): bool
+        if hud == (0 as *const fb.HudLayout) or ci == (0 as *ChatInputState) then
+            return false
+        end
+        local cx: i32 = hud.chat_x as i32
+        local cy: i32 = hud.chat_y as i32
+        local cw: i32 = hud.chat_w as i32
+        local ch: i32 = hud.chat_h as i32
+        local bar_y: i32 = cy + ch - 22
+        if cw <= 120 or my < bar_y or my >= bar_y + 22 or mx < cx or mx >= cx + cw then
+            return false
+        end
+        local rep_w: i32 = (cw * 22) / 100
+        if rep_w < 82 then rep_w = 82 end
+        local ct_w: i32 = (cw - rep_w) / 6
+        if ct_w < 16 then ct_w = 16 end
+        local bi: i32 = 0
+        while bi < 6 do
+            local bx: i32 = cx + bi * ct_w
+            if mx >= bx and mx < bx + ct_w then
+                ci.active_tab = bi as u8
+                return true
+            end
+            bi += 1
+        end
+        if mx >= cx + 6 * ct_w and chat_log ~= (0 as *examine_mod.ChatLog) then
+            examine_mod.chat_log_push(chat_log, "Report Abuse: Thank you for helping keep Voidscape friendly.", 0xFF800000)
+            return true
+        end
+        return false
+    end
+
     function chat_tab_label(idx: i32): *const u8
         match idx
         when 0 then return "All"
@@ -1351,6 +1404,10 @@ region text
         if ws ~= (0 as *const WorldState) then
             clog = ws.chat_log
         end
+        local active_ctab: u8 = 0
+        if ws ~= (0 as *const WorldState) and ws.chat_input ~= (0 as *const ChatInputState) then
+            active_ctab = ws.chat_input.active_tab
+        end
         if clog ~= (0 as *const examine_mod.ChatLog) and clog.count > 0 then
             local max_rows: u32 = ((bg_h - 32) / 15) as u32
             if max_rows > 5 then
@@ -1359,17 +1416,22 @@ region text
             if max_rows < 1 then
                 max_rows = 1
             end
-            local show_n: u32 = clog.count
-            if show_n > max_rows then
-                show_n = max_rows
+            // Gather up to max_rows most recent matching entries in chronological order
+            local matched: [5]*const examine_mod.ChatLogEntry
+            local mcnt: u32 = 0
+            local age: u32 = 0
+            while age < clog.count and mcnt < max_rows do
+                local ent: *const examine_mod.ChatLogEntry = examine_mod.chat_log_get_recent(clog, age)
+                if ent ~= (0 as *const examine_mod.ChatLogEntry) and ent.len > 0 and chat_entry_matches_tab(ent, active_ctab) then
+                    matched[mcnt as usize] = ent
+                    mcnt += 1
+                end
+                age += 1
             end
             local row: u32 = 0
-            while row < show_n do
-                local age: u32 = (show_n - 1) - row
-                local ent: *const examine_mod.ChatLogEntry = examine_mod.chat_log_get_recent(clog, age)
-                if ent ~= (0 as *const examine_mod.ChatLogEntry) and ent.len > 0 then
-                    assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 8 + ((row as i32) * 15)), chat_max_x, &ent.text[0] as *const u8, ent.color)
-                end
+            while row < mcnt do
+                local ent2: *const examine_mod.ChatLogEntry = matched[(mcnt - 1 - row) as usize]
+                assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 8 + ((row as i32) * 15)), chat_max_x, &ent2.text[0] as *const u8, ent2.color)
                 row = row + 1
             end
         else
@@ -1421,10 +1483,15 @@ region text
             local bx: i32 = cx + bi * ct_w
             local b_xy: u64 = assets.assets_pack_xy(bx, bar_y)
             local b_wh: u64 = assets.assets_pack_wh(ct_w, 22)
+            local is_act: bool = (bi as u8) == active_ctab
             vpak_scene.vpak_blit_big_scaled(sfb, b_xy, b_wh, &vsc.sp_chat_tab)
+            if is_act and bank ~= (0 as *const assets.Rs578AssetBank) and bank.ui_atlas_count > 0 then
+                // Overlay authentic Build 578 active golden chat tab sprite 1020
+                local _ct: bool = assets.assets_blit_ui_sprite_clipped(sfb, bank, 1020, assets.assets_pack_xy(bx + (ct_w - 56) / 2, bar_y), b_xy, b_wh)
+            end
             local lbl: *const u8 = chat_tab_label(bi)
             local col: u32 = 0xFFFFE8A0
-            if bi == 0 then
+            if is_act then
                 col = 0xFFFFFFFF
             end
             assets.assets_draw_text_centered(sfb, f_p12, b_xy, b_wh, lbl, col)
@@ -6336,6 +6403,8 @@ region text
                                 end
                             elseif mm_act == 7 then
                                 ui_st.ui_flags = ui_st.ui_flags ^ 1
+                            elseif handle_chat_tab_click(ev.a, ev.b, &hud, &chat_in, chat_log) then
+                                // Chatbox filter tab / Report Abuse handled
                             elseif point_in_compass(ev.a, ev.b, &hud) then
                                 cam_mod.camera_snap_north(&cam)
                             elseif point_in_world_map_orb(ev.a, ev.b, &hud) and hud_state ~= (0 as *hud_mod.HudState) then
