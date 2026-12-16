@@ -16,7 +16,21 @@ export const ASSET_ICON_PIXELS: usize = 896
 export const ASSET_VPAK_ICON_W: u32 = 36
 export const ASSET_VPAK_ICON_H: u32 = 32
 export const ASSET_VPAK_ICON_PIXELS: usize = 1152
-export const ASSET_BANK_ALLOC_BYTES: usize = 2621440
+export const ASSET_BANK_ALLOC_BYTES: usize = 3145728
+
+export const SG_BG_W: usize = 512
+export const SG_BG_H: usize = 334
+export const SG_BG_PIXELS: usize = 171008
+
+export struct SgBackdrop
+	w:    u16
+	h:    u16
+	npal: u16
+	pad:  u16
+	pal:  [256]u32
+	px:   [171008]u8
+end
+const assert(sizeof(SgBackdrop) == 172040)
 
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
@@ -66,6 +80,12 @@ export struct Rs578AssetBank
 	icon_flour:       [896]u32
 	font_p12:         rs578.Rs578Font
 	font_b12:         rs578.Rs578Font
+	font_p11:         rs578.Rs578Font
+	font_q8:          rs578.Rs578Font
+	has_quill_fonts:  u8
+	has_sg_bg:        u8
+	_sg_pad:          [2]u8
+	sg_bg:            SgBackdrop
 	sp_compass:       rs578.Rs578Sprite
 	sp_orb_bg:        rs578.Rs578Sprite
 	sp_orb_fills:     [4]rs578.Rs578Sprite
@@ -533,6 +553,49 @@ region text
 			sy += 1
 		end
 		return true
+	end
+
+	// Bounds-checked palette-indexed 512x334 Build 578 Interface 499 parchment scroll blitter (index 0 = transparent).
+	export function assets_blit_sg_backdrop(fb: *swfb.SwFb, bank: *const Rs578AssetBank, x: i32, y: i32)
+		if fb == nil or bank == nil or bank.has_sg_bg == 0 or (fb.pixels as u64) == 0 then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		local sw: i64 = SG_BG_W as i64
+		local sh: i64 = SG_BG_H as i64
+		local fbw: i64 = fb.w as i64
+		local fbh: i64 = fb.h as i64
+		local x64: i64 = x as i64
+		local y64: i64 = y as i64
+		local sx0: i64 = 0
+		local sy0: i64 = 0
+		local sx1: i64 = sw
+		local sy1: i64 = sh
+		if x64 < 0 then sx0 = -x64 end
+		if y64 < 0 then sy0 = -y64 end
+		if x64 + sx1 > fbw then sx1 = fbw - x64 end
+		if y64 + sy1 > fbh then sy1 = fbh - y64 end
+		if sx0 >= sx1 or sy0 >= sy1 then
+			return
+		end
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local sy: i64 = sy0
+		while sy < sy1 do
+			local dst_row: usize = ((y64 + sy) as usize) * stride
+			local src_row: usize = (sy as usize) * SG_BG_W
+			local sx: i64 = sx0
+			while sx < sx1 do
+				local ci: u8 = bank.sg_bg.px[src_row + (sx as usize)]
+				if ci ~= 0 then
+					pixels[dst_row + ((x64 + sx) as usize)] = bank.sg_bg.pal[ci as usize]
+				end
+				sx += 1
+			end
+			sy += 1
+		end
 	end
 
 	// Bounds-checked ARGB8888 (0xAARRGGBB) sprite blitter with full straight alpha blending.

@@ -1375,11 +1375,16 @@ region text
 			return false
 		end
 
-		// 2. Proportional bitmap fonts (26, id=495 & 496 -> 25060 B exact copy)
+		// 2. Proportional bitmap fonts (26, id=495 & 496 -> 25060 B exact copy; optional 494 p11 & 497 quill bold)
 		local f0: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_FONT, 495, (&bank.font_p12) as *u8, sizeof(rs578.Rs578Font))
 		local f1: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_FONT, 496, (&bank.font_b12) as *u8, sizeof(rs578.Rs578Font))
 		if f0 == (sizeof(rs578.Rs578Font) as isize) and f1 == (sizeof(rs578.Rs578Font) as isize) then
 			bank.has_fonts = 1
+		end
+		local f2: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_FONT, 494, (&bank.font_p11) as *u8, sizeof(rs578.Rs578Font))
+		local f3: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_FONT, 497, (&bank.font_q8) as *u8, sizeof(rs578.Rs578Font))
+		if f2 == (sizeof(rs578.Rs578Font) as isize) and f3 == (sizeof(rs578.Rs578Font) as isize) then
+			bank.has_quill_fonts = 1
 		end
 
 		// 3. All 55 Build 1 HUD & skill UI sprites (25, id=(sprite_id<<8)|frame)
@@ -1447,6 +1452,10 @@ region text
 		local _sg4: bool = load_sprite_chunk(arc, 796, 0, &bank.sp_scroll_thumb_mid)
 		local _sg5: bool = load_sprite_chunk(arc, 797, 0, &bank.sp_scroll_thumb_bot)
 		local _sg6: bool = load_sprite_chunk(arc, 798, 0, &bank.sp_scroll_track)
+		local sg_got: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_SPRITE, (49900 << 8), (&bank.sg_bg) as *u8, sizeof(assets.SgBackdrop))
+		if sg_got == (sizeof(assets.SgBackdrop) as isize) and bank.sg_bg.w == (assets.SG_BG_W as u16) and bank.sg_bg.h == (assets.SG_BG_H as u16) then
+			bank.has_sg_bg = 1
+		end
 
 		// 4. Core 3D NPC, player, weapon, spell VFX, and fallback scenery models
 		if vpak_unpack_model(arc, 49838, &bank.cook_model, scratch, VPAK_SCRATCH_BYTES) then

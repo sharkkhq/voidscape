@@ -468,7 +468,7 @@ BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (541, 0), (793, 0), (794, 0), (795, 0), (796, 0), (797, 0), (798, 0),
 )
 
-BUILD1_FONTS = (495, 496)
+BUILD1_FONTS = (494, 495, 496, 497)
 
 # ============================================================================
 # 1. Pure-Python Zero-Dependency Crypto & Compression (CRC32C, BLAKE3, LZ4)
@@ -2544,6 +2544,204 @@ def decode_font_chunk(cache_dir: str, font_id: int) -> bytes:
     return blob
 
 
+def bake_interface_499_backdrop(cache_dir: str) -> bytes:
+    """Render authentic Build 578 Interface 499 3D scroll models (20852/20836/20850/20837) into a 512x334 indexed parchment backdrop."""
+    import math
+    W, H = 512, 334
+    img = bytearray(W * H * 4)
+
+    def unpack_m(mid: int):
+        raw = js5_decompress(open(os.path.join(cache_dir, "7", f"{mid}.dat"), "rb").read())
+        blob = decode_model_raw(raw, mid)
+        vc, fc, _ = struct.unpack_from("<HHI", blob, 0)
+        off = 8
+        vx = struct.unpack_from(f"<{vc}h", blob, off); off += 2 * vc
+        vy = struct.unpack_from(f"<{vc}h", blob, off); off += 2 * vc
+        vz = struct.unpack_from(f"<{vc}h", blob, off); off += 2 * vc
+        fa = struct.unpack_from(f"<{fc}H", blob, off); off += 2 * fc
+        fb = struct.unpack_from(f"<{fc}H", blob, off); off += 2 * fc
+        fc_a = struct.unpack_from(f"<{fc}H", blob, off); off += 2 * fc
+        fargb = struct.unpack_from(f"<{fc}I", blob, off)
+        return vx, vy, vz, fa, fb, fc_a, fargb
+
+    def render_widget(mid: int, wx: int, wy: int, ww: int, wh: int, ox: int, oy: int, rx: int, ry: int, rz: int, zoom: int, sy_scale: float = 1.0, is_roller: bool = False):
+        vx, vy, vz, fa, fb, fc_a, fargb = unpack_m(mid)
+        ay = ry * 2.0 * math.pi / 2048.0
+        ax = rx * 2.0 * math.pi / 2048.0
+        az = rz * 2.0 * math.pi / 2048.0
+        cy_r, sy_r = math.cos(ay), math.sin(ay)
+        cx_r, sx_r = math.cos(ax), math.sin(ax)
+        cz_r, sz_r = math.cos(az), math.sin(az)
+
+        cx = wx + ww * 0.5 + ox
+        cy = wy + wh * 0.5 + oy
+        pts = []
+        for x, y, z in zip(vx, vy, vz):
+            x1 = x * cy_r + z * sy_r
+            z1 = z * cy_r - x * sy_r
+            y1 = y
+            x2 = x1 * cz_r + y1 * sz_r
+            y2 = y1 * cz_r - x1 * sz_r
+            z2 = z1
+            yc = y2 * cx_r - z2 * sx_r
+            zc = y2 * sx_r + z2 * cx_r + zoom
+            xc = x2
+            if zc < 8.0:
+                zc = 8.0
+            px = cx + (xc * 512.0) / zc
+            py = cy + (yc * 512.0 * sy_scale) / zc
+            pts.append((px, py, zc, xc, yc, zc))
+
+        vnx = [0.0] * len(vx)
+        vny = [0.0] * len(vx)
+        vnz = [0.0] * len(vx)
+        for i in range(len(fa)):
+            a, b, c = fa[i], fb[i], fc_a[i]
+            ux, uy, uz = pts[b][3] - pts[a][3], pts[b][4] - pts[a][4], pts[b][5] - pts[a][5]
+            vx_, vy_, vz_ = pts[c][3] - pts[a][3], pts[c][4] - pts[a][4], pts[c][5] - pts[a][5]
+            nx = uy * vz_ - uz * vy_
+            ny = uz * vx_ - ux * vz_
+            nz = ux * vy_ - uy * vx_
+            if nz > 0.0:
+                nx, ny, nz = -nx, -ny, -nz
+            for k in (a, b, c):
+                vnx[k] += nx
+                vny[k] += ny
+                vnz[k] += nz
+        vshade = []
+        lx, ly, lz = -0.35, -0.45, -0.82
+        for k in range(len(vx)):
+            nl = math.sqrt(vnx[k] * vnx[k] + vny[k] * vny[k] + vnz[k] * vnz[k])
+            if nl > 1e-5:
+                dot = max(0.0, (vnx[k] * lx + vny[k] * ly + vnz[k] * lz) / nl)
+                vshade.append(0.58 + 0.48 * dot)
+            else:
+                vshade.append(0.92)
+
+        zbuf = [1e18] * (W * H)
+        for i in range(len(fa)):
+            a, b, c = fa[i], fb[i], fc_a[i]
+            argb = fargb[i]
+            if ((argb >> 24) & 0xFF) < 16:
+                continue
+            br = (argb >> 16) & 0xFF
+            bg = (argb >> 8) & 0xFF
+            bb = argb & 0xFF
+            if br == 0xD9 and bg == 0xCB and bb == 0xB5:
+                if is_roller:
+                    br, bg, bb = 0xCE, 0xB4, 0x82
+                else:
+                    br, bg, bb = 0xE2, 0xCC, 0x9C
+
+            x0, y0, z0, s0 = pts[a][0], pts[a][1], pts[a][2], vshade[a]
+            x1, y1, z1, s1 = pts[b][0], pts[b][1], pts[b][2], vshade[b]
+            x2, y2, z2, s2 = pts[c][0], pts[c][1], pts[c][2], vshade[c]
+            area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+            if abs(area) < 0.01:
+                continue
+            minx = max(0, int(math.floor(min(x0, x1, x2))))
+            maxx = min(W - 1, int(math.ceil(max(x0, x1, x2))))
+            miny = max(0, int(math.floor(min(y0, y1, y2))))
+            maxy = min(H - 1, int(math.ceil(max(y0, y1, y2))))
+            inv_a = 1.0 / area
+            for py_i in range(miny, maxy + 1):
+                py_c = py_i + 0.5
+                for px_i in range(minx, maxx + 1):
+                    px_c = px_i + 0.5
+                    w0 = ((x1 - px_c) * (y2 - py_c) - (y1 - py_c) * (x2 - px_c)) * inv_a
+                    w1 = ((x2 - px_c) * (y0 - py_c) - (y2 - py_c) * (x0 - px_c)) * inv_a
+                    w2 = 1.0 - w0 - w1
+                    if w0 >= -1e-4 and w1 >= -1e-4 and w2 >= -1e-4:
+                        zz = w0 * z0 + w1 * z1 + w2 * z2
+                        idx = py_i * W + px_i
+                        if zz < zbuf[idx]:
+                            zbuf[idx] = zz
+                            sh = w0 * s0 + w1 * s1 + w2 * s2
+                            n1 = math.sin(px_i * 0.13 + py_i * 0.07) * math.cos(px_i * 0.05 - py_i * 0.11)
+                            n2 = ((px_i * 73856093 ^ py_i * 19349663) & 15) / 15.0 - 0.5
+                            s = sh * (1.0 + n1 * 0.025 + n2 * 0.020)
+                            o = idx * 4
+                            img[o]     = min(255, max(0, int(br * s)))
+                            img[o + 1] = min(255, max(0, int(bg * s)))
+                            img[o + 2] = min(255, max(0, int(bb * s)))
+                            img[o + 3] = 255
+
+    # Interface 499 child draw order: 1 (header), 2 (main), 3 (right scroll), 4 & 5 (rollers), 27 (top-right mini scroll)
+    render_widget(20852,  11,   7, 334,  51,   0,  -3, 512, 1024, 0, 1357)
+    render_widget(20836,  -4,  66, 372, 264,  74, -21, 512,    0, 0, 1393)
+    render_widget(20850, 359,  38, 142, 280, -17,   1, 520, 1024, 0, 1442, sy_scale=1.105)
+    render_widget(20837, 353,  32, 154,  12,  -2,  -1, 517, 1024, 0, 1442, is_roller=True)
+    render_widget(20837, 352, 316, 154,  12,  -2,  -1, 517, 1024, 0, 1442, is_roller=True)
+    render_widget(20852, 349,   8, 130,  20,   0,  -2, 512, 1024, 0, 3500)
+
+    # 1px dark sepia outline around torn parchment silhouettes
+    out = bytearray(img)
+    for y in range(H):
+        for x in range(W):
+            if img[(y * W + x) * 4 + 3] == 0:
+                near = False
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < W and 0 <= ny < H and img[(ny * W + nx) * 4 + 3] == 255:
+                        near = True
+                        break
+                if near:
+                    o = (y * W + x) * 4
+                    out[o] = 0x3A; out[o + 1] = 0x29; out[o + 2] = 0x14; out[o + 3] = 255
+
+    # Quantize to <=256 palette entries (0 = transparent, 1..255 = RGB555-bucketed exact averages)
+    buckets: Dict[int, List[int]] = {}
+    for i in range(W * H):
+        o = i * 4
+        if out[o + 3] == 0:
+            continue
+        r, g, b = out[o], out[o + 1], out[o + 2]
+        key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)
+        acc = buckets.get(key)
+        if acc is None:
+            buckets[key] = [r, g, b, 1]
+        else:
+            acc[0] += r; acc[1] += g; acc[2] += b; acc[3] += 1
+
+    # Top 255 most frequent buckets
+    top = sorted(buckets.items(), key=lambda kv: kv[1][3], reverse=True)[:255]
+    pal = [0] * 256
+    key_to_idx: Dict[int, int] = {}
+    pal_rgb: List[Tuple[int, int, int]] = []
+    for idx, (k, acc) in enumerate(top, start=1):
+        rr = acc[0] // acc[3]
+        gg = acc[1] // acc[3]
+        bb = acc[2] // acc[3]
+        pal[idx] = 0xFF000000 | (rr << 16) | (gg << 8) | bb
+        key_to_idx[k] = idx
+        pal_rgb.append((rr, gg, bb))
+
+    pix = bytearray(W * H)
+    fallback_cache: Dict[int, int] = {}
+    for i in range(W * H):
+        o = i * 4
+        if out[o + 3] == 0:
+            continue
+        r, g, b = out[o], out[o + 1], out[o + 2]
+        key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)
+        ci = key_to_idx.get(key)
+        if ci is None:
+            ci = fallback_cache.get(key)
+            if ci is None:
+                best_d = 1 << 30
+                best_i = 1
+                for j, (pr, pg, pb) in enumerate(pal_rgb, start=1):
+                    d = (r - pr) * (r - pr) + (g - pg) * (g - pg) + (b - pb) * (b - pb)
+                    if d < best_d:
+                        best_d = d
+                        best_i = j
+                ci = best_i
+                fallback_cache[key] = ci
+        pix[i] = ci
+
+    return struct.pack("<HHHH", W, H, 256, 0) + struct.pack("<256I", *pal) + bytes(pix)
+
+
 # ============================================================================
 # 3. Voidscape .rpak Archive Writer
 # ============================================================================
@@ -4053,6 +4251,9 @@ def _pack_regions_and_scenery(
         for fid in BUILD1_FONTS:
             fblob = decode_font_chunk(cache_dir, fid)
             pak.add_chunk(RPAK_TYPE_FONT, fid, fblob, f"font_{fid}")
+
+        sg_bg_blob = bake_interface_499_backdrop(cache_dir)
+        pak.add_chunk(RPAK_TYPE_SPRITE, (49900 << 8) | 0, sg_bg_blob, "sprite_49900_0")
 
     # 7. Skeletal AnimBase (29), Compact SKEL Op-Streams (28), and LocAnims (31)
     packed_bases: Set[int] = set()

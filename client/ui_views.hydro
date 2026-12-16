@@ -282,6 +282,57 @@ region text
 		return nil
 	end
 
+	function ui_font_p11(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_quill_fonts ~= 0 then
+			return &bank.font_p11
+		end
+		return ui_font_p12(bank)
+	end
+
+	function ui_font_quill(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= nil and bank.loaded ~= 0 and bank.has_quill_fonts ~= 0 then
+			return &bank.font_q8
+		end
+		return ui_font_b12(bank)
+	end
+
+	// Shadow-free parchment ink text helpers (authentic RS2 Interface 499 shadow=0)
+	function ui_parch_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain(fb, ui_font_p12(bank), x, y, s, rgba)
+	end
+
+	function ui_parch_text_bold(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain(fb, ui_font_b12(bank), x, y, s, rgba)
+	end
+
+	function ui_parch_text_p11(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain(fb, ui_font_p11(bank), x, y, s, rgba)
+	end
+
+	function ui_parch_text_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain_centered(fb, ui_font_p12(bank), xy, wh, s, rgba)
+	end
+
+	function ui_parch_text_bold_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain_centered(fb, ui_font_b12(bank), xy, wh, s, rgba)
+	end
+
+	function ui_parch_text_p11_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain_centered(fb, ui_font_p11(bank), xy, wh, s, rgba)
+	end
+
+	function ui_parch_text_quill_centered(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		assets.assets_draw_text_plain_centered(fb, ui_font_quill(bank), xy, wh, s, rgba)
+	end
+
+	function ui_parch_u32(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
+		assets.assets_draw_u32_plain(fb, ui_font_p11(bank), x, y, val, rgba)
+	end
+
+	function ui_parch_u32_bold(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, val: u32, rgba: u32)
+		assets.assets_draw_u32_plain(fb, ui_font_b12(bank), x, y, val, rgba)
+	end
+
 	function ui_text(fb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, x: i32, y: i32, s: *const u8, rgba: u32)
 		assets.assets_draw_text(fb, ui_font_p12(bank), x, y, s, rgba)
 	end
@@ -3555,10 +3606,38 @@ region text
 			return false
 		end
 		local r: Rect = out.r
+		if r.w == 512 and r.h == 334 then
+			// Exact Build 578 Interface 499 child coordinates (idx 3 / archive 499)
+			out.hdr_x   = r.x + 11
+			out.hdr_y   = r.y + 7
+			out.hdr_w   = 334
+			out.hdr_h   = 51
+			out.main_x  = r.x + 6
+			out.main_y  = r.y + 66
+			out.main_w  = 342
+			out.main_h  = 260
+			out.list_x  = r.x + 21
+			out.list_y  = r.y + 76
+			out.list_w  = 292
+			out.list_h  = 239
+			out.sb_x    = r.x + 316
+			out.sb_y    = r.y + 76
+			out.sb_h    = 239
+			out.right_x = r.x + 361
+			out.right_y = r.y + 38
+			out.right_w = 136
+			out.right_h = 278
+			out.cape_x  = r.x + 349
+			out.cape_y  = r.y + 8
+			out.cape_w  = 130
+			out.close_x = r.x + 482
+			out.close_y = r.y + 6
+			return true
+		end
 		out.close_x = r.x + r.w - 30
 		out.close_y = r.y + 6
 		if r.w >= 460 then
-			local rw: i32 = 142
+			local rw: i32 = 136
 			if r.w < 500 then rw = 116 end
 			out.right_w = rw
 			out.right_x = r.x + r.w - rw - 11
@@ -3572,10 +3651,10 @@ region text
 			out.hdr_y   = r.y + 6
 			out.hdr_w   = out.main_w - 18
 			out.hdr_h   = 52
-			out.cape_w  = out.close_x - (out.right_x - 4) - 4
-			if out.cape_w > 128 then out.cape_w = 128 end
-			out.cape_x  = out.close_x - out.cape_w - 4
-			out.cape_y  = r.y + 7
+			out.cape_w  = out.close_x - (out.right_x - 10) - 4
+			if out.cape_w > 130 then out.cape_w = 130 end
+			out.cape_x  = out.close_x - out.cape_w - 3
+			out.cape_y  = r.y + 8
 		else
 			out.right_w = 0
 			out.right_x = r.x + r.w
@@ -3591,7 +3670,7 @@ region text
 			out.hdr_h   = 52
 			out.cape_w  = 0
 			out.cape_x  = out.close_x
-			out.cape_y  = r.y + 7
+			out.cape_y  = r.y + 8
 		end
 		out.sb_x   = out.main_x + out.main_w - 26
 		out.sb_y   = out.main_y + 10
@@ -3700,61 +3779,61 @@ region text
 		local ry: i32 = lay.right_y
 		local rw: i32 = lay.right_w
 		local rh: i32 = lay.right_h
-		// Vertical parchment scroll with top & bottom wooden rollers (Interface 499:3, 499:4, 499:5)
-		draw_parchment_scroll_box(fb, rx, ry, rw, rh)
-		draw_scroll_roller(fb, rx - 6, ry - 6, rw + 12, 12)
-		draw_scroll_roller(fb, rx - 6, ry + rh - 6, rw + 12, 12)
+		local use_bg: bool = bank ~= nil and bank.has_sg_bg ~= 0 and lay.r.w == 512 and lay.r.h == 334
+		if not use_bg then
+			// Fallback procedural vertical parchment scroll with top & bottom wooden rollers
+			draw_parchment_scroll_box(fb, rx, ry, rw, rh)
+			draw_scroll_roller(fb, rx - 6, ry - 6, rw + 12, 12)
+			draw_scroll_roller(fb, rx - 6, ry + rh - 6, rw + 12, 12)
+		end
 
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
-		local row_x: i32 = rx + 7
-		local row_w: i32 = rw - 14
-		// 4 tier/filter tabs matching Interface 499's 17px category rows
+		local row_x: i32 = rx + 8
+		local row_w: i32 = rw - 16
+		// 4 tier/filter tabs matching Interface 499 child 10..13 (exact 17px pitch, quill font 497, shadow=0)
 		local ti: u32 = 0
 		while ti < 4 do
-			local ty: i32 = ry + 11 + (ti as i32) * 18
+			local ty: i32 = ry + 6 + (ti as i32) * 17
 			local is_sel: bool = (ti as u8) == subtab
 			if is_sel then
-				swfb.draw_rect_filled(fb, row_x, ty, row_w, 16, COL_SG_TAB_ACT)
-				swfb.draw_rect_outline(fb, row_x, ty, row_w, 16, COL_SG_PARCH_DARK)
-				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), COL_SG_INK)
+				swfb.draw_rect_filled(fb, row_x + 4, ty + 15, row_w - 8, 1, 0xFF8C1410)
+				ui_parch_text_quill_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), 0xFF8C1410)
 			else
-				ui_text_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), COL_SG_INK_SUB)
+				ui_parch_text_quill_centered(fb, bank, assets.assets_pack_xy(row_x, ty), assets.assets_pack_wh(row_w, 16), skill_guide_subtab_label(ti), COL_SG_INK)
 			end
 			ti += 1
 		end
 
-		// Divider + Related Skills quick-jump list (same RS2 skill cluster)
-		local div_y: i32 = ry + 86
-		swfb.draw_rect_filled(fb, row_x + 2, div_y, row_w - 4, 1, COL_SG_PARCH_DARK)
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(row_x, div_y + 3), assets.assets_pack_wh(row_w, 14), "Related Skills", COL_SG_INK)
+		// Subtle horizontal parchment rule + Related Skills quick-jump list (same RS2 skill cluster)
+		local div_y: i32 = ry + 78
+		swfb.draw_rect_filled(fb, row_x + 6, div_y, row_w - 12, 1, COL_SG_PARCH_DARK)
+		ui_parch_text_quill_centered(fb, bank, assets.assets_pack_xy(row_x, div_y + 3), assets.assets_pack_wh(row_w, 16), "Related Skills", COL_SG_INK)
 
 		local cid: u32 = skill_guide_cluster_id(sid)
 		local ccnt: u32 = skill_guide_cluster_count(cid)
 		local ci: u32 = 0
 		while ci < ccnt and ci < 8 do
 			local csid: u32 = skill_guide_cluster_skill(cid, ci)
-			local cy: i32 = div_y + 20 + (ci as i32) * 20
-			if cy + 18 <= ry + rh - 10 then
-				if csid == sid then
-					swfb.draw_rect_filled(fb, row_x, cy, row_w, 18, COL_SG_TAB_ACT)
-					swfb.draw_rect_outline(fb, row_x, cy, row_w, 18, COL_SG_PARCH_DARK)
-				end
+			local cy: i32 = div_y + 22 + (ci as i32) * 20
+			if cy + 18 <= ry + rh - 8 then
 				local tx_s: i32 = row_x + 28
 				if bank ~= nil and bank.has_hud_sprites ~= 0 and bank.sp_skill_icons[csid as usize].loaded ~= 0 then
 					local sp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[csid as usize]
 					local iw: i32 = sp.w as i32
 					local ih: i32 = sp.h as i32
 					if iw <= 28 and ih <= 28 then
-						assets.assets_blit_sprite(fb, row_x + 1 + (24 - iw) / 2, cy + (18 - ih) / 2, sp)
+						assets.assets_blit_sprite(fb, row_x + 2 + (24 - iw) / 2, cy + (18 - ih) / 2, sp)
 					end
 				else
 					tx_s = row_x + 6
 				end
 				local tty: i32 = assets.assets_center_y(fp, cy, 18)
 				if csid == sid then
-					ui_text_bold(fb, bank, tx_s, tty, skill_full_name(csid), COL_SG_INK)
+					local nw: i32 = assets.assets_measure_text(ui_font_b12(bank), skill_full_name(csid))
+					swfb.draw_rect_filled(fb, tx_s, cy + 16, nw, 1, 0xFF8C1410)
+					ui_parch_text_bold(fb, bank, tx_s, tty, skill_full_name(csid), 0xFF8C1410)
 				else
-					ui_text(fb, bank, tx_s, tty, skill_full_name(csid), COL_SG_INK_SUB)
+					ui_parch_text(fb, bank, tx_s, tty, skill_full_name(csid), COL_SG_INK)
 				end
 			end
 			ci += 1
@@ -3794,54 +3873,66 @@ region text
 		end
 
 		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local fp11: *const rs578.Rs578Font = ui_font_p11(bank)
+		local use_bg: bool = bank ~= nil and bank.has_sg_bg ~= 0 and lay.r.w == 512 and lay.r.h == 334
 
-		// 1. Header parchment scroll banner (Interface 499:1, 499:6, 499:9)
-		draw_parchment_scroll_box(fb, lay.hdr_x, lay.hdr_y, lay.hdr_w, lay.hdr_h)
+		// 0. Authentic 3D-model-baked Build 578 Interface 499 torn parchment scrolls (20852/20836/20850/20837)
+		if use_bg then
+			assets.assets_blit_sg_backdrop(fb, bank, lay.r.x, lay.r.y)
+		else
+			draw_parchment_scroll_box(fb, lay.hdr_x, lay.hdr_y, lay.hdr_w, lay.hdr_h)
+			draw_parchment_scroll_box(fb, lay.main_x, lay.main_y, lay.main_w, lay.main_h)
+		end
+
+		// 1. Header parchment banner text (Interface 499:6 quill title + 499:9 p11 subtitle, shadow=0)
 		if bank ~= nil and bank.has_hud_sprites ~= 0 and bank.sp_skill_icons[sid as usize].loaded ~= 0 then
 			local isp: *const rs578.Rs578Sprite = &bank.sp_skill_icons[sid as usize]
 			local iy: i32 = lay.hdr_y + (lay.hdr_h - (isp.h as i32)) / 2
-			assets.assets_blit_sprite(fb, lay.hdr_x + 12, iy, isp)
+			assets.assets_blit_sprite(fb, lay.hdr_x + 22, iy, isp)
 		end
-		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.hdr_x + 36, lay.hdr_y + 5), assets.assets_pack_wh(lay.hdr_w - 48, 22), skill_guide_title(sid), COL_SG_INK)
+		ui_parch_text_quill_centered(fb, bank, assets.assets_pack_xy(lay.hdr_x + 42, lay.hdr_y + 4), assets.assets_pack_wh(lay.hdr_w - 64, 24), skill_guide_title(sid), COL_SG_INK)
 
-		// Subtitle: Lvl X/99 | XP ... | Next ...
-		local sub_y: i32 = assets.assets_center_y(fp, lay.hdr_y + 28, 18)
-		local cx: i32 = lay.hdr_x + 42
-		ui_text(fb, bank, cx, sub_y, "Lvl ", COL_SG_INK_SUB)
-		cx += assets.assets_measure_text(fp, "Lvl ")
-		ui_u32(fb, bank, cx, sub_y, cur_lvl, COL_SG_INK)
-		cx += assets.assets_measure_u32(fp, cur_lvl)
-		ui_text(fb, bank, cx, sub_y, "/99  |  XP: ", COL_SG_INK_SUB)
-		cx += assets.assets_measure_text(fp, "/99  |  XP: ")
-		ui_u32(fb, bank, cx, sub_y, cur_xp, COL_SG_INK)
-		cx += assets.assets_measure_u32(fp, cur_xp)
+		// Subtitle: centered inside Interface 499 child 9 (xy=(35,40) wh=(291,13), shadow=0, p11 font 494)
+		local sub_y: i32 = assets.assets_center_y(fp11, lay.hdr_y + 30, 16)
+		local sub_w: i32 = assets.assets_measure_text(fp11, "Lvl ") + assets.assets_measure_u32(fp11, cur_lvl) + assets.assets_measure_text(fp11, "/99   |   XP: ") + assets.assets_measure_u32(fp11, cur_xp)
 		if lay.hdr_w >= 290 then
-			ui_text(fb, bank, cx, sub_y, "  |  Next: ", COL_SG_INK_SUB)
-			cx += assets.assets_measure_text(fp, "  |  Next: ")
-			ui_u32(fb, bank, cx, sub_y, xp_next, COL_SG_INK)
+			sub_w += assets.assets_measure_text(fp11, "   |   Next: ") + assets.assets_measure_u32(fp11, xp_next)
+		end
+		local cx: i32 = lay.hdr_x + 42 + ((lay.hdr_w - 64) - sub_w) / 2
+		if cx < lay.hdr_x + 42 then cx = lay.hdr_x + 42 end
+		ui_parch_text_p11(fb, bank, cx, sub_y, "Lvl ", COL_SG_INK_SUB)
+		cx += assets.assets_measure_text(fp11, "Lvl ")
+		ui_parch_u32(fb, bank, cx, sub_y, cur_lvl, COL_SG_INK)
+		cx += assets.assets_measure_u32(fp11, cur_lvl)
+		ui_parch_text_p11(fb, bank, cx, sub_y, "/99   |   XP: ", COL_SG_INK_SUB)
+		cx += assets.assets_measure_text(fp11, "/99   |   XP: ")
+		ui_parch_u32(fb, bank, cx, sub_y, cur_xp, COL_SG_INK)
+		cx += assets.assets_measure_u32(fp11, cur_xp)
+		if lay.hdr_w >= 290 then
+			ui_parch_text_p11(fb, bank, cx, sub_y, "   |   Next: ", COL_SG_INK_SUB)
+			cx += assets.assets_measure_text(fp11, "   |   Next: ")
+			ui_parch_u32(fb, bank, cx, sub_y, xp_next, COL_SG_INK)
 		end
 
-		// 2. Top-right parchment badge / "Claim 99 Cape" button (Interface 499:26..28) + Close [X] (sprite 541)
+		// 2. Top-right mini parchment scroll (Interface 499:26..28) + Close [X] (sprite 541)
 		if lay.cape_w >= 88 then
+			if not use_bg then
+				draw_parchment_scroll_box(fb, lay.cape_x, lay.cape_y, lay.cape_w, 20)
+			end
 			if cur_lvl >= 99 then
-				draw_parchment_scroll_box(fb, lay.cape_x, lay.cape_y, lay.cape_w, 22)
-				swfb.draw_rect_outline(fb, lay.cape_x + 2, lay.cape_y + 2, lay.cape_w - 4, 18, 0xFFB8860B)
-				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 22), "Claim 99 Cape", 0xFF7A1C0A)
+				ui_parch_text_p11_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 20), "Claim 99 Cape", 0xFF000080)
 			else
-				draw_parchment_scroll_box(fb, lay.cape_x, lay.cape_y, lay.cape_w, 22)
-				ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 22), "Skill Guide", COL_SG_INK)
+				ui_parch_text_p11_centered(fb, bank, assets.assets_pack_xy(lay.cape_x, lay.cape_y), assets.assets_pack_wh(lay.cape_w, 20), "Skill Guide", COL_SG_INK)
 			end
 		end
 		if bank ~= nil and bank.sp_parch_close.loaded ~= 0 then
 			assets.assets_blit_sprite(fb, lay.close_x + (bank.sp_parch_close.off_x as i32), lay.close_y, &bank.sp_parch_close)
 		else
 			draw_parchment_scroll_box(fb, lay.close_x, lay.close_y, 24, 23)
-			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.close_x, lay.close_y), assets.assets_pack_wh(24, 23), "X", 0xFF7A1610)
+			ui_parch_text_bold_centered(fb, bank, assets.assets_pack_xy(lay.close_x, lay.close_y), assets.assets_pack_wh(24, 23), "X", 0xFF7A1610)
 		end
 
-		// 3. Main left parchment scroll body (Interface 499:2, 499:7, 499:8)
-		draw_parchment_scroll_box(fb, lay.main_x, lay.main_y, lay.main_w, lay.main_h)
-
+		// 3. Main scrollable unlock list (Interface 499:7 & 499:8)
 		local total: u32 = skill_guide_filtered_count(sid, subtab)
 		if scroll + SKILL_GUIDE_VIS_ROWS > total then
 			if total > SKILL_GUIDE_VIS_ROWS then
@@ -3854,22 +3945,19 @@ region text
 		// Authentic Build 578 vertical parchment scrollbar (sprites 793..798)
 		draw_parchment_scrollbar(fb, bank, &lay, scroll, total)
 
-		// 4. Scrollable unlock rows with 36x32 3D item icons + level + title + XP hint
+		// 4. Scrollable unlock rows directly on torn parchment (shadow=0 dark sepia ink, 36x32 3D item icons)
 		local row_h: i32 = lay.list_h / (SKILL_GUIDE_VIS_ROWS as i32)
 		if row_h < 28 then row_h = 28 end
 		local icon_wh: u64 = assets.assets_pack_wh(36, 32)
 
 		if total == 0 then
-			ui_text_centered(fb, bank, assets.assets_pack_xy(lay.list_x, lay.list_y + 20), assets.assets_pack_wh(lay.list_w, 24), "No unlocks in this level range.", COL_SG_INK_SUB)
+			ui_parch_text_centered(fb, bank, assets.assets_pack_xy(lay.list_x, lay.list_y + 20), assets.assets_pack_wh(lay.list_w, 24), "No unlocks in this level range.", COL_SG_INK_SUB)
 		else
 			local ri: u32 = 0
 			while ri < SKILL_GUIDE_VIS_ROWS and (scroll + ri) < total do
 				local ry: i32 = lay.list_y + (ri as i32) * row_h
-				if (ri & 1) == 1 then
-					swfb.draw_rect_filled(fb, lay.list_x, ry, lay.list_w, row_h, COL_SG_PARCH_ALT)
-				end
 				if ri > 0 then
-					swfb.draw_rect_filled(fb, lay.list_x + 4, ry, lay.list_w - 8, 1, COL_SG_PARCH_EDGE)
+					swfb.draw_rect_filled(fb, lay.list_x + 6, ry, lay.list_w - 12, 1, 0xFFC5AC7B)
 				end
 
 				local orig_idx: u32 = skill_guide_filtered_nth(sid, subtab, scroll + ri)
@@ -3879,7 +3967,7 @@ region text
 				local iid: u32 = skill_guide_item_icon(sid, orig_idx)
 
 				// 36x32 3D item icon slot (or skill icon fallback for non-item unlocks)
-				local ix: i32 = lay.list_x + 4
+				local ix: i32 = lay.list_x + 2
 				local iy: i32 = ry + (row_h - 32) / 2
 				local drew_icon: bool = false
 				if bank ~= nil and iid > 0 then
@@ -3895,31 +3983,34 @@ region text
 					end
 				end
 
-				// Level number (green if unlocked, dark crimson if locked)
-				local lvl_col: u32 = 0xFF8E1B16
+				// Level number (deep forest green if unlocked, crimson if locked, shadow=0)
+				local lvl_col: u32 = 0xFF8C1410
 				if cur_lvl >= req_lvl then
-					lvl_col = 0xFF1A6B1E
+					lvl_col = 0xFF145C18
 				end
 				local rty: i32 = assets.assets_center_y(fp, ry, row_h)
-				local lx_lvl: i32 = lay.list_x + 44
-				ui_u32(fb, bank, lx_lvl, rty, req_lvl, lvl_col)
+				local rty11: i32 = assets.assets_center_y(fp11, ry, row_h)
+				local lx_lvl: i32 = lay.list_x + 42
+				ui_parch_u32_bold(fb, bank, lx_lvl, rty, req_lvl, lvl_col)
 
-				// Unlock name & right-aligned XP hint
-				local tx_name: i32 = lay.list_x + 70
-				ui_text_bold(fb, bank, tx_name, rty, mname, COL_SG_INK)
+				// Unlock name & right-aligned XP hint (shadow=0 dark sepia ink)
+				local tx_name: i32 = lay.list_x + 68
+				local name_max_x: i32 = lay.list_x + lay.list_w - 4
 				if xp_hint > 0 then
-					local xpw: i32 = assets.assets_measure_u32(fp, xp_hint) + assets.assets_measure_text(fp, " XP")
-					local xpx: i32 = lay.list_x + lay.list_w - 6 - xpw
+					local xpw: i32 = assets.assets_measure_u32(fp11, xp_hint) + assets.assets_measure_text(fp11, " XP")
+					local xpx: i32 = lay.list_x + lay.list_w - 4 - xpw
 					if xpx > tx_name + 88 then
-						ui_u32(fb, bank, xpx, rty, xp_hint, COL_SG_INK_SUB)
-						ui_text(fb, bank, xpx + assets.assets_measure_u32(fp, xp_hint), rty, " XP", COL_SG_INK_SUB)
+						name_max_x = xpx - 4
+						ui_parch_u32(fb, bank, xpx, rty11, xp_hint, COL_SG_INK_SUB)
+						ui_parch_text_p11(fb, bank, xpx + assets.assets_measure_u32(fp11, xp_hint), rty11, " XP", COL_SG_INK_SUB)
 					end
 				end
+				assets.assets_draw_text_plain_clipped(fb, ui_font_b12(bank), assets.assets_pack_xy(tx_name, rty), name_max_x, mname, COL_SG_INK)
 				ri += 1
 			end
 		end
 
-		// 5. Right-hand vertical parchment tab scroll with top & bottom wooden rollers
+		// 5. Right-hand vertical parchment tab scroll
 		draw_skill_guide_right_scroll(fb, bank, &lay, sid, subtab)
 	end
 
@@ -3961,20 +4052,20 @@ region text
 		if nc ~= nil and nc.skill_lvl[sid as usize] > 0 then
 			cur_lvl = nc.skill_lvl[sid as usize] as u32
 		end
-		if cur_lvl >= 99 and lay.cape_w >= 88 and pt_in_rect(mx, my, lay.cape_x, lay.cape_y, lay.cape_w, 22) then
+		if cur_lvl >= 99 and lay.cape_w >= 88 and pt_in_rect(mx, my, lay.cape_x, lay.cape_y, lay.cape_w, 20) then
 			if is_online(nc) then
 				netc.net_client_send_make_x(nc, SKILL_MENU_SKILLCAPE, ui.guide_skill_id, 1, 0)
 			end
 			return true
 		end
 
-		// Right-hand parchment scroll tabs (4 tier filters + Related Skills quick-jump)
+		// Right-hand parchment scroll tabs (4 tier filters at 17px pitch + Related Skills quick-jump)
 		if lay.right_w > 0 and pt_in_rect(mx, my, lay.right_x, lay.right_y, lay.right_w, lay.right_h) then
-			local row_x: i32 = lay.right_x + 7
-			local row_w: i32 = lay.right_w - 14
+			local row_x: i32 = lay.right_x + 8
+			local row_w: i32 = lay.right_w - 16
 			local ti: u32 = 0
 			while ti < 4 do
-				local ty: i32 = lay.right_y + 11 + (ti as i32) * 18
+				local ty: i32 = lay.right_y + 6 + (ti as i32) * 17
 				if pt_in_rect(mx, my, row_x, ty, row_w, 16) then
 					ui.guide_subtab = ti as u8
 					ui.guide_scroll = 0
@@ -3982,13 +4073,13 @@ region text
 				end
 				ti += 1
 			end
-			local div_y: i32 = lay.right_y + 86
+			local div_y: i32 = lay.right_y + 78
 			local cid: u32 = skill_guide_cluster_id(sid)
 			local ccnt: u32 = skill_guide_cluster_count(cid)
 			local ci: u32 = 0
 			while ci < ccnt and ci < 8 do
-				local cy: i32 = div_y + 20 + (ci as i32) * 20
-				if cy + 18 <= lay.right_y + lay.right_h - 10 and pt_in_rect(mx, my, row_x, cy, row_w, 18) then
+				local cy: i32 = div_y + 22 + (ci as i32) * 20
+				if cy + 18 <= lay.right_y + lay.right_h - 8 and pt_in_rect(mx, my, row_x, cy, row_w, 18) then
 					ui.guide_skill_id = skill_guide_cluster_skill(cid, ci) as u8
 					ui.guide_subtab = 0
 					ui.guide_scroll = 0
