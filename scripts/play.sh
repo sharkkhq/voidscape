@@ -16,6 +16,10 @@ ACCOUNT="${VOIDSCAPE_ACCOUNT:-1}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
 ASSETS_RPAK="${VOIDSCAPE_ASSETS:-build/voidscape-assets.rpak}"
+ASSETS_EXPLICIT=0
+if [ -n "${VOIDSCAPE_ASSETS:-}" ]; then
+	ASSETS_EXPLICIT=1
+fi
 CACHE_DIR="${VOIDSCAPE_CACHE:-}"
 XTEAS_JSON="${XTEAS_JSON:-}"
 TARBALL_DEFAULT="$HOME/Downloads/cache-runescape-live-en-b578-2009-12-21-17-57-35-openrs2#259.tar.gz"
@@ -41,7 +45,7 @@ while [ "$#" -gt 0 ]; do
 			ACCOUNT="$2"; shift 2 ;;
 		--assets)
 			[ "$#" -ge 2 ] || { echo "[ERR] --assets requires a value" >&2; usage >&2; exit 1; }
-			ASSETS_RPAK="$2"; shift 2 ;;
+			ASSETS_RPAK="$2"; ASSETS_EXPLICIT=1; shift 2 ;;
 		--cache)
 			[ "$#" -ge 2 ] || { echo "[ERR] --cache requires a value" >&2; usage >&2; exit 1; }
 			CACHE_DIR="$2"; shift 2 ;;
@@ -106,7 +110,12 @@ if [ -z "$XTEAS_JSON" ]; then
 	fi
 fi
 
-# 2c. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
+# 2c. Resolve adjacent prebuilt asset pack (../voidscape-cache/voidscape-assets.rpak) before raw conversion
+if [ "$ASSETS_EXPLICIT" -eq 0 ] && [ ! -f "$ASSETS_RPAK" ] && [ -f "$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak" ]; then
+	ASSETS_RPAK="$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak"
+fi
+
+# 2d. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
 if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
 	echo "[play] Converting 58-region F2P Build 578 world into $ASSETS_RPAK..."
 	JOBS="$(nproc 2>/dev/null || echo 4)"
