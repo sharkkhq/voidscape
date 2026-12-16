@@ -12,6 +12,23 @@ export const MODAL_DIALOGUE: u8    = 1
 export const MODAL_BANK: u8        = 2
 export const MODAL_GE: u8          = 3
 export const MODAL_CHAR_CREATE: u8 = 4
+export const MODAL_SKILL_GUIDE: u8 = 5
+export const MODAL_MAKE_X: u8      = 6
+
+const SKILL_MENU_COOK: u8      = 1
+const SKILL_MENU_SMELT: u8     = 2
+const SKILL_MENU_SMITH: u8     = 3
+const SKILL_MENU_FLETCH: u8    = 4
+const SKILL_MENU_CRAFT: u8     = 5
+const SKILL_MENU_HERBLORE: u8  = 6
+const SKILL_MENU_RUNECRAFT: u8 = 7
+const SKILL_MENU_FARM: u8      = 8
+const SKILL_MENU_SUMMON: u8    = 9
+const SKILL_MENU_CONSTRUCT: u8 = 10
+const SKILL_MENU_SLAYER: u8    = 11
+const SKILL_MENU_DIARY: u8     = 12
+const SKILL_MENU_RANDOM: u8    = 13
+const SKILL_MENU_SKILLCAPE: u8 = 14
 
 export const UI_ACT_NONE: u32             = 0
 export const UI_ACT_LOGOUT: u32           = 1
@@ -41,8 +58,16 @@ export struct UiState
 	spec_armed:            u8
 	spec_energy:           u8
 	_pad0:                 u16
+	quest_subtab:          u8
+	guide_skill_id:        u8
+	guide_scroll:          u8
+	make_menu_kind:        u8
+	make_sub_tier:         u8
+	make_qty:              u8
+	make_aux:              u8
+	_pad1:                 u8
 end
-const assert(sizeof(UiState) == 28)
+const assert(sizeof(UiState) == 36)
 const assert(alignof(UiState) == 4)
 const assert(offsetof(UiState, modal_kind) == 0)
 const assert(offsetof(UiState, combat_style) == 1)
@@ -64,6 +89,14 @@ const assert(offsetof(UiState, autocast_select_mode) == 23)
 const assert(offsetof(UiState, spec_armed) == 24)
 const assert(offsetof(UiState, spec_energy) == 25)
 const assert(offsetof(UiState, _pad0) == 26)
+const assert(offsetof(UiState, quest_subtab) == 28)
+const assert(offsetof(UiState, guide_skill_id) == 29)
+const assert(offsetof(UiState, guide_scroll) == 30)
+const assert(offsetof(UiState, make_menu_kind) == 31)
+const assert(offsetof(UiState, make_sub_tier) == 32)
+const assert(offsetof(UiState, make_qty) == 33)
+const assert(offsetof(UiState, make_aux) == 34)
+const assert(offsetof(UiState, _pad1) == 35)
 
 // ---- Combat Command, Weapon Category & Spell Constants (mirrors net/proto.hydro, engine/sim/combat.hydro & skilling.hydro) ----
 const COMBAT_CMD_STYLE: u8        = 1
@@ -405,6 +438,14 @@ region text
 		u.spec_armed = 0
 		u.spec_energy = 100
 		u._pad0 = 0
+		u.quest_subtab = 0
+		u.guide_skill_id = 0
+		u.guide_scroll = 0
+		u.make_menu_kind = 0
+		u.make_sub_tier = 0
+		u.make_qty = 28
+		u.make_aux = 0
+		u._pad1 = 0
 	end
 
 	export function ui_weapon_category(wid: u32): u32
@@ -652,7 +693,15 @@ region text
 		when 2446, 175, 177, 179, 2448, 181, 183, 185 then return true
 		// Bones & Logs
 		when 526, 536 then return true
-		when 1511, 1521, 1519, 1515, 1513 then return true
+		when 1511, 1521, 1519, 1517, 1515, 1513 then return true
+		// Grimy herbs (Guam, Ranarr, Snapdragon, Torstol)
+		when 199, 207, 3051, 219 then return true
+		// Overload (4..1)
+		when 15332, 15333, 15334, 15335 then return true
+		// Summoning pouches (Wolf, Terrorbird, Tortoise, Bunyip, Pack Yak, Steel Titan)
+		when 12047, 12007, 12031, 12029, 12093, 12790 then return true
+		// Skilling wearables, tools & consumables (Explorer's ring, Goldsmith gauntlets, XP Lamp, Magic secateurs, Red chinchompa)
+		when 13560, 776, 2528, 7409, 10034 then return true
 		else return false
 		end
 	end
@@ -890,10 +939,227 @@ region text
 		ui_u32(fb, bank, r.x + 4 + tl_w, foot_y, total_lvl, COL_TEXT_GOLD)
 	end
 
-	function draw_tab_quests(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank)
-		ui_text_bold(fb, bank, r.x + 4, r.y + 4, "Quest List", COL_TEXT_ORANGE)
-		swfb.draw_rect_filled(fb, r.x + 4, r.y + 18, r.w - 8, 1, COL_BORDER)
+	function diary_region_name(idx: u32): *const u8
+		match idx
+		when 0 then return "Karamja"
+		when 1 then return "Varrock"
+		when 2 then return "Lumbridge"
+		when 3 then return "Falador"
+		when 4 then return "Fremennik"
+		when 5 then return "Seers"
+		when 6 then return "Ardougne"
+		else return "Region"
+		end
+	end
 
+	function familiar_name(fid: u32): *const u8
+		match fid
+		when 12047, 1 then return "Spirit Wolf"
+		when 12007, 2 then return "Terrorbird"
+		when 12031, 3 then return "War Tortoise"
+		when 12029, 4 then return "Bunyip"
+		when 12093, 5 then return "Pack Yak"
+		when 12790, 6 then return "Steel Titan"
+		else return "Active"
+		end
+	end
+
+	function slayer_target_name(npc_type: u32): *const u8
+		match npc_type
+		when 1  then return "Goblin"
+		when 2  then return "Cow"
+		when 3  then return "Chicken"
+		when 4  then return "Guard"
+		when 5  then return "Crawling Hand"
+		when 6  then return "Banshee"
+		when 7  then return "Turoth"
+		when 8  then return "Cave Horror"
+		when 9  then return "Dust Devil"
+		when 10 then return "Gargoyle"
+		when 11 then return "Abyssal Demon"
+		when 12 then return "Dark Beast"
+		else return "Monster"
+		end
+	end
+
+	function draw_tab_quests(fb: *swfb.SwFb, r: *const Rect, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local subtab: u8 = 0
+		if ui ~= nil then
+			subtab = ui.quest_subtab
+		end
+
+		// Top 3-pill switcher bar: Quests | Diaries | Slayer
+		local py: i32 = r.y + 2
+		local ph: i32 = 16
+		local pw3: i32 = (r.w - 12) / 3
+		if pw3 < 20 then pw3 = 20 end
+		local px0: i32 = r.x + 4
+		local px1: i32 = px0 + pw3 + 2
+		local px2: i32 = px1 + pw3 + 2
+		local pw_last: i32 = (r.x + r.w - 4) - px2
+		if pw_last < 20 then pw_last = 20 end
+
+		local lbl0: *const u8 = "Quests"
+		local lbl1: *const u8 = "Diaries"
+		local lbl2: *const u8 = "Slayer"
+		if pw3 < 54 then
+			lbl0 = "Qst"
+			lbl1 = "Dry"
+			lbl2 = "Sly"
+		end
+
+		local bg0: u32 = COL_BTN_BG; local tc0: u32 = COL_TEXT_MUTED
+		if subtab == 0 then bg0 = COL_BTN_ACTIVE; tc0 = COL_TEXT_GOLD end
+		draw_btn(fb, px0, py, pw3, ph, bg0)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(px0, py), assets.assets_pack_wh(pw3, ph), lbl0, tc0)
+
+		local bg1: u32 = COL_BTN_BG; local tc1: u32 = COL_TEXT_MUTED
+		if subtab == 1 then bg1 = COL_BTN_ACTIVE; tc1 = COL_TEXT_GOLD end
+		draw_btn(fb, px1, py, pw3, ph, bg1)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(px1, py), assets.assets_pack_wh(pw3, ph), lbl1, tc1)
+
+		local bg2: u32 = COL_BTN_BG; local tc2: u32 = COL_TEXT_MUTED
+		if subtab == 2 then bg2 = COL_BTN_ACTIVE; tc2 = COL_TEXT_GOLD end
+		draw_btn(fb, px2, py, pw_last, ph, bg2)
+		ui_text_centered(fb, bank, assets.assets_pack_xy(px2, py), assets.assets_pack_wh(pw_last, ph), lbl2, tc2)
+
+		swfb.draw_rect_filled(fb, r.x + 4, r.y + 20, r.w - 8, 1, COL_BORDER)
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
+
+		if subtab == 1 then
+			// Subtab 1: 7 Dec 2009 Achievement Diary Regions (E / M / H — no Elite)
+			local mask: u32 = 0
+			if nc ~= nil then
+				mask = nc.diary_mask
+			end
+			local done_cnt: u32 = 0
+			local row_h: i32 = clamp_i32((r.h - 50) / 7, 14, 22)
+			local pip_w: i32 = 14
+			local pip_h: i32 = row_h - 4
+			if pip_h < 10 then pip_h = 10 end
+			local pip_x2: i32 = r.x + r.w - 4 - pip_w
+			local pip_x1: i32 = pip_x2 - pip_w - 2
+			local pip_x0: i32 = pip_x1 - pip_w - 2
+
+			local ri: u32 = 0
+			while ri < 7 do
+				local ry: i32 = r.y + 24 + (ri as i32) * row_h
+				local ty: i32 = assets.assets_center_y(fp, ry, row_h)
+				ui_text(fb, bank, r.x + 4, ty, diary_region_name(ri), COL_TEXT_WHITE)
+
+				local t: u32 = 0
+				while t < 3 do
+					local bit_idx: u32 = ri * 3 + t
+					local is_done: bool = ((mask >> bit_idx) & 1) ~= 0
+					if is_done then
+						done_cnt += 1
+					end
+					local px: i32 = pip_x0
+					local plbl: *const u8 = "E"
+					if t == 1 then
+						px = pip_x1
+						plbl = "M"
+					elseif t == 2 then
+						px = pip_x2
+						plbl = "H"
+					end
+					local pbg: u32 = COL_SLOT_BG
+					local ptc: u32 = COL_TEXT_MUTED
+					if is_done then
+						pbg = COL_BTN_ACTIVE
+						ptc = COL_TEXT_GREEN
+					end
+					swfb.draw_rect_filled(fb, px, ry + 1, pip_w, pip_h, pbg)
+					swfb.draw_rect_outline(fb, px, ry + 1, pip_w, pip_h, COL_BORDER)
+					ui_text_centered(fb, bank, assets.assets_pack_xy(px, ry + 1), assets.assets_pack_wh(pip_w, pip_h), plbl, ptc)
+					t += 1
+				end
+				ri += 1
+			end
+
+			local fy: i32 = r.y + r.h - 22
+			local ft_y: i32 = assets.assets_center_y(fp, fy, 18)
+			local dw: i32 = assets.assets_measure_text(fp, "Done: ")
+			ui_text(fb, bank, r.x + 4, ft_y, "Done: ", COL_TEXT_ORANGE)
+			ui_u32(fb, bank, r.x + 4 + dw, ft_y, done_cnt, COL_TEXT_GOLD)
+			local btn_w: i32 = 72
+			if r.w < 170 then btn_w = 60 end
+			local btn_x: i32 = r.x + r.w - 4 - btn_w
+			draw_btn(fb, btn_x, fy, btn_w, 18, COL_BTN_ACTIVE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(btn_x, fy), assets.assets_pack_wh(btn_w, 18), "Claim Ring", COL_TEXT_GOLD)
+			return
+		elseif subtab == 2 then
+			// Subtab 2: Slayer Task & Active Summoning Familiar
+			local stask: u32 = 0
+			local spts: u32 = 0
+			local fstate: u32 = 0
+			if nc ~= nil then
+				stask = nc.slayer_task
+				spts = nc.slayer_points
+				fstate = nc.familiar_state
+			end
+			local npc_type: u32 = stask & 0xFFFF
+			local rem: u32 = (stask >> 16) & 0xFF
+			local streak: u32 = (stask >> 24) & 0xFF
+
+			ui_text_bold(fb, bank, r.x + 4, r.y + 24, "Slayer Task", COL_TEXT_ORANGE)
+			if rem > 0 and npc_type > 0 then
+				ui_text(fb, bank, r.x + 4, r.y + 39, slayer_target_name(npc_type), COL_TEXT_GOLD)
+			else
+				ui_text(fb, bank, r.x + 4, r.y + 39, "No active task", COL_TEXT_MUTED)
+			end
+
+			local lw: i32 = assets.assets_measure_text(fp, "Left: ")
+			ui_text(fb, bank, r.x + 4, r.y + 53, "Left: ", COL_TEXT_WHITE)
+			ui_u32(fb, bank, r.x + 4 + lw, r.y + 53, rem, COL_TEXT_GREEN)
+
+			local sx_x: i32 = r.x + (r.w / 2)
+			local sw_px: i32 = assets.assets_measure_text(fp, "Strk: ")
+			ui_text(fb, bank, sx_x, r.y + 53, "Strk: ", COL_TEXT_WHITE)
+			ui_u32(fb, bank, sx_x + sw_px, r.y + 53, streak, COL_TEXT_CYAN)
+
+			local pw_px: i32 = assets.assets_measure_text(fp, "Points: ")
+			ui_text(fb, bank, r.x + 4, r.y + 67, "Points: ", COL_TEXT_WHITE)
+			ui_u32(fb, bank, r.x + 4 + pw_px, r.y + 67, spts, COL_TEXT_GOLD)
+
+			local by: i32 = r.y + 84
+			local bh: i32 = 20
+			local bw: i32 = (r.w - 12) / 2
+			if bw < 32 then bw = 32 end
+			draw_btn(fb, r.x + 4, by, bw, bh, COL_BTN_BG)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(r.x + 4, by), assets.assets_pack_wh(bw, bh), "New Task", COL_TEXT_WHITE)
+
+			local hx: i32 = r.x + 8 + bw
+			local hw: i32 = (r.x + r.w - 4) - hx
+			if hw < 32 then hw = 32 end
+			local hlbl: *const u8 = "Slayer Helm 400p"
+			if hw < 96 then hlbl = "Helm 400p" end
+			draw_btn(fb, hx, by, hw, bh, COL_BTN_ACTIVE)
+			ui_text_centered(fb, bank, assets.assets_pack_xy(hx, by), assets.assets_pack_wh(hw, bh), hlbl, COL_TEXT_GOLD)
+
+			swfb.draw_rect_filled(fb, r.x + 4, by + 26, r.w - 8, 1, COL_BORDER)
+			ui_text_bold(fb, bank, r.x + 4, by + 31, "Familiar", COL_TEXT_ORANGE)
+			local fam_id: u32 = fstate & 0xFFFF
+			local fam_timer: u32 = (fstate >> 16) & 0xFF
+			local summ_cur: u32 = (fstate >> 24) & 0xFF
+			if fam_id > 0 then
+				ui_text(fb, bank, r.x + 4, by + 46, familiar_name(fam_id), COL_TEXT_CYAN)
+			else
+				ui_text(fb, bank, r.x + 4, by + 46, "None summoned", COL_TEXT_MUTED)
+			end
+			if by + 60 < r.y + r.h - 4 then
+				local tw: i32 = assets.assets_measure_text(fp, "Tmr: ")
+				ui_text(fb, bank, r.x + 4, by + 60, "Tmr: ", COL_TEXT_WHITE)
+				ui_u32(fb, bank, r.x + 4 + tw, by + 60, fam_timer, COL_TEXT_GOLD)
+				local sp_w: i32 = assets.assets_measure_text(fp, "Pts: ")
+				ui_text(fb, bank, sx_x, by + 60, "Pts: ", COL_TEXT_WHITE)
+				ui_u32(fb, bank, sx_x + sp_w, by + 60, summ_cur, COL_TEXT_GREEN)
+			end
+			return
+		end
+
+		// Subtab 0: Quests (default for test_ui_m21)
 		local stage: u32 = 0
 		if nc ~= nil then
 			stage = nc.cook_stage
@@ -906,16 +1172,20 @@ region text
 			qcol = COL_TEXT_GREEN
 			qp = 1
 		end
-		ui_text(fb, bank, r.x + 4, r.y + 24, "Cook's Assistant", qcol)
+		ui_text(fb, bank, r.x + 4, r.y + 26, "Cook's Assistant", qcol)
 		if stage == 0 then
-			ui_text(fb, bank, r.x + 4, r.y + 39, "Not started", COL_TEXT_MUTED)
+			ui_text(fb, bank, r.x + 4, r.y + 41, "Not started", COL_TEXT_MUTED)
 		elseif stage == 1 then
-			ui_text(fb, bank, r.x + 4, r.y + 39, "In progress", COL_TEXT_YELLOW)
+			ui_text(fb, bank, r.x + 4, r.y + 41, "In progress", COL_TEXT_YELLOW)
 		else
-			ui_text(fb, bank, r.x + 4, r.y + 39, "Complete", COL_TEXT_GREEN)
+			ui_text(fb, bank, r.x + 4, r.y + 41, "Complete", COL_TEXT_GREEN)
 		end
 
-		local fb_f: *const rs578.Rs578Font = ui_font_b12(bank)
+		if nc ~= nil and nc.random_event_ready ~= 0 then
+			draw_btn(fb, r.x + 4, r.y + 62, r.w - 8, 22, COL_BTN_ACTIVE)
+			ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 4, r.y + 62), assets.assets_pack_wh(r.w - 8, 22), "Claim Gift Box!", COL_TEXT_GOLD)
+		end
+
 		local foot_y: i32 = assets.assets_center_y(fb_f, r.y + r.h - 16, 16)
 		local qp_w: i32 = assets.assets_measure_text(fb_f, "Quest Points: ")
 		ui_text_bold(fb, bank, r.x + 4, foot_y, "Quest Points: ", COL_TEXT_ORANGE)
@@ -1632,7 +1902,7 @@ region text
 		when 1 then
 			draw_tab_skills(fb, &r, nc, bank)
 		when 2 then
-			draw_tab_quests(fb, &r, nc, bank)
+			draw_tab_quests(fb, &r, nc, bank, ui)
 		when 3 then
 			draw_tab_inventory(fb, &r, nc, bank, ui)
 		when 4 then
@@ -1945,6 +2215,79 @@ region text
 				end
 			end
 			return UI_ACT_NONE
+		when 1 then
+			local gw: i32 = r.w - 4
+			local gh: i32 = r.h - 18
+			local cell_w: i32 = gw / 3
+			local cell_h: i32 = gh / 8
+			if cell_w >= 12 and cell_h >= 10 then
+				local rx: i32 = mx - (r.x + 2)
+				local ry: i32 = my - (r.y + 2)
+				if rx >= 0 and ry >= 0 then
+					local col: i32 = rx / cell_w
+					local row: i32 = ry / cell_h
+					if col >= 0 and col < 3 and row >= 0 and row < 8 then
+						local idx: u32 = (row * 3 + col) as u32
+						if idx < 24 then
+							ui.guide_skill_id = idx as u8
+							ui.guide_scroll = 0
+							ui.modal_kind = MODAL_SKILL_GUIDE
+							ui.use_active = 0
+							ui.use_slot = 0xFF
+						end
+					end
+				end
+			end
+			return UI_ACT_NONE
+		when 2 then
+			local py: i32 = r.y + 2
+			local ph: i32 = 16
+			local pw3: i32 = (r.w - 12) / 3
+			if pw3 < 20 then pw3 = 20 end
+			local px0: i32 = r.x + 4
+			local px1: i32 = px0 + pw3 + 2
+			local px2: i32 = px1 + pw3 + 2
+			local pw_last: i32 = (r.x + r.w - 4) - px2
+			if pw_last < 20 then pw_last = 20 end
+			if pt_in_rect(mx, my, px0, py, pw3, ph) then
+				ui.quest_subtab = 0
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, px1, py, pw3, ph) then
+				ui.quest_subtab = 1
+				return UI_ACT_NONE
+			elseif pt_in_rect(mx, my, px2, py, pw_last, ph) then
+				ui.quest_subtab = 2
+				return UI_ACT_NONE
+			end
+			if ui.quest_subtab == 0 then
+				if is_online(nc) and nc.random_event_ready ~= 0 and pt_in_rect(mx, my, r.x + 4, r.y + 62, r.w - 8, 22) then
+					netc.net_client_send_make_x(nc, SKILL_MENU_RANDOM, 0, 1, 0)
+				end
+			elseif ui.quest_subtab == 1 then
+				local fy: i32 = r.y + r.h - 22
+				local btn_w: i32 = 72
+				if r.w < 170 then btn_w = 60 end
+				local btn_x: i32 = r.x + r.w - 4 - btn_w
+				if is_online(nc) and pt_in_rect(mx, my, btn_x, fy, btn_w, 18) then
+					netc.net_client_send_make_x(nc, SKILL_MENU_DIARY, 0, 1, 0)
+				end
+			elseif ui.quest_subtab == 2 then
+				local by: i32 = r.y + 84
+				local bh: i32 = 20
+				local bw: i32 = (r.w - 12) / 2
+				if bw < 32 then bw = 32 end
+				local hx: i32 = r.x + 8 + bw
+				local hw: i32 = (r.x + r.w - 4) - hx
+				if hw < 32 then hw = 32 end
+				if is_online(nc) then
+					if pt_in_rect(mx, my, r.x + 4, by, bw, bh) then
+						netc.net_client_send_make_x(nc, SKILL_MENU_SLAYER, 0, 1, 0)
+					elseif pt_in_rect(mx, my, hx, by, hw, bh) then
+						netc.net_client_send_make_x(nc, SKILL_MENU_SLAYER, 0, 1, 1)
+					end
+				end
+			end
+			return UI_ACT_NONE
 		when 3 then
 			local gxy: u64 = 0
 			local gwh: u64 = 0
@@ -1963,12 +2306,20 @@ region text
 				if col >= 0 and col < 4 and row >= 0 and row < 7 then
 					local slot: usize = (row * 4 + col) as usize
 					if is_online(nc) and nc.inv_amt[slot] > 0 and nc.inv_id[slot] > 0 then
+						local iid: u32 = nc.inv_id[slot]
 						if ui.use_active ~= 0 then
-							ui.use_active = 0
-							ui.use_slot = 0xFF
+							if slot == (ui.use_slot as usize) then
+								ui.use_active = 0
+								ui.use_slot = 0xFF
+							else
+								if ui.use_slot < 28 and nc.inv_id[ui.use_slot as usize] ~= 0 then
+									netc.net_client_send_item_on_item(nc, ui.use_slot, slot as u8, nc.inv_id[ui.use_slot as usize], iid)
+								end
+								ui.use_active = 0
+								ui.use_slot = 0xFF
+							end
 							return UI_ACT_NONE
 						end
-						local iid: u32 = nc.inv_id[slot]
 						local has_primary: bool = ui_item_has_primary_click(iid)
 						if has_primary then
 							ui.use_active = 0
@@ -2436,6 +2787,969 @@ region text
 		ui_u32(fb, bank, bx + ol_w, fy, offers, COL_TEXT_GOLD)
 	end
 
+	// ---- Skill Guide Modal (MODAL_SKILL_GUIDE = 5) ----
+
+	function skill_full_name(idx: u32): *const u8
+		match idx
+		when 0  then return "Attack"
+		when 1  then return "Defence"
+		when 2  then return "Strength"
+		when 3  then return "Hitpoints"
+		when 4  then return "Ranged"
+		when 5  then return "Prayer"
+		when 6  then return "Magic"
+		when 7  then return "Cooking"
+		when 8  then return "Woodcutting"
+		when 9  then return "Fletching"
+		when 10 then return "Fishing"
+		when 11 then return "Firemaking"
+		when 12 then return "Crafting"
+		when 13 then return "Smithing"
+		when 14 then return "Mining"
+		when 15 then return "Herblore"
+		when 16 then return "Agility"
+		when 17 then return "Thieving"
+		when 18 then return "Slayer"
+		when 19 then return "Farming"
+		when 20 then return "Runecrafting"
+		when 21 then return "Hunter"
+		when 22 then return "Construction"
+		when 23 then return "Summoning"
+		else return "Skill"
+		end
+	end
+
+	function skill_guide_title(idx: u32): *const u8
+		match idx
+		when 0  then return "Attack Guide"
+		when 1  then return "Defence Guide"
+		when 2  then return "Strength Guide"
+		when 3  then return "Hitpoints Guide"
+		when 4  then return "Ranged Guide"
+		when 5  then return "Prayer Guide"
+		when 6  then return "Magic Guide"
+		when 7  then return "Cooking Guide"
+		when 8  then return "Woodcutting Guide"
+		when 9  then return "Fletching Guide"
+		when 10 then return "Fishing Guide"
+		when 11 then return "Firemaking Guide"
+		when 12 then return "Crafting Guide"
+		when 13 then return "Smithing Guide"
+		when 14 then return "Mining Guide"
+		when 15 then return "Herblore Guide"
+		when 16 then return "Agility Guide"
+		when 17 then return "Thieving Guide"
+		when 18 then return "Slayer Guide"
+		when 19 then return "Farming Guide"
+		when 20 then return "Runecrafting Guide"
+		when 21 then return "Hunter Guide"
+		when 22 then return "Construction Guide"
+		when 23 then return "Summoning Guide"
+		else return "Skill Guide"
+		end
+	end
+
+	function rs2_xp_for_level(lvl: u32): u32
+		if lvl <= 1 then
+			return 0
+		end
+		local target: u32 = lvl
+		if target > 99 then
+			target = 99
+		end
+		local pts: u64 = 0
+		local i: u32 = 1
+		while i < target do
+			local rem: u32 = i % 7
+			local shift: u32 = i / 7
+			local frac: u64 = 65536
+			match rem
+			when 1 then frac = 72357
+			when 2 then frac = 79888
+			when 3 then frac = 88203
+			when 4 then frac = 97383
+			when 5 then frac = 107519
+			when 6 then frac = 118710
+			else frac = 65536
+			end
+			local term: u64 = ((300 * frac) << (shift as u64)) >> 16
+			pts += (i as u64) + term
+			i += 1
+		end
+		return (pts / 4) as u32
+	end
+
+	function skill_guide_count(sid: u32): u32
+		match sid
+		when 0  then return 10
+		when 1  then return 8
+		when 2  then return 6
+		when 3  then return 4
+		when 4  then return 9
+		when 5  then return 12
+		when 6  then return 12
+		when 7  then return 8
+		when 8  then return 8
+		when 9  then return 9
+		when 10 then return 8
+		when 11 then return 7
+		when 12 then return 9
+		when 13 then return 9
+		when 14 then return 9
+		when 15 then return 8
+		when 16 then return 6
+		when 17 then return 7
+		when 18 then return 10
+		when 19 then return 7
+		when 20 then return 10
+		when 21 then return 7
+		when 22 then return 6
+		when 23 then return 7
+		else return 1
+		end
+	end
+
+	function skill_guide_entry(sid: u32, idx: u32, out_lvl: *u32, out_xp: *u32): *const u8
+		out_lvl[0] = 1
+		out_xp[0] = 0
+		match sid
+		when 0 then // Attack
+			match idx
+			when 0 then out_lvl[0] = 1;  return "Bronze weapons"
+			when 1 then out_lvl[0] = 1;  return "Iron weapons"
+			when 2 then out_lvl[0] = 5;  return "Steel weapons"
+			when 3 then out_lvl[0] = 10; return "Black weapons"
+			when 4 then out_lvl[0] = 20; return "Mithril weapons"
+			when 5 then out_lvl[0] = 30; return "Adamant weapons"
+			when 6 then out_lvl[0] = 40; return "Rune weapons"
+			when 7 then out_lvl[0] = 60; return "Dragon weapons"
+			when 8 then out_lvl[0] = 70; return "Abyssal whip"
+			else        out_lvl[0] = 99; return "Attack Cape"
+			end
+		when 1 then // Defence
+			match idx
+			when 0 then out_lvl[0] = 1;  return "Bronze & Iron armour"
+			when 1 then out_lvl[0] = 5;  return "Steel armour"
+			when 2 then out_lvl[0] = 20; return "Mithril armour"
+			when 3 then out_lvl[0] = 30; return "Adamant armour"
+			when 4 then out_lvl[0] = 40; return "Rune armour"
+			when 5 then out_lvl[0] = 60; return "Dragon armour"
+			when 6 then out_lvl[0] = 70; return "Barrows armour"
+			else        out_lvl[0] = 99; return "Defence Cape"
+			end
+		when 2 then // Strength
+			match idx
+			when 0 then out_lvl[0] = 10; return "Black halberd"
+			when 1 then out_lvl[0] = 50; return "Granite maul"
+			when 2 then out_lvl[0] = 60; return "TzHaar-Ket-Om"
+			when 3 then out_lvl[0] = 70; return "Dharok's greataxe"
+			when 4 then out_lvl[0] = 75; return "Godswords"
+			else        out_lvl[0] = 99; return "Strength Cape"
+			end
+		when 3 then // Hitpoints
+			match idx
+			when 0 then out_lvl[0] = 10; return "Starting Hitpoints"
+			when 1 then out_lvl[0] = 50; return "Mid-tier survivability"
+			when 2 then out_lvl[0] = 70; return "Bossing threshold"
+			else        out_lvl[0] = 99; return "Hitpoints Cape"
+			end
+		when 4 then // Ranged
+			match idx
+			when 0 then out_lvl[0] = 1;  return "Shortbow & Bronze arrows"
+			when 1 then out_lvl[0] = 5;  return "Oak bow & Iron arrows"
+			when 2 then out_lvl[0] = 20; return "Willow bow & Mithril arrows"
+			when 3 then out_lvl[0] = 30; return "Maple bow & Adamant arrows"
+			when 4 then out_lvl[0] = 40; return "Yew bow & Rune arrows"
+			when 5 then out_lvl[0] = 50; return "Magic shortbow"
+			when 6 then out_lvl[0] = 61; return "Rune crossbow"
+			when 7 then out_lvl[0] = 70; return "Black d'hide & Karil's"
+			else        out_lvl[0] = 99; return "Ranged Cape"
+			end
+		when 5 then // Prayer
+			match idx
+			when 0  then out_lvl[0] = 1;  out_xp[0] = 5;   return "Thick Skin / Bury Bones"
+			when 1  then out_lvl[0] = 10; out_xp[0] = 15;  return "Rock Skin / Big Bones"
+			when 2  then out_lvl[0] = 25; out_xp[0] = 72;  return "Protect Item / Dragon Bones"
+			when 3  then out_lvl[0] = 37; return "Protect from Magic"
+			when 4  then out_lvl[0] = 40; return "Protect from Missiles"
+			when 5  then out_lvl[0] = 43; return "Protect from Melee"
+			when 6  then out_lvl[0] = 45; return "Mystic Might"
+			when 7  then out_lvl[0] = 60; return "Chivalry"
+			when 8  then out_lvl[0] = 70; return "Piety"
+			when 9  then out_lvl[0] = 92; return "Soul Split (Curses)"
+			when 10 then out_lvl[0] = 95; return "Turmoil (Curses)"
+			else         out_lvl[0] = 99; return "Prayer Cape"
+			end
+		when 6 then // Magic
+			match idx
+			when 0  then out_lvl[0] = 1;  out_xp[0] = 6;  return "Wind Strike"
+			when 1  then out_lvl[0] = 13; out_xp[0] = 12; return "Fire Strike"
+			when 2  then out_lvl[0] = 25; out_xp[0] = 35; return "Varrock Teleport"
+			when 3  then out_lvl[0] = 31; out_xp[0] = 41; return "Lumbridge Teleport"
+			when 4  then out_lvl[0] = 37; out_xp[0] = 48; return "Falador Teleport"
+			when 5  then out_lvl[0] = 55; out_xp[0] = 65; return "High Level Alchemy"
+			when 6  then out_lvl[0] = 59; out_xp[0] = 35; return "Fire Blast"
+			when 7  then out_lvl[0] = 70; out_xp[0] = 40; return "Ice Burst (Ancients)"
+			when 8  then out_lvl[0] = 75; out_xp[0] = 43; return "Fire Wave"
+			when 9  then out_lvl[0] = 94; out_xp[0] = 52; return "Ice Barrage / Vengeance"
+			when 10 then out_lvl[0] = 95; out_xp[0] = 51; return "Fire Surge"
+			else         out_lvl[0] = 99; return "Magic Cape"
+			end
+		when 7 then // Cooking
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 30;  return "Shrimps"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 70;  return "Trout"
+			when 2 then out_lvl[0] = 25; out_xp[0] = 90;  return "Salmon"
+			when 3 then out_lvl[0] = 40; out_xp[0] = 120; return "Lobster"
+			when 4 then out_lvl[0] = 45; out_xp[0] = 140; return "Swordfish"
+			when 5 then out_lvl[0] = 80; out_xp[0] = 210; return "Shark"
+			when 6 then out_lvl[0] = 93; out_xp[0] = 225; return "Rocktail"
+			else        out_lvl[0] = 99; return "Cooking Cape"
+			end
+		when 8 then // Woodcutting
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 25;  return "Regular tree"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 38;  return "Oak tree"
+			when 2 then out_lvl[0] = 30; out_xp[0] = 68;  return "Willow tree"
+			when 3 then out_lvl[0] = 45; out_xp[0] = 100; return "Maple tree"
+			when 4 then out_lvl[0] = 60; out_xp[0] = 175; return "Yew tree"
+			when 5 then out_lvl[0] = 68; out_xp[0] = 333; return "Choking Ivy"
+			when 6 then out_lvl[0] = 75; out_xp[0] = 250; return "Magic tree"
+			else        out_lvl[0] = 99; return "Woodcutting Cape"
+			end
+		when 9 then // Fletching
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 5;   return "Arrow shafts"
+			when 1 then out_lvl[0] = 5;  out_xp[0] = 5;   return "Shortbow"
+			when 2 then out_lvl[0] = 20; out_xp[0] = 17;  return "Oak shortbow"
+			when 3 then out_lvl[0] = 35; out_xp[0] = 33;  return "Willow shortbow"
+			when 4 then out_lvl[0] = 50; out_xp[0] = 50;  return "Maple shortbow"
+			when 5 then out_lvl[0] = 65; out_xp[0] = 68;  return "Yew shortbow"
+			when 6 then out_lvl[0] = 75; out_xp[0] = 188; return "Rune arrows"
+			when 7 then out_lvl[0] = 80; out_xp[0] = 83;  return "Magic shortbow"
+			else        out_lvl[0] = 99; return "Fletching Cape"
+			end
+		when 10 then // Fishing
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 10;  return "Shrimps"
+			when 1 then out_lvl[0] = 20; out_xp[0] = 50;  return "Trout"
+			when 2 then out_lvl[0] = 30; out_xp[0] = 70;  return "Salmon"
+			when 3 then out_lvl[0] = 40; out_xp[0] = 90;  return "Lobster"
+			when 4 then out_lvl[0] = 50; out_xp[0] = 100; return "Swordfish"
+			when 5 then out_lvl[0] = 76; out_xp[0] = 110; return "Shark"
+			when 6 then out_lvl[0] = 90; out_xp[0] = 380; return "Rocktail"
+			else        out_lvl[0] = 99; return "Fishing Cape"
+			end
+		when 11 then // Firemaking
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 40;  return "Regular logs"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 60;  return "Oak logs"
+			when 2 then out_lvl[0] = 30; out_xp[0] = 90;  return "Willow logs"
+			when 3 then out_lvl[0] = 45; out_xp[0] = 135; return "Maple logs"
+			when 4 then out_lvl[0] = 60; out_xp[0] = 203; return "Yew logs"
+			when 5 then out_lvl[0] = 75; out_xp[0] = 304; return "Magic logs"
+			else        out_lvl[0] = 99; return "Firemaking Cape"
+			end
+		when 12 then // Crafting
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 3;   return "Ball of wool"
+			when 1 then out_lvl[0] = 1;  out_xp[0] = 14;  return "Leather gloves"
+			when 2 then out_lvl[0] = 10; out_xp[0] = 15;  return "Bowstring"
+			when 3 then out_lvl[0] = 20; out_xp[0] = 50;  return "Cut Sapphire"
+			when 4 then out_lvl[0] = 27; out_xp[0] = 68;  return "Cut Emerald"
+			when 5 then out_lvl[0] = 34; out_xp[0] = 85;  return "Cut Ruby"
+			when 6 then out_lvl[0] = 43; out_xp[0] = 108; return "Cut Diamond"
+			when 7 then out_lvl[0] = 55; out_xp[0] = 138; return "Cut Dragonstone"
+			else        out_lvl[0] = 99; return "Crafting Cape"
+			end
+		when 13 then // Smithing
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 13; return "Bronze bars & gear"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 25; return "Iron bars & gear"
+			when 2 then out_lvl[0] = 20; out_xp[0] = 14; return "Silver bar"
+			when 3 then out_lvl[0] = 30; out_xp[0] = 38; return "Steel bars & gear"
+			when 4 then out_lvl[0] = 40; out_xp[0] = 23; return "Gold bar (56 w/ gaunts)"
+			when 5 then out_lvl[0] = 50; out_xp[0] = 50; return "Mithril bars & gear"
+			when 6 then out_lvl[0] = 70; out_xp[0] = 63; return "Adamant bars & gear"
+			when 7 then out_lvl[0] = 85; out_xp[0] = 75; return "Runite bars & gear"
+			else        out_lvl[0] = 99; return "Smithing Cape"
+			end
+		when 14 then // Mining
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 18;  return "Copper / Tin ore"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 35;  return "Iron ore"
+			when 2 then out_lvl[0] = 20; out_xp[0] = 40;  return "Silver ore"
+			when 3 then out_lvl[0] = 30; out_xp[0] = 50;  return "Coal"
+			when 4 then out_lvl[0] = 40; out_xp[0] = 65;  return "Gold ore"
+			when 5 then out_lvl[0] = 55; out_xp[0] = 80;  return "Mithril ore"
+			when 6 then out_lvl[0] = 70; out_xp[0] = 95;  return "Adamantite ore"
+			when 7 then out_lvl[0] = 85; out_xp[0] = 125; return "Runite ore"
+			else        out_lvl[0] = 99; return "Mining Cape"
+			end
+		when 15 then // Herblore
+			match idx
+			when 0 then out_lvl[0] = 3;  out_xp[0] = 25;   return "Attack potion"
+			when 1 then out_lvl[0] = 25; out_xp[0] = 8;    return "Clean Ranarr"
+			when 2 then out_lvl[0] = 38; out_xp[0] = 88;   return "Prayer potion"
+			when 3 then out_lvl[0] = 63; out_xp[0] = 143;  return "Super restore"
+			when 4 then out_lvl[0] = 81; out_xp[0] = 180;  return "Saradomin brew"
+			when 5 then out_lvl[0] = 88; out_xp[0] = 220;  return "Extremes"
+			when 6 then out_lvl[0] = 96; out_xp[0] = 1000; return "Overload"
+			else        out_lvl[0] = 99; return "Herblore Cape"
+			end
+		when 16 then // Agility
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 87;  return "Gnome Stronghold Course"
+			when 1 then out_lvl[0] = 35; out_xp[0] = 153; return "Barbarian Outpost Course"
+			when 2 then out_lvl[0] = 52; out_xp[0] = 571; return "Wilderness Course"
+			when 3 then out_lvl[0] = 85; out_xp[0] = 725; return "Gnome Advanced Course"
+			when 4 then out_lvl[0] = 90; out_xp[0] = 740; return "Barbarian Advanced Course"
+			else        out_lvl[0] = 99; return "Agility Cape"
+			end
+		when 17 then // Thieving
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 8;   return "Pickpocket Man / Woman"
+			when 1 then out_lvl[0] = 5;  out_xp[0] = 16;  return "Tea Stall"
+			when 2 then out_lvl[0] = 20; out_xp[0] = 24;  return "Silk Stall"
+			when 3 then out_lvl[0] = 38; out_xp[0] = 43;  return "Master Farmer"
+			when 4 then out_lvl[0] = 55; out_xp[0] = 84;  return "Knight of Ardougne"
+			when 5 then out_lvl[0] = 85; out_xp[0] = 152; return "Elf / Paladin"
+			else        out_lvl[0] = 99; return "Thieving Cape"
+			end
+		when 18 then // Slayer
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 19;  return "Crawling Hand"
+			when 1 then out_lvl[0] = 1;  return "Slayer Helm (400 pts)"
+			when 2 then out_lvl[0] = 15; out_xp[0] = 22;  return "Banshee"
+			when 3 then out_lvl[0] = 55; out_xp[0] = 77;  return "Turoth"
+			when 4 then out_lvl[0] = 58; out_xp[0] = 55;  return "Cave Horror"
+			when 5 then out_lvl[0] = 65; out_xp[0] = 105; return "Dust Devil"
+			when 6 then out_lvl[0] = 75; out_xp[0] = 105; return "Gargoyle"
+			when 7 then out_lvl[0] = 85; out_xp[0] = 150; return "Abyssal Demon"
+			when 8 then out_lvl[0] = 90; out_xp[0] = 225; return "Dark Beast"
+			else        out_lvl[0] = 99; return "Slayer Cape"
+			end
+		when 19 then // Farming
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 8;   return "Potato allotment"
+			when 1 then out_lvl[0] = 9;  out_xp[0] = 11;  return "Guam herb"
+			when 2 then out_lvl[0] = 32; out_xp[0] = 27;  return "Ranarr herb"
+			when 3 then out_lvl[0] = 50; out_xp[0] = 62;  return "Avantoe herb"
+			when 4 then out_lvl[0] = 62; out_xp[0] = 98;  return "Snapdragon herb"
+			when 5 then out_lvl[0] = 85; out_xp[0] = 200; return "Torstol herb"
+			else        out_lvl[0] = 99; return "Farming Cape"
+			end
+		when 20 then // Runecrafting
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 5;  return "Air rune"
+			when 1 then out_lvl[0] = 11; out_xp[0] = 5;  return "2x Air rune"
+			when 2 then out_lvl[0] = 27; out_xp[0] = 8;  return "Cosmic rune"
+			when 3 then out_lvl[0] = 35; out_xp[0] = 9;  return "Chaos rune"
+			when 4 then out_lvl[0] = 44; out_xp[0] = 9;  return "Nature rune"
+			when 5 then out_lvl[0] = 54; out_xp[0] = 10; return "Law rune"
+			when 6 then out_lvl[0] = 65; out_xp[0] = 10; return "Death rune"
+			when 7 then out_lvl[0] = 77; out_xp[0] = 11; return "Blood rune"
+			when 8 then out_lvl[0] = 91; out_xp[0] = 9;  return "2x Nature rune"
+			else        out_lvl[0] = 99; return "Runecrafting Cape"
+			end
+		when 21 then // Hunter
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 34;   return "Crimson Swift"
+			when 1 then out_lvl[0] = 19; out_xp[0] = 95;   return "Tropical Wagtail"
+			when 2 then out_lvl[0] = 29; out_xp[0] = 152;  return "Swamp Lizard"
+			when 3 then out_lvl[0] = 53; out_xp[0] = 198;  return "Grey Chinchompa"
+			when 4 then out_lvl[0] = 63; out_xp[0] = 265;  return "Red Chinchompa"
+			when 5 then out_lvl[0] = 77; out_xp[0] = 1100; return "Grenwall"
+			else        out_lvl[0] = 99; return "Hunter Cape"
+			end
+		when 22 then // Construction
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 58;   return "Wooden Chair"
+			when 1 then out_lvl[0] = 15; out_xp[0] = 15;   return "Oak Plank"
+			when 2 then out_lvl[0] = 33; out_xp[0] = 480;  return "Oak Larder"
+			when 3 then out_lvl[0] = 52; out_xp[0] = 840;  return "Mahogany Table"
+			when 4 then out_lvl[0] = 75; out_xp[0] = 1200; return "Gilded Altar"
+			else        out_lvl[0] = 99; return "Construction Cape"
+			end
+		when 23 then // Summoning
+			match idx
+			when 0 then out_lvl[0] = 1;  out_xp[0] = 5;   return "Spirit Wolf"
+			when 1 then out_lvl[0] = 52; out_xp[0] = 68;  return "Spirit Terrorbird"
+			when 2 then out_lvl[0] = 67; out_xp[0] = 59;  return "War Tortoise"
+			when 3 then out_lvl[0] = 68; out_xp[0] = 119; return "Bunyip"
+			when 4 then out_lvl[0] = 96; out_xp[0] = 422; return "Pack Yak"
+			when 5 then out_lvl[0] = 99; out_xp[0] = 435; return "Steel Titan"
+			else        out_lvl[0] = 99; return "Summoning Cape"
+			end
+		else
+			return "Milestone"
+		end
+	end
+
+	function draw_modal_skill_guide(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local r: Rect
+		if not centered_modal_rect(hud, 460, 300, &r) then
+			return
+		end
+		local sid: u32 = 0
+		local scroll: u32 = 0
+		if ui ~= nil then
+			sid = ui.guide_skill_id as u32
+			scroll = ui.guide_scroll as u32
+		end
+		if sid >= 24 then sid = 0 end
+
+		local cur_lvl: u32 = 1
+		if sid == 3 then cur_lvl = 10 end
+		local cur_xp: u32 = 0
+		if nc ~= nil then
+			if nc.skill_lvl[sid as usize] > 0 then
+				cur_lvl = nc.skill_lvl[sid as usize] as u32
+			end
+			cur_xp = nc.skill_xp[sid as usize]
+		end
+		local xp_next: u32 = 0
+		if cur_lvl < 99 then
+			local next_req: u32 = rs2_xp_for_level(cur_lvl + 1)
+			if next_req > cur_xp then
+				xp_next = next_req - cur_xp
+			end
+		end
+
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		// Outer stone panel
+		swfb.draw_rect_filled(fb, r.x, r.y, r.w, r.h, COL_PANEL_BG)
+		swfb.draw_rect_outline(fb, r.x, r.y, r.w, r.h, COL_BORDER)
+		swfb.draw_rect_outline(fb, r.x + 1, r.y + 1, r.w - 2, r.h - 2, COL_BORDER_HI)
+		swfb.draw_rect_filled(fb, r.x + 2, r.y + 2, r.w - 4, 24, COL_PANEL_MID)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + 28, r.y + 2), assets.assets_pack_wh(r.w - 56, 24), skill_guide_title(sid), COL_TEXT_GOLD)
+
+		// Close [X]
+		draw_btn(fb, r.x + r.w - 26, r.y + 5, 20, 18, COL_BTN_CRIMSON)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(r.x + r.w - 26, r.y + 5), assets.assets_pack_wh(20, 18), "X", COL_TEXT_WHITE)
+
+		// Top summary strip
+		local sy: i32 = r.y + 30
+		local sh: i32 = 20
+		local ty: i32 = assets.assets_center_y(fp, sy, sh)
+		local cx: i32 = r.x + 10
+		ui_text(fb, bank, cx, ty, "Lvl: ", COL_TEXT_ORANGE)
+		cx += assets.assets_measure_text(fp, "Lvl: ")
+		ui_u32(fb, bank, cx, ty, cur_lvl, COL_TEXT_WHITE)
+		cx += assets.assets_measure_u32(fp, cur_lvl)
+
+		ui_text(fb, bank, cx, ty, " | XP: ", COL_TEXT_MUTED)
+		cx += assets.assets_measure_text(fp, " | XP: ")
+		ui_u32(fb, bank, cx, ty, cur_xp, COL_TEXT_GOLD)
+		cx += assets.assets_measure_u32(fp, cur_xp)
+
+		if r.w >= 340 then
+			ui_text(fb, bank, cx, ty, " | Next: ", COL_TEXT_MUTED)
+			cx += assets.assets_measure_text(fp, " | Next: ")
+			ui_u32(fb, bank, cx, ty, xp_next, COL_TEXT_CYAN)
+		end
+
+		// Scroll [<] [>] buttons
+		local btn_next_x: i32 = r.x + r.w - 10 - 22
+		local btn_prev_x: i32 = btn_next_x - 24
+		draw_btn(fb, btn_prev_x, sy + 1, 22, 18, COL_BTN_BG)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(btn_prev_x, sy + 1), assets.assets_pack_wh(22, 18), "<", COL_TEXT_GOLD)
+		draw_btn(fb, btn_next_x, sy + 1, 22, 18, COL_BTN_BG)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(btn_next_x, sy + 1), assets.assets_pack_wh(22, 18), ">", COL_TEXT_GOLD)
+
+		if cur_lvl >= 99 then
+			local cape_w: i32 = 104
+			local cape_x: i32 = btn_prev_x - cape_w - 6
+			if cape_x > r.x + 100 then
+				draw_btn(fb, cape_x, sy + 1, cape_w, 18, COL_BTN_ACTIVE)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(cape_x, sy + 1), assets.assets_pack_wh(cape_w, 18), "Claim 99 Cape", COL_TEXT_GOLD)
+			end
+		end
+
+		// Parchment milestone list
+		local lx: i32 = r.x + 10
+		local ly: i32 = r.y + 54
+		local lw: i32 = r.w - 20
+		local lh: i32 = r.h - 64
+		if lw < 40 or lh < 40 then
+			return
+		end
+		swfb.draw_rect_filled(fb, lx, ly, lw, lh, COL_PARCHMENT)
+		swfb.draw_rect_outline(fb, lx, ly, lw, lh, COL_PARCH_DARK)
+
+		local total: u32 = skill_guide_count(sid)
+		local vis_rows: u32 = 7
+		if scroll + vis_rows > total then
+			if total > vis_rows then
+				scroll = total - vis_rows
+			else
+				scroll = 0
+			end
+		end
+		local row_h: i32 = (lh - 8) / (vis_rows as i32)
+		if row_h < 14 then row_h = 14 end
+
+		local ri: u32 = 0
+		while ri < vis_rows and (scroll + ri) < total do
+			local ry: i32 = ly + 4 + (ri as i32) * row_h
+			if ri > 0 then
+				swfb.draw_rect_filled(fb, lx + 6, ry, lw - 12, 1, COL_PARCH_DARK)
+			end
+			local req_lvl: u32 = 1
+			local xp_hint: u32 = 0
+			local mname: *const u8 = skill_guide_entry(sid, scroll + ri, &req_lvl, &xp_hint)
+			local rty: i32 = assets.assets_center_y(fp, ry, row_h)
+
+			local lvl_col: u32 = 0xFFA81C1C
+			if cur_lvl >= req_lvl then
+				lvl_col = 0xFF1A7A28
+			end
+			ui_text_bold(fb, bank, lx + 8, rty, "Lvl ", lvl_col)
+			local lw_px: i32 = assets.assets_measure_text(ui_font_b12(bank), "Lvl ")
+			ui_u32(fb, bank, lx + 8 + lw_px, rty, req_lvl, lvl_col)
+
+			ui_text(fb, bank, lx + 64, rty, mname, COL_PARCH_INK)
+
+			if xp_hint > 0 then
+				local xpw: i32 = assets.assets_measure_u32(fp, xp_hint) + assets.assets_measure_text(fp, " XP")
+				local xpx: i32 = lx + lw - 10 - xpw
+				if xpx > lx + 120 then
+					ui_u32(fb, bank, xpx, rty, xp_hint, COL_PARCH_DARK)
+					ui_text(fb, bank, xpx + assets.assets_measure_u32(fp, xp_hint), rty, " XP", COL_PARCH_DARK)
+				end
+			end
+			ri += 1
+		end
+	end
+
+	function click_modal_skill_guide(hud: *const swfb.HudLayout, mx: i32, my: i32, nc: *netc.NetClient, ui: *UiState): bool
+		local r: Rect
+		if not centered_modal_rect(hud, 460, 300, &r) then
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		if not pt_in_rect(mx, my, r.x, r.y, r.w, r.h) or pt_in_rect(mx, my, r.x + r.w - 26, r.y + 5, 20, 18) then
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		local sid: u32 = ui.guide_skill_id as u32
+		if sid >= 24 then sid = 0 end
+		local total: u32 = skill_guide_count(sid)
+		local sy: i32 = r.y + 30
+		local btn_next_x: i32 = r.x + r.w - 10 - 22
+		local btn_prev_x: i32 = btn_next_x - 24
+
+		if pt_in_rect(mx, my, btn_prev_x, sy + 1, 22, 18) then
+			if ui.guide_scroll > 0 then
+				ui.guide_scroll -= 1
+			end
+			return true
+		elseif pt_in_rect(mx, my, btn_next_x, sy + 1, 22, 18) then
+			if (ui.guide_scroll as u32) + 7 < total then
+				ui.guide_scroll += 1
+			end
+			return true
+		end
+
+		local cur_lvl: u32 = 1
+		if sid == 3 then cur_lvl = 10 end
+		if nc ~= nil and nc.skill_lvl[sid as usize] > 0 then
+			cur_lvl = nc.skill_lvl[sid as usize] as u32
+		end
+		if cur_lvl >= 99 then
+			local cape_w: i32 = 104
+			local cape_x: i32 = btn_prev_x - cape_w - 6
+			if cape_x > r.x + 100 and pt_in_rect(mx, my, cape_x, sy + 1, cape_w, 18) then
+				if is_online(nc) then
+					netc.net_client_send_make_x(nc, SKILL_MENU_SKILLCAPE, ui.guide_skill_id, 1, 0)
+				end
+				return true
+			end
+		end
+		return true
+	end
+
+	// ---- Make-X Chatbox Skilling Modal (MODAL_MAKE_X = 6) ----
+
+	function make_x_title(kind: u8): *const u8
+		match kind
+		when SKILL_MENU_COOK      then return "Cook"
+		when SKILL_MENU_SMELT     then return "Smelt Bars"
+		when SKILL_MENU_SMITH     then return "Smith Armor/Weapons"
+		when SKILL_MENU_FLETCH    then return "Fletch"
+		when SKILL_MENU_CRAFT     then return "Craft"
+		when SKILL_MENU_HERBLORE  then return "Herblore"
+		when SKILL_MENU_RUNECRAFT then return "Runecraft"
+		when SKILL_MENU_FARM      then return "Farming Patch"
+		when SKILL_MENU_SUMMON    then return "Summoning Obelisk"
+		when SKILL_MENU_CONSTRUCT then return "Construction"
+		else return "Make-X"
+		end
+	end
+
+	function make_x_skill_id(kind: u8): u32
+		match kind
+		when SKILL_MENU_COOK      then return 7
+		when SKILL_MENU_SMELT     then return 13
+		when SKILL_MENU_SMITH     then return 13
+		when SKILL_MENU_FLETCH    then return 9
+		when SKILL_MENU_CRAFT     then return 12
+		when SKILL_MENU_HERBLORE  then return 15
+		when SKILL_MENU_RUNECRAFT then return 20
+		when SKILL_MENU_FARM      then return 19
+		when SKILL_MENU_SUMMON    then return 23
+		when SKILL_MENU_CONSTRUCT then return 22
+		else return 7
+		end
+	end
+
+	function make_x_card_info(kind: u8, sub_tier: u8, card_idx: u32, out_recipe: *u8, out_lvl: *u32, out_xp: *u32): *const u8
+		out_recipe[0] = card_idx as u8
+		out_lvl[0] = 1
+		out_xp[0] = 0
+		match kind
+		when SKILL_MENU_COOK then
+			match card_idx
+			when 0 then out_recipe[0] = 0; out_lvl[0] = 1;  out_xp[0] = 30;  return "Shrimps"
+			when 1 then out_recipe[0] = 1; out_lvl[0] = 15; out_xp[0] = 70;  return "Trout"
+			when 2 then out_recipe[0] = 2; out_lvl[0] = 25; out_xp[0] = 90;  return "Salmon"
+			when 3 then out_recipe[0] = 3; out_lvl[0] = 40; out_xp[0] = 120; return "Lobster"
+			when 4 then out_recipe[0] = 4; out_lvl[0] = 45; out_xp[0] = 140; return "Swordfish"
+			else        out_recipe[0] = 5; out_lvl[0] = 80; out_xp[0] = 210; return "Shark"
+			end
+		when SKILL_MENU_SMELT then
+			match card_idx
+			when 0 then out_recipe[0] = 0; out_lvl[0] = 1;  out_xp[0] = 6;  return "Bronze Bar"
+			when 1 then out_recipe[0] = 1; out_lvl[0] = 15; out_xp[0] = 13; return "Iron Bar"
+			when 2 then out_recipe[0] = 3; out_lvl[0] = 30; out_xp[0] = 18; return "Steel Bar"
+			when 3 then out_recipe[0] = 4; out_lvl[0] = 40; out_xp[0] = 23; return "Gold Bar"
+			when 4 then out_recipe[0] = 5; out_lvl[0] = 50; out_xp[0] = 30; return "Mithril Bar"
+			else        out_recipe[0] = 7; out_lvl[0] = 85; out_xp[0] = 50; return "Runite Bar"
+			end
+		when SKILL_MENU_SMITH then
+			local base_lvl: u32 = 1
+			local xpb: u32 = 13
+			match sub_tier
+			when 1 then base_lvl = 15; xpb = 25
+			when 2 then base_lvl = 30; xpb = 38
+			when 3 then base_lvl = 50; xpb = 50
+			when 4 then base_lvl = 70; xpb = 63
+			when 5 then base_lvl = 85; xpb = 75
+			else base_lvl = 1; xpb = 13
+			end
+			local bars: u32 = 1
+			local off: u32 = 0
+			local nm: *const u8 = "Dagger"
+			match card_idx
+			when 0 then out_recipe[0] = 0; bars = 1; off = 0;  nm = "Dagger"
+			when 1 then out_recipe[0] = 1; bars = 2; off = 5;  nm = "Scimitar"
+			when 2 then out_recipe[0] = 2; bars = 2; off = 7;  nm = "Full Helm"
+			when 3 then out_recipe[0] = 3; bars = 3; off = 12; nm = "Kiteshield"
+			when 4 then out_recipe[0] = 4; bars = 3; off = 16; nm = "Platelegs"
+			else        out_recipe[0] = 5; bars = 5; off = 18; nm = "Platebody"
+			end
+			local req: u32 = base_lvl + off
+			if sub_tier == 0 and off > 0 then req -= 1 end
+			if req > 99 then req = 99 end
+			out_lvl[0] = req
+			out_xp[0] = xpb * bars
+			return nm
+		when SKILL_MENU_FLETCH then
+			match card_idx
+			when 0 then out_recipe[0] = 0;  out_lvl[0] = 1;  out_xp[0] = 5;  return "Arrow Shafts"
+			when 1 then out_recipe[0] = 1;  out_lvl[0] = 1;  out_xp[0] = 15; return "Headless Arr"
+			when 2 then out_recipe[0] = 4;  out_lvl[0] = 5;  out_xp[0] = 5;  return "Shortbow (u)"
+			when 3 then out_recipe[0] = 6;  out_lvl[0] = 20; out_xp[0] = 17; return "Oak Bow (u)"
+			when 4 then out_recipe[0] = 8;  out_lvl[0] = 35; out_xp[0] = 33; return "Willow Bow"
+			else        out_recipe[0] = 10; out_lvl[0] = 65; out_xp[0] = 68; return "Yew Bow (u)"
+			end
+		when SKILL_MENU_CRAFT then
+			match card_idx
+			when 0 then out_recipe[0] = 0; out_lvl[0] = 1;  out_xp[0] = 3;   return "Ball of Wool"
+			when 1 then out_recipe[0] = 1; out_lvl[0] = 10; out_xp[0] = 15;  return "Bowstring"
+			when 2 then out_recipe[0] = 2; out_lvl[0] = 1;  out_xp[0] = 14;  return "Leather Glvs"
+			when 3 then out_recipe[0] = 5; out_lvl[0] = 20; out_xp[0] = 50;  return "Cut Sapphire"
+			when 4 then out_recipe[0] = 7; out_lvl[0] = 34; out_xp[0] = 85;  return "Cut Ruby"
+			else        out_recipe[0] = 8; out_lvl[0] = 43; out_xp[0] = 108; return "Cut Diamond"
+			end
+		when SKILL_MENU_HERBLORE then
+			match card_idx
+			when 0 then out_recipe[0] = 2;  out_lvl[0] = 3;  out_xp[0] = 25;   return "Attack Pot"
+			when 1 then out_recipe[0] = 5;  out_lvl[0] = 38; out_xp[0] = 88;   return "Prayer Pot"
+			when 2 then out_recipe[0] = 8;  out_lvl[0] = 63; out_xp[0] = 143;  return "Super Restore"
+			when 3 then out_recipe[0] = 9;  out_lvl[0] = 81; out_xp[0] = 180;  return "Sara Brew"
+			when 4 then out_recipe[0] = 10; out_lvl[0] = 75; out_xp[0] = 15;   return "Clean Torstol"
+			else        out_recipe[0] = 11; out_lvl[0] = 96; out_xp[0] = 1000; return "Overload (3)"
+			end
+		when SKILL_MENU_RUNECRAFT then
+			match card_idx
+			when 0 then out_recipe[0] = 0;  out_lvl[0] = 1;  out_xp[0] = 5;  return "Air Rune"
+			when 1 then out_recipe[0] = 4;  out_lvl[0] = 14; out_xp[0] = 7;  return "Fire Rune"
+			when 2 then out_recipe[0] = 6;  out_lvl[0] = 27; out_xp[0] = 8;  return "Cosmic Rune"
+			when 3 then out_recipe[0] = 8;  out_lvl[0] = 44; out_xp[0] = 9;  return "Nature Rune"
+			when 4 then out_recipe[0] = 10; out_lvl[0] = 65; out_xp[0] = 10; return "Death Rune"
+			else        out_recipe[0] = 11; out_lvl[0] = 77; out_xp[0] = 11; return "Blood Rune"
+			end
+		when SKILL_MENU_SUMMON then
+			match card_idx
+			when 0 then out_recipe[0] = 0; out_lvl[0] = 1;  out_xp[0] = 5;   return "Spirit Wolf"
+			when 1 then out_recipe[0] = 1; out_lvl[0] = 52; out_xp[0] = 68;  return "Terrorbird"
+			when 2 then out_recipe[0] = 2; out_lvl[0] = 67; out_xp[0] = 59;  return "War Tortoise"
+			when 3 then out_recipe[0] = 3; out_lvl[0] = 68; out_xp[0] = 119; return "Bunyip"
+			when 4 then out_recipe[0] = 4; out_lvl[0] = 96; out_xp[0] = 422; return "Pack Yak"
+			else        out_recipe[0] = 5; out_lvl[0] = 99; out_xp[0] = 435; return "Steel Titan"
+			end
+		when SKILL_MENU_CONSTRUCT then
+			match card_idx
+			when 0 then out_recipe[0] = 0; out_lvl[0] = 1;  out_xp[0] = 5;    return "Plank"
+			when 1 then out_recipe[0] = 1; out_lvl[0] = 15; out_xp[0] = 15;   return "Oak Plank"
+			when 2 then out_recipe[0] = 2; out_lvl[0] = 1;  out_xp[0] = 58;   return "Wooden Chair"
+			when 3 then out_recipe[0] = 3; out_lvl[0] = 33; out_xp[0] = 480;  return "Oak Larder"
+			when 4 then out_recipe[0] = 4; out_lvl[0] = 52; out_xp[0] = 840;  return "Mahog Table"
+			else        out_recipe[0] = 5; out_lvl[0] = 75; out_xp[0] = 1200; return "Gilded Altar"
+			end
+		else
+			return "Option"
+		end
+	end
+
+	function draw_modal_make_x(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
+		local dr: Rect
+		if not ui_dialogue_rect(hud, &dr) then
+			return
+		end
+		local kind: u8 = SKILL_MENU_COOK
+		local sub_tier: u8 = 0
+		local qty: u8 = 28
+		if ui ~= nil then
+			if ui.make_menu_kind ~= 0 then kind = ui.make_menu_kind end
+			sub_tier = ui.make_sub_tier
+			if ui.make_qty ~= 0 then qty = ui.make_qty end
+		end
+
+		// Parchment chatbox backdrop
+		swfb.draw_rect_filled(fb, dr.x, dr.y, dr.w, dr.h, COL_PARCHMENT)
+		swfb.draw_rect_outline(fb, dr.x, dr.y, dr.w, dr.h, COL_PARCH_DARK)
+		swfb.draw_rect_outline(fb, dr.x + 1, dr.y + 1, dr.w - 2, dr.h - 2, COL_BORDER_HI)
+
+		// Title & Close [X]
+		local fp: *const rs578.Rs578Font = ui_font_p12(bank)
+		local title_y: i32 = assets.assets_center_y(ui_font_b12(bank), dr.y + 4, 18)
+		ui_text_bold(fb, bank, dr.x + 8, title_y, make_x_title(kind), COL_PARCH_INK)
+		draw_btn(fb, dr.x + dr.w - 24, dr.y + 4, 18, 16, COL_BTN_CRIMSON)
+		ui_text_bold_centered(fb, bank, assets.assets_pack_xy(dr.x + dr.w - 24, dr.y + 4), assets.assets_pack_wh(18, 16), "X", COL_TEXT_WHITE)
+
+		// Quantity toggle pills [1] [5] [10] [All]
+		if kind ~= SKILL_MENU_FARM then
+			local pill_w: i32 = 24
+			local pill_h: i32 = 16
+			local px3: i32 = dr.x + dr.w - 28 - pill_w
+			local px2: i32 = px3 - pill_w - 2
+			local px1: i32 = px2 - pill_w - 2
+			local px0: i32 = px1 - pill_w - 2
+			if px0 > dr.x + 60 then
+				local b0: u32 = COL_BTN_BG; if qty == 1  then b0 = COL_BTN_ACTIVE end
+				local b1: u32 = COL_BTN_BG; if qty == 5  then b1 = COL_BTN_ACTIVE end
+				local b2: u32 = COL_BTN_BG; if qty == 10 then b2 = COL_BTN_ACTIVE end
+				local b3: u32 = COL_BTN_BG; if qty == 28 then b3 = COL_BTN_ACTIVE end
+				draw_btn(fb, px0, dr.y + 4, pill_w, pill_h, b0)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(px0, dr.y + 4), assets.assets_pack_wh(pill_w, pill_h), "1", COL_TEXT_WHITE)
+				draw_btn(fb, px1, dr.y + 4, pill_w, pill_h, b1)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(px1, dr.y + 4), assets.assets_pack_wh(pill_w, pill_h), "5", COL_TEXT_WHITE)
+				draw_btn(fb, px2, dr.y + 4, pill_w, pill_h, b2)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(px2, dr.y + 4), assets.assets_pack_wh(pill_w, pill_h), "10", COL_TEXT_WHITE)
+				draw_btn(fb, px3, dr.y + 4, pill_w, pill_h, b3)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(px3, dr.y + 4), assets.assets_pack_wh(pill_w, pill_h), "All", COL_TEXT_GOLD)
+			end
+		end
+
+		swfb.draw_rect_filled(fb, dr.x + 6, dr.y + 23, dr.w - 12, 1, COL_PARCH_DARK)
+		local by: i32 = dr.y + 27
+		local bh: i32 = dr.h - 33
+		if bh < 20 then return end
+
+		if kind == SKILL_MENU_FARM then
+			// 5 direct Farming Patch buttons
+			local gap: i32 = 4
+			local bw: i32 = (dr.w - 16 - gap * 4) / 5
+			if bw < 28 then bw = 28 end
+			local btn_h: i32 = clamp_i32(bh - 8, 22, 44)
+			local btn_y: i32 = by + (bh - btn_h) / 2
+			local fi: i32 = 0
+			while fi < 5 do
+				local bx: i32 = dr.x + 8 + fi * (bw + gap)
+				local lbl: *const u8 = "Harvest"
+				local bg: u32 = COL_BTN_BG
+				match fi
+				when 0 then
+					if bw < 76 then lbl = "Potato" else lbl = "Plant Potato" end
+				when 1 then
+					if bw < 76 then lbl = "Guam" else lbl = "Plant Guam" end
+				when 2 then
+					if bw < 68 then lbl = "Cmpst" else lbl = "Compost" end
+				when 3 then
+					lbl = "Cure"
+				else
+					lbl = "Harvest"
+					bg = COL_BTN_ACTIVE
+				end
+				draw_btn(fb, bx, btn_y, bw, btn_h, bg)
+				ui_text_centered(fb, bank, assets.assets_pack_xy(bx, btn_y), assets.assets_pack_wh(bw, btn_h), lbl, COL_TEXT_GOLD)
+				fi += 1
+			end
+			return
+		end
+
+		// 3x2 grid of 6 clickable recipe cards
+		local sid: u32 = make_x_skill_id(kind)
+		local cur_lvl: u32 = 1
+		if nc ~= nil and sid < 24 and nc.skill_lvl[sid as usize] > 0 then
+			cur_lvl = nc.skill_lvl[sid as usize] as u32
+		end
+		local gap_x: i32 = 4
+		local gap_y: i32 = 4
+		local cw: i32 = (dr.w - 16 - gap_x * 2) / 3
+		local ch: i32 = (bh - gap_y) / 2
+		if cw < 32 or ch < 16 then return end
+
+		local ci: u32 = 0
+		while ci < 6 do
+			local col: i32 = (ci % 3) as i32
+			local row: i32 = (ci / 3) as i32
+			local cx: i32 = dr.x + 8 + col * (cw + gap_x)
+			local cy: i32 = by + row * (ch + gap_y)
+			local ridx: u8 = 0
+			local req_lvl: u32 = 1
+			local xp_val: u32 = 0
+			local rname: *const u8 = make_x_card_info(kind, sub_tier, ci, &ridx, &req_lvl, &xp_val)
+			local met: bool = cur_lvl >= req_lvl
+
+			draw_btn(fb, cx, cy, cw, ch, COL_BTN_BG)
+			ui_text(fb, bank, cx + 4, cy + 2, rname, COL_TEXT_GOLD)
+
+			if ch >= 28 then
+				local lcol: u32 = COL_TEXT_RED
+				if met then lcol = COL_TEXT_GREEN end
+				local ly2: i32 = cy + ch - 14
+				ui_text(fb, bank, cx + 4, ly2, "Lvl ", lcol)
+				local lw_px: i32 = assets.assets_measure_text(fp, "Lvl ")
+				ui_u32(fb, bank, cx + 4 + lw_px, ly2, req_lvl, lcol)
+				if xp_val > 0 and cw >= 96 then
+					local xpw: i32 = assets.assets_measure_u32(fp, xp_val) + assets.assets_measure_text(fp, "xp")
+					local xpx: i32 = cx + cw - 4 - xpw
+					if xpx > cx + 46 then
+						ui_u32(fb, bank, xpx, ly2, xp_val, COL_TEXT_MUTED)
+						ui_text(fb, bank, xpx + assets.assets_measure_u32(fp, xp_val), ly2, "xp", COL_TEXT_MUTED)
+					end
+				end
+			end
+			ci += 1
+		end
+	end
+
+	function click_modal_make_x(hud: *const swfb.HudLayout, mx: i32, my: i32, nc: *netc.NetClient, ui: *UiState): bool
+		local dr: Rect
+		if not ui_dialogue_rect(hud, &dr) then
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+		if not pt_in_rect(mx, my, dr.x, dr.y, dr.w, dr.h) or pt_in_rect(mx, my, dr.x + dr.w - 24, dr.y + 4, 18, 16) then
+			ui.modal_kind = MODAL_NONE
+			return true
+		end
+
+		local kind: u8 = ui.make_menu_kind
+		if kind == 0 then kind = SKILL_MENU_COOK end
+
+		// Quantity toggle pills [1] [5] [10] [All]
+		if kind ~= SKILL_MENU_FARM then
+			local pill_w: i32 = 24
+			local pill_h: i32 = 16
+			local px3: i32 = dr.x + dr.w - 28 - pill_w
+			local px2: i32 = px3 - pill_w - 2
+			local px1: i32 = px2 - pill_w - 2
+			local px0: i32 = px1 - pill_w - 2
+			if px0 > dr.x + 60 then
+				if pt_in_rect(mx, my, px0, dr.y + 4, pill_w, pill_h) then
+					ui.make_qty = 1
+					return true
+				elseif pt_in_rect(mx, my, px1, dr.y + 4, pill_w, pill_h) then
+					ui.make_qty = 5
+					return true
+				elseif pt_in_rect(mx, my, px2, dr.y + 4, pill_w, pill_h) then
+					ui.make_qty = 10
+					return true
+				elseif pt_in_rect(mx, my, px3, dr.y + 4, pill_w, pill_h) then
+					ui.make_qty = 28
+					return true
+				end
+			end
+		end
+
+		local by: i32 = dr.y + 27
+		local bh: i32 = dr.h - 33
+		if bh < 20 then return true end
+
+		if kind == SKILL_MENU_FARM then
+			local gap: i32 = 4
+			local bw: i32 = (dr.w - 16 - gap * 4) / 5
+			if bw < 28 then bw = 28 end
+			local btn_h: i32 = clamp_i32(bh - 8, 22, 44)
+			local btn_y: i32 = by + (bh - btn_h) / 2
+			local fi: i32 = 0
+			while fi < 5 do
+				local bx: i32 = dr.x + 8 + fi * (bw + gap)
+				if pt_in_rect(mx, my, bx, btn_y, bw, btn_h) then
+					if is_online(nc) then
+						local crop_idx: u8 = 0
+						local act: u8 = 0
+						match fi
+						when 0 then crop_idx = 0; act = 0
+						when 1 then crop_idx = 1; act = 0
+						when 2 then crop_idx = 0; act = 1
+						when 3 then crop_idx = 0; act = 2
+						else        crop_idx = 0; act = 3
+						end
+						netc.net_client_send_make_x(nc, SKILL_MENU_FARM, crop_idx, 1, act << 2)
+						ui.modal_kind = MODAL_NONE
+					end
+					return true
+				end
+				fi += 1
+			end
+			return true
+		end
+
+		local gap_x: i32 = 4
+		local gap_y: i32 = 4
+		local cw: i32 = (dr.w - 16 - gap_x * 2) / 3
+		local ch: i32 = (bh - gap_y) / 2
+		if cw < 32 or ch < 16 then return true end
+
+		local ci: u32 = 0
+		while ci < 6 do
+			local col: i32 = (ci % 3) as i32
+			local row: i32 = (ci / 3) as i32
+			local cx: i32 = dr.x + 8 + col * (cw + gap_x)
+			local cy: i32 = by + row * (ch + gap_y)
+			if pt_in_rect(mx, my, cx, cy, cw, ch) then
+				if is_online(nc) then
+					local ridx: u8 = 0
+					local req_lvl: u32 = 1
+					local xp_val: u32 = 0
+					make_x_card_info(kind, ui.make_sub_tier, ci, &ridx, &req_lvl, &xp_val)
+					local send_qty: u8 = ui.make_qty
+					if send_qty == 0 then send_qty = 28 end
+					netc.net_client_send_make_x(nc, kind, ridx, send_qty, ui.make_aux)
+					ui.modal_kind = MODAL_NONE
+				end
+				return true
+			end
+			ci += 1
+		end
+		return true
+	end
+
 	export function ui_draw_modal(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		if fb == nil or hud == nil or ui == nil or ui.modal_kind == MODAL_NONE then
 			return
@@ -2447,6 +3761,10 @@ region text
 			draw_modal_bank(fb, hud, nc, bank)
 		when MODAL_GE then
 			draw_modal_ge(fb, hud, bank, ui)
+		when MODAL_SKILL_GUIDE then
+			draw_modal_skill_guide(fb, hud, nc, bank, ui)
+		when MODAL_MAKE_X then
+			draw_modal_make_x(fb, hud, nc, bank, ui)
 		else
 			return
 		end
@@ -2566,6 +3884,10 @@ region text
 				end
 			end
 			return true
+		when MODAL_SKILL_GUIDE then
+			return click_modal_skill_guide(hud, mx, my, nc, ui)
+		when MODAL_MAKE_X then
+			return click_modal_make_x(hud, mx, my, nc, ui)
 		else
 			ui.modal_kind = MODAL_NONE
 			return true
