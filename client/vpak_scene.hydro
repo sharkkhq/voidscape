@@ -231,6 +231,12 @@ export struct VpakScene
 	dep_orig_model:        [64]u32
 	dep_active:            [64]u8
 	atk_anims:             [19]skel.SkelAnim
+	ui_atlas_raw:          *u8
+	ui_atlas_alloc:        usize
+	ui_atlas_meta:         *const assets.UiSpriteMeta
+	ui_atlas_px:           *const u32
+	ui_atlas_count:        u32
+	ui_atlas_total_px:     u32
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1221,6 +1227,7 @@ region text
 		end
 
 		load_npc_and_item_catalogs(sc)
+		load_ui_sprite_atlas(sc)
 		return true
 	end
 
@@ -1342,6 +1349,9 @@ region text
 		end
 		if sc.loc_anims_raw ~= (0 as *u8) and sc.loc_anims_alloc > 0 then
 			vm.free(sc.loc_anims_raw, sc.loc_anims_alloc)
+		end
+		if sc.ui_atlas_raw ~= (0 as *u8) and sc.ui_atlas_alloc > 0 then
+			vm.free(sc.ui_atlas_raw, sc.ui_atlas_alloc)
 		end
 		vpak.vpak_close(&sc.arc)
 		smem.zero(sc as *u8, sizeof(VpakScene))
@@ -1543,6 +1553,9 @@ region text
 		bank.icon_flags = flags
 		if sc.item_icon_count > 0 and sc.item_icon_ids ~= (0 as *u32) and sc.item_icons ~= (0 as *u32) then
 			assets.assets_attach_vpak_icons(bank, sc.item_icon_ids as *const u32, sc.item_icons as *const u32, sc.item_icon_count)
+		end
+		if sc.ui_atlas_count > 0 and sc.ui_atlas_meta ~= (0 as *const assets.UiSpriteMeta) and sc.ui_atlas_px ~= (0 as *const u32) then
+			assets.assets_attach_ui_atlas(bank, sc.ui_atlas_meta, sc.ui_atlas_px, sc.ui_atlas_count, sc.ui_atlas_total_px)
 		end
 
 		bank.loaded = 1
@@ -2579,6 +2592,63 @@ region text
 	// Renders all visible 3D region landscape placements around center_packed (Q4 x in lo32, Q4 z in hi32).
 	export function vpak_scene_render(sc: *const VpakScene, rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr.TerrainChunk, center_packed: u64, active_plane: u32)
 		vpak_scene_render_anim(sc, rt, cam, chunk, center_packed, (active_plane & 3) as u64)
+	end
+
+	function load_ui_sprite_atlas(sc: *VpakScene)
+		if sc == (0 as *VpakScene) then
+			return
+		end
+		local raw_len: usize = 0
+		local raw_alloc: usize = 0
+		local raw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_SPRITE, (49901 << 8), &raw_len, &raw_alloc)
+		if raw == (0 as *u8) or raw_len < 8 then
+			if raw ~= (0 as *u8) and raw_alloc > 0 then
+				vm.free(raw, raw_alloc)
+			end
+			return
+		end
+		local hdr: *const u32 = raw as *const u32
+		local count: u32 = hdr[0]
+		local total_px: u32 = hdr[1]
+		if count == 0 or count > 4096 or total_px == 0 or total_px > 4194304 then
+			vm.free(raw, raw_alloc)
+			return
+		end
+		local meta_bytes: u64 = (count as u64) * (sizeof(assets.UiSpriteMeta) as u64)
+		local expected: u64 = 8 + meta_bytes + (total_px as u64) * 4
+		if expected ~= (raw_len as u64) then
+			vm.free(raw, raw_alloc)
+			return
+		end
+		local meta: *const assets.UiSpriteMeta = ((raw as u64) + 8) as *const assets.UiSpriteMeta
+		local px: *const u32 = ((raw as u64) + 8 + meta_bytes) as *const u32
+		// Verify strict ascending sprite_id (for O(log N) binary search) and pixel slice bounds
+		local i: u32 = 0
+		local prev_id: u32 = 0
+		while i < count do
+			local m: *const assets.UiSpriteMeta = &meta[i as usize]
+			if i > 0 and m.sprite_id <= prev_id then
+				vm.free(raw, raw_alloc)
+				return
+			end
+			prev_id = m.sprite_id
+			if m.w > 512 or m.h > 512 then
+				vm.free(raw, raw_alloc)
+				return
+			end
+			local npix: u64 = (m.w as u64) * (m.h as u64)
+			if (m.px_off as u64) + npix > (total_px as u64) then
+				vm.free(raw, raw_alloc)
+				return
+			end
+			i += 1
+		end
+		sc.ui_atlas_raw      = raw
+		sc.ui_atlas_alloc    = raw_alloc
+		sc.ui_atlas_meta     = meta
+		sc.ui_atlas_px       = px
+		sc.ui_atlas_count    = count
+		sc.ui_atlas_total_px = total_px
 	end
 
 	function load_npc_and_item_catalogs(sc: *VpakScene)

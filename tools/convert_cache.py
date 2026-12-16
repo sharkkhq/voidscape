@@ -2742,6 +2742,58 @@ def bake_interface_499_backdrop(cache_dir: str) -> bytes:
     return struct.pack("<HHHH", W, H, 256, 0) + struct.pack("<256I", *pal) + bytes(pix)
 
 
+UI_ATLAS_SPRITE_IDS: Tuple[int, ...] = tuple(sorted(set((
+    # Orbs empty + active fills (748/749/750/747)
+    1245, 1800, 1801, 1802,
+    # Shared stone chrome, chat tabs (751), modal controls
+    851, 852, 831, 417, 1020, 1022,
+    # Combat (884), Skills (320), Quests (190/259), Equipment (387)
+    1410, 174, 175, 697, 699, 675, 1715, 912,
+    # Prayer chrome (271) + 27 Standard Prayers + 20 Ancient Curses
+    155, 651, 938,
+    115, 116, 117, 133, 134, 118, 119, 120, 121, 122,
+    123, 502, 503, 124, 125, 126, 944, 127, 128, 129,
+    504, 505, 131, 130, 132, 945, 946,
+    2329, 2325, 2326, 2324, 2323, 2345, 2339, 2341, 2340, 2328,
+    2331, 2332, 2333, 2334, 2336, 2337, 2346, 2322, 2330, 2321,
+    # Magic (192 Modern, 193 Ancient, 430 Lunar) + toolbar
+    356, 15, 17, 19, 71, 73, 76, 79, 82, 85, 88, 90, 94,
+    96, 98, 101, 102, 815, 816, 817, 818, 369, 370, 371, 80, 91,
+    375, 376, 377, 378, 383, 384, 385, 386,
+    614, 611,
+    1701, 2191, 2192, 2193, 2194, 2195, 1704, 1705, 1706,
+    # Clan (589), Logout (182)
+    1070, 177, 178,
+    # Options / Settings (261 + 743)
+    761, 762, 1392, 661, 663, 662, 664, 665, 677, 676, 660, 673,
+    692, 693, 694, 695, 696, 1465,
+    # Emotes (464)
+    700, 701, 702, 703, 704, 705, 706, 707, 708, 709,
+    710, 711, 712, 713, 714, 715, 716, 717, 718, 719, 720, 721, 759,
+    # Music (187)
+    9, 846, 847, 848, 849, 828, 841,
+    # Bank (762) + Grand Exchange (105)
+    1454, 1729, 1730, 1423, 1425, 1427,
+    1164, 1170, 1168, 1137,
+))))
+
+
+def pack_ui_sprite_atlas(cache_dir: str) -> bytes:
+    """Pack sorted 24-byte UiSpriteMeta table + contiguous ARGB32 pixel buffer for all Build 578 UI icons."""
+    metas = bytearray()
+    px_chunks: List[bytes] = []
+    px_off = 0
+    for sid in UI_ATLAS_SPRITE_IDS:
+        sraw = js5_decompress(open(os.path.join(cache_dir, "8", f"{sid}.dat"), "rb").read())
+        sblob = decode_sprite_chunk(sraw, 0)
+        fw, fh, off_x, off_y, max_w, max_h = struct.unpack_from("<HHHHHH", sblob, 0)
+        px_bytes = sblob[16 : 16 + fw * fh * 4]
+        metas += struct.pack("<IHHIHHHHHH", sid, 0, 0, px_off, fw, fh, off_x, off_y, max_w, max_h)
+        px_chunks.append(px_bytes)
+        px_off += fw * fh
+    return struct.pack("<II", len(UI_ATLAS_SPRITE_IDS), px_off) + bytes(metas) + b"".join(px_chunks)
+
+
 # ============================================================================
 # 3. Voidscape .rpak Archive Writer
 # ============================================================================
@@ -4254,6 +4306,8 @@ def _pack_regions_and_scenery(
 
         sg_bg_blob = bake_interface_499_backdrop(cache_dir)
         pak.add_chunk(RPAK_TYPE_SPRITE, (49900 << 8) | 0, sg_bg_blob, "sprite_49900_0")
+        ui_atlas_blob = pack_ui_sprite_atlas(cache_dir)
+        pak.add_chunk(RPAK_TYPE_SPRITE, (49901 << 8) | 0, ui_atlas_blob, "sprite_49901_0")
 
     # 7. Skeletal AnimBase (29), Compact SKEL Op-Streams (28), and LocAnims (31)
     packed_bases: Set[int] = set()

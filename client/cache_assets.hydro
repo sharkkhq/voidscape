@@ -32,6 +32,22 @@ export struct SgBackdrop
 end
 const assert(sizeof(SgBackdrop) == 172040)
 
+// Compact 24-byte Build 578 UI sprite atlas entry (8+count*24 keeps ARGB32 pixel buffer 8-byte aligned)
+export struct UiSpriteMeta
+	sprite_id: u32
+	frame:     u16
+	flags:     u16
+	px_off:    u32
+	w:         u16
+	h:         u16
+	off_x:     u16
+	off_y:     u16
+	max_w:     u16
+	max_h:     u16
+end
+const assert(sizeof(UiSpriteMeta) == 24)
+const assert(alignof(UiSpriteMeta) == 4)
+
 const TMP_MODEL_SCRATCH_BYTES: usize = 32768
 const assert(sizeof(rs578.Rs578Model) <= TMP_MODEL_SCRATCH_BYTES)
 
@@ -112,6 +128,10 @@ export struct Rs578AssetBank
 	vpak_icon_px:     *const u32
 	vpak_icon_count:  u32
 	_vpak_icon_pad:   u32
+	ui_atlas_meta:    *const UiSpriteMeta
+	ui_atlas_px:      *const u32
+	ui_atlas_count:   u32
+	ui_atlas_total_px: u32
 end
 const assert(sizeof(Rs578AssetBank) <= ASSET_BANK_ALLOC_BYTES)
 const assert(alignof(Rs578AssetBank) == 8)
@@ -334,11 +354,16 @@ region text
 		end
 		bank.icon_flags = flags
 
-		// 4. Load Build 1 proportional bitmap fonts (p12_full = 495, b12_full = 496)
+		// 4. Load Build 1 proportional bitmap fonts (p12_full = 495, b12_full = 496; optional p11 = 494, q8 = 497)
 		local f0: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 495, &bank.font_p12, scratch)
 		local f1: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 496, &bank.font_b12, scratch)
 		if f0 == 0 and f1 == 0 then
 			bank.has_fonts = 1
+		end
+		local f2: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 494, &bank.font_p11, scratch)
+		local f3: i32 = rs578.rs578_load_font(&bank.cache_dir[0], 497, &bank.font_q8, scratch)
+		if f2 == 0 and f3 == 0 then
+			bank.has_quill_fonts = 1
 		end
 
 		// 5. Load Build 1 UI sprites (idx 8)
@@ -443,6 +468,188 @@ region text
 		bank.vpak_icon_ids   = ids
 		bank.vpak_icon_px    = pixels
 		bank.vpak_icon_count = count
+	end
+
+	export function assets_attach_ui_atlas(bank: *Rs578AssetBank, meta: *const UiSpriteMeta, pixels: *const u32, count: u32, total_px: u32)
+		if bank == nil then
+			return
+		end
+		bank.ui_atlas_meta     = meta
+		bank.ui_atlas_px       = pixels
+		bank.ui_atlas_count    = count
+		bank.ui_atlas_total_px = total_px
+	end
+
+	// O(log N) binary search over sorted Build 578 UI sprite atlas
+	export function assets_find_ui_sprite(bank: *const Rs578AssetBank, sprite_id: u32): *const UiSpriteMeta
+		if bank == nil or bank.ui_atlas_count == 0 or bank.ui_atlas_meta == nil or bank.ui_atlas_px == nil then
+			return nil
+		end
+		local lo: u32 = 0
+		local hi: u32 = bank.ui_atlas_count
+		while lo < hi do
+			local mid: u32 = lo + ((hi - lo) >> 1)
+			local m: *const UiSpriteMeta = &bank.ui_atlas_meta[mid as usize]
+			if m.sprite_id == sprite_id then
+				return m
+			elseif m.sprite_id < sprite_id then
+				lo = mid + 1
+			else
+				hi = mid
+			end
+		end
+		return nil
+	end
+
+	// Internal bounds-checked ARGB32 blitter for UI atlas sprite with optional clip rect & alpha scale (0..255).
+	function blit_ui_atlas_ex(fb: *swfb.SwFb, bank: *const Rs578AssetBank, m: *const UiSpriteMeta, dx_dy: u64, clip_xy: u64, clip_wh_a: u64)
+		if fb == nil or bank == nil or m == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		if fb.w == 0 or fb.h == 0 or fb.w > 32768 or fb.h > 32768 or fb.stride_px < fb.w or fb.stride_px > 32768 then
+			return
+		end
+		local sw: i64 = m.w as i64
+		local sh: i64 = m.h as i64
+		if sw <= 0 or sh <= 0 then
+			return
+		end
+		local x64: i64 = ((dx_dy & 0xFFFFFFFF) as i32) as i64
+		local y64: i64 = (((dx_dy >> 32) & 0xFFFFFFFF) as i32) as i64
+		local cx0: i64 = ((clip_xy & 0xFFFFFFFF) as i32) as i64
+		local cy0: i64 = (((clip_xy >> 32) & 0xFFFFFFFF) as i32) as i64
+		local cw: i64 = ((clip_wh_a & 0xFFFF) as u32) as i64
+		local ch: i64 = (((clip_wh_a >> 16) & 0xFFFF) as u32) as i64
+		local alpha_s: u32 = ((clip_wh_a >> 32) & 0xFF) as u32
+		if alpha_s == 0 then
+			return
+		end
+
+		local fbw: i64 = fb.w as i64
+		local fbh: i64 = fb.h as i64
+		local cx1: i64 = cx0 + cw
+		local cy1: i64 = cy0 + ch
+		if cx0 < 0 then cx0 = 0 end
+		if cy0 < 0 then cy0 = 0 end
+		if cx1 > fbw then cx1 = fbw end
+		if cy1 > fbh then cy1 = fbh end
+
+		local sx0: i64 = 0
+		local sy0: i64 = 0
+		local sx1: i64 = sw
+		local sy1: i64 = sh
+		if x64 < cx0 then sx0 = cx0 - x64 end
+		if y64 < cy0 then sy0 = cy0 - y64 end
+		if x64 + sx1 > cx1 then sx1 = cx1 - x64 end
+		if y64 + sy1 > cy1 then sy1 = cy1 - y64 end
+		if sx0 >= sx1 or sy0 >= sy1 then
+			return
+		end
+
+		local src_base: usize = m.px_off as usize
+		local sw_u: usize = sw as usize
+		local pixels: *u32 = fb.pixels
+		local stride: usize = fb.stride_px as usize
+		local spx: *const u32 = bank.ui_atlas_px
+		local sy: i64 = sy0
+		while sy < sy1 do
+			local dst_row: usize = ((y64 + sy) as usize) * stride
+			local src_row: usize = src_base + (sy as usize) * sw_u
+			local sx: i64 = sx0
+			while sx < sx1 do
+				local src: u32 = spx[src_row + (sx as usize)]
+				local a: u32 = src >> 24
+				if a ~= 0 then
+					if alpha_s < 255 then
+						a = (a * alpha_s + 127) / 255
+					end
+					if a == 255 then
+						pixels[dst_row + ((x64 + sx) as usize)] = src
+					elseif a > 0 then
+						local d_idx: usize = dst_row + ((x64 + sx) as usize)
+						local dst: u32 = pixels[d_idx]
+						local inv: u32 = 255 - a
+						local r: u32 = ((((src >> 16) & 0xFF) * a) + (((dst >> 16) & 0xFF) * inv)) / 255
+						local g: u32 = ((((src >> 8) & 0xFF) * a) + (((dst >> 8) & 0xFF) * inv)) / 255
+						local b: u32 = (((src & 0xFF) * a) + ((dst & 0xFF) * inv)) / 255
+						pixels[d_idx] = 0xFF000000 | (r << 16) | (g << 8) | b
+					end
+				end
+				sx += 1
+			end
+			sy += 1
+		end
+	end
+
+	// Blits UI atlas sprite at (x + off_x, y + off_y) using RS2 frame offset.
+	export function assets_blit_ui_sprite(fb: *swfb.SwFb, bank: *const Rs578AssetBank, sprite_id: u32, x: i32, y: i32): bool
+		local m: *const UiSpriteMeta = assets_find_ui_sprite(bank, sprite_id)
+		if m == nil or fb == nil then
+			return false
+		end
+		local dx: i32 = x + (m.off_x as i32)
+		local dy: i32 = y + (m.off_y as i32)
+		local cwh: u64 = ((fb.w & 0xFFFF) as u64) | (((fb.h & 0xFFFF) as u64) << 16) | (255 << 32)
+		blit_ui_atlas_ex(fb, bank, m, assets_pack_xy(dx, dy), 0, cwh)
+		return true
+	end
+
+	// Canvas-aware centered blit inside slot (slot_xy, slot_wh) with RS2 off_x/off_y alignment.
+	export function assets_blit_ui_sprite_centered(fb: *swfb.SwFb, bank: *const Rs578AssetBank, sprite_id: u32, slot_xy: u64, slot_wh: u64): bool
+		local m: *const UiSpriteMeta = assets_find_ui_sprite(bank, sprite_id)
+		if m == nil or fb == nil then
+			return false
+		end
+		local sx: i32 = (slot_xy & 0xFFFFFFFF) as i32
+		local sy: i32 = ((slot_xy >> 32) & 0xFFFFFFFF) as i32
+		local sw: i32 = (slot_wh & 0xFFFFFFFF) as i32
+		local sh: i32 = ((slot_wh >> 32) & 0xFFFFFFFF) as i32
+		local cw: i32 = m.max_w as i32
+		local ch: i32 = m.max_h as i32
+		if cw < (m.w as i32) then cw = m.w as i32 end
+		if ch < (m.h as i32) then ch = m.h as i32 end
+		local dx: i32 = sx + (sw - cw) / 2 + (m.off_x as i32)
+		local dy: i32 = sy + (sh - ch) / 2 + (m.off_y as i32)
+		local cwh: u64 = ((fb.w & 0xFFFF) as u64) | (((fb.h & 0xFFFF) as u64) << 16) | (255 << 32)
+		blit_ui_atlas_ex(fb, bank, m, assets_pack_xy(dx, dy), 0, cwh)
+		return true
+	end
+
+	// Canvas-aware centered blit with CS2 alpha translucency (e.g. alpha_u8=104 for dimmed locked prayers/spells).
+	export function assets_blit_ui_sprite_alpha(fb: *swfb.SwFb, bank: *const Rs578AssetBank, sprite_id: u32, slot_xy: u64, slot_wh: u64, alpha_u8: u32): bool
+		local m: *const UiSpriteMeta = assets_find_ui_sprite(bank, sprite_id)
+		if m == nil or fb == nil then
+			return false
+		end
+		local sx: i32 = (slot_xy & 0xFFFFFFFF) as i32
+		local sy: i32 = ((slot_xy >> 32) & 0xFFFFFFFF) as i32
+		local sw: i32 = (slot_wh & 0xFFFFFFFF) as i32
+		local sh: i32 = ((slot_wh >> 32) & 0xFFFFFFFF) as i32
+		local cw: i32 = m.max_w as i32
+		local ch: i32 = m.max_h as i32
+		if cw < (m.w as i32) then cw = m.w as i32 end
+		if ch < (m.h as i32) then ch = m.h as i32 end
+		local dx: i32 = sx + (sw - cw) / 2 + (m.off_x as i32)
+		local dy: i32 = sy + (sh - ch) / 2 + (m.off_y as i32)
+		local a8: u64 = (alpha_u8 & 0xFF) as u64
+		local cwh: u64 = ((fb.w & 0xFFFF) as u64) | (((fb.h & 0xFFFF) as u64) << 16) | (a8 << 32)
+		blit_ui_atlas_ex(fb, bank, m, assets_pack_xy(dx, dy), 0, cwh)
+		return true
+	end
+
+	// Clipped UI atlas blit at (x + off_x, y + off_y) bounded to (clip_xy, clip_wh) — for orb liquid fills.
+	export function assets_blit_ui_sprite_clipped(fb: *swfb.SwFb, bank: *const Rs578AssetBank, sprite_id: u32, xy: u64, clip_xy: u64, clip_wh: u64): bool
+		local m: *const UiSpriteMeta = assets_find_ui_sprite(bank, sprite_id)
+		if m == nil or fb == nil then
+			return false
+		end
+		local x: i32 = ((xy & 0xFFFFFFFF) as i32) + (m.off_x as i32)
+		local y: i32 = (((xy >> 32) & 0xFFFFFFFF) as i32) + (m.off_y as i32)
+		local cw: u64 = ((clip_wh & 0xFFFFFFFF) as u32 & 0xFFFF) as u64
+		local ch: u64 = (((clip_wh >> 32) & 0xFFFFFFFF) as u32 & 0xFFFF) as u64
+		local cwh: u64 = cw | (ch << 16) | (255 << 32)
+		blit_ui_atlas_ex(fb, bank, m, assets_pack_xy(x, y), clip_xy, cwh)
+		return true
 	end
 
 	// Blits the pre-rendered 36x32 (VPAK) or 32x28 (legacy) 3D item icon centered inside (dst_x, dst_y, slot_w, slot_h).
