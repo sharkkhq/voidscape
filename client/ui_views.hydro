@@ -3542,6 +3542,19 @@ region text
 		return true
 	end
 
+	function resolve_dialogue_npc_type(nc: *const netc.NetClient, d_nid: u16): u16
+		if nc ~= nil then
+			local i: usize = 0
+			while i < netc.MAX_NET_NPCS do
+				if nc.npcs[i].active ~= 0 and nc.npcs[i].entity_id == d_nid then
+					return nc.npcs[i].npc_type
+				end
+				i += 1
+			end
+		end
+		return 278 // Default Cook fallback for offline & test_ui_m21
+	end
+
 	function draw_modal_dialogue(fb: *swfb.SwFb, hud: *const swfb.HudLayout, nc: *const netc.NetClient, bank: *const assets.Rs578AssetBank, ui: *const UiState)
 		local dr: Rect
 		if not ui_dialogue_rect(hud, &dr) then
@@ -3587,10 +3600,7 @@ region text
 			dstep = ui.dialogue_step
 			d_nid = ui.dialogue_npc_id
 		end
-		local ntype: u16 = 278 // Default Cook fallback for offline & test_ui_m21
-		if nc ~= nil and (d_nid as u32) < netc.MAX_NET_NPCS and nc.npcs[d_nid as usize].active ~= 0 then
-			ntype = nc.npcs[d_nid as usize].npc_type
-		end
+		local ntype: u16 = resolve_dialogue_npc_type(nc, d_nid)
 
 		// Crisp shadowless RS2 parchment typography, centered cleanly in the dialogue text column
 		local body_y: i32 = cy + (ch / 2) - 10
@@ -3608,7 +3618,7 @@ region text
 				line = "Have you brought my 5 balls of wool yet?"
 				reply = "Let me check my inventory."
 			else
-				line = "Thanks again for all that fine wool!"
+				line = "Thanks again! Grab a hatchet to chop Lumbridge trees."
 				reply = "Happy to help!"
 			end
 		elseif ntype == 456 then
@@ -3633,7 +3643,7 @@ region text
 			if nc ~= nil then rst = nc.rune_stage end
 			speaker = "Duke Horacio"
 			if rst == 0 then
-				line = "Take this strange Air talisman to Mikasi outside!"
+				line = "Take this strange Air talisman to Mikasi in the training hall!"
 				reply = "I'll deliver it to Mikasi."
 			elseif rst < 4 then
 				line = "Have you shown that Air talisman to Mikasi yet?"
@@ -3645,17 +3655,25 @@ region text
 		elseif ntype == 4707 then
 			local rst: u32 = 0
 			if nc ~= nil then rst = nc.rune_stage end
-			speaker = "Mikasi"
+			speaker = "Mikasi (Magic Instructor)"
 			if rst == 1 then
-				line = "An Air talisman! Carry this package to the Sage."
+				line = "An Air talisman! Carry this package to the Lumbridge Sage."
 				reply = "I'll take it to the Lumbridge Sage."
 			elseif rst == 3 then
 				line = "You brought the Sage's Research notes! Incredible!"
 				reply = "Here are the research notes!"
 			else
-				line = "Right-click Trade me anytime for runes and staves!"
-				reply = "Thanks, Mikasi."
+				line = "Cast spells on the magic dummies! I have spare runes if needed."
+				reply = "Thanks, Mikasi!"
 			end
+		elseif ntype == 705 then
+			speaker = "Harlan (Melee Instructor)"
+			line = "Welcome! Practise on the melee dummies - take a training sword!"
+			reply = "Thanks Harlan, I'll test my swing!"
+		elseif ntype == 1861 then
+			speaker = "Nemarti (Ranged Instructor)"
+			line = "Keep your aim steady! Take a bow and arrows for the targets."
+			reply = "Thanks Nemarti, I'll practise my aim!"
 		elseif ntype == 2244 then
 			local rst: u32 = 0
 			local gst: u32 = 0
@@ -3668,9 +3686,25 @@ region text
 				line = "Take this Ghostspeak amulet to the churchyard graves."
 				reply = "Thank you, Sage!"
 			else
-				line = "Explore Lumbridge Castle, shops, and quests!"
+				line = "The Bank is on the top floor of the Castle, and tutors are north."
 				reply = "Thank you for the wisdom."
 			end
+		elseif ntype == 0 then
+			speaker = "Hans"
+			line = "Hello! I've patrolled Lumbridge Castle courtyard for years."
+			reply = "Nice to meet you, Hans!"
+		elseif ntype == 2238 then
+			speaker = "Donie"
+			line = "Welcome to Lumbridge! Check out the General Store north of here."
+			reply = "Thanks, Donie!"
+		elseif ntype == 519 then
+			speaker = "Bob"
+			line = "Welcome to Bob's Brilliant Axes! Right-click Trade to browse."
+			reply = "I'll take a look at your wares."
+		elseif ntype == 520 or ntype == 521 then
+			speaker = "Shopkeeper"
+			line = "Welcome to Lumbridge General Store! Right-click Trade to shop."
+			reply = "Thanks, I'll browse your stock."
 		else
 			local stage: u32 = 0
 			if nc ~= nil then stage = nc.cook_stage end
@@ -5909,21 +5943,21 @@ region text
 				return true
 			end
 			if pt_in_rect(mx, my, cx + 8, cy + ch - 34, cw - 16, 30) then
+				local d_nid: u16 = ui.dialogue_npc_id
+				local ntype: u16 = resolve_dialogue_npc_type(nc, d_nid)
 				if ui.dialogue_step == 0 and is_online(nc) then
-					netc.net_client_send_interact_npc(nc, ui.dialogue_npc_id, 0)
+					// Only send op=0 to quest/tutor NPCs (don't snap open shops on Bob/Shopkeeper Talk-to!)
+					if ntype ~= 519 and ntype ~= 520 and ntype ~= 521 then
+						netc.net_client_send_interact_npc(nc, ui.dialogue_npc_id, 0)
+					end
 				end
 				ui.dialogue_step += 1
-				local d_nid: u16 = ui.dialogue_npc_id
-				local ntype: u16 = 278
-				if nc ~= nil and (d_nid as u32) < netc.MAX_NET_NPCS and nc.npcs[d_nid as usize].active ~= 0 then
-					ntype = nc.npcs[d_nid as usize].npc_type
-				end
 				local done_q: bool = false
 				if nc ~= nil then
 					if ntype == 278 then done_q = nc.cook_stage >= 2
 					elseif ntype == 4906 then done_q = nc.sheep_stage >= 2
 					elseif ntype == 456 then done_q = nc.ghost_stage >= 5
-					elseif ntype == 741 or ntype == 4707 then done_q = nc.rune_stage >= 4
+					elseif ntype == 741 then done_q = nc.rune_stage >= 4
 					end
 				end
 				if done_q or ui.dialogue_step >= 2 then

@@ -1616,13 +1616,69 @@ region text
 		return enter_world_for_account(r, slot, slot_idx, new_acct_id, &rec.username[0], 3) // emit OK, is_new=1
 	end
 
+	function is_dialogue_npc(ntype: u16): bool
+		return ntype == world.NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 or ntype == 705 or ntype == 1861 or ntype == 0 or ntype == 2238 or ntype == 519 or ntype == 520 or ntype == 521
+	end
+
+	function grant_tutor_starter_gear(r: *Reactor, slot: *ConnSlot, slot_idx: u32, ntype: u16): i32
+		if r.sim == (0 as *gameplay.SimWorld) or slot.pid >= gameplay.SIM_MAX_PLAYERS then
+			return 0
+		end
+		local ps: *gameplay.PlayerSim = &r.sim.players[slot.pid as usize]
+		local tx: cont.ContainerTx
+		if ntype == 705 then
+			// Harlan (Melee tutor): free Bronze sword (1277) + Wooden shield (1171) if player doesn't own them
+			local need_sw: bool = cont.container_count(&ps.inv, 1277) == 0 and cont.container_count(&ps.equip, 1277) == 0
+			local need_sh: bool = cont.container_count(&ps.inv, 1171) == 0 and cont.container_count(&ps.equip, 1171) == 0
+			if need_sw or need_sh then
+				cont.tx_begin(&tx)
+				if need_sw then cont.tx_stage_add(&tx, &ps.inv, 1277, 1, false) end
+				if need_sh then cont.tx_stage_add(&tx, &ps.inv, 1171, 1, false) end
+				if cont.tx_commit(&tx) then
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+					if not send_chat_msg(r, slot, slot_idx, "Harlan hands you a bronze sword and wooden shield for training.") then return -1 end
+					return 1
+				end
+			end
+		elseif ntype == 1861 then
+			// Nemarti (Ranged tutor): free Shortbow (841) + 25 Bronze arrows (882)
+			local need_bow: bool = cont.container_count(&ps.inv, 841) == 0 and cont.container_count(&ps.equip, 841) == 0
+			local need_arr: bool = cont.container_count(&ps.inv, 882) == 0 and cont.container_count(&ps.equip, 882) == 0
+			if need_bow or need_arr then
+				cont.tx_begin(&tx)
+				if need_bow then cont.tx_stage_add(&tx, &ps.inv, 841, 1, false) end
+				if need_arr then cont.tx_stage_add(&tx, &ps.inv, 882, 25, true) end
+				if cont.tx_commit(&tx) then
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+					if not send_chat_msg(r, slot, slot_idx, "Nemarti hands you a shortbow and 25 bronze arrows for training.") then return -1 end
+					return 1
+				end
+			end
+		elseif ntype == 4707 then
+			// Mikasi (Magic tutor): free 30 Air runes (556) + 30 Mind runes (558) when player has none
+			local need_air: bool = cont.container_count(&ps.inv, 556) == 0
+			local need_mnd: bool = cont.container_count(&ps.inv, 558) == 0
+			if need_air or need_mnd then
+				cont.tx_begin(&tx)
+				if need_air then cont.tx_stage_add(&tx, &ps.inv, 556, 30, true) end
+				if need_mnd then cont.tx_stage_add(&tx, &ps.inv, 558, 30, true) end
+				if cont.tx_commit(&tx) then
+					if not send_full_inv(r, slot, slot_idx, ps) then return -1 end
+					if not send_chat_msg(r, slot, slot_idx, "Mikasi hands you 30 Air runes and 30 Mind runes for training.") then return -1 end
+					return 1
+				end
+			end
+		end
+		return 0
+	end
+
 	function execute_interact_npc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, npc_idx: u16, op: u8): i32
 		local ntype: u16 = 0
 		if r.world ~= (0 as *world.WorldState) and (npc_idx as u32) < world.MAX_NPCS then
 			ntype = r.world.npcs[npc_idx as usize].npc_type
 		end
-		if op == 1 and (ntype == world.NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707) then
-			// Approach/open quest NPC dialogue modal without advancing quest stage
+		if op == 1 and is_dialogue_npc(ntype) then
+			// Approach/open NPC dialogue modal without advancing quest stage
 			if not send_quest_msg(r, slot, slot_idx, npc_idx, proto.QUEST_MSG_OPEN_DIALOGUE) then
 				return -1
 			end
@@ -1767,11 +1823,17 @@ region text
 				elseif ntype == 2238 then
 					line = "Donie: Beautiful day in Lumbridge Courtyard, isn't it?"
 				elseif ntype == 705 then
+					local gt: i32 = grant_tutor_starter_gear(r, slot, slot_idx, 705)
+					if gt < 0 then return -1 end
 					line = "Harlan: Keep your sword sharp and practice on the melee dummies!"
 				elseif ntype == 1861 then
+					local gt: i32 = grant_tutor_starter_gear(r, slot, slot_idx, 1861)
+					if gt < 0 then return -1 end
 					line = "Nemarti: Draw your bow and practice on the archery targets!"
 				elseif ntype == 4707 then
-					line = "Mikasi: Mind and Water runes can be found around Lumbridge Castle."
+					local gt: i32 = grant_tutor_starter_gear(r, slot, slot_idx, 4707)
+					if gt < 0 then return -1 end
+					line = "Mikasi: Cast spells on the magic dummies, or Trade me for runes and staves!"
 				elseif ntype == 4906 then
 					line = "Wilfred: Grab a hatchet and chop the trees around Lumbridge!"
 				elseif ntype == 1 or ntype == 2 or ntype == 4 then

@@ -1038,7 +1038,7 @@ region text
 		cam_mod.camera_init(&cam, 0.0, 0.85 + t_zoom * 0.52, 0.0)
 		cam.dist      = pdist
 		cam.pitch_rad = 0.22 - t_zoom * 0.12
-		cam.yaw_rad   = 0.0
+		cam.yaw_rad   = 3.14159265
 		cam_mod.camera_update(&cam, CHAR_PREV_W, CHAR_PREV_H)
 
 		local slot: u32 = vpak_scene.VPAK_ANIM_PLAYER_STAND

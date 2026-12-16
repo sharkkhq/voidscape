@@ -1335,7 +1335,7 @@ region text
             else
                 verb_s = "Talk-to"
                 tgt_s = "Cook"
-                if ent.target_kind == inp.TARGET_NPC and ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                if ent.target_kind == inp.TARGET_NPC and vsc ~= (0 as *const vpak_scene.VpakScene) then
                     local nd: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
                     if nd ~= (0 as *const vpak.VpakNpcDef) and nd.name[0] ~= 0 then
                         tgt_s = &nd.name[0] as *const u8
@@ -1375,10 +1375,14 @@ region text
                 end
             elseif ent.target_kind == inp.TARGET_NPC then
                 tgt_s = "NPC"
-                if ent.label_id ~= 0 and vsc ~= (0 as *const vpak_scene.VpakScene) then
+                if vsc ~= (0 as *const vpak_scene.VpakScene) then
                     local nd_e: *const vpak.VpakNpcDef = vpak_scene.vpak_scene_find_npc_def(vsc, ent.label_id as u16)
                     if nd_e ~= (0 as *const vpak.VpakNpcDef) and nd_e.name[0] ~= 0 then
                         tgt_s = &nd_e.name[0] as *const u8
+                    elseif ent.target_id == 1 then
+                        tgt_s = "Cook"
+                    else
+                        tgt_s = "Goblin"
                     end
                 elseif ent.target_id == 1 then
                     tgt_s = "Cook"
@@ -1492,7 +1496,25 @@ region text
     end
 
     // Renders a BIG, close-up, animated 3D talking head portrait (Cook / Player / Goblin) with alpha=0 transparent background.
-    function talk_head_render(th: *TalkHeadBuf, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, is_player: bool, now_ns: u64)
+    function talk_head_frame_y(m: *const rs578.Rs578Model): f32
+        if m == (0 as *const rs578.Rs578Model) or m.vert_count == 0 then
+            return 1.38
+        end
+        local min_vy: i32 = 32767
+        local vi: usize = 0
+        local vn: usize = m.vert_count as usize
+        while vi < vn do
+            local yv: i32 = m.vy[vi] as i32
+            if yv < min_vy then min_vy = yv end
+            vi += 1
+        end
+        local top_y: f32 = (-(min_vy as f32)) * 0.0078125
+        local hy: f32 = top_y - 0.24
+        if hy < 0.65 then hy = 0.65 elseif hy > 1.80 then hy = 1.80 end
+        return hy
+    end
+
+    function talk_head_render(th: *TalkHeadBuf, bank: *const assets.Rs578AssetBank, vsc: *const vpak_scene.VpakScene, is_player: bool, npc_type: u16, now_ns: u64)
         if th == (0 as *TalkHeadBuf) or th.color == (0 as *u32) then
             return
         end
@@ -1522,7 +1544,8 @@ region text
         xf.wx        = 0.0
         xf.wy        = 0.0
         xf.wz        = 0.0
-        xf.yaw_rad   = 3.14159265 + 0.22 + sway
+        // RS2 models face -Z locally; xf.yaw_rad = PI faces +Z (front-lit by world sun), cam.yaw_rad = PI places camera on +Z looking directly at the face!
+        xf.yaw_rad   = 3.14159265 + 0.14 + sway
         xf.scale     = 1.0
         xf.pick_id   = 0
         xf.tint_rgb  = 0
@@ -1535,15 +1558,24 @@ region text
             cam_mod.camera_init(&cam, 0.0, 1.36, 0.0)
             cam.dist      = 0.56
             cam.pitch_rad = 0.08 + nod
-            cam.yaw_rad   = 0.0
+            cam.yaw_rad   = 3.14159265
             cam_mod.camera_update(&cam, TALK_HEAD_SZ, TALK_HEAD_SZ)
             local akey: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_PLAYER_STAND, vpak_scene.VPAK_ACTOR_PLAYER, 0, 0, t_ms)
             vpak_scene.vpak_render_anim(&rt, &cam, vsc, vsc.player_merged, akey, &xf)
+        elseif vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 and vpak_scene.vpak_scene_npc_model(vsc, npc_type) ~= (0 as *const rs578.Rs578Model) then
+            local nm: *const rs578.Rs578Model = vpak_scene.vpak_scene_npc_model(vsc, npc_type)
+            local hy: f32 = talk_head_frame_y(nm)
+            cam_mod.camera_init(&cam, 0.0, hy, 0.0)
+            cam.dist      = 0.68
+            cam.pitch_rad = 0.07 + nod
+            cam.yaw_rad   = 3.14159265
+            cam_mod.camera_update(&cam, TALK_HEAD_SZ, TALK_HEAD_SZ)
+            vpak_scene.vpak_render_npc(&rt, &cam, vsc, npc_type, t_ms as u64, &xf)
         elseif bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_cook ~= 0 then
             cam_mod.camera_init(&cam, 0.0, 1.38, 0.0)
             cam.dist      = 0.72
             cam.pitch_rad = 0.07 + nod
-            cam.yaw_rad   = 0.0
+            cam.yaw_rad   = 3.14159265
             cam_mod.camera_update(&cam, TALK_HEAD_SZ, TALK_HEAD_SZ)
             if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 and vsc.anims[vpak_scene.VPAK_ANIM_COOK_STAND as usize].loaded ~= 0 then
                 local ckey: u64 = vpak_scene.vpak_pack_skel_key(vpak_scene.VPAK_ANIM_COOK_STAND, vpak_scene.VPAK_ACTOR_COOK, 0, 0, t_ms)
@@ -5423,15 +5455,19 @@ region text
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (gx as f32) + 0.5, (gy as f32) + 0.5)
     end
 
+    function is_dialogue_npc(ntype: u16): bool
+        return ntype == NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 or ntype == 705 or ntype == 1861 or ntype == 0 or ntype == 2238 or ntype == 519 or ntype == 520 or ntype == 521
+    end
+
     function handle_online_npc_left_click(nc: *netc.NetClient, vsc: *const vpak_scene.VpakScene, pred: *wpred.WalkPredState, pm: *PlayerMotionState, npc_id_run: u32, now_ns: u64)
         local npc_id: u32 = npc_id_run & 0xFFFF
         local rm: u32 = (npc_id_run >> 16) & 1
         local ntype: u16 = find_online_npc_type(nc, npc_id)
-        if ntype == NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 then
-            local npk: u32 = (npc_id & 0xFFFF) | (1 << 16) | (rm << 22)
-            begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
-        elseif ntype == 519 or ntype == 520 or ntype == 521 then
+        if ntype == 519 or ntype == 520 or ntype == 521 then
             local npk: u32 = (npc_id & 0xFFFF) | (2 << 16) | (rm << 22)
+            begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
+        elseif is_dialogue_npc(ntype) then
+            local npk: u32 = (npc_id & 0xFFFF) | (1 << 16) | (rm << 22)
             begin_online_interact_npc(nc, vsc, pred, pm, npk, now_ns)
         elseif npc_is_attackable(vsc, ntype) then
             local apk: u32 = (npc_id & 0xFFFF) | (rm << 22) | (1 << 23)
@@ -6148,6 +6184,19 @@ region text
     function sync_net_appearance(nc: *netc.NetClient, vsc: *vpak_scene.VpakScene, app: *char_mod.CharAppearance)
         if vsc == (0 as *vpak_scene.VpakScene) or vsc.loaded == 0 then
             return
+        end
+        // Keep client collision planes synced with stationary impassable NPCs (dummies 4474/7891 & bankers 5913)
+        if nc ~= (0 as *netc.NetClient) and vsc.has_coll ~= 0 then
+            local sni: usize = 0
+            while sni < netc.MAX_NET_NPCS do
+                if nc.npcs[sni].active ~= 0 then
+                    local snt: u16 = nc.npcs[sni].npc_type
+                    if snt == 4474 or snt == 7891 or snt == 5913 then
+                        vpak_scene.vpak_scene_stamp_stationary_npc(vsc, nc.npcs[sni].plane, nc.npcs[sni].curr_x as u32, nc.npcs[sni].curr_y as u32)
+                    end
+                end
+                sni += 1
+            end
         end
         local need_rebuild: bool = false
         if nc ~= (0 as *netc.NetClient) and nc.appearance_dirty ~= 0 then
@@ -7319,7 +7368,7 @@ region text
                                             local nop: u32 = 0
                                             if talk_sub == 2 then
                                                 nop = 2
-                                            elseif ntype == NPC_TYPE_COOK or ntype == 4906 or ntype == 456 or ntype == 741 or ntype == 2244 or ntype == 4707 then
+                                            elseif is_dialogue_npc(ntype) then
                                                 nop = 1
                                             end
                                             local npk: u32 = (talk_id & 0xFFFF) | (nop << 16) | ((anim_ctrl.run_mode as u32) << 22)
@@ -7848,7 +7897,9 @@ region text
             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
                 char_mod.char_preview_render(&char_preview, vsc as *const vpak_scene.VpakScene, now_ns)
             elseif ui_st.modal_kind == uiviews.MODAL_DIALOGUE then
-                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, now_ns)
+                local dlg_ntype: u16 = find_online_npc_type(nc, ui_st.dialogue_npc_id as u32)
+                if nc == (0 as *netc.NetClient) or nc.connected == 0 then dlg_ntype = NPC_TYPE_COOK end
+                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, dlg_ntype, now_ns)
             end
 
             if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
