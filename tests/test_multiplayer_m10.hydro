@@ -293,11 +293,11 @@ region text
 		if not find_remote_player(c2, c1.local_pid, &rx, &ry) or rx ~= 36 or ry ~= 32 then
 			return 36
 		end
-		// Verify Goblin walked West to (36, 32) on both clients via GNI MOVE_WALK
-		if not find_npc_at(c1, 100, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+		// Verify Goblin walked West to (37, 32) (cardinally adjacent to c1 at (36, 32), never overlapping!) on both clients via GNI MOVE_WALK
+		if not find_npc_at(c1, 100, &rx, &ry) or rx ~= 37 or ry ~= 32 then
 			return 50
 		end
-		if not find_npc_at(c2, 100, &rx, &ry) or rx ~= 36 or ry ~= 32 then
+		if not find_npc_at(c2, 100, &rx, &ry) or rx ~= 37 or ry ~= 32 then
 			return 51
 		end
 

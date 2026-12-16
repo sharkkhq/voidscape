@@ -497,6 +497,9 @@ function handle_region_switch(arc: *const vpak.VpakArchive, w: *world.WorldState
 	world.world_free_doors(w)
 	local _dc: u32 = load_region_doors_from_vpak(arc, new_rid, w)
 	world.world_populate_f2p_region(w, new_rid)
+	if r.sim ~= (0 as *gameplay.SimWorld) then
+		gameplay.sim_populate_from_world(r.sim, w)
+	end
 	reactor.reactor_finish_region_switch(r, new_rx, new_ry, sx, sy, pl)
 end
 

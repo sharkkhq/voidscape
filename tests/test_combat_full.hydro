@@ -775,6 +775,41 @@ region text
 		step_ticks(c, r, &t, 1)
 		if w.players[pid].x ~= 35 or w.players[pid].y ~= 35 then return 174 end
 
+		// =====================================================================
+		// GATE 8: Chasing NPC Continues Attacking + Leash Retreat Home
+		// =====================================================================
+		// 8a: Player starts fight with Goblin at (40,32) and walks away to (34,32) (within leash) -> Goblin MUST follow AND keep attacking!
+		p.target_npc = 0
+		p.auto_ret_off = 1
+		p.cur_lvl[SKILL_DEFENCE] = 1
+		w.players[pid].hp_cur = 80; p.cur_lvl[SKILL_HITPOINTS] = 80
+		w.players[pid].x = 39; w.players[pid].y = 32; w.players[pid].run_enabled = 0
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		spawn_npc(w, sim, 0, 40 | (32 << 16), 200 | (1 << 16) | (12 << 24))
+		w.npcs[0].spawn_x = 40; w.npcs[0].spawn_y = 32; w.npcs[0].wander_r = 5
+		w.npcs[0].target_player = pid as u16
+		sim.npcs[0].attack_cd = 0
+		if not netc.net_client_send_walk(c, 34, 32, 0) then return 175 end
+		gt = 0
+		while gt < 25 do
+			step_ticks(c, r, &t, 1)
+			if w.players[pid].hp_cur < 80 then break end
+			gt += 1
+		end
+		if w.players[pid].hp_cur >= 80 then return 176 end
+		if w.npcs[0].x >= 40 then return 177 end // Goblin must have chased West!
+
+		// 8b: Goblin pulled past leash (spawn=(47,32), wander_r=5 -> leash=17; at (29,32) while player runs to (24,32))
+		// MUST de-aggro AND walk back East toward spawn (never freeze in place!)
+		w.npcs[0].spawn_x = 47; w.npcs[0].spawn_y = 32; w.npcs[0].wander_r = 5
+		w.npcs[0].x = 29; w.npcs[0].y = 32
+		w.npcs[0].target_player = pid as u16
+		w.players[pid].x = 24; w.players[pid].y = 32
+		w.players[pid].steps.count = 0; w.players[pid].steps.head = 0
+		step_ticks(c, r, &t, 5)
+		if w.npcs[0].target_player ~= 0 then return 178 end
+		if w.npcs[0].x <= 30 then return 179 end // must have retreated back East toward spawn (47,32)!
+
 		// Clean shutdown & zero leaks
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)

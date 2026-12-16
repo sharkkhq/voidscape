@@ -720,119 +720,13 @@ region text
 	end
 
 	// Executes one deterministic authoritative 600ms world tick.
+	// Authentic RS2 order: Players step first, then NPCs chase/retreat/wander against post-step player tiles.
 	export function world_step_tick(w: *WorldState)
 		if w == (0 as *WorldState) then
 			return
 		end
-		// 1. Step active NPCs using RS2 greedy dumb pathfinder (slot 1 Cook remains stationary)
-		local ni: u32 = 0
-		while ni < MAX_NPCS do
-			if w.npcs[ni].active ~= 0 then
-				w.npcs[ni].move_kind = sync.MOVE_NONE
-				w.npcs[ni].dir1 = 0
-				if ni ~= 1 and w.tick_count >= w.npc_freeze_until[ni] then
-					local tpid: u32 = w.npcs[ni].target_player as u32
-					if tpid >= 1 and tpid < MAX_PLAYERS then
-						// De-aggro leash: stop chasing if target logged out, died, changed plane, or pulled > wander_r + 12 tiles
-						local leash: i32 = (w.npcs[ni].wander_r as i32) + 12
-						local ldx: i32 = (w.npcs[ni].x as i32) - (w.npcs[ni].spawn_x as i32)
-						local ldy: i32 = (w.npcs[ni].y as i32) - (w.npcs[ni].spawn_y as i32)
-						if w.players[tpid].active == 0 or w.players[tpid].hp_cur == 0 or w.npcs[ni].plane ~= w.players[tpid].plane
-							or ldx < -leash or ldx > leash or ldy < -leash or ldy > leash then
-							w.npcs[ni].target_player = 0
-							tpid = 0
-						end
-					end
-					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
-						local npc_rng: u32 = w.npc_atk_range[ni] as u32
-						local in_npc_rng: bool = false
-						if npc_rng > 1 then
-							in_npc_rng = world_can_ranged_npc(w, tpid, ni, npc_rng)
-						else
-							in_npc_rng = world_can_interact_npc(w, tpid, ni)
-						end
-						if not in_npc_rng then
-							local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
-							local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
-							local out_xy: u32 = 0
-							local ng: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
-							if pathfind.npc_dumb_step(ng, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
-								local nx: u32 = pathfind.unpack_x(out_xy)
-								local ny: u32 = pathfind.unpack_y(out_xy)
-								local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
-								local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
-								w.npcs[ni].dir1 = dir_from_delta(dx, dy)
-								w.npcs[ni].move_kind = sync.MOVE_WALK
-								w.npcs[ni].x = nx as u16
-								w.npcs[ni].y = ny as u16
-							end
-						end
-					elseif w.npcs[ni].wander_r > 0 then
-						// Deterministic natural RS2 idle wander (~1-in-8 ticks) within wander_r of spawn tile
-						local wh: u64 = ((w.tick_count + (ni as u64) * 17) * 6364136223846793005 + 1442695040888963407) >> 32
-						if (wh & 7) == 0 then
-							local dir_k: u32 = ((wh >> 3) & 3) as u32
-							local wdx: i32 = 0
-							local wdy: i32 = 0
-							if dir_k == 0 then wdx = 1 elseif dir_k == 1 then wdx = -1 elseif dir_k == 2 then wdy = 1 else wdy = -1 end
-							local wnx: i32 = (w.npcs[ni].x as i32) + wdx
-							local wny: i32 = (w.npcs[ni].y as i32) + wdy
-							local wr_i: i32 = w.npcs[ni].wander_r as i32
-							local sdx: i32 = wnx - (w.npcs[ni].spawn_x as i32)
-							local sdy: i32 = wny - (w.npcs[ni].spawn_y as i32)
-							if sdx >= -wr_i and sdx <= wr_i and sdy >= -wr_i and sdy <= wr_i and wnx >= 1 and wnx < 63 and wny >= 1 and wny < 63 then
-								local ng_w: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
-								local nsz_w: i32 = w.npcs[ni].size as i32
-								if nsz_w < 1 then nsz_w = 1 end
-								local hits_pl: bool = false
-								local wpi: u32 = 1
-								while wpi < MAX_PLAYERS do
-									if w.players[wpi].active ~= 0 and w.players[wpi].plane == w.npcs[ni].plane then
-										local wpx: i32 = w.players[wpi].x as i32
-										local wpy: i32 = w.players[wpi].y as i32
-										if wpx >= wnx and wpx < wnx + nsz_w and wpy >= wny and wpy < wny + nsz_w then
-											hits_pl = true
-											break
-										end
-									end
-									wpi += 1
-								end
-								if not hits_pl and col.clip_can_step_sized(ng_w, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, wdx, wdy) then
-									w.npcs[ni].dir1 = dir_from_delta(wdx, wdy)
-									w.npcs[ni].move_kind = sync.MOVE_WALK
-									w.npcs[ni].x = wnx as u16
-									w.npcs[ni].y = wny as u16
-								end
-							end
-						end
-					end
-				end
-			end
-			ni += 1
-		end
 
-		// 1b. Tick ground item respawn timers & dynamic floor drop TTL expiry
-		local gi_t: u32 = 0
-		while gi_t < w.ground_item_count and gi_t < MAX_GROUND_ITEMS do
-			if w.ground_items[gi_t].active == 0 and w.ground_items[gi_t].respawn_cd > 0 then
-				w.ground_items[gi_t].respawn_cd -= 1
-				if w.ground_items[gi_t].respawn_cd == 0 then
-					w.ground_items[gi_t].active = 1
-					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
-				end
-			elseif w.ground_items[gi_t].active ~= 0 and w.ground_items[gi_t].respawn_ticks == 0 and w.ground_items[gi_t].respawn_cd > 0 then
-				w.ground_items[gi_t].respawn_cd -= 1
-				if w.ground_items[gi_t].respawn_cd == 0 then
-					w.ground_items[gi_t].active = 0
-					w.ground_items[gi_t].item_id = 0
-					w.ground_items[gi_t].amount = 0
-					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
-				end
-			end
-			gi_t += 1
-		end
-
-		// 2. Step active Players (1 step walk, 2 steps run with per-step collision re-validation & energy drain/regen)
+		// 1. Step active Players (1 step walk, 2 steps run with per-step collision re-validation & energy drain/regen)
 		local pi: u32 = 1
 		while pi < MAX_PLAYERS do
 			if w.players[pi].active ~= 0 then
@@ -856,7 +750,7 @@ region text
 					local dx1: i32 = (nx1 as i32) - (p.x as i32)
 					local dy1: i32 = (ny1 as i32) - (p.y as i32)
 
-					// Never step into the live (post-Step-1) footprint of an NPC the player is actively attacking or interacting with
+					// Never step into the footprint of an NPC the player is actively attacking or interacting with
 					local inpc_id: u32 = w.player_interact_npc[pi] as u32
 					local step1_hits_npc: bool = false
 					if inpc_id > 0 then
@@ -931,6 +825,153 @@ region text
 				end
 			end
 			pi += 1
+		end
+
+		// 1b. Tick ground item respawn timers & dynamic floor drop TTL expiry
+		local gi_t: u32 = 0
+		while gi_t < w.ground_item_count and gi_t < MAX_GROUND_ITEMS do
+			if w.ground_items[gi_t].active == 0 and w.ground_items[gi_t].respawn_cd > 0 then
+				w.ground_items[gi_t].respawn_cd -= 1
+				if w.ground_items[gi_t].respawn_cd == 0 then
+					w.ground_items[gi_t].active = 1
+					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
+				end
+			elseif w.ground_items[gi_t].active ~= 0 and w.ground_items[gi_t].respawn_ticks == 0 and w.ground_items[gi_t].respawn_cd > 0 then
+				w.ground_items[gi_t].respawn_cd -= 1
+				if w.ground_items[gi_t].respawn_cd == 0 then
+					w.ground_items[gi_t].active = 0
+					w.ground_items[gi_t].item_id = 0
+					w.ground_items[gi_t].amount = 0
+					w.ground_dirty_mask = w.ground_dirty_mask | ((1 as u64) << (gi_t as u64))
+				end
+			end
+			gi_t += 1
+		end
+
+		// 2. Step active NPCs using RS2 greedy dumb pathfinder (slot 1 Cook remains stationary)
+		local ni: u32 = 0
+		while ni < MAX_NPCS do
+			if w.npcs[ni].active ~= 0 then
+				w.npcs[ni].move_kind = sync.MOVE_NONE
+				w.npcs[ni].dir1 = 0
+				if ni ~= 1 and w.tick_count >= w.npc_freeze_until[ni] then
+					local tpid: u32 = w.npcs[ni].target_player as u32
+					local in_npc_rng: bool = false
+					if tpid >= 1 and tpid < MAX_PLAYERS then
+						if w.players[tpid].active == 0 or w.players[tpid].hp_cur == 0 or w.npcs[ni].plane ~= w.players[tpid].plane then
+							w.npcs[ni].target_player = 0
+							tpid = 0
+						else
+							local npc_rng: u32 = w.npc_atk_range[ni] as u32
+							if npc_rng > 1 then
+								in_npc_rng = world_can_ranged_npc(w, tpid, ni, npc_rng)
+							else
+								in_npc_rng = world_can_interact_npc(w, tpid, ni)
+							end
+							// De-aggro leash: stop chasing once pulled > wander_r + 12 tiles from spawn AND out of attack range
+							local leash: i32 = (w.npcs[ni].wander_r as i32) + 12
+							local ldx: i32 = (w.npcs[ni].x as i32) - (w.npcs[ni].spawn_x as i32)
+							local ldy: i32 = (w.npcs[ni].y as i32) - (w.npcs[ni].spawn_y as i32)
+							if not in_npc_rng and (ldx < -leash or ldx > leash or ldy < -leash or ldy > leash) then
+								w.npcs[ni].target_player = 0
+								tpid = 0
+							end
+						end
+					end
+					if tpid >= 1 and tpid < MAX_PLAYERS and w.players[tpid].active ~= 0 and w.npcs[ni].plane == w.players[tpid].plane then
+						if not in_npc_rng then
+							local sw_xy: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
+							local tgt_xy: u32 = pathfind.pack_xy(w.players[tpid].x as u32, w.players[tpid].y as u32)
+							local out_xy: u32 = 0
+							local ng: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+							if pathfind.npc_dumb_step(ng, sw_xy, w.npcs[ni].size as u32, tgt_xy, &out_xy) then
+								local nx: u32 = pathfind.unpack_x(out_xy)
+								local ny: u32 = pathfind.unpack_y(out_xy)
+								local dx: i32 = (nx as i32) - (w.npcs[ni].x as i32)
+								local dy: i32 = (ny as i32) - (w.npcs[ni].y as i32)
+								w.npcs[ni].dir1 = dir_from_delta(dx, dy)
+								w.npcs[ni].move_kind = sync.MOVE_WALK
+								w.npcs[ni].x = nx as u16
+								w.npcs[ni].y = ny as u16
+							end
+						end
+					else
+						local wr_i: i32 = w.npcs[ni].wander_r as i32
+						local hdx: i32 = (w.npcs[ni].x as i32) - (w.npcs[ni].spawn_x as i32)
+						local hdy: i32 = (w.npcs[ni].y as i32) - (w.npcs[ni].spawn_y as i32)
+						if hdx < -wr_i or hdx > wr_i or hdy < -wr_i or hdy > wr_i then
+							// Retreat back toward spawn tile (greedy step first, BFS fallback around fences/bridges)
+							local sw_h: u32 = pathfind.pack_xy(w.npcs[ni].x as u32, w.npcs[ni].y as u32)
+							local sp_h: u32 = pathfind.pack_xy(w.npcs[ni].spawn_x as u32, w.npcs[ni].spawn_y as u32)
+							local out_h: u32 = 0
+							local ng_h: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+							local moved_home: bool = false
+							if pathfind.npc_dumb_step(ng_h, sw_h, w.npcs[ni].size as u32, sp_h, &out_h) then
+								local hnx: u32 = pathfind.unpack_x(out_h)
+								local hny: u32 = pathfind.unpack_y(out_h)
+								w.npcs[ni].dir1 = dir_from_delta((hnx as i32) - (w.npcs[ni].x as i32), (hny as i32) - (w.npcs[ni].y as i32))
+								w.npcs[ni].move_kind = sync.MOVE_WALK
+								w.npcs[ni].x = hnx as u16
+								w.npcs[ni].y = hny as u16
+								moved_home = true
+							end
+							if not moved_home then
+								local ret_q: pathfind.StepQueue
+								if pathfind.bfs_find_path(ng_h, &w.bfs, sw_h, sp_h, &ret_q) and ret_q.count > 0 then
+									local rnx: i32 = ret_q.xs[0] as i32
+									local rny: i32 = ret_q.ys[0] as i32
+									local rdx: i32 = rnx - (w.npcs[ni].x as i32)
+									local rdy: i32 = rny - (w.npcs[ni].y as i32)
+									if col.clip_can_step_sized(ng_h, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, rdx, rdy) then
+										w.npcs[ni].dir1 = dir_from_delta(rdx, rdy)
+										w.npcs[ni].move_kind = sync.MOVE_WALK
+										w.npcs[ni].x = rnx as u16
+										w.npcs[ni].y = rny as u16
+									end
+								end
+							end
+						elseif wr_i > 0 then
+							// Deterministic natural RS2 idle wander (~1-in-8 ticks) within wander_r of spawn tile
+							local wh: u64 = ((w.tick_count + (ni as u64) * 17) * 6364136223846793005 + 1442695040888963407) >> 32
+							if (wh & 7) == 0 then
+								local dir_k: u32 = ((wh >> 3) & 3) as u32
+								local wdx: i32 = 0
+								local wdy: i32 = 0
+								if dir_k == 0 then wdx = 1 elseif dir_k == 1 then wdx = -1 elseif dir_k == 2 then wdy = 1 else wdy = -1 end
+								local wnx: i32 = (w.npcs[ni].x as i32) + wdx
+								local wny: i32 = (w.npcs[ni].y as i32) + wdy
+								local sdx: i32 = wnx - (w.npcs[ni].spawn_x as i32)
+								local sdy: i32 = wny - (w.npcs[ni].spawn_y as i32)
+								if sdx >= -wr_i and sdx <= wr_i and sdy >= -wr_i and sdy <= wr_i and wnx >= 1 and wnx < 63 and wny >= 1 and wny < 63 then
+									local ng_w: *const col.CollisionPlane = world_grid(w, w.npcs[ni].plane)
+									local nsz_w: i32 = w.npcs[ni].size as i32
+									if nsz_w < 1 then nsz_w = 1 end
+									local hits_pl: bool = false
+									local wpi: u32 = 1
+									while wpi < MAX_PLAYERS do
+										if w.players[wpi].active ~= 0 and w.players[wpi].plane == w.npcs[ni].plane then
+											local wpx: i32 = w.players[wpi].x as i32
+											local wpy: i32 = w.players[wpi].y as i32
+											if wpx >= wnx and wpx < wnx + nsz_w and wpy >= wny and wpy < wny + nsz_w then
+												hits_pl = true
+												break
+											end
+										end
+										wpi += 1
+									end
+									if not hits_pl and col.clip_can_step_sized(ng_w, w.npcs[ni].x as u32, w.npcs[ni].y as u32, w.npcs[ni].size as u32, wdx, wdy) then
+										w.npcs[ni].dir1 = dir_from_delta(wdx, wdy)
+										w.npcs[ni].move_kind = sync.MOVE_WALK
+										w.npcs[ni].x = wnx as u16
+										w.npcs[ni].y = wny as u16
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+			ni += 1
 		end
 
 		w.tick_count += 1
