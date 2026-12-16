@@ -218,6 +218,59 @@ region text
 		g0.flags[(38 << 6) | 21] = 0
 		g0.flags[(39 << 6) | 21] = 0
 
+		// 2d-bis. Closing an open door from OUTSIDE a room MUST stop on the outside doorway tile (never walk inside & lock self in!)
+		// Case A: closed-by-default house door (orig=(40,20,rot=1 N,p0), open alt=(40,21,rot=2 E) inside room)
+		col.clip_modify_cardinal_wall(g0, 40, 20, 1, 1 | 2 | 4)
+		local room_sp_a: u64 = world.world_pack_door_spec(40, 20, 1, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ)
+		if not world.world_add_door(w, 45476, room_sp_a) then return 74 end
+		local d_room_a: u32 = w.door_count - 1
+		// Surround room south wall at (39,20,N) and (41,20,N) so (40,20)<->(40,21) is the sole doorway
+		col.clip_modify_cardinal_wall(g0, 39, 20, 1, 1 | 2 | 4)
+		col.clip_modify_cardinal_wall(g0, 41, 20, 1, 1 | 2 | 4)
+		if not world.world_toggle_door(w, d_room_a) then return 75 end // now OPEN at (40,21,E)
+		w.players[1].x = 40
+		w.players[1].y = 18
+		w.players[1].steps.count = 0
+		w.players[1].steps.head = 0
+		prev_loc_seq = c1.loc_change_seq
+		if not netc.net_client_send_interact_loc(c1, 45476, 40, 21, 0) then return 76 end
+		local tk_a: u64 = 5
+		while tk_a <= 8 do
+			pump(c1, r, now_ns + tk_a * TICK_NS + 10_000_000)
+			tk_a += 1
+		end
+		if c1.loc_change_seq <= prev_loc_seq then return 77 end
+		if (w.doors[d_room_a as usize].flags & world.DOOR_FLAG_TOGGLED) ~= 0 then return 78 end // must be closed
+		if w.players[1].x ~= 40 or w.players[1].y ~= 20 then return 79 end // MUST stay OUTSIDE at (40,20), never step into (40,21)!
+
+		// Case B: open-by-default door on dry land (orig=(25,21,rot=1 N,p0) inside room, closed alt=(26,21,rot=0 W) separating outside (26,21) & inside (25,21))
+		col.clip_modify_cardinal_wall(g0, 25, 21, 1, 1 | 2 | 4)
+		local room_sp_b: u64 = world.world_pack_door_spec(25, 21, 1, 0, 0, world.DOOR_FLAG_BLOCKS_PROJ | world.DOOR_FLAG_STARTS_OPEN)
+		if not world.world_add_door(w, 45477, room_sp_b) then return 80 end
+		local d_room_b: u32 = w.door_count - 1
+		col.clip_modify_cardinal_wall(g0, 26, 20, 0, 1 | 2 | 4)
+		col.clip_modify_cardinal_wall(g0, 26, 22, 0, 1 | 2 | 4)
+		w.players[1].x = 28
+		w.players[1].y = 21
+		w.players[1].steps.count = 0
+		w.players[1].steps.head = 0
+		prev_loc_seq = c1.loc_change_seq
+		if not netc.net_client_send_interact_loc(c1, 45477, 25, 21, 0) then return 81 end
+		local tk_b: u64 = 9
+		while tk_b <= 12 do
+			pump(c1, r, now_ns + tk_b * TICK_NS + 10_000_000)
+			tk_b += 1
+		end
+		if c1.loc_change_seq <= prev_loc_seq then return 82 end
+		if (w.doors[d_room_b as usize].flags & world.DOOR_FLAG_TOGGLED) == 0 then return 83 end // must be closed
+		if w.players[1].x ~= 26 or w.players[1].y ~= 21 then return 84 end // MUST stay OUTSIDE at (26,21), never step into (25,21)!
+		// Reset d_room_b back to untoggled so Gate 2e counts exactly 10 toggled doors for late-joiner c2
+		if not world.world_toggle_door(w, d_room_b) then return 85 end
+
+		// Restore player back near corridor for subsequent checks
+		w.players[1].x = 32
+		w.players[1].y = 34
+
 		// 2e. Late-joiner >8 toggled doors sync test: toggle 10 doors, connect c2, verify all 10 arrive without ring overflow!
 		local di_add: u32 = 0
 		while di_add < 10 do

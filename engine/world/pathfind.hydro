@@ -462,7 +462,9 @@ region text
 	end
 
 	// Shortest BFS path to reachable side(s) of a wall/door edge.
-	// door_xyrot_ncands = (dx & 0xFF) | ((dy & 0xFF) << 8) | ((rot & 3) << 16) | ((n_cands & 3) << 18).
+	// door_xyrot_ncands = (dx & 0xFF) | ((dy & 0xFF) << 8) | ((rot & 3) << 16) | ((n_cands & 3) << 18) | ((has_other & 1) << 20) | ((other_rot & 3) << 21).
+	// When has_other == 1 (open door), candidate (dx + rot_dx(other_rot), dy + rot_dy(other_rot)) is the outside doorway tile
+	// and is evaluated first (when the doorway edge is clear) so closing from outside keeps the player outside.
 	export function bfs_find_path_to_door_edge(grid: *const col.CollisionPlane, scratch: *BfsScratch, src_xy: u32, door_xyrot_ncands: u32, out_steps: *StepQueue): bool
 		if grid == (0 as *const col.CollisionPlane) or scratch == (0 as *BfsScratch) or out_steps == (0 as *StepQueue) then
 			return false
@@ -476,13 +478,29 @@ region text
 		if n_cands == 0 or n_cands > 2 then
 			n_cands = 2
 		end
+		local has_other: u32 = (door_xyrot_ncands >> 20) & 1
+		local other_rot: u8  = ((door_xyrot_ncands >> 21) & 3) as u8
 
-		local cands_x: [2]i32
-		local cands_y: [2]i32
-		cands_x[0] = dx
-		cands_y[0] = dy
-		cands_x[1] = dx + col.clip_wall_rot_dx(rot)
-		cands_y[1] = dy + col.clip_wall_rot_dy(rot)
+		local cands_x: [3]i32
+		local cands_y: [3]i32
+		local total_cands: usize = 0
+		if has_other ~= 0 then
+			local odx: i32 = col.clip_wall_rot_dx(other_rot)
+			local ody: i32 = col.clip_wall_rot_dy(other_rot)
+			if dx >= 0 and dx < 64 and dy >= 0 and dy < 64 and col.clip_edge_clear(grid, dx as u32, dy as u32, odx, ody) then
+				cands_x[total_cands] = dx + odx
+				cands_y[total_cands] = dy + ody
+				total_cands += 1
+			end
+		end
+		cands_x[total_cands] = dx
+		cands_y[total_cands] = dy
+		total_cands += 1
+		if n_cands >= 2 then
+			cands_x[total_cands] = dx + col.clip_wall_rot_dx(rot)
+			cands_y[total_cands] = dy + col.clip_wall_rot_dy(rot)
+			total_cands += 1
+		end
 
 		local best_q: StepQueue
 		best_q.count = 0
@@ -491,7 +509,7 @@ region text
 		local best_len: u32 = 0xFFFFFFFF
 
 		local ci: usize = 0
-		while ci < n_cands do
+		while ci < total_cands do
 			local cx: i32 = cands_x[ci]
 			local cy: i32 = cands_y[ci]
 			if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then

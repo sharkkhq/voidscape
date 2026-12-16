@@ -1427,6 +1427,40 @@ region text
 		return -1
 	end
 
+	function world_door_is_open(d: *const DoorEntry): bool
+		local starts_open: bool = (d.flags & DOOR_FLAG_STARTS_OPEN) ~= 0
+		local toggled: bool     = (d.flags & DOOR_FLAG_TOGGLED) ~= 0
+		return (not starts_open and toggled) or (starts_open and not toggled)
+	end
+
+	function world_door_other_rot(d: *const DoorEntry, cur_x: i32, cur_y: i32, out_rot: *u8): bool
+		if not world_door_is_open(d) then
+			return false
+		end
+		local ox: i32 = d.alt_x as i32
+		local oy: i32 = d.alt_y as i32
+		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 then
+			ox = d.orig_x as i32
+			oy = d.orig_y as i32
+		end
+		local odx: i32 = ox - cur_x
+		local ody: i32 = oy - cur_y
+		if odx == -1 and ody == 0 then
+			out_rot[0] = 0
+			return true
+		elseif odx == 0 and ody == 1 then
+			out_rot[0] = 1
+			return true
+		elseif odx == 1 and ody == 0 then
+			out_rot[0] = 2
+			return true
+		elseif odx == 0 and ody == -1 then
+			out_rot[0] = 3
+			return true
+		end
+		return false
+	end
+
 	export function world_can_reach_door(w: *const WorldState, pid: u32, door_idx: u32): bool
 		if w == (0 as *const WorldState) or pid == 0 or pid >= MAX_PLAYERS or door_idx >= w.door_count then
 			return false
@@ -1447,18 +1481,28 @@ region text
 		if px == dx and py == dy then
 			return true
 		end
-		if (d.flags & DOOR_FLAG_TOGGLED) ~= 0 and (d.flags & DOOR_FLAG_HAD_ALT_WALK) ~= 0 then
-			return false
+		if not ((d.flags & DOOR_FLAG_TOGGLED) ~= 0 and (d.flags & DOOR_FLAG_HAD_ALT_WALK) ~= 0) then
+			local nx: i32 = dx + col.clip_wall_rot_dx(xyr[2])
+			local ny: i32 = dy + col.clip_wall_rot_dy(xyr[2])
+			if px == nx and py == ny then
+				return true
+			end
 		end
-		local nx: i32 = dx + col.clip_wall_rot_dx(xyr[2])
-		local ny: i32 = dy + col.clip_wall_rot_dy(xyr[2])
-		if px == nx and py == ny then
-			return true
+		local orot: u8 = 0
+		if world_door_other_rot(d, dx, dy, &orot) then
+			local odx: i32 = col.clip_wall_rot_dx(orot)
+			local ody: i32 = col.clip_wall_rot_dy(orot)
+			if px == dx + odx and py == dy + ody then
+				local pg: *const col.CollisionPlane = world_grid(w, d.plane)
+				if col.clip_edge_clear(pg, dx as u32, dy as u32, odx, ody) then
+					return true
+				end
+			end
 		end
 		return false
 	end
 
-	// Queues shortest BFS path to reachable side(s) of door_idx's current edge.
+	// Queues shortest BFS path to reachable side(s) of door_idx's current edge (plus outside doorway tile when open).
 	export function world_queue_walk_to_door(w: *WorldState, pid: u32, door_idx: u32): bool
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or door_idx >= w.door_count then
 			return false
@@ -1484,6 +1528,10 @@ region text
 			n_cands = 1
 		end
 		local door_pk: u32 = (xyr[0] as u32) | ((xyr[1] as u32) << 8) | (((xyr[2] as u32) & 3) << 16) | (n_cands << 18)
+		local orot: u8 = 0
+		if world_door_other_rot(d, xyr[0] as i32, xyr[1] as i32, &orot) then
+			door_pk = door_pk | (1 << 20) | (((orot as u32) & 3) << 21)
+		end
 		return pathfind.bfs_find_path_to_door_edge(pg, &w.bfs, src_xy, door_pk, &w.players[pid].steps)
 	end
 

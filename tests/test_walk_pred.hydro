@@ -326,6 +326,22 @@ region text
 		end
 		if c.loc_change_seq <= prev_loc_seq then return 64 end
 
+		// GATE 5a-bis: Open-door close prediction from outside (has_other=1) stops on outside tile, never walks inside!
+		// Door 12348 is now open on world_grid(w,0) at cur=(32,34,W) with outside other=(32,35) (other_rot=1 N); player is at (32,35) -> must NOT walk!
+		local live_g0: *const col.CollisionPlane = world.world_grid(w, 0)
+		local open_door_here_pk: u32 = (32 & 63) | (1 << 6) | ((34 & 63) << 8) | (0 << 16) | (1 << 18) | (2 << 19) | (1 << 21) | (1 << 22) | ((c.last_walk_seq as u32) << 24)
+		if wpred.walk_pred_begin_loc(&pred, c as *const netc.NetClient, live_g0, mout.x, mout.z, open_door_here_pk) then
+			return 65
+		end
+		// Remote open door at cur=(32,38,E) with outside other=(32,37) (other_rot=3 S) from (32,35) -> final step MUST be (32,37), not (32,38)!
+		local open_door_far_pk: u32 = (32 & 63) | (3 << 6) | ((38 & 63) << 8) | (2 << 16) | (1 << 18) | (2 << 19) | (1 << 21) | (1 << 22) | ((c.last_walk_seq as u32) << 24)
+		if not wpred.walk_pred_begin_loc(&pred, c as *const netc.NetClient, live_g0, mout.x, mout.z, open_door_far_pk) then
+			return 66
+		end
+		if pred.steps.count == 0 or pred.steps.xs[pred.steps.count - 1] ~= 32 or pred.steps.ys[pred.steps.count - 1] ~= 37 then
+			return 67
+		end
+
 		// =====================================================================
 		// GATE 5b: Moving Goblin melee chase (NPC steps away mid-approach!)
 		// =====================================================================

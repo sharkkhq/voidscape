@@ -4979,23 +4979,56 @@ region text
         local ltype: u32 = ((loc_p.flags >> 2) & 31) as u32
         local is_door: u32 = 0
         local n_cands: u32 = 2
+        local has_other: u32 = 0
+        local other_rot: u32 = 0
         if ltype == 0 then
             local ldef: *const vpak.VpakLocDef = vpak_scene.vpak_scene_find_def(vsc, loc_p.obj_id)
             if ldef ~= (0 as *const vpak.VpakLocDef) and (ldef.flags & vpak.VPAK_LOC_FLAG_HAS_ACTION) ~= 0 then
                 local a0: u8 = ldef.action0[0]
                 if a0 == 79 or a0 == 111 or a0 == 67 or a0 == 99 then // Open / Close
                     is_door = 1
-                    if vsc.loc_toggled ~= (0 as *u8) and vsc.loc_toggled[li] ~= 0 and cg ~= (0 as *const col.CollisionPlane) then
-                        local wdx: i32 = col.clip_wall_rot_dx(rot as u8)
-                        local wdy: i32 = col.clip_wall_rot_dy(rot as u8)
-                        if not col.clip_edge_clear(cg, (loc_p.x as u32) & 63, (loc_p.y as u32) & 63, wdx, wdy) then
-                            n_cands = 1
+                    local starts_open: bool = (a0 == 67 or a0 == 99)
+                    local tog_fl: u8 = 0
+                    if vsc.loc_toggled ~= (0 as *u8) then
+                        tog_fl = vsc.loc_toggled[li]
+                    end
+                    local toggled: bool = (tog_fl & 1) ~= 0
+                    if toggled and (tog_fl & 4) ~= 0 then
+                        n_cands = 1
+                    end
+                    local is_open_now: bool = (not starts_open and toggled) or (starts_open and not toggled)
+                    if is_open_now then
+                        local cx_d: i32 = (loc_p.x as i32) & 63
+                        local cy_d: i32 = (loc_p.y as i32) & 63
+                        local ox_d: i32 = -1
+                        local oy_d: i32 = -1
+                        if toggled and vsc.loc_orig_xy ~= (0 as *u16) then
+                            local opk: u16 = vsc.loc_orig_xy[li]
+                            ox_d = (opk & 63) as i32
+                            oy_d = ((opk >> 6) & 63) as i32
+                        elseif starts_open and not toggled then
+                            local mirror: bool = (ldef.flags & vpak.VPAK_LOC_FLAG_MIRROR) ~= 0
+                            local arot: u8 = ((rot + 3) & 3) as u8
+                            if mirror then arot = ((rot + 1) & 3) as u8 end
+                            ox_d = cx_d - col.clip_wall_rot_dx(arot)
+                            oy_d = cy_d - col.clip_wall_rot_dy(arot)
+                        end
+                        local odx: i32 = ox_d - cx_d
+                        local ody: i32 = oy_d - cy_d
+                        if odx == -1 and ody == 0 then
+                            has_other = 1; other_rot = 0
+                        elseif odx == 0 and ody == 1 then
+                            has_other = 1; other_rot = 1
+                        elseif odx == 1 and ody == 0 then
+                            has_other = 1; other_rot = 2
+                        elseif odx == 0 and ody == -1 then
+                            has_other = 1; other_rot = 3
                         end
                     end
                 end
             end
         end
-        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | ((nc.last_walk_seq as u32) << 24)
+        local loc_pk: u32 = ((loc_p.x as u32) & 63) | (other_rot << 6) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | (has_other << 22) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
         wpred.walk_pred_set_start_ns(pred, now_ns)
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (loc_p.x as f32) + 0.5, (loc_p.y as f32) + 0.5)

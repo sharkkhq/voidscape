@@ -415,7 +415,7 @@ region text
 	end
 
 	// Non-blocking door/loc approach prediction using shared door-edge BFS or tile BFS.
-	// loc_pk = (lx & 63) | ((ly & 63) << 8) | ((rot & 3) << 16) | ((is_door & 1) << 18) | ((n_cands & 3) << 19) | ((run_mode & 1) << 21) | ((seq & 0xFF) << 24)
+	// loc_pk = (lx & 63) | ((other_rot & 3) << 6) | ((ly & 63) << 8) | ((rot & 3) << 16) | ((is_door & 1) << 18) | ((n_cands & 3) << 19) | ((run_mode & 1) << 21) | ((has_other & 1) << 22) | ((seq & 0xFF) << 24)
 	export function walk_pred_begin_loc(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, loc_pk: u32): bool
 		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
 			return false
@@ -423,28 +423,38 @@ region text
 		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
 			return false
 		end
-		local lx: u32      = loc_pk & 63
-		local ly: u32      = (loc_pk >> 8) & 63
-		local rot: u32     = (loc_pk >> 16) & 3
-		local is_door: u32 = (loc_pk >> 18) & 1
-		local n_cands: u32 = (loc_pk >> 19) & 3
+		local lx: u32        = loc_pk & 63
+		local other_rot: u32 = (loc_pk >> 6) & 3
+		local ly: u32        = (loc_pk >> 8) & 63
+		local rot: u32       = (loc_pk >> 16) & 3
+		local is_door: u32   = (loc_pk >> 18) & 1
+		local n_cands: u32   = (loc_pk >> 19) & 3
 		if n_cands == 0 then n_cands = 2 end
-		local rm: u8       = ((loc_pk >> 21) & 1) as u8
+		local rm: u8         = ((loc_pk >> 21) & 1) as u8
+		local has_other: u32 = (loc_pk >> 22) & 1
 
 		local sx: u32 = (nc.local_player.curr_x as u32) & 63
 		local sy: u32 = (nc.local_player.curr_y as u32) & 63
 		local src_xy: u32 = pathfind.pack_xy(sx, sy)
 
 		if is_door ~= 0 then
-			// Already standing on either side of door edge? No walk needed.
+			// Already standing on any reachable side of door edge (including outside doorway tile when open)? No walk needed.
 			local ax: i32 = (lx as i32) + col.clip_wall_rot_dx(rot as u8)
 			local ay: i32 = (ly as i32) + col.clip_wall_rot_dy(rot as u8)
-			if (sx == lx and sy == ly) or (n_cands >= 2 and (sx as i32) == ax and (sy as i32) == ay) then
+			local on_other: bool = false
+			if has_other ~= 0 then
+				local odx: i32 = col.clip_wall_rot_dx(other_rot as u8)
+				local ody: i32 = col.clip_wall_rot_dy(other_rot as u8)
+				if (sx as i32) == (lx as i32) + odx and (sy as i32) == (ly as i32) + ody and col.clip_edge_clear(cg, lx, ly, odx, ody) then
+					on_other = true
+				end
+			end
+			if (sx == lx and sy == ly) or (n_cands >= 2 and (sx as i32) == ax and (sy as i32) == ay) or on_other then
 				pred.flag_active = 0
 				handoff_to_auth_c0(pred, pm_x, pm_z, (sx as f32) + 0.5, (sy as f32) + 0.5)
 				return false
 			end
-			local door_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (rot << 16) | (n_cands << 18)
+			local door_pk: u32 = (lx & 0xFF) | ((ly & 0xFF) << 8) | (rot << 16) | (n_cands << 18) | (has_other << 20) | (other_rot << 21)
 			if pathfind.bfs_find_path_to_door_edge(cg, pred.bfs, src_xy, door_pk, &pred.steps) and pred.steps.count > 0 then
 				commit_predicted_path(pred, nc, pm_x, pm_z, (rm as u32) | 2, nc.local_player.step_tick_ns)
 				return true
