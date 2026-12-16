@@ -345,6 +345,10 @@ region text
 		w.doors_alloc = 0
 	end
 
+	function is_stationary_blocking_npc(npc_type: u16): bool
+		return npc_type == 4474 or npc_type == 7891 or npc_type == 5913
+	end
+
 	// Spawns/configures NPC slot `idx` (0..63).
 	// xy_pl_sz_wr = (x & 63) | ((y & 63) << 6) | ((plane & 3) << 12) | ((size & 7) << 14) | ((wander_r & 15) << 17)
 	export function world_set_npc(w: *WorldState, idx: u32, npc_type: u16, xy_pl_sz_wr: u32)
@@ -370,6 +374,10 @@ region text
 		w.npcs[idx].dir1          = 0
 		w.npcs[idx].npc_type      = npc_type
 		w.npcs[idx].flags         = 0
+		if is_stationary_blocking_npc(npc_type) then
+			// Block walking onto stationary dummies & bankers while keeping projectile LoS clear (blocks_proj = false)
+			col.clip_add_solid_loc(&w.grids[(pl & 3) as usize], x as u32, y as u32, sz as u32, sz as u32, false)
+		end
 		if idx + 1 > w.npc_count then
 			w.npc_count = idx + 1
 		end
@@ -1273,6 +1281,90 @@ region text
 		return false
 	end
 
+	function world_tile_has_other_npc(w: *const WorldState, plane: u8, tx: i32, ty: i32, skip_nidx: u32): bool
+		local i: u32 = 0
+		while i < MAX_NPCS do
+			if i ~= skip_nidx and w.npcs[i].active ~= 0 and w.npcs[i].plane == plane then
+				local nx0: i32 = w.npcs[i].x as i32
+				local ny0: i32 = w.npcs[i].y as i32
+				local sz: i32 = w.npcs[i].size as i32
+				if sz < 1 then sz = 1 end
+				if tx >= nx0 and tx < nx0 + sz and ty >= ny0 and ty < ny0 + sz then
+					return true
+				end
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function copy_step_q(dst: *pathfind.StepQueue, src: *const pathfind.StepQueue)
+		dst.head  = src.head
+		dst.count = src.count
+		local i: u32 = 0
+		while i < src.count and i < pathfind.STEP_QUEUE_CAP do
+			dst.xs[i] = src.xs[i]
+			dst.ys[i] = src.ys[i]
+			i += 1
+		end
+	end
+
+	// 2-pass cardinal perimeter routing: Pass 0 skips tiles occupied by any other active NPC,
+	// falling back to standard perimeter BFS only if every unoccupied perimeter tile is unreachable.
+	function world_find_path_to_npc_perimeter(w: *WorldState, pg: *const col.CollisionPlane, src_xy: u32, nidx: u32, out_q: *pathfind.StepQueue): bool
+		local plane: u8 = w.npcs[nidx].plane
+		local nx: i32 = w.npcs[nidx].x as i32
+		local ny: i32 = w.npcs[nidx].y as i32
+		local sz: i32 = w.npcs[nidx].size as i32
+		if sz < 1 then sz = 1 end
+		local best_len: u32 = 0xFFFFFFFF
+		local best_q: pathfind.StepQueue
+		best_q.head = 0
+		best_q.count = 0
+		local tmp_q: pathfind.StepQueue
+
+		local side: i32 = 0
+		while side < 4 do
+			local k: i32 = 0
+			while k < sz do
+				local cx: i32 = nx
+				local cy: i32 = ny
+				local dx: i32 = 0
+				local dy: i32 = 0
+				if side == 0 then
+					cx = nx + k; cy = ny - 1; dx = 0; dy = 1
+				elseif side == 1 then
+					cx = nx + sz; cy = ny + k; dx = -1; dy = 0
+				elseif side == 2 then
+					cx = nx + k; cy = ny + sz; dx = 0; dy = -1
+				else
+					cx = nx - 1; cy = ny + k; dx = 1; dy = 0
+				end
+				if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
+					if not world_tile_has_other_npc(w, plane, cx, cy, nidx) then
+						if col.clip_edge_clear(pg, cx as u32, cy as u32, dx, dy) and col.clip_edge_proj_clear(pg, cx as u32, cy as u32, dx, dy) then
+							local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
+							if pathfind.bfs_find_path(pg, &w.bfs, src_xy, dst_xy, &tmp_q) then
+								if tmp_q.count < best_len then
+									best_len = tmp_q.count
+									copy_step_q(&best_q, &tmp_q)
+								end
+							end
+						end
+					end
+				end
+				k += 1
+			end
+			side += 1
+		end
+		if best_len ~= 0xFFFFFFFF then
+			copy_step_q(out_q, &best_q)
+			return true
+		end
+		local npc_pk: u32 = ((nx as u32) & 0xFF) | (((ny as u32) & 0xFF) << 8) | ((sz as u32) << 16)
+		return pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, out_q)
+	end
+
 	// Queues shortest BFS path to any unobstructed cardinal neighbor of NPC nidx; returns false if unreachable.
 	export function world_queue_walk_to_npc(w: *WorldState, pid: u32, nidx: u32): bool
 		if w == (0 as *WorldState) or pid == 0 or pid >= MAX_PLAYERS or nidx >= MAX_NPCS then
@@ -1291,10 +1383,7 @@ region text
 		end
 		local pg: *const col.CollisionPlane = world_grid(w, w.players[pid].plane)
 		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
-		local sz: u32 = w.npcs[nidx].size as u32
-		if sz < 1 then sz = 1 end
-		local npc_pk: u32 = ((w.npcs[nidx].x as u32) & 0xFF) | (((w.npcs[nidx].y as u32) & 0xFF) << 8) | ((sz & 0xFF) << 16)
-		return pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, &w.players[pid].steps)
+		return world_find_path_to_npc_perimeter(w, pg, src_xy, nidx, &w.players[pid].steps)
 	end
 
 	// True iff player is on the same plane, not standing inside NPC footprint, within Chebyshev atk_range, and has projectile LoS.
@@ -1361,8 +1450,7 @@ region text
 		local src_xy: u32 = pathfind.pack_xy(w.players[pid].x as u32, w.players[pid].y as u32)
 		local sz: u32 = w.npcs[nidx].size as u32
 		if sz < 1 then sz = 1 end
-		local npc_pk: u32 = ((w.npcs[nidx].x as u32) & 0xFF) | (((w.npcs[nidx].y as u32) & 0xFF) << 8) | ((sz & 0xFF) << 16)
-		if not pathfind.bfs_find_path_to_npc_perimeter(pg, &w.bfs, src_xy, npc_pk, &w.players[pid].steps) then
+		if not world_find_path_to_npc_perimeter(w, pg, src_xy, nidx, &w.players[pid].steps) then
 			return false
 		end
 		// Truncate step queue at the first tile that satisfies Chebyshev <= atk_range & projectile LoS

@@ -325,6 +325,93 @@ region text
 
 	// Non-blocking NPC talk/attack approach prediction using shared perimeter BFS.
 	// npc_pk = (nx & 63) | ((ny & 63) << 8) | ((size & 15) << 16) | ((run_mode & 1) << 20) | ((range_code & 7) << 21) | ((seq & 0xFF) << 24)
+	function nc_tile_has_other_npc(nc: *const netc.NetClient, plane: u8, cxy_pk: u32, perim_pk: u32): bool
+		local cx: i32 = (cxy_pk & 0xFF) as i32
+		local cy: i32 = ((cxy_pk >> 8) & 0xFF) as i32
+		local tnx: i32 = (perim_pk & 0xFF) as i32
+		local tny: i32 = ((perim_pk >> 8) & 0xFF) as i32
+		local tsz: i32 = ((perim_pk >> 16) & 0xFF) as i32
+		local i: usize = 0
+		while i < netc.MAX_NET_NPCS do
+			if nc.npcs[i].active ~= 0 and nc.npcs[i].plane == plane then
+				local ox: i32 = nc.npcs[i].curr_x as i32
+				local oy: i32 = nc.npcs[i].curr_y as i32
+				// Skip the targeted NPC footprint itself
+				if not (ox >= tnx and ox < tnx + tsz and oy >= tny and oy < tny + tsz) then
+					if cx == ox and cy == oy then
+						return true
+					end
+				end
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function copy_step_q(dst: *pathfind.StepQueue, src: *const pathfind.StepQueue)
+		dst.head  = src.head
+		dst.count = src.count
+		local i: u32 = 0
+		while i < src.count and i < pathfind.STEP_QUEUE_CAP do
+			dst.xs[i] = src.xs[i]
+			dst.ys[i] = src.ys[i]
+			i += 1
+		end
+	end
+
+	function walk_pred_find_npc_perimeter(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, src_xy: u32, perim_pk: u32): bool
+		local plane: u8 = nc.local_player.plane
+		local inx: i32 = (perim_pk & 0xFF) as i32
+		local iny: i32 = ((perim_pk >> 8) & 0xFF) as i32
+		local isz: i32 = ((perim_pk >> 16) & 0xFF) as i32
+		local best_len: u32 = 0xFFFFFFFF
+		local best_q: pathfind.StepQueue
+		best_q.head = 0
+		best_q.count = 0
+		local tmp_q: pathfind.StepQueue
+
+		local side: i32 = 0
+		while side < 4 do
+			local k: i32 = 0
+			while k < isz do
+				local cx: i32 = inx
+				local cy: i32 = iny
+				local dx: i32 = 0
+				local dy: i32 = 0
+				if side == 0 then
+					cx = inx + k; cy = iny - 1; dx = 0; dy = 1
+				elseif side == 1 then
+					cx = inx + isz; cy = iny + k; dx = -1; dy = 0
+				elseif side == 2 then
+					cx = inx + k; cy = iny + isz; dx = 0; dy = -1
+				else
+					cx = inx - 1; cy = iny + k; dx = 1; dy = 0
+				end
+				if cx >= 0 and cx < 64 and cy >= 0 and cy < 64 then
+					local cxy_pk: u32 = ((cx as u32) & 0xFF) | (((cy as u32) & 0xFF) << 8)
+					if not nc_tile_has_other_npc(nc, plane, cxy_pk, perim_pk) then
+						if col.clip_edge_clear(cg, cx as u32, cy as u32, dx, dy) and col.clip_edge_proj_clear(cg, cx as u32, cy as u32, dx, dy) then
+							local dst_xy: u32 = pathfind.pack_xy(cx as u32, cy as u32)
+							if pathfind.bfs_find_path(cg, pred.bfs, src_xy, dst_xy, &tmp_q) then
+								if tmp_q.count < best_len then
+									best_len = tmp_q.count
+									copy_step_q(&best_q, &tmp_q)
+								end
+							end
+						end
+					end
+				end
+				k += 1
+			end
+			side += 1
+		end
+		if best_len ~= 0xFFFFFFFF then
+			copy_step_q(&pred.steps, &best_q)
+			return true
+		end
+		return pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, perim_pk, &pred.steps)
+	end
+
 	export function walk_pred_begin_npc(pred: *WalkPredState, nc: *const netc.NetClient, cg: *const col.CollisionPlane, pm_x: f32, pm_z: f32, npc_pk: u32): bool
 		if pred == (0 as *WalkPredState) or nc == (0 as *const netc.NetClient) or nc.local_player.active == 0 then
 			return false
@@ -378,7 +465,7 @@ region text
 
 		local src_xy: u32 = pathfind.pack_xy(sx, sy)
 		local perim_pk: u32 = (nx & 0xFF) | ((ny & 0xFF) << 8) | ((sz & 0xFF) << 16)
-		if pathfind.bfs_find_path_to_npc_perimeter(cg, pred.bfs, src_xy, perim_pk, &pred.steps) and pred.steps.count > 0 then
+		if walk_pred_find_npc_perimeter(pred, nc, cg, src_xy, perim_pk) and pred.steps.count > 0 then
 			if atk_range > 1 then
 				// Truncate predicted path at first tile outside NPC footprint within atk_range + LoS
 				// (matches server/world.hydro:world_queue_walk_to_npc_range to the exact tile).

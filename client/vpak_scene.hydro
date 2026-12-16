@@ -2271,6 +2271,15 @@ region text
 		return &sc.coll_planes[(plane & 3) as usize]
 	end
 
+	export function vpak_scene_stamp_stationary_npc(sc: *VpakScene, plane: u8, x: u32, y: u32)
+		if sc == (0 as *VpakScene) or sc.has_coll == 0 or sc.coll_planes == (0 as *col.CollisionPlane) then
+			return
+		end
+		if x < 64 and y < 64 then
+			col.clip_add_solid_loc(&sc.coll_planes[(plane & 3) as usize], x, y, 1, 1, false)
+		end
+	end
+
 	export function vpak_scene_loc_is_toggled(sc: *const VpakScene, loc_idx: usize): bool
 		if sc == (0 as *const VpakScene) or sc.loc_toggled == (0 as *u8) or loc_idx >= sc.loc_count then
 			return false
