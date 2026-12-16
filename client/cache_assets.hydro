@@ -760,15 +760,22 @@ region text
 		local iw: u32 = ASSET_ICON_W
 		local ih: u32 = ASSET_ICON_H
 		if bank.vpak_icon_count > 0 and bank.vpak_icon_ids ~= nil and bank.vpak_icon_px ~= nil then
-			local vi: u32 = 0
-			while vi < bank.vpak_icon_count do
-				if bank.vpak_icon_ids[vi as usize] == item_id then
-					icon = ((bank.vpak_icon_px as u64) + ((vi as u64) * (ASSET_VPAK_ICON_PIXELS as u64) * 4)) as *const u32
+			// Binary search sorted vpak_icon_ids (352+ Build 578 3D item icons in O(log N))
+			local lo: u32 = 0
+			local hi: u32 = bank.vpak_icon_count
+			while lo < hi do
+				local mid: u32 = lo + ((hi - lo) >> 1)
+				local mid_id: u32 = bank.vpak_icon_ids[mid as usize]
+				if mid_id == item_id then
+					icon = ((bank.vpak_icon_px as u64) + ((mid as u64) * (ASSET_VPAK_ICON_PIXELS as u64) * 4)) as *const u32
 					iw = ASSET_VPAK_ICON_W
 					ih = ASSET_VPAK_ICON_H
 					break
+				elseif mid_id < item_id then
+					lo = mid + 1
+				else
+					hi = mid
 				end
-				vi += 1
 			end
 		end
 		if icon == nil then

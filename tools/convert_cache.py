@@ -82,101 +82,72 @@ WORLD_NPC_IDS: Tuple[int, ...] = (
     7891,  # Melee dummy (Combat training)
 )
 
-# Canonical Dec 2009 Lumbridge ground, starter, combat, equipment & skilling items packed with Build 578 3D models & defs
+# Canonical Dec 2009 Lumbridge + F2P/Members ground, starter, combat, equipment, quest & skilling items packed with Build 578 3D models & defs (352 items)
 WORLD_ITEM_IDS: Tuple[int, ...] = (
-    315,   # Shrimps
-    317,   # Raw shrimps
-    333,   # Trout
-    335,   # Raw trout
-    377,   # Raw lobster
-    379,   # Lobster
-    383,   # Raw shark
-    385,   # Shark
-    436,   # Copper ore
-    438,   # Tin ore
-    440,   # Iron ore
-    526,   # Bones
-    536,   # Dragon bones
-    554,   # Fire rune
-    555,   # Water rune
-    556,   # Air rune
-    558,   # Mind rune
-    560,   # Death rune
-    565,   # Blood rune
-    590,   # Tinderbox
-    592,   # Ashes
-    841,   # Shortbow
-    882,   # Bronze arrow
-    884,   # Iron arrow
-    892,   # Rune arrow
-    946,   # Knife
-    995,   # Coins
-    1007,  # Cape (red)
-    1019,  # Black cape
-    1052,  # Cape of legends
-    1059,  # Leather gloves
-    1061,  # Leather boots
-    1067,  # Iron platelegs
-    1075,  # Bronze platelegs
-    1079,  # Rune platelegs
-    1095,  # Leather chaps
-    1103,  # Bronze chainbody
-    1115,  # Iron platebody
-    1117,  # Bronze platebody
-    1127,  # Rune platebody
-    1129,  # Leather body
-    1139,  # Bronze med helm
-    1153,  # Iron full helm
-    1155,  # Bronze full helm
-    1163,  # Rune full helm
-    1169,  # Coif
-    1171,  # Wooden shield
-    1189,  # Bronze kiteshield
-    1191,  # Iron kiteshield
-    1193,  # Steel kiteshield
-    1201,  # Rune kiteshield
-    1205,  # Bronze dagger
-    1265,  # Bronze pickaxe
-    1277,  # Bronze sword
-    1321,  # Bronze scimitar
-    1323,  # Iron scimitar
-    1325,  # Steel scimitar
-    1329,  # Mithril scimitar
-    1331,  # Adamant scimitar
-    1333,  # Rune scimitar
-    1351,  # Bronze hatchet
-    1381,  # Staff of air
-    1511,  # Logs
-    1513,  # Magic logs
-    1515,  # Yew logs
-    1519,  # Willow logs
-    1521,  # Oak logs
-    1704,  # Amulet of glory
-    1725,  # Amulet of strength
-    1727,  # Amulet of magic
-    1731,  # Amulet of power
-    1735,  # Shears
-    1891,  # Cake
-    1925,  # Bucket
-    1927,  # Bucket of milk
-    1931,  # Empty pot
-    1933,  # Pot of flour
-    1935,  # Jug
-    1944,  # Egg
-    1965,  # Cabbage
-    2309,  # Bread
-    2347,  # Hammer
-    2351,  # Iron bar
-    2550,  # Ring of recoil
-    2568,  # Ring of forging
-    4121,  # Iron boots
-    4131,  # Rune boots
-    4151,  # Abyssal whip
-    6737,  # Berserker ring
-    9075,  # Astral rune
-    14484, # Dragon claws
-    15270, # Raw rocktail
-    15272, # Rocktail
+    39, 40, 41, 42, 43, 44,                          # Bronze..Rune arrowtips
+    50, 52, 53, 54, 60, 64, 68, 72,                  # Unstrung shortbows & arrow shafts
+    91, 99, 113, 115, 117, 119,                      # Unf potions & Strength potions
+    121, 123, 125, 133, 135, 137, 139, 141, 143,     # Attack, Defence, Prayer potions (3..1)
+    145, 147, 149, 157, 159, 161, 163, 165, 167,     # Super attack/strength/defence (3..1)
+    169, 171, 173, 175, 177, 179, 181, 183, 185,     # Ranging, Antipoison, Super antipoison (3..1)
+    199, 207, 219, 221, 223, 227, 229, 231,          # Grimy herbs, herblore secondaries, vials
+    249, 257, 269,                                   # Clean herbs (guam, ranarr, torstol)
+    290, 291,                                        # Research package & Research notes (Rune Mysteries)
+    301, 303, 307, 309, 313, 314,                    # Fishing gear, bait & feathers
+    315, 317, 323, 329, 331, 333, 335,               # Shrimps, burnt fish, salmon, trout
+    371, 373, 377, 379, 383, 385,                    # Swordfish, lobster, shark
+    436, 438, 440, 442, 444, 447, 449, 451, 453,     # Ores & coal
+    526, 536,                                        # Bones & Dragon bones
+    552, 553,                                        # Ghostspeak amulet & Muddy skull (Restless Ghost)
+    554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566,  # Runes
+    590, 592,                                        # Tinderbox & Ashes
+    776,                                             # Goldsmith gauntlets
+    841, 843, 849, 853, 857, 861,                    # Shortbows (normal..magic)
+    882, 884, 886, 888, 890, 892,                    # Bronze..Rune arrows
+    946, 952, 960, 995,                              # Knife, Spade, Plank, Coins
+    1007, 1019, 1052, 1059, 1061,                    # Capes, leather gloves & boots
+    1067, 1069, 1071, 1073, 1075, 1079,              # Bronze..Rune platelegs
+    1095, 1103,                                      # Leather chaps & Bronze chainbody
+    1115, 1117, 1119, 1121, 1123, 1127, 1129,        # Platebodies & Leather body
+    1139, 1153, 1155, 1157, 1159, 1161, 1163, 1169,  # Helms & Coif
+    1171, 1189, 1191, 1193, 1197, 1199, 1201,        # Wooden shield & Bronze..Rune kiteshields
+    1203, 1205, 1207, 1209, 1211, 1213, 1215,        # Bronze..Dragon daggers
+    1265, 1267, 1269, 1271, 1273, 1275,              # Bronze..Rune pickaxes
+    1277,                                            # Bronze sword
+    1321, 1323, 1325, 1329, 1331, 1333,              # Bronze..Rune scimitars
+    1349, 1351, 1353, 1355, 1357, 1359,              # Bronze..Rune hatchets
+    1381, 1383, 1385, 1387,                          # Elemental staves
+    1393, 1395, 1397, 1399, 1401, 1403, 1405, 1407,  # Battlestaves & Mystic staves
+    1436, 1438,                                      # Rune essence & Air talisman
+    1511, 1513, 1515, 1517, 1519, 1521,              # Normal..Magic logs
+    1601, 1603, 1605, 1607, 1615,                    # Cut gems
+    1617, 1619, 1621, 1623, 1631,                    # Uncut gems
+    1704, 1725, 1727, 1731,                          # Amulets
+    1733, 1734, 1735, 1737, 1739, 1741,              # Needle, thread, shears, wool, cowhide, leather
+    1755, 1759, 1761, 1777, 1779, 1787,              # Chisel, ball of wool, clay, bowstring, flax, unfired pot
+    1891, 1893, 1895,                                # Cake, 2/3 cake, slice of cake
+    1925, 1927, 1931, 1933, 1935, 1942, 1944, 1965,  # Bucket, milk, pot, flour, jug, potato, egg, cabbage
+    2140, 2142, 2309, 2347,                          # Cooked chicken, cooked meat, bread, hammer
+    2349, 2351, 2353, 2355, 2357, 2359, 2361, 2363,  # Smelted bars (bronze..runite)
+    2428, 2432, 2434, 2436, 2440, 2442, 2444, 2446, 2448,  # 4-dose potions
+    2528, 2550, 2568,                                # Genie lamp, Ring of recoil, Ring of forging
+    3000, 3004, 3024, 3026, 3028, 3030,              # Snapdragon & Super restore (4..1)
+    3040, 3042, 3044, 3046, 3051, 3053, 3054,        # Magic potions, grimy snapdragon, lava staves
+    3144, 4081, 4121, 4131, 4151, 4675,              # Karambwan, salve amulet, boots, whip, ancient staff
+    5291, 5295, 5304, 5318, 5341, 5343,              # Farming seeds, rake & seed dibber
+    5698, 6032, 6034, 6036,                          # Dragon dagger (p++), composts, plant cure
+    6562, 6563, 6685, 6687, 6689, 6691, 6693,        # Mud staves, Saradomin brews, crushed nest
+    6737, 6739, 7409, 7936,                          # Berserker ring, dragon hatchet, secateurs, pure essence
+    8778, 8780, 8782, 8794,                          # Construction planks & saw
+    9075, 9144, 9185,                                # Astral rune, runite bolts, rune crossbow
+    10006, 10008, 10034, 10088, 10091,               # Hunter traps, red chinchompa, feathers
+    10499, 10588, 11736, 11738,                      # Ava's accumulator, salve (e), steam staves
+    12007, 12029, 12031, 12047, 12093, 12155,        # Summoning pouches
+    12158, 12159, 12160, 12161, 12162, 12163, 12183, # Summoning charms & spirit shards
+    12539, 12790, 13263, 13560,                      # Grenwall spikes, steel titan, slayer helm, explorer's ring
+    14484, 15259, 15270, 15272,                      # Dragon claws, dragon pickaxe, rocktails
+    15309, 15313, 15317, 15321, 15325,               # Extreme potions
+    15332, 15333, 15334, 15335,                      # Overload (4..1)
 )
 
 # Verified Build 578 per-NPC (stand, walk, attack, death) skeletal sequence map
@@ -4654,6 +4625,80 @@ def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
     if npc_def_records:
         pak.put_chunk_replace(RPAK_TYPE_NPC_DEFS, 0, struct.pack("<I", len(npc_def_records)) + b"".join(npc_def_records), "npc_defs")
 
+    # 1c. Pack ALL WORLD_ITEM_IDS (352 Build 578 items: inv 3D models, male/female worn models + vskins, and RPAK_TYPE_ITEM_DEFS)
+    packed_items = 0
+    ref19_p = os.path.join(cache_dir, "255", "19.dat")
+    if os.path.exists(ref19_p):
+        _, _, fids19 = parse_ref_table(js5_decompress(open(ref19_p, "rb").read()))
+        arch19_cache: Dict[int, Dict[int, bytes]] = {}
+        item_def_records: List[bytes] = []
+        extra_item_models: Dict[int, tuple] = {}
+        for iid in sorted(set(WORLD_ITEM_IDS)):
+            arch_id, fid = iid >> 8, iid & 0xFF
+            if arch_id not in fids19 or fid not in fids19[arch_id]:
+                continue
+            if arch_id not in arch19_cache:
+                ap = os.path.join(cache_dir, "19", f"{arch_id}.dat")
+                if not os.path.exists(ap):
+                    continue
+                arch19_cache[arch_id] = unpack_js5_archive(js5_decompress(open(ap, "rb").read()), fids19[arch_id])
+            ibuf = arch19_cache[arch_id].get(fid)
+            if not ibuf:
+                continue
+            od = parse_obj_def(iid, ibuf)
+            imid = int(od.get("inv_model", 0))
+            if iid == 995:
+                imid = 2488
+            if imid <= 0:
+                continue
+            vid_item = ITEM_MODEL_ID_BASE + iid
+            recol_t = tuple(od.get("recol", ()))
+            retex_t = tuple(od.get("retex", ()))
+            extra_item_models[vid_item] = ((imid,), recol_t, retex_t)
+            mw1 = int(od.get("male_wear1", 0))
+            mw2 = int(od.get("male_wear2", 0))
+            if mw1 > 0:
+                mparts = (mw1, mw2) if mw2 > 0 else (mw1,)
+                extra_item_models[WORN_MALE_MODEL_BASE + iid] = (mparts, recol_t, retex_t)
+            fw1 = int(od.get("female_wear1", 0))
+            fw2 = int(od.get("female_wear2", 0))
+            if fw1 > 0 and (fw1 != mw1 or fw2 != mw2):
+                fparts = (fw1, fw2) if fw2 > 0 else (fw1,)
+                extra_item_models[WORN_FEMALE_MODEL_BASE + iid] = (fparts, recol_t, retex_t)
+            iflags = (1 if od.get("stackable") else 0) | (2 if od.get("members") else 0)
+            xan_b = (int(od.get("xan2d", 0)) >> 3) & 0xFF
+            yan_b = (int(od.get("yan2d", 0)) >> 3) & 0xFF
+            zan_b = (int(od.get("zan2d", 0)) >> 3) & 0xFF
+            name_b = od["name"].encode("latin1", errors="ignore")[:27].ljust(28, b"\x00")
+            exam_b = f"It's {od['name']}.".encode("latin1", errors="ignore")[:19].ljust(20, b"\x00")
+            item_def_records.append(struct.pack(
+                "<IIIBBBB28s20s",
+                iid & 0xFFFFFFFF, vid_item, max(0, int(od.get("value", 1))) & 0xFFFFFFFF,
+                iflags & 0xFF, xan_b, yan_b, zan_b, name_b, exam_b,
+            ))
+        for vid, (base_mids, recol_t, retex_t) in sorted(extra_item_models.items()):
+            decoded_parts = []
+            for mid in base_mids:
+                rm = get_raw_m(mid)
+                if rm is None:
+                    continue
+                part = decode_model_parts(rm, recolors=recol_t, retex=retex_t, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail)
+                if part is not None:
+                    decoded_parts.append(part)
+            if not decoded_parts:
+                continue
+            if len(decoded_parts) > 1:
+                vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = merge_model_parts(decoded_parts)
+            else:
+                vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
+            mblob = pack_model_parts(vid, vx, vy, vz, fa, fb, fc_arr, face_argb)
+            pak.put_chunk_replace(RPAK_TYPE_MODEL, vid, mblob, f"item_model_{vid}")
+            if vid >= WORN_MALE_MODEL_BASE and len(vx) <= LOC_ANIM_MAX_VERTS and sum(1 for g in vgroups if 0 <= g <= 254) > 0:
+                pak.put_chunk_replace(RPAK_TYPE_VSKIN, vid, pack_vskin_chunk(vgroups), f"item_vskin_{vid}")
+        if item_def_records:
+            pak.put_chunk_replace(RPAK_TYPE_ITEM_DEFS, 0, struct.pack("<I", len(item_def_records)) + b"".join(item_def_records), "item_defs")
+            packed_items = len(item_def_records)
+
     # 2. Pack all 22 authentic Build 578 Interface 744 Login Screen sprites
     packed_login_sprites = 0
     for sid, frame_idx in LOGIN_744_SPRITES:
@@ -4670,7 +4715,7 @@ def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
     elapsed = time.monotonic() - t0
     print(
         f"[ok] augmented {out_path} ({len(archive):,} bytes) from {base_rpak_path} in {elapsed:.2f}s | "
-        f"idk_models={packed_idk_models}, login744_sprites={packed_login_sprites}"
+        f"idk_models={packed_idk_models}, items={packed_items}, login744_sprites={packed_login_sprites}"
     )
 
 
