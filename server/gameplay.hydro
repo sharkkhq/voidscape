@@ -404,6 +404,7 @@ export struct SimWorld
 	res_nodes:            [64]ResourceNode
 	res_dirty_mask:       u64
 	dirty_skilling_varps: [16]u8
+	npc_regen_cd:         [64]u8
 end
 const assert(sizeof(SimWorld) <= 262144)
 const assert(alignof(SimWorld) == 8)
@@ -1184,6 +1185,7 @@ region text
 			s.npcs[ni].atk_range = 1
 			s.npcs[ni].magic_def = 0
 			s.npc_freeze_until[ni] = 0
+			s.npc_regen_cd[ni] = 0
 			ni += 1
 		end
 		s.respawned_mask = 0
@@ -1313,6 +1315,7 @@ region text
 				s.npcs[ni].atk_range = 1
 				s.npcs[ni].magic_def = 0
 				s.npc_freeze_until[ni] = 0
+				s.npc_regen_cd[ni] = 0
 				if nt == 100 then // Goblin lv2
 					s.npcs[ni].hp_cur = 5; s.npcs[ni].hp_max = 5; s.npcs[ni].def_lvl = 1; s.npcs[ni].max_hit = 1; s.npcs[ni].attackable = 1
 				elseif nt == 101 then // Goblin lv5
@@ -5435,6 +5438,7 @@ region text
 						p.spec_energy = 1000
 						p.spec_armed = 0
 						p.spec_regen_cd = 0
+						p.regen_cd = 0
 						p.poison_dmg = 0
 						p.poison_cd = 0
 						p.poison_hits = 0
@@ -5764,8 +5768,20 @@ region text
 						s.npcs[ni].alive = 0
 						s.npcs[ni].respawn_cd = GOBLIN_RESPAWN_TICKS
 						s.npc_freeze_until[ni] = 0
+						s.npc_regen_cd[ni] = 0
 					end
-				elseif s.npcs[ni].alive ~= 0 and s.npcs[ni].max_hit > 0 then
+				elseif s.npcs[ni].alive ~= 0 then
+					// Authentic Dec 2009 RS2 NPC base HP regeneration: +1 HP every 100 ticks (60s) when alive & wounded
+					if s.npcs[ni].hp_cur > 0 and s.npcs[ni].hp_cur < s.npcs[ni].hp_max then
+						s.npc_regen_cd[ni] += 1
+						if s.npc_regen_cd[ni] >= 100 then
+							s.npc_regen_cd[ni] = 0
+							s.npcs[ni].hp_cur += 1
+						end
+					else
+						s.npc_regen_cd[ni] = 0
+					end
+					if s.npcs[ni].max_hit > 0 then
 					if s.npcs[ni].attack_cd > 0 then
 						s.npcs[ni].attack_cd -= 1
 					end
@@ -5978,7 +5994,9 @@ region text
 							end
 						end
 					end
+					end
 				elseif s.npcs[ni].alive == 0 then
+					s.npc_regen_cd[ni] = 0
 					if s.npcs[ni].respawn_cd > 0 then
 						s.npcs[ni].respawn_cd -= 1
 					end
@@ -5988,6 +6006,7 @@ region text
 						s.npcs[ni].attack_cd = 0
 						s.npcs[ni].dying_ticks = 0
 						s.npc_freeze_until[ni] = 0
+						s.npc_regen_cd[ni] = 0
 						if w ~= (0 as *world.WorldState) and ni < world.MAX_NPCS then
 							w.npcs[ni].active = 1
 							w.npcs[ni].x = w.npcs[ni].spawn_x

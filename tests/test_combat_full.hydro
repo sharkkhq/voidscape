@@ -810,6 +810,55 @@ region text
 		if w.npcs[0].target_player ~= 0 then return 178 end
 		if w.npcs[0].x <= 30 then return 179 end // must have retreated back East toward spawn (47,32)!
 
+		// =====================================================================
+		// GATE 9: Authentic RS2 Base HP Regen (Player 100t / Rapid Heal 50t / Overheal + NPC 100t)
+		// =====================================================================
+		p.target_npc = 0
+		p.pray.active_mask = 0
+		p.pray.book = prayer.BOOK_STANDARD
+		p.pray.points = 80; p.pray.max_points = 80; w.players[pid].pray_cur = 80
+		p.regen_cd = 0
+		w.players[pid].hp_max = 80; w.players[pid].hp_cur = 70; p.cur_lvl[SKILL_HITPOINTS] = 70
+		// Wounded alive NPC at 10/12 HP (no aggro)
+		spawn_npc(w, sim, 0, 40 | (32 << 16), 12 | (1 << 16) | (0 << 24))
+		sim.npcs[0].hp_cur = 10
+		sim.npc_regen_cd[0] = 0
+		// 99 ticks: neither player nor NPC has regenerated yet
+		local rg_i: u32 = 0
+		while rg_i < 99 do
+			gameplay.sim_step_tick(sim, w, nil, 0)
+			rg_i += 1
+		end
+		if w.players[pid].hp_cur ~= 70 or sim.npcs[0].hp_cur ~= 10 then return 180 end
+		// Tick 100: BOTH player (+1 -> 71) AND NPC (+1 -> 11) regenerate 1 HP!
+		gameplay.sim_step_tick(sim, w, nil, 0)
+		if w.players[pid].hp_cur ~= 71 or sim.npcs[0].hp_cur ~= 11 then return 181 end
+		// Next 100 ticks: NPC reaches hp_max (12) and caps cleanly; another 100 ticks stays at 12
+		rg_i = 0
+		while rg_i < 100 do
+			gameplay.sim_step_tick(sim, w, nil, 0)
+			rg_i += 1
+		end
+		if sim.npcs[0].hp_cur ~= 12 then return 182 end
+		// Rapid Heal (standard prayer bit 9): player heals +1 HP after 50 ticks!
+		p.pray.active_mask = (1 as u32) << (prayer.PRAY_RAPID_HEAL as u32)
+		p.pray.points = 80; w.players[pid].pray_cur = 80
+		p.regen_cd = 0
+		local hp_before_rh: u8 = w.players[pid].hp_cur
+		rg_i = 0
+		while rg_i < 50 do
+			gameplay.sim_step_tick(sim, w, nil, 0)
+			rg_i += 1
+		end
+		if w.players[pid].hp_cur ~= hp_before_rh + 1 then return 183 end
+		p.pray.active_mask = 0
+		// Dying NPC (dying_ticks > 0) MUST NOT regenerate HP
+		sim.npcs[0].hp_cur = 1
+		sim.npcs[0].dying_ticks = 3
+		sim.npc_regen_cd[0] = 99
+		gameplay.sim_step_tick(sim, w, nil, 0)
+		if sim.npcs[0].hp_cur ~= 1 then return 184 end
+
 		// Clean shutdown & zero leaks
 		netc.net_client_disconnect(c)
 		reactor.reactor_close(r)
