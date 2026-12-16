@@ -3408,6 +3408,9 @@ region text
 		// Slayer (menu 11): aux 0=Assign, 1=Unlock Slayer Helm (400 pts), 2=Cancel task (30 pts)
 		if menu_kind == skilling.SKILL_MENU_SLAYER then
 			if aux == 0 then
+				if p.slayer_rem > 0 then
+					return false
+				end
 				local pk: u32 = skilling.skill_slayer_task_for_master(recipe_idx, (rng_next(&p.combat_rng) & 0xFF) as u8)
 				p.slayer_npc = (pk & 0xFFFF) as u16
 				p.slayer_rem = ((pk >> 16) & 0xFF) as u8
@@ -3418,11 +3421,13 @@ region text
 				if p.slayer_points < 400 or (p.skill_unlocks & helm_bit) ~= 0 then
 					return false
 				end
-				p.slayer_points -= 400
-				p.skill_unlocks = p.skill_unlocks | helm_bit
 				container.tx_begin(&tx)
 				container.tx_stage_add(&tx, &p.inv, ITEM_SLAYER_HELM, 1, false)
-				local _ok: bool = container.tx_commit(&tx)
+				if not container.tx_commit(&tx) then
+					return false
+				end
+				p.slayer_points -= 400
+				p.skill_unlocks = p.skill_unlocks | helm_bit
 				s.dirty_skilling_varps[pid] = 1
 				return true
 			elseif aux == 2 then
@@ -3481,10 +3486,12 @@ region text
 			if p.base_lvl[sid] < 99 or (p.skill_unlocks & sbit) ~= 0 then
 				return false
 			end
-			p.skill_unlocks = p.skill_unlocks | sbit
 			container.tx_begin(&tx)
 			container.tx_stage_add(&tx, &p.inv, 1052, 1, false)
-			local _ok: bool = container.tx_commit(&tx)
+			if not container.tx_commit(&tx) then
+				return false
+			end
+			p.skill_unlocks = p.skill_unlocks | sbit
 			s.dirty_skilling_varps[pid] = 1
 			return true
 		end
@@ -4016,6 +4023,21 @@ region text
 			return 0
 		end
 		local xy_pl_pk: u32 = (slot_xy_pl >> 8) & 0xFFFFFF
+		if w ~= (0 as *world.WorldState) and w.players[pid].active ~= 0 then
+			local lx: i32 = (xy_pl_pk & 0xFF) as i32
+			local ly: i32 = ((xy_pl_pk >> 8) & 0xFF) as i32
+			local lpl: u8 = ((xy_pl_pk >> 16) & 3) as u8
+			if w.players[pid].plane ~= lpl then
+				return 0
+			end
+			local dx_l: i32 = (w.players[pid].x as i32) - lx
+			if dx_l < 0 then dx_l = -dx_l end
+			local dy_l: i32 = (w.players[pid].y as i32) - ly
+			if dy_l < 0 then dy_l = -dy_l end
+			if dx_l > 4 or dy_l > 4 then
+				return 0
+			end
+		end
 
 		// 1. Raw Fish + Cooking Range / Fire -> open SKILL_MENU_COOK
 		if obj_id == 114 or obj_id == 2728 or obj_id == 2732 or obj_id == 4172 or obj_id == 12269 or obj_id == 25730 or obj_id == 36973 then

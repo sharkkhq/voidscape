@@ -3707,8 +3707,8 @@ region text
 						when 0 then crop_idx = 0; act = 0
 						when 1 then crop_idx = 1; act = 0
 						when 2 then crop_idx = 0; act = 1
-						when 3 then crop_idx = 0; act = 2
-						else        crop_idx = 0; act = 3
+						when 3 then crop_idx = 0; act = 3
+						else        crop_idx = 0; act = 4
 						end
 						netc.net_client_send_make_x(nc, SKILL_MENU_FARM, crop_idx, 1, act << 2)
 						ui.modal_kind = MODAL_NONE

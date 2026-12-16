@@ -2987,27 +2987,28 @@ region text
 					local prev_inv_rev: u32 = ps.inv.revision
 					local prev_eq_rev: u32 = ps.equip.revision
 					local packed: u32 = (pkt.menu_kind as u32) | ((pkt.recipe_idx as u32) << 8) | ((pkt.qty as u32) << 16) | ((pkt.aux as u32) << 24)
-					gameplay.sim_handle_make_x(r.sim, r.world, slot.pid, packed)
-					if not flush_skill_updates(r, slot, idx, slot.pid) then
-						return -1
-					end
-					if ps.inv.revision ~= prev_inv_rev then
-						if not send_full_inv(r, slot, idx, ps) then
+					if gameplay.sim_handle_make_x(r.sim, r.world, slot.pid, packed) then
+						if not flush_skill_updates(r, slot, idx, slot.pid) then
 							return -1
 						end
-					end
-					if ps.equip.revision ~= prev_eq_rev then
-						if not send_full_equip(r, slot, idx, ps) then
+						if ps.inv.revision ~= prev_inv_rev then
+							if not send_full_inv(r, slot, idx, ps) then
+								return -1
+							end
+						end
+						if ps.equip.revision ~= prev_eq_rev then
+							if not send_full_equip(r, slot, idx, ps) then
+								return -1
+							end
+						end
+						if r.world ~= (0 as *world.WorldState) then
+							if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
+								return -1
+							end
+						end
+						if not flush_skilling_varps(r, slot, idx, slot.pid) then
 							return -1
 						end
-					end
-					if r.world ~= (0 as *world.WorldState) then
-						if not send_player_orbs(r, slot, idx, r.world, slot.pid) then
-							return -1
-						end
-					end
-					if not flush_skilling_varps(r, slot, idx, slot.pid) then
-						return -1
 					end
 				end
 				return 1
