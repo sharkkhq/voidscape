@@ -1,7 +1,9 @@
-// client/login_screen.hydro — Authentic 2009 RS2 HD Login Screen (Milestone B)
-// Renders a centered RS2 stone/gold login card over the live slow-orbiting 3D Lumbridge Castle
-// Courtyard flyby, handling username/password input, masked password rendering, Remember Username,
-// Scape Main audio mute toggle, Play Offline, and clean Logout-back-to-Login state resets.
+// client/login_screen.hydro — Pixel-Exact Build 578 Interface 744 Login Screen
+// Renders the authentic December 2009 RuneScape HD Login Screen directly from original
+// Build 578 cache sprites: 1407 (956x503 painted backdrop), 498 (RuneScape logo),
+// 1561/1395/1537/1393 (tattered parchment scroll with bronze jewel finials),
+// 884/1397/1398 (ornate filigree input fields), 1808/1809/1810 (3-slice gold-beveled
+// parchment pill buttons), and 1717 (checkbox) with shadowless brown parchment ink.
 
 import "std/mem.asm" as smem
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
@@ -20,22 +22,22 @@ export const LOGIN_FIELD_PASS: u8 = 1
 
 export const LOGIN_STATE_ALLOC_BYTES: usize = 4096
 
-// Authentic 2009 RS2 Stone / Gold Login Palette
-const COL_CARD_BG: u32      = 0xFF332B21
-const COL_CARD_HDR: u32     = 0xFF241D16
-const COL_CARD_INSET: u32   = 0xFF1C1610
-const COL_BORDER_OUT: u32   = 0xFF120E0A
-const COL_BORDER_HI: u32    = 0xFF7B6950
-const COL_BORDER_GOLD: u32  = 0xFFD8B04A
-const COL_BTN_BG: u32       = 0xFF473C2E
-const COL_BTN_LOGIN: u32    = 0xFF2C5A2B
-const COL_BTN_RED: u32      = 0xFF6B2222
-const COL_TEXT_GOLD: u32    = 0xFFFFD840
-const COL_TEXT_ORANGE: u32  = 0xFFFF981F
-const COL_TEXT_WHITE: u32   = 0xFFF2ECE0
-const COL_TEXT_MUTED: u32   = 0xFFB0A390
-const COL_TEXT_ERR: u32     = 0xFFFF5050
-const COL_TEXT_OK: u32      = 0xFF55E060
+// Authentic Build 578 Interface 744 Parchment Ink Colors (exact IF3 widget colors)
+const COL_INK_TITLE: u32   = 0xFF461E00 // #443/#446/#452 ("Please Log In", "Username:", "Password:")
+const COL_INK_BTN: u32     = 0xFF660000 // #466 ("Log In")
+const COL_INK_SUB: u32     = 0xFF663300 // #458/#459 (secondary parchment ink)
+const COL_INK_INPUT: u32   = 0xFF281000 // crisp dark brown typed text on warm 884 parchment
+const COL_INK_ERR: u32     = 0xFFA80808 // #438 crimson error on parchment
+const COL_INK_OK: u32      = 0xFF186018 // deep forest green success on parchment
+const COL_FOCUS_GLOW: u32  = 0xFFD8A838 // subtle golden focus rim inside active input field
+const COL_TEXT_GOLD: u32   = 0xFFFFD840
+const COL_TEXT_WHITE: u32  = 0xFFF2ECE0
+const COL_TEXT_MUTED: u32  = 0xFFB0A390
+const COL_FALLBACK_BG: u32 = 0xFFCDB98E
+const COL_FALLBACK_BD: u32 = 0xFF5A4326
+
+const SCROLL_W: i32 = 396
+const SCROLL_H: i32 = 318
 
 export struct LoginState
 	active:          u8
@@ -58,19 +60,19 @@ export struct LoginState
 	password:        [68]u8
 	status_msg:      [96]u8
 	// Authentic Build 578 Interface 744 Login Screen sprites (loaded from .rpak)
-	sp_logo:         vpak_scene.VpakBigSprite // 498 (348x114)
-	sp_panel:        vpak_scene.VpakBigSprite // 1561 (401x209)
-	sp_corner:       vpak_scene.VpakBigSprite // 1393 (130x40)
-	sp_edge_h:       vpak_scene.VpakBigSprite // 1537 (35x31)
-	sp_pillar:       vpak_scene.VpakBigSprite // 1395 (138x209)
-	sp_inp_bg:       vpak_scene.VpakBigSprite // 884 (88x60)
-	sp_btn_l:        vpak_scene.VpakBigSprite // 1808 (15x26)
-	sp_btn_m:        vpak_scene.VpakBigSprite // 1809 (15x26)
-	sp_btn_r:        vpak_scene.VpakBigSprite // 1810 (15x26)
-	sp_chk_off:      vpak_scene.VpakBigSprite // 1717 (13x13)
-	sp_chk_on:       vpak_scene.VpakBigSprite // 1718 (17x17)
-	sp_bg:           vpak_scene.VpakBigSprite // 1407 (956x503)
-	sp_div:          vpak_scene.VpakBigSprite // 1811 (5x2)
+	sp_bg:           vpak_scene.VpakBigSprite // 1407 (956x503 painted backdrop)
+	sp_logo:         vpak_scene.VpakBigSprite // 498  (348x114 RuneScape logo)
+	sp_panel:        vpak_scene.VpakBigSprite // 1561 (401x209 parchment center fill)
+	sp_pillar:       vpak_scene.VpakBigSprite // 1395 (138x209 left/right tattered scroll edges)
+	sp_edge_h:       vpak_scene.VpakBigSprite // 1537 (35x31 top/bottom rolled scroll cylinders)
+	sp_corner:       vpak_scene.VpakBigSprite // 1393 (130x40 4-way bronze jewel finials)
+	sp_inp_bg:       vpak_scene.VpakBigSprite // 884  (88x60 warm parchment input fill)
+	sp_inp_cap:      vpak_scene.VpakBigSprite // 1397 (66x34 left/right ornate filigree caps)
+	sp_inp_mid:      vpak_scene.VpakBigSprite // 1398 (66x24 middle ornate filigree frame)
+	sp_btn_l:        vpak_scene.VpakBigSprite // 1808 (15x26 gold-beveled pill button left)
+	sp_btn_m:        vpak_scene.VpakBigSprite // 1809 (15x26 gold-beveled pill button middle)
+	sp_btn_r:        vpak_scene.VpakBigSprite // 1810 (15x26 gold-beveled pill button right)
+	sp_chk_box:      vpak_scene.VpakBigSprite // 1717 (13x13 checkbox frame)
 end
 const assert(sizeof(LoginState) <= LOGIN_STATE_ALLOC_BYTES)
 
@@ -80,17 +82,45 @@ region text
 		return mx >= rx and my >= ry and mx < rx + rw and my < ry + rh
 	end
 
-	function card_origin(vp_w: i32, vp_h: i32, out_x: *i32, out_y: *i32)
-		local cw: i32 = 396
-		local ch: i32 = 276
-		local x0: i32 = (vp_w - cw) / 2
-		local y0: i32 = (vp_h - ch) / 2 + 44
+	// Shared Build 578 Interface 744 layout geometry (identical for draw & click hit-testing!)
+	function scroll_origin(vp_w: i32, vp_h: i32, out_x: *i32, out_y: *i32, out_bg_y: *i32)
+		local bg_y: i32 = (vp_h - 503) / 2
+		local x0: i32 = (vp_w - SCROLL_W) / 2
+		local y0: i32 = bg_y + (503 - SCROLL_H) / 2 + 49
 		if x0 < 8 then x0 = 8 end
-		if y0 < 126 then y0 = 126 end
-		if y0 + ch > vp_h - 42 then y0 = vp_h - 42 - ch end
+		if y0 + SCROLL_H > vp_h - 12 then y0 = vp_h - 12 - SCROLL_H end
 		if y0 < 8 then y0 = 8 end
 		out_x[0] = x0
 		out_y[0] = y0
+		out_bg_y[0] = bg_y
+	end
+
+	function font_p11(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_p11.loaded ~= 0 then
+			return &bank.font_p11
+		end
+		return 0 as *const rs578.Rs578Font
+	end
+
+	function font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_p12.loaded ~= 0 then
+			return &bank.font_p12
+		end
+		return 0 as *const rs578.Rs578Font
+	end
+
+	function font_b12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_b12.loaded ~= 0 then
+			return &bank.font_b12
+		end
+		return 0 as *const rs578.Rs578Font
+	end
+
+	function font_q8(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
+		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_q8.loaded ~= 0 then
+			return &bank.font_q8
+		end
+		return font_b12(bank)
 	end
 
 	function blend_argb_px(dst: u32, src: u32): u32
@@ -187,7 +217,8 @@ region text
 		end
 	end
 
-	function draw_578_pill_btn(fb: *swfb.SwFb, st: *const LoginState, xy_pk: u64, wh_pk: u64, fallback_bg: u32)
+	// Renders authentic Build 578 3-slice gold-beveled parchment pill button (1808 + 1809 + 1810).
+	function draw_578_pill_btn(fb: *swfb.SwFb, st: *const LoginState, xy_pk: u64, wh_pk: u64)
 		local x: i32 = (xy_pk & 0xFFFFFFFF) as i32
 		local y: i32 = (xy_pk >> 32) as i32
 		local w: i32 = (wh_pk & 0xFFFFFFFF) as i32
@@ -200,104 +231,27 @@ region text
 			blit_sp_tiled(fb, &st.sp_btn_m, assets.assets_pack_xy(x + lw, by), assets.assets_pack_wh(w - lw - rw, st.sp_btn_m.h as i32), 0)
 			blit_sp_flip(fb, &st.sp_btn_r, x + w - rw, by, 0)
 		else
-			draw_bevel_btn(fb, x, y, w, h, fallback_bg)
+			swfb.draw_rect_filled(fb, x, y, w, h, COL_FALLBACK_BG)
+			swfb.draw_rect_outline(fb, x, y, w, h, COL_FALLBACK_BD)
 		end
 	end
 
-	export function login_load_sprites(st: *LoginState, vsc: *const vpak_scene.VpakScene)
-		if st == (0 as *LoginState) or vsc == (0 as *const vpak_scene.VpakScene) then return end
-		local _ = vpak_scene.vpak_scene_load_sprite(vsc, 498,  0, &st.sp_logo)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1561, 0, &st.sp_panel)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1393, 0, &st.sp_corner)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1537, 0, &st.sp_edge_h)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1395, 0, &st.sp_pillar)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 884,  0, &st.sp_inp_bg)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1808, 0, &st.sp_btn_l)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1809, 0, &st.sp_btn_m)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1810, 0, &st.sp_btn_r)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1717, 0, &st.sp_chk_off)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1718, 0, &st.sp_chk_on)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1407, 0, &st.sp_bg)
-		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1811, 0, &st.sp_div)
-	end
-
-	export function login_free_sprites(st: *LoginState)
-		if st == (0 as *LoginState) then return end
-		vpak_scene.vpak_scene_free_sprite(&st.sp_logo)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_panel)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_corner)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_edge_h)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_pillar)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_inp_bg)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_l)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_m)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_r)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_chk_off)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_chk_on)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_bg)
-		vpak_scene.vpak_scene_free_sprite(&st.sp_div)
-	end
-
-	function font_p11(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
-		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_p11.loaded ~= 0 then
-			return &bank.font_p11
+	// Renders authentic Build 578 Interface 744 #394 ornate filigree input box (884 fill + 1397 caps + 1398 middle).
+	function draw_578_input_box(fb: *swfb.SwFb, st: *const LoginState, cx: i32, by: i32, focused: bool)
+		if st.sp_inp_bg.loaded ~= 0 then
+			blit_sp_tiled(fb, &st.sp_inp_bg, assets.assets_pack_xy(cx - 103, by + 6), assets.assets_pack_wh(206, 22), 0)
+		else
+			swfb.draw_rect_filled(fb, cx - 103, by + 6, 206, 22, 0xFFB89E68)
 		end
-		return 0 as *const rs578.Rs578Font
-	end
-
-	function font_p12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
-		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_p12.loaded ~= 0 then
-			return &bank.font_p12
+		if focused then
+			swfb.draw_rect_outline(fb, cx - 103, by + 6, 206, 22, COL_FOCUS_GLOW)
 		end
-		return 0 as *const rs578.Rs578Font
-	end
-
-	function font_b12(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
-		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_b12.loaded ~= 0 then
-			return &bank.font_b12
-		end
-		return 0 as *const rs578.Rs578Font
-	end
-
-	function font_q8(bank: *const assets.Rs578AssetBank): *const rs578.Rs578Font
-		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.font_q8.loaded ~= 0 then
-			return &bank.font_q8
-		end
-		return font_b12(bank)
-	end
-
-	function draw_bevel_btn(fb: *swfb.SwFb, x: i32, y: i32, w: i32, h: i32, bg: u32)
-		swfb.draw_rect_filled(fb, x, y, w, h, bg)
-		swfb.draw_rect_outline(fb, x, y, w, h, COL_BORDER_OUT)
-		if w > 2 and h > 2 then
-			swfb.draw_rect_filled(fb, x + 1, y + 1, w - 2, 1, COL_BORDER_HI)
-			swfb.draw_rect_filled(fb, x + 1, y + 1, 1, h - 2, COL_BORDER_HI)
-		end
-	end
-
-	function draw_alpha_band(fb: *swfb.SwFb, x0: i32, y0: i32, w: i32, h: i32, alpha: u32)
-		if fb == (0 as *swfb.SwFb) or fb.pixels == (0 as *u32) or w <= 0 or h <= 0 then
-			return
-		end
-		local x_s: i32 = x0; if x_s < 0 then x_s = 0 end
-		local y_s: i32 = y0; if y_s < 0 then y_s = 0 end
-		local x_e: i32 = x0 + w; if x_e > (fb.w as i32) then x_e = fb.w as i32 end
-		local y_e: i32 = y0 + h; if y_e > (fb.h as i32) then y_e = fb.h as i32 end
-		local inv: u32 = 256 - alpha
-		local stride: usize = fb.stride_px as usize
-		local y: i32 = y_s
-		while y < y_e do
-			local row: usize = (y as usize) * stride
-			local x: i32 = x_s
-			while x < x_e do
-				local px: u32 = fb.pixels[row + (x as usize)]
-				local r: u32 = (((px >> 16) & 0xFF) * inv) >> 8
-				local g: u32 = (((px >> 8) & 0xFF) * inv) >> 8
-				local b: u32 = ((px & 0xFF) * inv) >> 8
-				fb.pixels[row + (x as usize)] = 0xFF000000 | (r << 16) | (g << 8) | b
-				x += 1
-			end
-			y += 1
+		if st.sp_inp_cap.loaded ~= 0 and st.sp_inp_mid.loaded ~= 0 then
+			blit_sp_flip(fb, &st.sp_inp_cap, cx - 118, by, 0)
+			blit_sp_tiled(fb, &st.sp_inp_mid, assets.assets_pack_xy(cx - 52, by + 5), assets.assets_pack_wh(104, 24), 0)
+			blit_sp_flip(fb, &st.sp_inp_cap, cx + 52, by, 1)
+		else
+			swfb.draw_rect_outline(fb, cx - 104, by + 5, 208, 24, COL_FALLBACK_BD)
 		end
 	end
 
@@ -349,9 +303,56 @@ region text
 		end
 	end
 
+	export function login_load_sprites(st: *LoginState, vsc: *const vpak_scene.VpakScene)
+		if st == (0 as *LoginState) or vsc == (0 as *const vpak_scene.VpakScene) then return end
+		local _ = vpak_scene.vpak_scene_load_sprite(vsc, 1407, 0, &st.sp_bg)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 498,  0, &st.sp_logo)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1561, 0, &st.sp_panel)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1395, 0, &st.sp_pillar)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1537, 0, &st.sp_edge_h)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1393, 0, &st.sp_corner)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 884,  0, &st.sp_inp_bg)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1397, 0, &st.sp_inp_cap)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1398, 0, &st.sp_inp_mid)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1808, 0, &st.sp_btn_l)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1809, 0, &st.sp_btn_m)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1810, 0, &st.sp_btn_r)
+		_ = vpak_scene.vpak_scene_load_sprite(vsc, 1717, 0, &st.sp_chk_box)
+	end
+
+	export function login_free_sprites(st: *LoginState)
+		if st == (0 as *LoginState) then return end
+		vpak_scene.vpak_scene_free_sprite(&st.sp_bg)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_logo)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_panel)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_pillar)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_edge_h)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_corner)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_inp_bg)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_inp_cap)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_inp_mid)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_l)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_m)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_btn_r)
+		vpak_scene.vpak_scene_free_sprite(&st.sp_chk_box)
+	end
+
+	export function login_has_bg(st: *const LoginState): bool
+		return st ~= (0 as *const LoginState) and st.sp_bg.loaded ~= 0
+	end
+
 	export function login_set_status(st: *LoginState, msg: *const u8, col: u32)
 		if st == (0 as *LoginState) then return end
-		st.status_col = col
+		// Map bright dark-UI colors onto crisp parchment ink colors automatically
+		if col == 0xFFFF5050 then
+			st.status_col = COL_INK_ERR
+		elseif col == 0xFFFFD840 then
+			st.status_col = COL_INK_SUB
+		elseif col == 0xFF55E060 then
+			st.status_col = COL_INK_OK
+		else
+			st.status_col = col
+		end
 		local i: usize = 0
 		if msg ~= (0 as *const u8) then
 			while i < 95 and msg[i] ~= 0 do
@@ -379,7 +380,7 @@ region text
 		st.srv_port = srv_port
 		st.world_id = 1
 		st.orbit_yaw = 0.55
-		login_set_status(st, "Enter your username & password to log in or create an account.", COL_TEXT_GOLD)
+		login_set_status(st, "New username & password creates an account.", COL_INK_SUB)
 	end
 
 	export function login_on_logout(st: *LoginState, msg: *const u8)
@@ -399,7 +400,7 @@ region text
 		st.shift_down = 0
 		st.ctrl_down = 0
 		st.last_resp_seq = 0
-		login_set_status(st, msg, COL_TEXT_GOLD)
+		login_set_status(st, msg, COL_INK_SUB)
 	end
 
 	export function login_handle_key(st: *LoginState, key_pk: u32, pressed: bool): u32
@@ -426,7 +427,7 @@ region text
 			end
 			return LOGIN_ACT_NONE
 		elseif code == 1 then // Esc
-			login_set_status(st, "Enter your username & password to log in or create an account.", COL_TEXT_GOLD)
+			login_set_status(st, "New username & password creates an account.", COL_INK_SUB)
 			return LOGIN_ACT_NONE
 		elseif code == 14 or uni == 8 or uni == 127 then // Backspace
 			if st.focus_field == LOGIN_FIELD_USER then
@@ -481,39 +482,41 @@ region text
 		local vh: i32 = vp_h as i32
 		local x0: i32 = 0
 		local y0: i32 = 0
-		card_origin(vw, vh, &x0, &y0)
+		local bg_y: i32 = 0
+		scroll_origin(vw, vh, &x0, &y0, &bg_y)
+		local cx: i32 = x0 + SCROLL_W / 2
 
 		// Bottom-right Audio Mute & Exit controls (always clickable)
-		if pt_in(mx, my, vw - 184, vh - 30, 108, 22) then
+		if pt_in(mx, my, vw - 184, vh - 34, 108, 26) then
 			return LOGIN_ACT_TOGGLE_MUTE
 		end
-		if pt_in(mx, my, vw - 70, vh - 30, 60, 22) then
+		if pt_in(mx, my, vw - 70, vh - 34, 60, 26) then
 			return LOGIN_ACT_QUIT
 		end
 		if st.connecting ~= 0 then
 			return LOGIN_ACT_NONE
 		end
 
-		// Username & Password input fields
-		if pt_in(mx, my, x0 + 106, y0 + 74, 266, 26) then
+		// Username & Password filigree input boxes
+		if pt_in(mx, my, cx - 118, y0 + 106, 236, 34) then
 			st.focus_field = LOGIN_FIELD_USER
 			return LOGIN_ACT_NONE
 		end
-		if pt_in(mx, my, x0 + 106, y0 + 112, 266, 26) then
+		if pt_in(mx, my, cx - 118, y0 + 162, 236, 34) then
 			st.focus_field = LOGIN_FIELD_PASS
 			return LOGIN_ACT_NONE
 		end
 		// Remember username checkbox
-		if pt_in(mx, my, x0 + 24, y0 + 148, 170, 20) then
+		if pt_in(mx, my, cx - 96, y0 + 200, 192, 20) then
 			if st.remember_user ~= 0 then st.remember_user = 0 else st.remember_user = 1 end
 			return LOGIN_ACT_NONE
 		end
-		// [Log In] button
-		if pt_in(mx, my, x0 + 24, y0 + 216, 170, 34) then
+		// [Log In] pill button
+		if pt_in(mx, my, cx - 122, y0 + 226, 118, 28) then
 			return LOGIN_ACT_CONNECT
 		end
-		// [Play Offline] button
-		if pt_in(mx, my, x0 + 204, y0 + 216, 168, 34) then
+		// [Play Offline] pill button
+		if pt_in(mx, my, cx + 4, y0 + 226, 118, 28) then
 			return LOGIN_ACT_OFFLINE
 		end
 		return LOGIN_ACT_NONE
@@ -530,114 +533,88 @@ region text
 		local fb12: *const rs578.Rs578Font = font_b12(bank)
 		local fq8:  *const rs578.Rs578Font = font_q8(bank)
 
-		// Centered 2009 RS2 Stone Login Card (396 x 276)
 		local x0: i32 = 0
 		local y0: i32 = 0
-		card_origin(vw, vh, &x0, &y0)
-		local cw: i32 = 396
-		local ch: i32 = 276
+		local bg_y: i32 = 0
+		scroll_origin(vw, vh, &x0, &y0, &bg_y)
+		local cx: i32 = x0 + SCROLL_W / 2
 
-		// Authentic Build 578 Interface 744 Title Logo (sprite 498, 348x114) centered above the Login Box!
+		// 1. Authentic Build 578 Interface 744 Painted Backdrop (sprite 1407, 956x503 centered on pure black)
+		if st.sp_bg.loaded ~= 0 then
+			swfb.draw_rect_filled(fb, 0, 0, vw, vh, 0xFF000000)
+			local bg_x: i32 = (vw - (st.sp_bg.w as i32)) / 2
+			blit_sp_flip(fb, &st.sp_bg, bg_x, bg_y, 0)
+		end
+
+		// 2. Authentic Build 578 RuneScape Sword-Stone Logo (sprite 498, 348x114, off=(6,5)) at exact Interface 744 y=+18!
 		if st.sp_logo.loaded ~= 0 then
 			local lx: i32 = (vw - (st.sp_logo.w as i32)) / 2
-			local ly: i32 = y0 - (st.sp_logo.h as i32) - 4
+			local ly: i32 = bg_y + 23
+			if ly > y0 - (st.sp_logo.h as i32) + 8 then ly = y0 - (st.sp_logo.h as i32) + 8 end
 			if ly < 2 then ly = 2 end
 			blit_sp_flip(fb, &st.sp_logo, lx, ly, 0)
 		else
-			draw_alpha_band(fb, 0, 0, vw, 56, 176)
-			swfb.draw_rect_filled(fb, 0, 56, vw, 1, COL_BORDER_HI)
 			local title_str: *const u8 = "VOIDSCAPE"
 			local tw: i32 = assets.assets_measure_text(fq8, title_str)
-			assets.assets_draw_text(fb, fq8, (vw - tw) / 2, 10, title_str, COL_TEXT_GOLD)
-			local sub_str: *const u8 = "RuneScape 2009 HD Engine  —  World 1 (Lumbridge)"
-			local sw: i32 = assets.assets_measure_text(fp11, sub_str)
-			assets.assets_draw_text(fb, fp11, (vw - sw) / 2, 36, sub_str, COL_TEXT_MUTED)
+			assets.assets_draw_text(fb, fq8, (vw - tw) / 2, 16, title_str, COL_TEXT_GOLD)
 		end
 
-		// Bottom atmospheric footer band
-		draw_alpha_band(fb, 0, vh - 36, vw, 36, 184)
-		swfb.draw_rect_filled(fb, 0, vh - 36, vw, 1, COL_BORDER_HI)
-
-		// Drop shadow behind card
-		draw_alpha_band(fb, x0 + 6, y0 + 6, cw, ch, 150)
-
-		// Authentic Build 578 Interface 744 Carved-Stone Login Box (1561 panel + 1395 pillars + 1537 borders + 1393 4x corners!)
-		if st.sp_panel.loaded ~= 0 then
-			blit_sp_tiled(fb, &st.sp_panel, assets.assets_pack_xy(x0, y0), assets.assets_pack_wh(cw, ch), 0)
-			if st.sp_pillar.loaded ~= 0 then
-				// Left & right carved stone pillars framing the login card (clipped vertically to ch)
-				blit_sp_tiled(fb, &st.sp_pillar, assets.assets_pack_xy(x0 - 20, y0 + 24), assets.assets_pack_wh(32, ch - 48), 0)
-				blit_sp_tiled(fb, &st.sp_pillar, assets.assets_pack_xy(x0 + cw - 12, y0 + 24), assets.assets_pack_wh(32, ch - 48), 1)
+		// 3. Exact Build 578 Interface 744 Widget #8 Parchment Scroll (396 x 318):
+		//    #506 (1561) center parchment fill + #507/#508 (1395) 138px tattered left/right halves
+		//    + #509/#510 (1537) top/bottom rolled cylinders + #511..#514 (1393) 4 jewel finials!
+		if st.sp_pillar.loaded ~= 0 and st.sp_corner.loaded ~= 0 then
+			local mid_w: i32 = SCROLL_W - 338
+			if mid_w > 0 and st.sp_panel.loaded ~= 0 then
+				blit_sp_tiled(fb, &st.sp_panel, assets.assets_pack_xy(x0 + (SCROLL_W - mid_w) / 2, y0 + 25), assets.assets_pack_wh(mid_w, SCROLL_H - 50), 0)
 			end
+			blit_sp_tiled(fb, &st.sp_pillar, assets.assets_pack_xy(x0 + 39, y0 + 25), assets.assets_pack_wh(138, SCROLL_H - 50), 0)
+			blit_sp_tiled(fb, &st.sp_pillar, assets.assets_pack_xy(x0 + SCROLL_W - 39 - 138, y0 + 25), assets.assets_pack_wh(138, SCROLL_H - 50), 1)
 			if st.sp_edge_h.loaded ~= 0 then
-				local eh: i32 = st.sp_edge_h.h as i32
-				blit_sp_tiled(fb, &st.sp_edge_h, assets.assets_pack_xy(x0 + 18, y0 - 6), assets.assets_pack_wh(cw - 36, eh), 0)
-				blit_sp_tiled(fb, &st.sp_edge_h, assets.assets_pack_xy(x0 + 18, y0 + ch - eh + 6), assets.assets_pack_wh(cw - 36, eh), 2)
+				blit_sp_tiled(fb, &st.sp_edge_h, assets.assets_pack_xy(x0 + 129, y0 + 6), assets.assets_pack_wh(SCROLL_W - 258, 31), 0)
+				blit_sp_tiled(fb, &st.sp_edge_h, assets.assets_pack_xy(x0 + 129, y0 + SCROLL_H - 6 - 31), assets.assets_pack_wh(SCROLL_W - 258, 31), 2)
 			end
-			if st.sp_corner.loaded ~= 0 then
-				local ccw: i32 = st.sp_corner.w as i32
-				local cch: i32 = st.sp_corner.h as i32
-				blit_sp_flip(fb, &st.sp_corner, x0 - 12, y0 - 8, 0)                  // Top-Left
-				blit_sp_flip(fb, &st.sp_corner, x0 + cw - ccw + 12, y0 - 8, 1)       // Top-Right (hflip)
-				blit_sp_flip(fb, &st.sp_corner, x0 - 12, y0 + ch - cch + 8, 2)       // Bottom-Left (vflip)
-				blit_sp_flip(fb, &st.sp_corner, x0 + cw - ccw + 12, y0 + ch - cch + 8, 3) // Bottom-Right (hvflip)
-			end
-			draw_alpha_band(fb, x0 + 12, y0 + 34, cw - 24, ch - 46, 88)
+			blit_sp_flip(fb, &st.sp_corner, x0, y0, 0)
+			blit_sp_flip(fb, &st.sp_corner, x0, y0 + SCROLL_H - 40, 2)
+			blit_sp_flip(fb, &st.sp_corner, x0 + SCROLL_W - 130, y0, 1)
+			blit_sp_flip(fb, &st.sp_corner, x0 + SCROLL_W - 130, y0 + SCROLL_H - 40, 3)
 		else
-			swfb.draw_rect_filled(fb, x0, y0, cw, ch, COL_CARD_BG)
-			swfb.draw_rect_outline(fb, x0, y0, cw, ch, COL_BORDER_OUT)
-			swfb.draw_rect_outline(fb, x0 + 1, y0 + 1, cw - 2, ch - 2, COL_BORDER_HI)
-			swfb.draw_rect_outline(fb, x0 + 3, y0 + 3, cw - 6, ch - 6, COL_BORDER_OUT)
-			swfb.draw_rect_filled(fb, x0 + 4, y0 + 4, cw - 8, 28, COL_CARD_HDR)
-			swfb.draw_rect_filled(fb, x0 + 4, y0 + 32, cw - 8, 1, COL_BORDER_HI)
+			swfb.draw_rect_filled(fb, x0 + 36, y0 + 16, SCROLL_W - 72, SCROLL_H - 32, COL_FALLBACK_BG)
+			swfb.draw_rect_outline(fb, x0 + 36, y0 + 16, SCROLL_W - 72, SCROLL_H - 32, COL_FALLBACK_BD)
 		end
 
-		// Header title & World 1 badge
-		local hdr_s: *const u8 = "Welcome to Voidscape"
-		local hw_t: i32 = assets.assets_measure_text(fb12, hdr_s)
-		assets.assets_draw_text(fb, fb12, x0 + (cw - hw_t) / 2, assets.assets_center_y(fb12, y0 + 6, 26), hdr_s, COL_TEXT_GOLD)
-		assets.assets_draw_text(fb, fp11, x0 + cw - 60, assets.assets_center_y(fp11, y0 + 6, 26), "World 1", COL_TEXT_OK)
+		// 4. Authentic Build 578 Interface 744 #394 Parchment Login Form (shadowless dark-brown ink!)
+		assets.assets_draw_text_plain_centered(fb, fb12, assets.assets_pack_xy(x0 + 56, y0 + 42), assets.assets_pack_wh(SCROLL_W - 112, 20), "Please Log In", COL_INK_TITLE)
 
-		// Auto-create explanation line
-		local hint_s: *const u8 = "New username & password automatically creates an account."
-		local htw: i32 = assets.assets_measure_text(fp11, hint_s)
-		assets.assets_draw_text(fb, fp11, x0 + (cw - htw) / 2, y0 + 46, hint_s, COL_TEXT_WHITE)
+		// Live status / error line on parchment
+		if st.status_msg[0] ~= 0 then
+			local stw: i32 = assets.assets_measure_text(fp11, &st.status_msg[0] as *const u8)
+			local stx: i32 = cx - stw / 2
+			if stx < x0 + 58 then stx = x0 + 58 end
+			assets.assets_draw_text_plain_clipped(fb, fp11, assets.assets_pack_xy(stx, y0 + 66), x0 + SCROLL_W - 58, &st.status_msg[0] as *const u8, st.status_col)
+		end
 
-		// Blinking caret every 500ms
 		local caret_on: bool = ((now_ns / 500_000_000) & 1) == 0 and st.connecting == 0
 
-		// Username row (authentic Build 578 sprite 884 dark input fill!)
-		assets.assets_draw_text(fb, fb12, x0 + 24, assets.assets_center_y(fb12, y0 + 74, 26), "Username:", COL_TEXT_WHITE)
-		if st.sp_inp_bg.loaded ~= 0 then
-			blit_sp_tiled(fb, &st.sp_inp_bg, assets.assets_pack_xy(x0 + 106, y0 + 74), assets.assets_pack_wh(266, 26), 0)
-		else
-			swfb.draw_rect_filled(fb, x0 + 106, y0 + 74, 266, 26, COL_CARD_INSET)
-		end
-		local u_bdr: u32 = COL_BORDER_HI
-		if st.focus_field == LOGIN_FIELD_USER then u_bdr = COL_BORDER_GOLD end
-		swfb.draw_rect_outline(fb, x0 + 106, y0 + 74, 266, 26, u_bdr)
-		local uty: i32 = assets.assets_center_y(fp12, y0 + 74, 26)
-		local ux_cur: i32 = x0 + 114
+		// Username label + ornate 884/1397/1398 filigree input field
+		assets.assets_draw_text_plain_centered(fb, fb12, assets.assets_pack_xy(x0 + 56, y0 + 88), assets.assets_pack_wh(SCROLL_W - 112, 16), "Username:", COL_INK_TITLE)
+		draw_578_input_box(fb, st, cx, y0 + 106, st.focus_field == LOGIN_FIELD_USER)
+		local uty: i32 = assets.assets_center_y(fp12, y0 + 112, 22)
+		local ux0: i32 = cx - 94
+		local ux_cur: i32 = ux0
 		if st.user_len > 0 then
-			assets.assets_draw_text_clipped(fb, fp12, assets.assets_pack_xy(ux_cur, uty), x0 + 364, &st.username[0] as *const u8, COL_TEXT_WHITE)
+			assets.assets_draw_text_plain_clipped(fb, fp12, assets.assets_pack_xy(ux0, uty), cx + 96, &st.username[0] as *const u8, COL_INK_INPUT)
 			ux_cur += assets.assets_measure_text(fp12, &st.username[0] as *const u8)
 		end
-		if st.focus_field == LOGIN_FIELD_USER and caret_on and ux_cur < x0 + 364 then
-			assets.assets_draw_text(fb, fp12, ux_cur, uty, "|", COL_TEXT_GOLD)
+		if st.focus_field == LOGIN_FIELD_USER and caret_on and ux_cur < cx + 96 then
+			assets.assets_draw_text_plain(fb, fb12, ux_cur, uty, "|", COL_INK_BTN)
 		end
 
-		// Password row (authentic Build 578 sprite 884 dark input fill + masked '*')
-		assets.assets_draw_text(fb, fb12, x0 + 24, assets.assets_center_y(fb12, y0 + 112, 26), "Password:", COL_TEXT_WHITE)
-		if st.sp_inp_bg.loaded ~= 0 then
-			blit_sp_tiled(fb, &st.sp_inp_bg, assets.assets_pack_xy(x0 + 106, y0 + 112), assets.assets_pack_wh(266, 26), 0)
-		else
-			swfb.draw_rect_filled(fb, x0 + 106, y0 + 112, 266, 26, COL_CARD_INSET)
-		end
-		local p_bdr: u32 = COL_BORDER_HI
-		if st.focus_field == LOGIN_FIELD_PASS then p_bdr = COL_BORDER_GOLD end
-		swfb.draw_rect_outline(fb, x0 + 106, y0 + 112, 266, 26, p_bdr)
-		local pty: i32 = assets.assets_center_y(fp12, y0 + 112, 26)
-		local px_cur: i32 = x0 + 114
+		// Password label + ornate 884/1397/1398 filigree input field
+		assets.assets_draw_text_plain_centered(fb, fb12, assets.assets_pack_xy(x0 + 56, y0 + 144), assets.assets_pack_wh(SCROLL_W - 112, 16), "Password:", COL_INK_TITLE)
+		draw_578_input_box(fb, st, cx, y0 + 162, st.focus_field == LOGIN_FIELD_PASS)
+		local pty: i32 = assets.assets_center_y(fp12, y0 + 168, 22)
+		local px0: i32 = cx - 94
+		local px_cur: i32 = px0
 		if st.pass_len > 0 then
 			local stars: [36]u8
 			local sn: usize = st.pass_len as usize
@@ -645,63 +622,48 @@ region text
 			local si: usize = 0
 			while si < sn do stars[si] = 42; si += 1 end
 			stars[sn] = 0
-			assets.assets_draw_text_clipped(fb, fp12, assets.assets_pack_xy(px_cur, pty), x0 + 364, &stars[0] as *const u8, COL_TEXT_WHITE)
+			assets.assets_draw_text_plain_clipped(fb, fp12, assets.assets_pack_xy(px0, pty), cx + 96, &stars[0] as *const u8, COL_INK_INPUT)
 			px_cur += assets.assets_measure_text(fp12, &stars[0] as *const u8)
 		end
-		if st.focus_field == LOGIN_FIELD_PASS and caret_on and px_cur < x0 + 364 then
-			assets.assets_draw_text(fb, fp12, px_cur, pty, "|", COL_TEXT_GOLD)
+		if st.focus_field == LOGIN_FIELD_PASS and caret_on and px_cur < cx + 96 then
+			assets.assets_draw_text_plain(fb, fb12, px_cur, pty, "|", COL_INK_BTN)
 		end
 
-		// Remember username checkbox (authentic Build 578 sprites 1717 / 1718!)
-		if st.remember_user ~= 0 and st.sp_chk_on.loaded ~= 0 then
-			blit_sp_flip(fb, &st.sp_chk_on, x0 + 22, y0 + 148, 0)
-		elseif st.remember_user == 0 and st.sp_chk_off.loaded ~= 0 then
-			blit_sp_flip(fb, &st.sp_chk_off, x0 + 24, y0 + 150, 0)
+		// Remember username checkbox (1717 + crisp ink checkmark)
+		local cbx: i32 = cx - 82
+		local cby: i32 = y0 + 203
+		if st.sp_chk_box.loaded ~= 0 then
+			blit_sp_flip(fb, &st.sp_chk_box, cbx, cby, 0)
 		else
-			swfb.draw_rect_filled(fb, x0 + 24, y0 + 150, 14, 14, COL_CARD_INSET)
-			swfb.draw_rect_outline(fb, x0 + 24, y0 + 150, 14, 14, COL_BORDER_HI)
-			if st.remember_user ~= 0 then
-				swfb.draw_rect_filled(fb, x0 + 27, y0 + 153, 8, 8, COL_TEXT_GOLD)
-			end
+			swfb.draw_rect_outline(fb, cbx, cby, 13, 13, COL_INK_TITLE)
 		end
-		assets.assets_draw_text(fb, fp11, x0 + 44, y0 + 151, "Remember username", COL_TEXT_WHITE)
-
-		// Live status / error banner inside inset strip
-		swfb.draw_rect_filled(fb, x0 + 20, y0 + 176, cw - 40, 28, COL_CARD_HDR)
-		swfb.draw_rect_outline(fb, x0 + 20, y0 + 176, cw - 40, 28, COL_BORDER_OUT)
-		if st.status_msg[0] ~= 0 then
-			local stw: i32 = assets.assets_measure_text(fp11, &st.status_msg[0] as *const u8)
-			local stx: i32 = x0 + (cw - stw) / 2
-			if stx < x0 + 26 then stx = x0 + 26 end
-			assets.assets_draw_text_clipped(fb, fp11, assets.assets_pack_xy(stx, assets.assets_center_y(fp11, y0 + 176, 28)), x0 + cw - 26, &st.status_msg[0] as *const u8, st.status_col)
+		if st.remember_user ~= 0 then
+			swfb.draw_rect_filled(fb, cbx + 3, cby + 3, 7, 7, COL_INK_BTN)
 		end
+		assets.assets_draw_text_plain(fb, fp11, cbx + 19, cby + 1, "Remember username", COL_INK_TITLE)
 
-		// [Log In] & [Play Offline] authentic Build 578 3-slice stone pill buttons (1808/1809/1810)!
-		local lbg: u32 = COL_BTN_LOGIN
-		if st.connecting ~= 0 then lbg = COL_BTN_BG end
-		draw_578_pill_btn(fb, st, assets.assets_pack_xy(x0 + 24, y0 + 216), assets.assets_pack_wh(170, 34), lbg)
+		// Authentic 1808/1809/1810 gold-beveled parchment pill buttons: [Log In] & [Play Offline]
+		draw_578_pill_btn(fb, st, assets.assets_pack_xy(cx - 122, y0 + 226), assets.assets_pack_wh(118, 28))
 		local llbl: *const u8 = "Log In"
 		if st.connecting ~= 0 then llbl = "Connecting..." end
-		local lw: i32 = assets.assets_measure_text(fb12, llbl)
-		assets.assets_draw_text(fb, fb12, x0 + 24 + (170 - lw) / 2, assets.assets_center_y(fb12, y0 + 216, 34), llbl, COL_TEXT_GOLD)
+		assets.assets_draw_text_plain_centered(fb, fb12, assets.assets_pack_xy(cx - 122, y0 + 226), assets.assets_pack_wh(118, 28), llbl, COL_INK_BTN)
 
-		draw_578_pill_btn(fb, st, assets.assets_pack_xy(x0 + 204, y0 + 216), assets.assets_pack_wh(168, 34), COL_BTN_BG)
-		local olbl: *const u8 = "Play Offline"
-		local ow: i32 = assets.assets_measure_text(fb12, olbl)
-		assets.assets_draw_text(fb, fb12, x0 + 204 + (168 - ow) / 2, assets.assets_center_y(fb12, y0 + 216, 34), olbl, COL_TEXT_WHITE)
+		draw_578_pill_btn(fb, st, assets.assets_pack_xy(cx + 4, y0 + 226), assets.assets_pack_wh(118, 28))
+		assets.assets_draw_text_plain_centered(fb, fb12, assets.assets_pack_xy(cx + 4, y0 + 226), assets.assets_pack_wh(118, 28), "Play Offline", COL_INK_TITLE)
 
-		// Bottom footer bar: Scape Main + Audio Toggle + Exit
-		assets.assets_draw_text(fb, fp11, 12, assets.assets_center_y(fp11, vh - 36, 36), "Music: Scape Main  |  Noise_XX AEAD + Argon2id Auth", COL_TEXT_MUTED)
-		draw_578_pill_btn(fb, st, assets.assets_pack_xy(vw - 184, vh - 31), assets.assets_pack_wh(108, 26), COL_BTN_BG)
+		// World 1 caption on scroll
+		assets.assets_draw_text_plain_centered(fb, fp11, assets.assets_pack_xy(x0 + 56, y0 + 260), assets.assets_pack_wh(SCROLL_W - 112, 16), "World 1  -  Voidscape Build 578", COL_INK_SUB)
+
+		// Bottom-left Music label & bottom-right Audio / Exit Build 578 pill buttons
+		assets.assets_draw_text(fb, fp11, 12, vh - 24, "Music: Scape Main", COL_TEXT_MUTED)
+		draw_578_pill_btn(fb, st, assets.assets_pack_xy(vw - 184, vh - 34), assets.assets_pack_wh(108, 26))
 		local mlbl: *const u8 = "Audio: On"
-		local mcol: u32 = COL_TEXT_OK
-		if muted ~= 0 then mlbl = "Audio: Muted"; mcol = COL_TEXT_ERR end
-		local mw: i32 = assets.assets_measure_text(fp11, mlbl)
-		assets.assets_draw_text(fb, fp11, vw - 184 + (108 - mw) / 2, assets.assets_center_y(fp11, vh - 31, 26), mlbl, mcol)
+		local mcol: u32 = COL_INK_OK
+		if muted ~= 0 then mlbl = "Audio: Muted"; mcol = COL_INK_ERR end
+		assets.assets_draw_text_plain_centered(fb, fp11, assets.assets_pack_xy(vw - 184, vh - 34), assets.assets_pack_wh(108, 26), mlbl, mcol)
 
-		draw_578_pill_btn(fb, st, assets.assets_pack_xy(vw - 70, vh - 31), assets.assets_pack_wh(60, 26), COL_BTN_RED)
-		local exw: i32 = assets.assets_measure_text(fp11, "Exit")
-		assets.assets_draw_text(fb, fp11, vw - 70 + (60 - exw) / 2, assets.assets_center_y(fp11, vh - 31, 26), "Exit", COL_TEXT_WHITE)
+		draw_578_pill_btn(fb, st, assets.assets_pack_xy(vw - 70, vh - 34), assets.assets_pack_wh(60, 26))
+		assets.assets_draw_text_plain_centered(fb, fp11, assets.assets_pack_xy(vw - 70, vh - 34), assets.assets_pack_wh(60, 26), "Exit", COL_INK_BTN)
 	end
 
 end

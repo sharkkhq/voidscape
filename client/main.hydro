@@ -226,6 +226,7 @@ struct WorldState
     _flag_pad:           [2]u8
     flag_x:              u16
     flag_z:              u16
+    login_st:            *const login_mod.LoginState
 end
 
 region text
@@ -4415,6 +4416,7 @@ region text
         ws.login_backdrop      = 0
         ws.flag_x              = 0
         ws.flag_z              = 0
+        ws.login_st            = 0 as *const login_mod.LoginState
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -4643,6 +4645,7 @@ region text
         ws.login_backdrop      = 0
         ws.flag_x              = 0
         ws.flag_z              = 0
+        ws.login_st            = 0 as *const login_mod.LoginState
 
         local router: inp.InputRouter
         inp.input_init(&router)
@@ -6565,6 +6568,27 @@ region text
         login_mod.login_on_logout(lst, "You have logged out.")
     end
 
+    function render_login_or_world(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient): bool
+        if ws.login_backdrop ~= 0 and ws.login_st ~= (0 as *const login_mod.LoginState) and login_mod.login_has_bg(ws.login_st) then
+            local lfb: fb.SwFb
+            rt_to_swfb(rt, &lfb)
+            local muted: u8 = 0
+            if ws.ui_state ~= (0 as *const uiviews.UiState) then muted = ws.ui_state.music_muted end
+            login_mod.login_draw(&lfb, ws.login_st, ws.assets, muted, ws.now_ns)
+            return false
+        end
+        render_world_frame(rt, cam, chunk, ws, router, nc)
+        if ws.login_backdrop ~= 0 and ws.login_st ~= (0 as *const login_mod.LoginState) then
+            local lfb: fb.SwFb
+            rt_to_swfb(rt, &lfb)
+            local muted: u8 = 0
+            if ws.ui_state ~= (0 as *const uiviews.UiState) then muted = ws.ui_state.music_muted end
+            login_mod.login_draw(&lfb, ws.login_st, ws.assets, muted, ws.now_ns)
+            return false
+        end
+        return true
+    end
+
     function run_interactive(platform_ctx: u64, cfg: *const ClientLaunchCfg): i64
         local connect_arg: *const u8 = cfg.connect_arg
         local account_id: u64 = cfg.account_id
@@ -7888,6 +7912,7 @@ region text
                 ws.login_backdrop    = login_st.active
                 ws.flag_x            = walk_pred.flag_x
                 ws.flag_z            = walk_pred.flag_y
+                ws.login_st          = login_st as *const login_mod.LoginState
                 local p_plane_cur: u8 = 0
                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                     p_plane_cur = nc.local_player.plane
@@ -7899,15 +7924,7 @@ region text
                 resolve_player_anim(&anim_ctrl, player_anim_slot, player_moving, now_ns, &ws)
                 ui_st.fullscreen = 0
                 if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then ui_st.fullscreen = 1 end
-                render_world_frame(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
-                if login_st.active ~= 0 then
-                    local lfb: fb.SwFb
-                    rt_to_swfb(&rt, &lfb)
-                    login_mod.login_draw(&lfb, login_st as *const login_mod.LoginState, bank as *const assets.Rs578AssetBank, ui_st.music_muted, now_ns)
-                    has_pick = false
-                else
-                    has_pick = true
-                end
+                has_pick = render_login_or_world(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
 
                 present_client_frame(&window, &fbs, &pbuf, bank as *const assets.Rs578AssetBank, (cur_w as u64) | ((cur_h as u64) << 32))
             end
