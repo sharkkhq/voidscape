@@ -1224,19 +1224,19 @@ region text
 		local gender: u8 = src[0]
 		if gender > 1 then gender = 0 end
 		local hair: u8 = src[1]
-		if hair > 7 then hair = 0 end
+		if (gender == 0 and hair > 93) or (gender ~= 0 and hair > 131) then hair = 0 end
 		local beard: u8 = src[2]
-		if gender ~= 0 or beard > 5 then
+		if gender ~= 0 or beard > 19 then
 			beard = 0
 		end
 		local torso: u8 = src[3]
-		if torso > 5 then torso = 0 end
+		if (gender == 0 and torso > 13) or (gender ~= 0 and torso > 10) then torso = 0 end
 		local arms: u8 = src[4]
-		if (gender ~= 0 and arms > 4) or arms > 5 then arms = 0 end
+		if (gender == 0 and arms > 11) or (gender ~= 0 and arms > 10) then arms = 0 end
 		local hands: u8 = src[5]
-		if hands > 1 then hands = 0 end
+		if hands > 12 then hands = 0 end
 		local legs: u8 = src[6]
-		if legs > 5 then legs = 0 end
+		if (gender == 0 and legs > 10) or (gender ~= 0 and legs > 15) then legs = 0 end
 		local feet: u8 = src[7]
 		if feet > 1 then feet = 0 end
 		local col_hair: u8 = src[8]

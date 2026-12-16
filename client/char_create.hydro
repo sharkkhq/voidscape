@@ -204,28 +204,24 @@ region text
 		if app.gender > 1 then
 			app.gender = 0
 		end
-		if app.hair_idx > 7 then
+		if (app.gender == 0 and app.hair_idx > 93) or (app.gender == 1 and app.hair_idx > 131) then
 			app.hair_idx = 0
 		end
 		if app.gender == 1 then
 			app.beard_idx = 0
-		elseif app.beard_idx > 5 then
+		elseif app.beard_idx > 19 then
 			app.beard_idx = 0
 		end
-		if app.torso_idx > 5 then
+		if (app.gender == 0 and app.torso_idx > 13) or (app.gender == 1 and app.torso_idx > 10) then
 			app.torso_idx = 0
 		end
-		local max_arms: u8 = 5
-		if app.gender == 1 then
-			max_arms = 4
-		end
-		if app.arms_idx > max_arms then
+		if (app.gender == 0 and app.arms_idx > 11) or (app.gender == 1 and app.arms_idx > 10) then
 			app.arms_idx = 0
 		end
-		if app.hands_idx > 1 then
+		if app.hands_idx > 12 then
 			app.hands_idx = 0
 		end
-		if app.legs_idx > 5 then
+		if (app.gender == 0 and app.legs_idx > 10) or (app.gender == 1 and app.legs_idx > 15) then
 			app.legs_idx = 0
 		end
 		if app.feet_idx > 1 then
@@ -384,7 +380,57 @@ region text
 		end
 	end
 
-	function part_model_id(app: *const CharAppearance, slot: u32): u32
+	function style_count_sc(sc: *const vpak_scene.VpakScene, gender: u8, row: u32): u8
+		if sc ~= (0 as *const vpak_scene.VpakScene) and sc.idk_count > 0 then
+			if row == 1 then
+				if gender == 1 then return 1 end
+				local bc: u32 = vpak_scene.vpak_scene_idk_count(sc, 1)
+				if bc > 0 then return (bc + 1) as u8 end
+			else
+				local bp: u32 = row
+				if gender == 1 then bp += 7 end
+				local c: u32 = vpak_scene.vpak_scene_idk_count(sc, bp)
+				if c > 0 then return c as u8 end
+			end
+		end
+		return style_count(gender, row)
+	end
+
+	function char_sanitize_for_scene(app: *CharAppearance, sc: *const vpak_scene.VpakScene)
+		char_appearance_sanitize(app)
+		local r: u32 = 0
+		while r < 7 do
+			local cnt: u8 = style_count_sc(sc, app.gender, r)
+			if cnt == 0 then cnt = 1 end
+			if style_value(app, r) >= cnt then
+				style_set(app, r, 0)
+			end
+			r += 1
+		end
+	end
+
+	function char_randomize_for_scene(app: *CharAppearance, sc: *const vpak_scene.VpakScene, seed: u64)
+		if app == nil then return end
+		local s: u64 = seed ^ 0x517CC1B727220A95
+		s = lcg_next(s); app.gender = ((s >> 33) % 2) as u8
+		local r: u32 = 0
+		while r < 7 do
+			local cnt: u64 = style_count_sc(sc, app.gender, r) as u64
+			if cnt == 0 then cnt = 1 end
+			s = lcg_next(s)
+			style_set(app, r, ((s >> 33) % cnt) as u8)
+			r += 1
+		end
+		s = lcg_next(s); app.col_hair  = ((s >> 33) % 25) as u8
+		s = lcg_next(s); app.col_torso = ((s >> 33) % 29) as u8
+		s = lcg_next(s); app.col_legs  = ((s >> 33) % 29) as u8
+		s = lcg_next(s); app.col_feet  = ((s >> 33) % 6) as u8
+		s = lcg_next(s); app.col_skin  = ((s >> 33) % 10) as u8
+		app.customized = 1
+		char_sanitize_for_scene(app, sc)
+	end
+
+	function part_model_id_sc(sc: *const vpak_scene.VpakScene, app: *const CharAppearance, slot: u32): u32
 		local idx: u8 = 0
 		if slot == 0 then idx = app.hair_idx
 		elseif slot == 1 then idx = app.beard_idx
@@ -393,6 +439,16 @@ region text
 		elseif slot == 4 then idx = app.hands_idx
 		elseif slot == 5 then idx = app.legs_idx
 		else idx = app.feet_idx end
+		if sc ~= (0 as *const vpak_scene.VpakScene) and sc.idk_count > 0 then
+			if slot == 1 then
+				if app.gender == 1 or idx == 0 then return 0 end
+				return vpak_scene.vpak_scene_idk_model(sc, 1, (idx - 1) as u32)
+			end
+			local bp: u32 = slot
+			if app.gender == 1 then bp += 7 end
+			local mid: u32 = vpak_scene.vpak_scene_idk_model(sc, bp, idx as u32)
+			if mid ~= 0 then return mid end
+		end
 		if app.gender == 1 then
 			return female_model_id(slot, idx)
 		end
@@ -616,7 +672,7 @@ region text
 
 		local a: CharAppearance
 		smem.copy((&a) as *u8, app as *const u8, sizeof(CharAppearance))
-		char_appearance_sanitize(&a)
+		char_sanitize_for_scene(&a, sc as *const vpak_scene.VpakScene)
 
 		local eq: [11]u32
 		local ei0: usize = 0
@@ -660,7 +716,7 @@ region text
 			end
 			local mid: u32 = 0
 			if not skip_part then
-				mid = part_model_id(&a, slot)
+				mid = part_model_id_sc(sc as *const vpak_scene.VpakScene, &a, slot)
 			end
 			if mid ~= 0 then
 				if vpak_scene.vpak_unpack_model(&sc.arc, mid, tmp_m, chunk_buf, SCRATCH_CHUNK_CAP) then
@@ -1137,7 +1193,9 @@ region text
 		else return "Skin" end
 	end
 
-	function draw_style_row(sfb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, app: *const CharAppearance, sx: i32, ry: i32, row: u32)
+	function draw_style_row(sfb: *swfb.SwFb, bank: *const assets.Rs578AssetBank, app: *const CharAppearance, sc: *const vpak_scene.VpakScene, xy_pk: u64, row: u32)
+		local sx: i32 = (xy_pk & 0xFFFFFFFF) as i32
+		local ry: i32 = (xy_pk >> 32) as i32
 		local disabled: bool = (row == 1 and app.gender == 1)
 		local lbl_col: u32 = COL_TEXT_WHITE
 		if disabled then
@@ -1159,7 +1217,7 @@ region text
 			ui_text_centered(sfb, bank, assets.assets_pack_xy(sx + 80, ry), assets.assets_pack_wh(54, 24), "-", COL_TEXT_MUTED)
 		else
 			local cur: u32 = (style_value(app, row) as u32) + 1
-			local cnt: u32 = style_count(app.gender, row) as u32
+			local cnt: u32 = style_count_sc(sc, app.gender, row) as u32
 			local w1: i32 = assets.assets_measure_u32(fp, cur)
 			local ws: i32 = assets.assets_measure_text(fp, " / ")
 			local w2: i32 = assets.assets_measure_u32(fp, cnt)
@@ -1204,7 +1262,7 @@ region text
 
 	// ---- 5. Build 578 Character Creation Modal Draw & Click ----
 
-	export function char_create_draw(sfb: *swfb.SwFb, hud: *const swfb.HudLayout, bank: *const assets.Rs578AssetBank, pv: *const CharPreviewBuf, app: *const CharAppearance)
+	export function char_create_draw(sfb: *swfb.SwFb, hud: *const swfb.HudLayout, bank: *const assets.Rs578AssetBank, pv: *const CharPreviewBuf, app: *const CharAppearance, sc: *const vpak_scene.VpakScene)
 		if sfb == nil or app == nil then
 			return
 		end
@@ -1266,7 +1324,7 @@ region text
 
 		local srow: u32 = 0
 		while srow < 7 do
-			draw_style_row(sfb, bank, app, sx, my0 + 90 + (srow as i32) * 31, srow)
+			draw_style_row(sfb, bank, app, sc, assets.assets_pack_xy(sx, my0 + 90 + (srow as i32) * 31), srow)
 			srow += 1
 		end
 
@@ -1285,11 +1343,11 @@ region text
 		ui_text_bold_centered(sfb, bank, assets.assets_pack_xy(mx0 + 224, my0 + 324), assets.assets_pack_wh(320, 30), "Confirm Look", COL_TEXT_GOLD)
 	end
 
-	export function char_create_click(hud: *const swfb.HudLayout, mouse_xy: u64, pv: *CharPreviewBuf, app: *CharAppearance, now_ns: u64): u32
+	export function char_create_click(hud: *const swfb.HudLayout, mouse_xy: u64, pv: *CharPreviewBuf, app: *CharAppearance, sc: *const vpak_scene.VpakScene, now_ns: u64): u32
 		if app == nil then
 			return CHAR_ACT_NONE
 		end
-		char_appearance_sanitize(app)
+		char_sanitize_for_scene(app, sc)
 		local mx: i32 = (mouse_xy & 0xFFFFFFFF) as i32
 		local my: i32 = (mouse_xy >> 32) as i32
 		local mx0: i32 = modal_origin_x(hud)
@@ -1327,7 +1385,7 @@ region text
 			if app.gender ~= 0 then
 				app.gender = 0
 				app.customized = 1
-				char_appearance_sanitize(app)
+				char_sanitize_for_scene(app, sc)
 				return CHAR_ACT_CHANGED
 			end
 			return CHAR_ACT_NONE
@@ -1335,7 +1393,7 @@ region text
 			if app.gender ~= 1 then
 				app.gender = 1
 				app.customized = 1
-				char_appearance_sanitize(app)
+				char_sanitize_for_scene(app, sc)
 				return CHAR_ACT_CHANGED
 			end
 			return CHAR_ACT_NONE
@@ -1347,15 +1405,15 @@ region text
 		while srow < 7 do
 			local ry: i32 = my0 + 90 + (srow as i32) * 31
 			if not (srow == 1 and app.gender == 1) then
-				local cnt: u8 = style_count(app.gender, srow)
+				local cnt: u8 = style_count_sc(sc, app.gender, srow)
 				local cur: u8 = style_value(app, srow)
 				if pt_in_rect(mx, my, sx + 54, ry, 24, 24) then
-					local nxt: u8 = ((cur + cnt - 1) % cnt) as u8
+					local nxt: u8 = (((cur as u32) + (cnt as u32) - 1) % (cnt as u32)) as u8
 					style_set(app, srow, nxt)
 					app.customized = 1
 					return CHAR_ACT_CHANGED
 				elseif pt_in_rect(mx, my, sx + 136, ry, 24, 24) then
-					local nxt: u8 = ((cur + 1) % cnt) as u8
+					local nxt: u8 = (((cur as u32) + 1) % (cnt as u32)) as u8
 					style_set(app, srow, nxt)
 					app.customized = 1
 					return CHAR_ACT_CHANGED
@@ -1387,11 +1445,11 @@ region text
 
 		// Bottom bar: [ Randomize ] & [ Confirm Look ]
 		if pt_in_rect(mx, my, mx0 + 16, my0 + 324, 192, 30) then
-			char_appearance_randomize(app, now_ns ^ 0x9E3779B97F4A7C15)
+			char_randomize_for_scene(app, sc, now_ns ^ 0x9E3779B97F4A7C15)
 			return CHAR_ACT_CHANGED
 		elseif pt_in_rect(mx, my, mx0 + 224, my0 + 324, 320, 30) then
 			app.customized = 1
-			char_appearance_sanitize(app)
+			char_sanitize_for_scene(app, sc)
 			return CHAR_ACT_CONFIRM
 		end
 

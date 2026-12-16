@@ -4330,7 +4330,7 @@ region text
             local hud: fb.HudLayout
             fb.compute_hud_layout(rt.width, rt.height, 256, &hud)
             if ws.ui_state.modal_kind == uiviews.MODAL_CHAR_CREATE then
-                char_mod.char_create_draw(&sfb, &hud, ws.assets, ws.char_preview, ws.char_app)
+                char_mod.char_create_draw(&sfb, &hud, ws.assets, ws.char_preview, ws.char_app, ws.vsc)
             else
                 uiviews.ui_draw_modal(&sfb, &hud, nc, ws.assets, ws.ui_state)
                 if ws.ui_state.modal_kind == uiviews.MODAL_DIALOGUE and ws.talk_head ~= (0 as *const TalkHeadBuf) then
@@ -7324,7 +7324,7 @@ region text
                         elseif ui_st.modal_kind ~= uiviews.MODAL_NONE then
                             fb.compute_hud_layout(cur_w, cur_h, 256, &hud)
                             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
-                                local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, now_ns)
+                                local cc_act: u32 = char_mod.char_create_click(&hud, fb.pack_cursor(ev.a, ev.b), &char_preview, &char_app, vsc as *const vpak_scene.VpakScene, now_ns)
                                 if cc_act == char_mod.CHAR_ACT_CONFIRM or cc_act == char_mod.CHAR_ACT_CANCEL then
                                     char_preview._pad[0] = 0
                                 end

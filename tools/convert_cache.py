@@ -46,6 +46,7 @@ RPAK_TYPE_VSKIN = 30
 RPAK_TYPE_LOC_ANIMS = 31
 RPAK_TYPE_NPC_DEFS = 32
 RPAK_TYPE_ITEM_DEFS = 33
+RPAK_TYPE_IDK = 34
 
 NPC_MODEL_ID_BASE = 910000
 ITEM_MODEL_ID_BASE = 920000
@@ -208,7 +209,7 @@ RPAK_ANIM_MAGIC_SKEL = 0x534B454C  # "SKEL" little-endian
 RS578_MAX_VERTS = 4096
 RS578_MAX_FACES = 4096
 LOC_ANIM_MAX_VERTS = 1024
-PIPELINE_SCHEMA_VER = "b578-v1-sorted-locanims"
+PIPELINE_SCHEMA_VER = "b578-v2-full-idk-login744"
 
 PLAYER_PART_IDS = (230, 249, 292, 151, 176, 40250, 181)
 GOBLIN_PART_IDS = (24458, 24482, 24431, 24472, 24441, 24448)
@@ -467,6 +468,16 @@ BUILD1_SPRITES: Tuple[Tuple[int, int], ...] = (
     (170, 0), (821, 0), (822, 0),
     # Build 578 Interface 499 (Skill Guide) parchment [X] close + CS2 Script 23 scrollbar
     (541, 0), (793, 0), (794, 0), (795, 0), (796, 0), (797, 0), (798, 0),
+    # Build 578 Interface 744 (Login Screen) authentic original sprites (backdrop, logo, carved stone box, pillars, inputs, buttons, checkboxes, audio)
+    (1407, 0), (498, 0), (1561, 0), (1393, 0), (1537, 0), (1395, 0), (1394, 0),
+    (884, 0), (1397, 0), (1398, 0), (1808, 0), (1809, 0), (1810, 0), (1811, 0),
+    (1717, 0), (1718, 0), (1252, 0), (1253, 0), (1254, 0), (1255, 0), (1257, 0), (1258, 0),
+)
+
+LOGIN_744_SPRITES: Tuple[Tuple[int, int], ...] = (
+    (1407, 0), (498, 0), (1561, 0), (1393, 0), (1537, 0), (1395, 0), (1394, 0),
+    (884, 0), (1397, 0), (1398, 0), (1808, 0), (1809, 0), (1810, 0), (1811, 0),
+    (1717, 0), (1718, 0), (1252, 0), (1253, 0), (1254, 0), (1255, 0), (1257, 0), (1258, 0),
 )
 
 BUILD1_FONTS = (494, 495, 496, 497)
@@ -1932,7 +1943,7 @@ def enhance_head_eyes(
             cy = (vy[a] + vy[b] + vy[c]) / 3.0
             if cy < -155.0:
                 eye_tris.append(fi)
-    if not eye_tris:
+    if not eye_tris or len(eye_tris) > 8:
         return
     sides: Dict[str, List[int]] = {"L": [], "R": []}
     for fi in eye_tris:
@@ -2841,6 +2852,21 @@ class RpakBuilder:
         nhash = _fnv1a64(name.encode("utf-8")) if name else 0
         self._chunks.append((chunk_type, chunk_id, raw, comp, c32, nhash))
 
+    def put_chunk_replace(self, chunk_type: int, chunk_id: int, raw: bytes, name: str = "") -> None:
+        key = (chunk_type, chunk_id)
+        if key in self._seen:
+            self._chunks = [c for c in self._chunks if (c[0], c[1]) != key]
+            self._seen.remove(key)
+        self.add_chunk(chunk_type, chunk_id, raw, name)
+
+    def add_precompressed_chunk(self, chunk_type: int, chunk_id: int, raw_len: int, comp: bytes, c32: int, nhash: int) -> None:
+        key = (chunk_type, chunk_id)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        # Store raw_len sentinel bytes-like length via placeholder; build() only needs len(raw)
+        self._chunks.append((chunk_type, chunk_id, raw_len, comp, c32, nhash))  # type: ignore[arg-type]
+
     def chunk_counts_by_type(self) -> Dict[int, int]:
         counts: Dict[int, int] = {}
         for ctype, *_ in self._chunks:
@@ -2859,6 +2885,7 @@ class RpakBuilder:
         cur_off = data_offset
 
         for ctype, cid, raw, comp, c32, nhash in chunks:
+            raw_len = raw if isinstance(raw, int) else len(raw)
             toc_parts.append(struct.pack(
                 "<HHIQIIIIQQ",
                 ctype,
@@ -2866,7 +2893,7 @@ class RpakBuilder:
                 cid,
                 cur_off,
                 len(comp),
-                len(raw),
+                raw_len,
                 c32,
                 0,
                 nhash,
@@ -3861,6 +3888,13 @@ def _pack_regions_and_scenery(
             | set(IDENTIKIT_SINGLE_MODEL_IDS)
             | set(IDENTIKIT_MERGED_MODELS.keys())
         )
+        idk_blob_c, idk_models_c, idk_vskin_c, idk_heads_c = build_identikit_assets(cache_dir)
+        for ivid, ispec in idk_models_c.items():
+            models_to_pack[ivid] = ispec
+        vskin_model_ids |= idk_vskin_c
+        IDENTIKIT_HEAD_MODEL_IDS.update(idk_heads_c)
+        if idk_blob_c:
+            pak.put_chunk_replace(RPAK_TYPE_IDK, 0, idk_blob_c, "identikit_catalog")
 
         # Pack Build 578 World NPC 3D models & RPAK_TYPE_NPC_DEFS (32) catalog
         ref18_p = os.path.join(cache_dir, "255", "18.dat")
@@ -4380,6 +4414,195 @@ def _pack_regions_and_scenery(
     return kahlua_summaries, packed_models, skipped_models, len(loc_anims)
 
 
+def parse_identikits(cache_dir: str) -> List[Dict[str, Any]]:
+    """Parse ALL Build 578 IdentiKit definitions from idx 2, archive 3."""
+    ref2_p = os.path.join(cache_dir, "255", "2.dat")
+    arch3_p = os.path.join(cache_dir, "2", "3.dat")
+    if not os.path.exists(ref2_p) or not os.path.exists(arch3_p):
+        return []
+    _, _, fids2 = parse_ref_table(js5_decompress(open(ref2_p, "rb").read()))
+    if 3 not in fids2:
+        return []
+    files = unpack_js5_archive(js5_decompress(open(arch3_p, "rb").read()), fids2[3])
+    out: List[Dict[str, Any]] = []
+    for idk_id in sorted(files.keys()):
+        b = files[idk_id]
+        pos = 0
+        bp = -1
+        models: List[int] = []
+        recols: List[Tuple[int, int]] = []
+        retex: List[Tuple[int, int]] = []
+        non_sel = False
+        while pos < len(b):
+            op = b[pos]
+            pos += 1
+            if op == 0:
+                break
+            elif op == 1:
+                bp = b[pos]; pos += 1
+            elif op == 2:
+                cnt = b[pos]; pos += 1
+                for _ in range(cnt):
+                    models.append(struct.unpack_from(">H", b, pos)[0]); pos += 2
+            elif op == 3:
+                non_sel = True
+            elif op == 40:
+                cnt = b[pos]; pos += 1
+                for _ in range(cnt):
+                    s, d = struct.unpack_from(">HH", b, pos); pos += 4
+                    recols.append((s, d))
+            elif op == 41:
+                cnt = b[pos]; pos += 1
+                for _ in range(cnt):
+                    s, d = struct.unpack_from(">HH", b, pos); pos += 4
+                    retex.append((s, d))
+            elif 60 <= op < 70:
+                pos += 2  # headModel[op - 60]
+        if not non_sel and 0 <= bp <= 13 and models:
+            out.append({
+                "id": idk_id,
+                "bp": bp,
+                "models": tuple(models),
+                "recol": tuple(recols),
+                "retex": tuple(retex),
+            })
+    return out
+
+
+def build_identikit_assets(cache_dir: str) -> Tuple[bytes, Dict[int, tuple], Set[int], Set[int]]:
+    """Builds RPAK_TYPE_IDK (34) binary catalog + model specs for all 350 selectable Build 578 IdentiKits."""
+    kits = parse_identikits(cache_dir)
+    if not kits:
+        return b"", {}, set(), set()
+
+    # Deterministic virtual IDs for multi-part male torsos (preserving 900101..900103!)
+    merged_map: Dict[Tuple[int, ...], int] = {
+        (292, 322): 900101,
+        (292, 326): 900102,
+        (292, 320): 900103,
+        (292, 327): 900104,
+        (292, 324): 900105,
+    }
+    next_merged_vid = 900106
+
+    extra_models: Dict[int, tuple] = {}
+    extra_vskin: Set[int] = set()
+    extra_heads: Set[int] = set()
+    slot_counts = [0] * 14
+    records: List[Tuple[int, int, int, int]] = []  # (bp, idk_id, flags, model_id)
+
+    for k in sorted(kits, key=lambda x: (x["bp"], x["id"])):
+        bp = k["bp"]
+        idk_id = k["id"]
+        mids = k["models"]
+        recol = k["recol"]
+        retex = k["retex"]
+        flags = 1 if (recol or retex) else 0
+        if len(mids) == 1 and not recol and not retex:
+            vid = mids[0]
+        elif not recol and not retex:
+            if mids not in merged_map:
+                merged_map[mids] = next_merged_vid
+                next_merged_vid += 1
+            vid = merged_map[mids]
+        else:
+            vid = 900200 + idk_id
+        extra_models[vid] = (mids, recol, retex, False, (128, 128, 128), (0, 0, 0), False)
+        extra_vskin.add(vid)
+        if bp in (0, 7):
+            for m in mids:
+                extra_heads.add(m)
+        slot_counts[bp] += 1
+        records.append((bp, idk_id, flags, vid))
+
+    # Binary RPAK_TYPE_IDK (34) chunk: 24B header ("IDK1") + N * 8B records
+    header = struct.pack("<IHHI", 0x314B4449, 1, len(records), 0)[:8]
+    header += bytes(slot_counts) + b"\x00\x00"
+    assert len(header) == 24
+    body = b"".join(struct.pack("<HBBI", idk_id, bp, flags, vid) for (bp, idk_id, flags, vid) in records)
+    return header + body, extra_models, extra_vskin, extra_heads
+
+
+def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
+    """Preserves all existing decrypted regions/models/sprites from base_rpak_path and merges in
+    all 350 Build 578 IdentiKit models + VSKINs + RPAK_TYPE_IDK(34) + all Interface 744 Login Screen sprites."""
+    t0 = time.monotonic()
+    base_data = open(base_rpak_path, "rb").read()
+    magic, ver, flags, count, toc_off, total_bytes, _tick, _root = struct.unpack_from("<IHHIIQQ32s", base_data, 0)
+    if magic != RPAK_MAGIC or total_bytes != len(base_data):
+        raise ValueError(f"invalid base .rpak header in {base_rpak_path}")
+
+    pak = RpakBuilder()
+    for i in range(count):
+        ctype, _cflags, cid, data_off, comp_sz, raw_sz, c32, _r0, nhash, _r1 = struct.unpack_from(
+            "<HHIQIIIIQQ", base_data, toc_off + i * RPAK_TOC_ENTRY_SIZE
+        )
+        comp = base_data[data_off : data_off + comp_sz]
+        pak.add_precompressed_chunk(ctype, cid, raw_sz, comp, c32, nhash)
+
+    # 1. Pack all 350 Build 578 IdentiKits + RPAK_TYPE_IDK(34)
+    idk_blob, extra_models, extra_vskin, extra_heads = build_identikit_assets(cache_dir)
+    mat_hsl, mat_low_detail, _mat_alpha = load_materials(cache_dir)
+    raw_model_cache: Dict[int, Optional[bytes]] = {}
+
+    def get_raw_m(mid: int) -> Optional[bytes]:
+        if mid not in raw_model_cache:
+            mp = os.path.join(cache_dir, "7", f"{mid}.dat")
+            raw_model_cache[mid] = js5_decompress(open(mp, "rb").read()) if os.path.exists(mp) else None
+        return raw_model_cache[mid]
+
+    packed_idk_models = 0
+    for vid, spec in sorted(extra_models.items()):
+        base_mids, recol_t, retex_t, mirror, scale_t, offset_t, z_mirror = spec
+        decoded_parts = []
+        for mid in base_mids:
+            rm = get_raw_m(mid)
+            if rm is None:
+                continue
+            part = decode_model_parts(
+                rm, recolors=recol_t, retex=retex_t, mat_hsl=mat_hsl, mat_low_detail=mat_low_detail,
+                mirror=mirror, scale=scale_t, offset=offset_t, z_mirror=z_mirror,
+            )
+            if part is not None:
+                if mid in extra_heads or mid in IDENTIKIT_HEAD_MODEL_IDS:
+                    enhance_head_eyes(*part)
+                decoded_parts.append(part)
+        if not decoded_parts:
+            continue
+        if len(decoded_parts) > 1:
+            vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = merge_model_parts(decoded_parts)
+        else:
+            vx, vy, vz, fa, fb, fc_arr, face_argb, vgroups = decoded_parts[0]
+        mblob = pack_model_parts(vid, vx, vy, vz, fa, fb, fc_arr, face_argb)
+        pak.put_chunk_replace(RPAK_TYPE_MODEL, vid, mblob, f"idk_model_{vid}")
+        if vid in extra_vskin:
+            vblob = pack_vskin_chunk(vgroups)
+            pak.put_chunk_replace(RPAK_TYPE_VSKIN, vid, vblob, f"idk_vskin_{vid}")
+        packed_idk_models += 1
+
+    if idk_blob:
+        pak.put_chunk_replace(RPAK_TYPE_IDK, 0, idk_blob, "identikit_catalog")
+
+    # 2. Pack all 22 authentic Build 578 Interface 744 Login Screen sprites
+    packed_login_sprites = 0
+    for sid, frame_idx in LOGIN_744_SPRITES:
+        sp_path = os.path.join(cache_dir, "8", f"{sid}.dat")
+        if not os.path.exists(sp_path):
+            continue
+        sblob = decode_sprite_chunk(js5_decompress(open(sp_path, "rb").read()), frame_idx)
+        if sblob is not None:
+            pak.put_chunk_replace(RPAK_TYPE_SPRITE, (sid << 8) | frame_idx, sblob, f"sprite_{sid}_{frame_idx}")
+            packed_login_sprites += 1
+
+    archive = pak.build()
+    _atomic_write_bytes(out_path, archive)
+    elapsed = time.monotonic() - t0
+    print(
+        f"[ok] augmented {out_path} ({len(archive):,} bytes) from {base_rpak_path} in {elapsed:.2f}s | "
+        f"idk_models={packed_idk_models}, login744_sprites={packed_login_sprites}"
+    )
+
+
 def convert_cache(
     cache_dir: str,
     xteas_path: str,
@@ -4422,6 +4645,9 @@ def convert_cache(
         RPAK_TYPE_ANIM_BASE: "ANIM_BASE(29)",
         RPAK_TYPE_VSKIN: "VSKIN(30)",
         RPAK_TYPE_LOC_ANIMS: "LOC_ANIMS(31)",
+        RPAK_TYPE_NPC_DEFS: "NPC_DEFS(32)",
+        RPAK_TYPE_ITEM_DEFS: "ITEM_DEFS(33)",
+        RPAK_TYPE_IDK: "IDK(34)",
     }
     for t in sorted(counts.keys()):
         print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")
@@ -4710,6 +4936,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--inventory", action="store_true", help="Audit cache indices + XTEAs and print inventory summary")
     ap.add_argument("--inventory-json", default=None, help="Optional JSON output path for --inventory")
     ap.add_argument("--export-defs", default=None, help="Export Build 578 items_578.toml, npcs_578.toml & region Lua tables")
+    ap.add_argument("--augment-rpak", default=None, help="Base .rpak to preserve while merging full Build 578 IdentiKit & Login 744 sprites from --cache")
     args = ap.parse_args(argv)
 
     cfg: Dict[str, Any] = {}
@@ -4725,6 +4952,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 1. --inventory mode
     if args.inventory:
         run_inventory(cache_dir, xteas_path, args.inventory_json)
+        return 0
+
+    # 1b. --augment-rpak mode
+    if args.augment_rpak:
+        out_path = args.out or "build/voidscape-assets.rpak"
+        augment_rpak(args.augment_rpak, cache_dir, out_path)
         return 0
 
     # Resolve preset if specified

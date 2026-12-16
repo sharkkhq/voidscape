@@ -245,6 +245,13 @@ export struct VpakScene
 	remote_csrs_alloc:     usize
 	remote_valid_mask:     u16
 	_rm_pad:               [6]u8
+	// Dynamic Build 578 IdentiKit Catalog (RPAK_TYPE_IDK = 34, 350 selectable parts)
+	idk_raw:               *u8
+	idk_alloc:             usize
+	idk_count:             u16
+	idk_slot_cnt:          [14]u8
+	idk_slot_off:          [14]u16
+	_idk_pad:              [4]u8
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1146,6 +1153,34 @@ region text
 		_stone_ok = load_big_sprite(&sc.arc, 2204, 0, &sc.sp_xp_pill)
 		sc.vscratch = vm.alloc_rw(20480)
 
+		// Load optional Build 578 full IdentiKit catalog (RPAK_TYPE_IDK = 34, chunk_id = 0)
+		local idk_alloc: usize = 16384
+		local idk_mem: *u8 = vm.alloc_rw(idk_alloc)
+		if idk_mem ~= (0 as *u8) then
+			local got_i: isize = vpak.vpak_extract_chunk(&sc.arc, rpak.RPAK_TYPE_IDK, 0, idk_mem, idk_alloc)
+			if got_i >= 24 and rd_le32(idk_mem as *const u8, 0) == 0x314B4449 then
+				local icnt: u16 = rd_le16(idk_mem as *const u8, 6)
+				if 24 + (icnt as usize) * 8 <= (got_i as usize) then
+					sc.idk_raw = idk_mem
+					sc.idk_alloc = idk_alloc
+					sc.idk_count = icnt
+					local cur_off: u16 = 0
+					local bp_i: usize = 0
+					while bp_i < 14 do
+						local c_bp: u8 = idk_mem[8 + bp_i]
+						sc.idk_slot_cnt[bp_i] = c_bp
+						sc.idk_slot_off[bp_i] = cur_off
+						cur_off += c_bp as u16
+						bp_i += 1
+					end
+				else
+					vm.free(idk_mem, idk_alloc)
+				end
+			else
+				vm.free(idk_mem, idk_alloc)
+			end
+		end
+
 		// Load Build 578 skeletal animations (RPAK_TYPE_ANIM = 28) & merged actor base models (optional)
 		local anim_scratch: *u8 = vm.alloc_rw(VPAK_SCRATCH_BYTES)
 		if anim_scratch ~= (0 as *u8) then
@@ -1240,6 +1275,36 @@ region text
 	end
 
 	// Frees all region buffers, chrome sprites, LocDefs, and the archive backing memory.
+	// Exports for Build 578 IdentiKit catalog queries & external sprite loading (Login Screen Interface 744)
+	export function vpak_scene_idk_count(sc: *const VpakScene, bp: u32): u32
+		if sc == (0 as *const VpakScene) or sc.idk_count == 0 or bp >= 14 then
+			return 0
+		end
+		return sc.idk_slot_cnt[bp as usize] as u32
+	end
+
+	export function vpak_scene_idk_model(sc: *const VpakScene, bp: u32, idx: u32): u32
+		if sc == (0 as *const VpakScene) or sc.idk_raw == (0 as *u8) or sc.idk_count == 0 or bp >= 14 then
+			return 0
+		end
+		local cnt: u32 = sc.idk_slot_cnt[bp as usize] as u32
+		if idx >= cnt then return 0 end
+		local rec_i: usize = (sc.idk_slot_off[bp as usize] as usize) + (idx as usize)
+		if rec_i >= (sc.idk_count as usize) then return 0 end
+		return rd_le32(sc.idk_raw as *const u8, 24 + rec_i * 8 + 4)
+	end
+
+	export function vpak_scene_load_sprite(sc: *const VpakScene, sprite_id: u32, frame_idx: u32, out_sp: *VpakBigSprite): bool
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or out_sp == (0 as *VpakBigSprite) then
+			return false
+		end
+		return load_big_sprite(&sc.arc, sprite_id, frame_idx, out_sp)
+	end
+
+	export function vpak_scene_free_sprite(sp: *VpakBigSprite)
+		free_big_sprite(sp)
+	end
+
 	// Lazily allocates the 16-PID remote player mesh & skeletal CSR pool (zero overhead in solo/offline sessions).
 	export function vpak_scene_ensure_remote_pool(sc: *VpakScene): bool
 		if sc == (0 as *VpakScene) then return false end
@@ -1392,6 +1457,12 @@ region text
 		sc.remote_csrs = 0 as *skel.SkelMeshCsr
 		sc.remote_csrs_alloc = 0
 		sc.remote_valid_mask = 0
+		if sc.idk_raw ~= (0 as *u8) and sc.idk_alloc > 0 then
+			vm.free(sc.idk_raw, sc.idk_alloc)
+		end
+		sc.idk_raw = 0 as *u8
+		sc.idk_alloc = 0
+		sc.idk_count = 0
 		vpak.vpak_close(&sc.arc)
 		smem.zero(sc as *u8, sizeof(VpakScene))
 	end
