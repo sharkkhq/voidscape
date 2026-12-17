@@ -8181,7 +8181,8 @@ region text
             audio_host = audio_mem as *audio_mod.AudioHost
             sfx_tone = ((audio_mem as u64) + 4096) as *i16
             synth_sfx_tone(sfx_tone, 256)
-            if audio_mod.audio_host_open(audio_host, true) then
+            if audio_mod.audio_host_open(audio_host, false) then
+                audio_mod.audio_host_unlock_track(audio_host, 16) // Scape Main (2009)
                 audio_mod.audio_host_unlock_track(audio_host, 76) // Lumbridge: Harmony
             else
                 vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
@@ -8972,11 +8973,7 @@ region text
                 if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
                     mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
                 end
-                local ablk: u32 = 0
-                while ablk < 3 do
-                    audio_mod.audio_host_pump_block(audio_host, audio_mod.AUDIO_BLOCK_FRAMES)
-                    ablk = ablk + 1
-                end
+                audio_mod.audio_host_pump_frame(audio_host)
             end
 
             tick = tick + 1

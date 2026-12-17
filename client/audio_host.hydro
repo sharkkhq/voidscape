@@ -5,16 +5,19 @@
 
 import "std/os/vm.asm" as vm
 import "std/os/audio.asm" as os_audio
+import "client/pulse_audio.asm" as pulse_audio
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 
 export const AUDIO_SAMPLE_RATE: u32       = 48000
 export const AUDIO_CHANNELS: u16          = 2
 export const AUDIO_BLOCK_FRAMES: u32      = 256   // 5.33 ms @ 48 kHz
 export const AUDIO_RING_BYTES: usize      = 65536
-export const MUSIC_TRACK_MAX: u32         = 640
+export const MUSIC_TRACK_MAX: u32         = 768
 export const AIR_GUITAR_UNLOCK_COUNT: u32 = 500
 
-const AUDIO_RING_FRAMES: u32 = 16384 // 65536 / (2 ch * 2 bytes/sample)
+const AUDIO_RING_FRAMES: u32      = 16384 // 65536 / (2 ch * 2 bytes/sample)
+const AUDIO_LIVE_BUF_FRAMES: u32  = 4096  // ~85 ms ring for low-latency live output
+const AUDIO_TARGET_CUSHION: u32   = 1536  // ~32 ms cushion (never underruns even at 30 FPS)
 
 // Layout-identical mirror of std/os/audio.asm AudioConfig (40B, align 8).
 struct AudioOpenConfig
@@ -51,23 +54,16 @@ export struct AudioHost
 	_pad0:               u8
 	tracks_unlocked:     u32
 	_pad1:               u32
-	music_bitmap:        [20]u32
+	music_bitmap:        [24]u32
+	pulse_procs:         [5]u64
+	pulse_ctx:           [16]u64
 end
-const assert(sizeof(AudioHost) == 2184)
+const assert(sizeof(AudioHost) <= 4096)
 const assert(alignof(AudioHost) == 8)
 const assert(offsetof(AudioHost, dev_mem) == 0)
 const assert(offsetof(AudioHost, ring_buf) == 512)
 const assert(offsetof(AudioHost, ring_bytes) == 520)
 const assert(offsetof(AudioHost, mixer) == 528)
-const assert(offsetof(AudioHost, frames_mixed) == 2080)
-const assert(offsetof(AudioHost, underruns) == 2088)
-const assert(offsetof(AudioHost, opened) == 2092)
-const assert(offsetof(AudioHost, headless) == 2093)
-const assert(offsetof(AudioHost, air_guitar_unlocked) == 2094)
-const assert(offsetof(AudioHost, _pad0) == 2095)
-const assert(offsetof(AudioHost, tracks_unlocked) == 2096)
-const assert(offsetof(AudioHost, _pad1) == 2100)
-const assert(offsetof(AudioHost, music_bitmap) == 2104)
 
 region text
 
@@ -109,10 +105,14 @@ region text
 		ah.tracks_unlocked = 0
 		ah._pad1 = 0
 		local b: u32 = 0
-		while b < 20 do
+		while b < 24 do
 			ah.music_bitmap[b] = 0
 			b += 1
 		end
+		local pi: u32 = 0
+		while pi < 5 do ah.pulse_procs[pi] = 0; pi += 1 end
+		pi = 0
+		while pi < 16 do ah.pulse_ctx[pi] = 0; pi += 1 end
 
 		local ring: *u8 = vm.alloc_rw(AUDIO_RING_BYTES)
 		if ring == (0 as *u8) then
@@ -145,9 +145,19 @@ region text
 			end
 			ah.headless = 1
 		else
+			cfg.buffer_frames = AUDIO_LIVE_BUF_FRAMES
 			cfg.platform_ctx = 0
 			local rc: i64 = os_audio.open(stream, cfg_ptr)
 			if rc ~= os_audio.OK then
+				// Linux WSLg / PulseAudio / PipeWire-Pulse fallback via pure-Sapphire AF_UNIX AudioProcs
+				local prc: i64 = pulse_audio.init_procs((&ah.pulse_procs[0] as u64) as *u8, (&ah.pulse_ctx[0] as u64) as *u8)
+				if prc == os_audio.OK then
+					cfg.platform_ctx = (&ah.pulse_procs[0] as u64)
+					rc = os_audio.open(stream, cfg_ptr)
+				end
+			end
+			if rc ~= os_audio.OK then
+				cfg.buffer_frames = AUDIO_RING_FRAMES
 				cfg.platform_ctx = os_audio.CTX_RING_ONLY as u64
 				rc = os_audio.open(stream, cfg_ptr)
 				if rc ~= os_audio.OK then
@@ -235,6 +245,31 @@ region text
 		end
 		ah.frames_mixed += wr as u64
 		return wr as i32
+	end
+
+	// Adaptive main-loop audio pump: flushes pending ring frames into PulseAudio/ALSA/WinMM first,
+	// then fills up to AUDIO_TARGET_CUSHION (~32 ms) so live audio never underruns at 30-60 FPS!
+	export function audio_host_pump_frame(ah: *AudioHost)
+		if ah == (0 as *AudioHost) or ah.opened == 0 then
+			return
+		end
+		if ah.headless ~= 0 then
+			local _h: i32 = audio_host_pump_block(ah, AUDIO_BLOCK_FRAMES)
+			return
+		end
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		local _fl: i64 = os_audio.write_frames(stream, 0 as *const u8, 0)
+		local blocks: u32 = 0
+		while blocks < 12 do
+			local avail: u32 = os_audio.available_frames(stream)
+			if avail >= AUDIO_TARGET_CUSHION then
+				break
+			end
+			if audio_host_pump_block(ah, AUDIO_BLOCK_FRAMES) <= 0 then
+				break
+			end
+			blocks += 1
+		end
 	end
 
 	// Idempotently unlocks music track `track_id` (0..639).

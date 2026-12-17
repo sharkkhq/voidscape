@@ -56,7 +56,7 @@ $(GEN_DIR)/render/bf_render.hydro.asm: render/bf_shaders.asm $(GEN_DIR)/render/c
 $(GEN_DIR)/render/bf_mesh.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/common/vpak_loader.hydro.asm $(GEN_DIR)/render/skel_anim.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/client/vpak_scene.hydro.asm $(GEN_DIR)/render/bf_render.hydro.asm
 $(GEN_DIR)/tests/test_bifrost_core.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/bf_render.hydro.asm
 $(GEN_DIR)/tests/test_bifrost_world.hydro.asm: $(GEN_DIR)/render/camera.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/client/cache_assets.hydro.asm $(GEN_DIR)/client/vpak_scene.hydro.asm $(GEN_DIR)/render/bf_render.hydro.asm $(GEN_DIR)/render/bf_mesh.hydro.asm
-$(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm
+$(GEN_DIR)/client/audio_host.hydro.asm: $(GEN_DIR)/audio/mixer.hydro.asm client/pulse_audio.asm
 $(GEN_DIR)/client/net_client.hydro.asm: $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/net/sync.hydro.asm
 $(GEN_DIR)/client/walk_pred.hydro.asm: $(GEN_DIR)/engine/world/collision.hydro.asm $(GEN_DIR)/engine/world/pathfind.hydro.asm $(GEN_DIR)/net/proto.hydro.asm $(GEN_DIR)/client/net_client.hydro.asm
 $(GEN_DIR)/client/cache_assets.hydro.asm: $(GEN_DIR)/common/rs578_cache.hydro.asm $(GEN_DIR)/render/raster3d.hydro.asm $(GEN_DIR)/render/sw_fb.hydro.asm $(GEN_DIR)/render/terrain.hydro.asm

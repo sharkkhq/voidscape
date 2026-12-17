@@ -11,6 +11,7 @@ import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/os/net.asm" as osnet
 import "std/os/audio.asm" as os_audio
+import "client/pulse_audio.asm" as pulse_audio
 import "std/mem.asm" as mem
 import "std/str.asm" as sstr
 import "std/hash/crc32.asm" as crc32
@@ -133,6 +134,7 @@ mach_hdr:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
+	emit pulse_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -291,7 +293,9 @@ _start:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
+	emit pulse_audio.text
 	emit os_audio.rodata
+	emit pulse_audio.rodata
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -387,6 +391,7 @@ _start:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
+	emit pulse_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text

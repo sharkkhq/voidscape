@@ -7,6 +7,11 @@ export const MIXER_MAX_VOICES: u32 = 32
 export const SFX_MAX_TILE_DIST: u32 = 15
 export const GAIN_UNITY_Q15: u16 = 32768
 export const STEP_UNITY_Q16: u32 = 65536
+export const STEP_22050_AT_48000_Q16: u32 = 30106 // (22050 * 65536) / 48000
+
+export const AUDIO_BUS_SFX:   u8 = 0
+export const AUDIO_BUS_AREA:  u8 = 1
+export const AUDIO_BUS_MUSIC: u8 = 2
 
 export struct AudioVoice
 	pcm_i16:       *const i16
@@ -18,7 +23,7 @@ export struct AudioVoice
 	active:        u8
 	looping:       u8
 	spatial:       u8
-	_pad:          u8
+	bus:           u8
 	src_x:         i32
 	src_y:         i32
 	base_gain_q15: u16
@@ -35,7 +40,7 @@ const assert(offsetof(AudioVoice, gain_r_q15) == 30)
 const assert(offsetof(AudioVoice, active) == 32)
 const assert(offsetof(AudioVoice, looping) == 33)
 const assert(offsetof(AudioVoice, spatial) == 34)
-const assert(offsetof(AudioVoice, _pad) == 35)
+const assert(offsetof(AudioVoice, bus) == 35)
 const assert(offsetof(AudioVoice, src_x) == 36)
 const assert(offsetof(AudioVoice, src_y) == 40)
 const assert(offsetof(AudioVoice, base_gain_q15) == 44)
@@ -47,7 +52,7 @@ export struct AudioMixer
 	master_q15: u16
 	sfx_q15:    u16
 	music_q15:  u16
-	_pad:       u16
+	area_q15:   u16
 	voices:     [32]AudioVoice
 end
 const assert(sizeof(AudioMixer) == 1552)
@@ -57,7 +62,7 @@ const assert(offsetof(AudioMixer, listener_y) == 4)
 const assert(offsetof(AudioMixer, master_q15) == 8)
 const assert(offsetof(AudioMixer, sfx_q15) == 10)
 const assert(offsetof(AudioMixer, music_q15) == 12)
-const assert(offsetof(AudioMixer, _pad) == 14)
+const assert(offsetof(AudioMixer, area_q15) == 14)
 const assert(offsetof(AudioMixer, voices) == 16)
 
 region text
@@ -138,7 +143,7 @@ region text
 		m.master_q15 = GAIN_UNITY_Q15
 		m.sfx_q15 = GAIN_UNITY_Q15
 		m.music_q15 = GAIN_UNITY_Q15
-		m._pad = 0
+		m.area_q15 = GAIN_UNITY_Q15
 		local i: u32 = 0
 		while i < MIXER_MAX_VOICES do
 			m.voices[i].pcm_i16 = 0 as *const i16
@@ -150,7 +155,7 @@ region text
 			m.voices[i].active = 0
 			m.voices[i].looping = 0
 			m.voices[i].spatial = 0
-			m.voices[i]._pad = 0
+			m.voices[i].bus = AUDIO_BUS_SFX
 			m.voices[i].src_x = 0
 			m.voices[i].src_y = 0
 			m.voices[i].base_gain_q15 = 0
@@ -189,7 +194,7 @@ region text
 				local lr: [2]u32
 				local dx: i32 = clamp_diff_i32(sx, m.listener_x)
 				local dy: i32 = clamp_diff_i32(sy, m.listener_y)
-				mixer_calc_spatial_gains(dx, dy, m.sfx_q15 as u32, &lr[0])
+				mixer_calc_spatial_gains(dx, dy, GAIN_UNITY_Q15 as u32, &lr[0])
 
 				m.voices[i].pcm_i16 = pcm
 				m.voices[i].sample_count = count
@@ -200,10 +205,10 @@ region text
 				m.voices[i].active = 1
 				m.voices[i].looping = 0
 				m.voices[i].spatial = 1
-				m.voices[i]._pad = 0
+				m.voices[i].bus = AUDIO_BUS_SFX
 				m.voices[i].src_x = sx
 				m.voices[i].src_y = sy
-				m.voices[i].base_gain_q15 = m.sfx_q15
+				m.voices[i].base_gain_q15 = GAIN_UNITY_Q15
 				m.voices[i]._pad2 = 0
 				return i as i32
 			end
@@ -212,8 +217,59 @@ region text
 		return -1
 	end
 
+	// Plays a mono PCM sample at custom step_q16 (e.g. STEP_22050_AT_48000_Q16 = 30106) on a bus (SFX / AREA / MUSIC).
+	// xy_flags: bits [0..15]=src_x (i16), [16..31]=src_y (i16), [32]=spatial, [33]=looping, [34..35]=bus
+	export function mixer_play_voice_ex(m: *AudioMixer, pcm_i16: *const i16, sample_count: u32, step_q16: u32, xy_flags: u64): i32
+		if m == (0 as *AudioMixer) or pcm_i16 == (0 as *const i16) or sample_count == 0 then
+			return -1
+		end
+		local slot: i32 = -1
+		local i: u32 = 0
+		while i < MIXER_MAX_VOICES do
+			if m.voices[i].active == 0 then
+				slot = i as i32
+				break
+			end
+			i += 1
+		end
+		if slot < 0 then
+			return -1
+		end
+		local sx: i32   = ((xy_flags & 0xFFFF) as i16) as i32
+		local sy: i32   = (((xy_flags >> 16) & 0xFFFF) as i16) as i32
+		local sp: u8    = ((xy_flags >> 32) & 1) as u8
+		local lp: u8    = ((xy_flags >> 33) & 1) as u8
+		local bus: u8   = ((xy_flags >> 34) & 3) as u8
+		local gl: u16   = GAIN_UNITY_Q15
+		local gr: u16   = GAIN_UNITY_Q15
+		if sp ~= 0 then
+			local lr: [2]u32
+			local dx: i32 = clamp_diff_i32(sx, m.listener_x)
+			local dy: i32 = clamp_diff_i32(sy, m.listener_y)
+			mixer_calc_spatial_gains(dx, dy, GAIN_UNITY_Q15 as u32, &lr[0])
+			gl = lr[0] as u16
+			gr = lr[1] as u16
+		end
+		local v: u32 = slot as u32
+		m.voices[v].pcm_i16       = pcm_i16
+		m.voices[v].sample_count  = sample_count
+		m.voices[v].cursor_q16    = 0
+		m.voices[v].step_q16      = step_q16
+		m.voices[v].gain_l_q15    = gl
+		m.voices[v].gain_r_q15    = gr
+		m.voices[v].active        = 1
+		m.voices[v].looping       = lp
+		m.voices[v].spatial       = sp
+		m.voices[v].bus           = bus
+		m.voices[v].src_x         = sx
+		m.voices[v].src_y         = sy
+		m.voices[v].base_gain_q15 = GAIN_UNITY_Q15
+		m.voices[v]._pad2         = 0
+		return slot
+	end
+
 	// Renders `frame_count` stereo frames (L, R interleaved i16) with linear interpolation
-	// and saturating i32/i64 -> [-32768, 32767] clamping.
+	// and live per-bus (SFX/AREA/MUSIC) + master volume scaling.
 	export function mixer_render_stereo_i16(m: *AudioMixer, out_lr_i16: *i16, frame_count: u32)
 		if m == (0 as *AudioMixer) or frame_count == 0 or out_lr_i16 == (0 as *i16) then
 			return
@@ -256,8 +312,15 @@ region text
 							local frac: i64 = (cur & 65535) as i64
 							local sample: i64 = s0 + (((s1 - s0) * frac) >> 16)
 
-							acc_l += (sample * (m.voices[v].gain_l_q15 as i64)) >> 15
-							acc_r += (sample * (m.voices[v].gain_r_q15 as i64)) >> 15
+							local bus_g: i64 = m.sfx_q15 as i64
+							if m.voices[v].bus == AUDIO_BUS_AREA then
+								bus_g = m.area_q15 as i64
+							elseif m.voices[v].bus == AUDIO_BUS_MUSIC then
+								bus_g = m.music_q15 as i64
+							end
+							local s_bus: i64 = (sample * bus_g) >> 15
+							acc_l += (s_bus * (m.voices[v].gain_l_q15 as i64)) >> 15
+							acc_r += (s_bus * (m.voices[v].gain_r_q15 as i64)) >> 15
 
 							local next_cur: u64 = cur + (m.voices[v].step_q16 as u64)
 							local next_idx: u64 = next_cur >> 16
