@@ -88,6 +88,11 @@ const assert(offsetof(BfGameUniforms, pt_col_pad) == 224)
 const assert(offsetof(BfGameUniforms, extra0) == 240)
 const assert(offsetof(BfGameUniforms, pick_base) == 248)
 
+export struct BfFrustum6
+	planes: [24]f32  // 6 normalized planes (L, R, B, T, Near, Far), 4 floats (nx, ny, nz, d) each
+end
+const assert(sizeof(BfFrustum6) == 96)
+
 export struct BfDrawRec
 	vb_va:      u64
 	ib_va:      u64
@@ -710,7 +715,7 @@ region text
 		u.pick_base = pick_base
 
 		if (flags & BF_UBO_FLAG_FOG) ~= 0 then
-			// Unified Voidscape linear horizon fog: 36.0 .. 62.0 tiles toward horizon (or cavern dark underground)
+			// Unified Voidscape linear horizon fog: default 36.0 .. 62.0 tiles (overridable via bf_ubo_set_fog_range)
 			local fog_rgb: u32 = BF_FOG_HORIZON_RGB
 			if (flags & BF_UBO_FLAG_CAVERN) ~= 0 then
 				fog_rgb = BF_CAVERN_FOG_RGB
@@ -723,6 +728,96 @@ region text
 			u.fog_packed    = 0
 			u.fog_inv_range = 0.0
 		end
+	end
+
+	// Overrides linear fog distance on an initialized world UBO (preserving fog enabled/color state).
+	export function bf_ubo_set_fog_range(u: *BfGameUniforms, fog_start: f32, fog_end: f32)
+		if (u as u64) == 0 or u.fog_packed == 0 then
+			return
+		end
+		local span: f32 = fog_end - fog_start
+		if span < 1.0 then span = 1.0 end
+		u.pt_col_pad[3] = fog_start
+		u.fog_inv_range = 1.0 / span
+	end
+
+	// Translates a chunk-local world UBO by (ox, oz) in world space (updates both model for fog & mvp for clip).
+	export function bf_ubo_apply_world_offset(u: *BfGameUniforms, ox: f32, oz: f32)
+		if (u as u64) == 0 or (ox == 0.0 and oz == 0.0) then
+			return
+		end
+		u.model[3]  = u.model[3]  + ox
+		u.model[11] = u.model[11] + oz
+		local ri: usize = 0
+		while ri < 4 do
+			local b: usize = ri * 4
+			u.mvp[b + 3] = u.mvp[b + 3] + u.mvp[b + 0] * ox + u.mvp[b + 2] * oz
+			ri += 1
+		end
+	end
+
+	function frustum_set_plane(out_f: *BfFrustum6, idx: usize, a: f32, b: f32, c: f32, d: f32)
+		local len: f32 = cam_mod.sqrt_f32(a * a + b * b + c * c)
+		local inv: f32 = 0.0
+		if len > 1.0e-6 then
+			inv = 1.0 / len
+		end
+		local base: usize = idx * 4
+		out_f.planes[base + 0] = a * inv
+		out_f.planes[base + 1] = b * inv
+		out_f.planes[base + 2] = c * inv
+		out_f.planes[base + 3] = d * inv
+	end
+
+	// Extracts 6 normalized Gribb-Hartmann frustum planes (L, R, B, T, Near [0], Far [1]) ONCE per frame (6 sqrt total).
+	export function bf_frustum_extract(cam: *const cam_mod.OrbitCamera, out_f: *BfFrustum6)
+		if (cam as u64) == 0 or (out_f as u64) == 0 then
+			return
+		end
+		// Column-major view_proj: row r is (vp[r], vp[4+r], vp[8+r], vp[12+r])
+		local r0x: f32 = cam.view_proj[0];  local r0y: f32 = cam.view_proj[4];  local r0z: f32 = cam.view_proj[8];  local r0w: f32 = cam.view_proj[12]
+		local r1x: f32 = cam.view_proj[1];  local r1y: f32 = cam.view_proj[5];  local r1z: f32 = cam.view_proj[9];  local r1w: f32 = cam.view_proj[13]
+		local r2x: f32 = cam.view_proj[2];  local r2y: f32 = cam.view_proj[6];  local r2z: f32 = cam.view_proj[10]; local r2w: f32 = cam.view_proj[14]
+		local r3x: f32 = cam.view_proj[3];  local r3y: f32 = cam.view_proj[7];  local r3z: f32 = cam.view_proj[11]; local r3w: f32 = cam.view_proj[15]
+		frustum_set_plane(out_f, 0, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w) // Left
+		frustum_set_plane(out_f, 1, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w) // Right
+		frustum_set_plane(out_f, 2, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w) // Bottom
+		frustum_set_plane(out_f, 3, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w) // Top
+		frustum_set_plane(out_f, 4, r2x,       r2y,       r2z,       r2w)       // Near (LH [0,1])
+		frustum_set_plane(out_f, 5, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w) // Far  (LH [0,1])
+	end
+
+	// Fast 6-dot-product sphere cull against pre-extracted frustum (zero sqrt!).
+	export function bf_frustum_sphere_outside(f: *const BfFrustum6, cx: f32, cy: f32, cz: f32, r: f32): bool
+		local nr: f32 = -r
+		local i: usize = 0
+		while i < 6 do
+			local b: usize = i * 4
+			if f.planes[b + 0] * cx + f.planes[b + 1] * cy + f.planes[b + 2] * cz + f.planes[b + 3] < nr then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	// Fast 6-plane p-vertex AABB cull (bmin = [x0,y0,z0], bmax = [x1,y1,z1]).
+	export function bf_frustum_aabb_outside(f: *const BfFrustum6, bmin: *const f32, bmax: *const f32): bool
+		local i: usize = 0
+		while i < 6 do
+			local b: usize = i * 4
+			local nx: f32 = f.planes[b + 0]
+			local ny: f32 = f.planes[b + 1]
+			local nz: f32 = f.planes[b + 2]
+			local px: f32 = bmin[0]; if nx >= 0.0 then px = bmax[0] end
+			local py: f32 = bmin[1]; if ny >= 0.0 then py = bmax[1] end
+			local pz: f32 = bmin[2]; if nz >= 0.0 then pz = bmax[2] end
+			if nx * px + ny * py + nz * pz + f.planes[b + 3] < 0.0 then
+				return true
+			end
+			i += 1
+		end
+		return false
 	end
 
 	// Packs Voidscape 0xAARRGGBB color + 24-bit pick_offset into sNaN-safe BfVertex fields.
@@ -847,10 +942,13 @@ region text
 		return true
 	end
 
-	function record_draw(r: *BfRenderer, cmd: *bt.Cmd, rec: *const BfDrawRec, pipe: *const bt.Handle): i32
-		local uptr: *const u8 = ubo_bind_ptr(r, rec.ubo_slot)
-		local rc: i32 = bf.constants(cmd, 3, uptr, BF_UBO_STRIDE as u32) // bt.Stage.ALL_GFX = 3
-		if rc ~= bt.OK then return rc end
+	function record_draw_cached(r: *BfRenderer, cmd: *bt.Cmd, rec: *const BfDrawRec, pipe: *const bt.Handle, last_ubo: *u32): i32
+		if rec.ubo_slot ~= last_ubo[0] then
+			local uptr: *const u8 = ubo_bind_ptr(r, rec.ubo_slot)
+			local rc: i32 = bf.constants(cmd, 3, uptr, BF_UBO_STRIDE as u32) // bt.Stage.ALL_GFX = 3
+			if rc ~= bt.OK then return rc end
+			last_ubo[0] = rec.ubo_slot
+		end
 
 		local dr: bt.Draw
 		smem.zero(&dr as *u8, sizeof(bt.Draw))
@@ -868,6 +966,11 @@ region text
 		dr.instances    = 1
 		dr.vb_stride    = BF_VERTEX_STRIDE
 		return bf.draw(cmd, &dr)
+	end
+
+	function record_draw(r: *BfRenderer, cmd: *bt.Cmd, rec: *const BfDrawRec, pipe: *const bt.Handle): i32
+		local dummy_ubo: u32 = 0xFFFFFFFF
+		return record_draw_cached(r, cmd, rec, pipe, &dummy_ubo)
 	end
 
 	export function bf_end_frame(r: *BfRenderer): i32
@@ -945,18 +1048,25 @@ region text
 			bf.viewport(&cmd, &vp)
 			bf.scissor(&cmd, &sc)
 
-			local i: u32 = 0
-			while i < r.draw_count do
-				local rec: *const BfDrawRec = &r.draws[i as usize]
-				if rec.pass_kind == BF_PASS_OPAQUE then
-					local pipe: *const bt.Handle = &r.opaque_cull_pipe
-					if rec.two_sided ~= 0 then
-						pipe = &r.opaque_twosided_pipe
-					end
-					rc = record_draw(r, &cmd, rec, pipe)
-					if rc ~= bt.OK then return rc end
+			// Group Pass 2 Opaque draws by two_sided (0 then 1) and cache last_ubo_slot:
+			// cuts AMD PM4 pipeline switches from ~1,200 (~2 MiB IB overflow!) down to exactly 2!
+			local last_ubo_p2: u32 = 0xFFFFFFFF
+			local ts: u8 = 0
+			while ts < 2 do
+				local pipe: *const bt.Handle = &r.opaque_cull_pipe
+				if ts ~= 0 then
+					pipe = &r.opaque_twosided_pipe
 				end
-				i += 1
+				local i: u32 = 0
+				while i < r.draw_count do
+					local rec: *const BfDrawRec = &r.draws[i as usize]
+					if rec.pass_kind == BF_PASS_OPAQUE and rec.two_sided == ts then
+						rc = record_draw_cached(r, &cmd, rec, pipe, &last_ubo_p2)
+						if rc ~= bt.OK then return rc end
+					end
+					i += 1
+				end
+				ts += 1
 			end
 			rc = bf.end_pass(&cmd)
 			if rc ~= bt.OK then return rc end
@@ -994,6 +1104,7 @@ region text
 			bf.scissor(&cmd, &sc)
 
 			// First draw opaque VFX (depth_write=ON, no pick), then translucent alpha draws (depth_write=OFF)
+			local last_ubo_p3: u32 = 0xFFFFFFFF
 			local pass_sub: u8 = BF_PASS_VFX_OPAQUE
 			local sub_i: u32 = 0
 			while sub_i < 2 do
@@ -1009,7 +1120,7 @@ region text
 								pipe = &r.trans_cull_pipe
 							end
 						end
-						rc = record_draw(r, &cmd, rec, pipe)
+						rc = record_draw_cached(r, &cmd, rec, pipe, &last_ubo_p3)
 						if rc ~= bt.OK then return rc end
 					end
 					i += 1

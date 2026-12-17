@@ -18,6 +18,7 @@ import "build/gen/render/bf_render.hydro.asm" as bfr
 
 export const BF_MODEL_FLAG_VFX:    u32 = 0x10000
 export const BF_MODEL_FLAG_NO_FOG: u32 = 0x20000
+export const BF_PICK_NEIGHBOR:     u32 = 0xE0000000 // kind=7 (PICK_NEIGHBOR), avoids poff+0 aliasing & prevents X-ray picks
 
 const TERRAIN_VIEW_RADIUS: i32 = 64
 const LOC_PICK_CHUNK_SIZE: u32 = 4095 // max loc index span per pick_base (< 2^24 with 12-bit sub_id)
@@ -31,6 +32,22 @@ export struct BfRegionRenderDesc
 	plane_and_ms:  u64
 end
 const assert(sizeof(BfRegionRenderDesc) == 40)
+
+// Extended multi-chunk draw parameters (pre-extracted frustum, world offset, render distance & LOD thresholds)
+export struct BfChunkDrawParams
+	frustum:      *const bfr.BfFrustum6
+	ox:           f32
+	oz:           f32
+	render_dist:  f32
+	fog_start:    f32
+	fog_end:      f32
+	mid_lod_dist: f32
+	far_lod_dist: f32
+	is_center:    u8
+	under_roof:   u8
+	_pad:         [2]u8
+end
+const assert(sizeof(BfChunkDrawParams) == 40)
 
 // Descriptor for bf_emit_box_ex
 export struct BfBoxDesc
@@ -48,11 +65,12 @@ export struct BfBoxDesc
 end
 const assert(sizeof(BfBoxDesc) == 36)
 
-// One baked contiguous vertex range inside BfRegionCache.static_slab
+// One baked contiguous [far | mid | micro] vertex range inside BfRegionCache.static_slab
 struct BfStaticBucket
 	first_vert:   u32
 	vert_count:   u32
-	coarse_verts: u32 // prefix [0..coarse_verts) with world area >= 0.003 tile^2 (1-draw distance LOD!)
+	far_verts:    u32 // prefix [0..far_verts) with world area >= 0.025 tile^2 (~11.5% verts -> 6x distant speedup!)
+	coarse_verts: u32 // prefix [0..coarse_verts) with world area >= 0.003 tile^2 (mid-range LOD)
 	pick_base:    u32
 	cx:           f32
 	cy:           f32
@@ -67,10 +85,10 @@ struct BfStaticBucket
 	prelit:       u8  // 1 if vertex color already shaded
 	is_upper:     u8  // 1 if upper-floor slab (pick_base = PICK_TILE only when eff_plane == active_plane)
 	is_wind:      u8  // 1 if canopy wind-sway matrix applied in GameUniforms.mvp (zero per-frame CPU vertex work!)
-	is_gdecor:    u8  // 1 if pl==0 && ltype==22 ground decor (culled at 36 tiles matching vpak_scene)
+	is_gdecor:    u8  // 1 if pl==0 && ltype==22 ground decor OR ltype 4..8 wall decor (culled at 36 tiles)
 	_pad:         [3]u8
 end
-const assert(sizeof(BfStaticBucket) == 48)
+const assert(sizeof(BfStaticBucket) == 52)
 
 export struct BfRegionCache
 	dev:             *bt.Device
@@ -87,6 +105,8 @@ export struct BfRegionCache
 	dyn_loc_count:   u32
 	built_region_id: u32
 	scenery_hash:    u64
+	min_y:           f32
+	max_y:           f32
 	built:           u8
 	_pad:            [7]u8
 end
@@ -196,6 +216,14 @@ region text
 			end
 		end
 		return false
+	end
+
+	function is_vertex_interior_water_apron(chunk: *const terr_mod.TerrainChunk, apron: *const terr_mod.TerrainSeamApron, vx: i32, vz: i32): bool
+		if not terr_mod.terrain_seam_is_water(chunk, apron, vx - 1, vz - 1) then return false end
+		if not terr_mod.terrain_seam_is_water(chunk, apron, vx,     vz - 1) then return false end
+		if not terr_mod.terrain_seam_is_water(chunk, apron, vx - 1, vz)     then return false end
+		if not terr_mod.terrain_seam_is_water(chunk, apron, vx,     vz)     then return false end
+		return true
 	end
 
 	function is_vertex_interior_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, vx: u32, vz: u32): bool
@@ -628,7 +656,8 @@ region text
 	end
 
 	const LOCAL_AREA_DEGEN_SQ:  f32 = 1.0
-	const LOCAL_AREA_COARSE_SQ: f32 = 9664.0 // 0.003 tile^2 => (2*0.003)^2 * 128^4 = 9663.68
+	const LOCAL_AREA_COARSE_SQ: f32 = 9664.0    // 0.003 tile^2 => mid-range LOD band
+	const LOCAL_AREA_FAR_SQ:    f32 = 687195.0  // 0.025 tile^2 => far LOD band (~11.5% verts -> 6x distant speedup!)
 
 	function sink_rs578_model_faces(sink: *VertSink, model: *const rs578.Rs578Model, mc: *const ModelBakeCtx)
 		local vc: u32 = model.vert_count as u32
@@ -681,7 +710,9 @@ region text
 							local lnz: f32 = l1x * l2y - l1y * l2x
 							local lsq: f32 = lnx * lnx + lny * lny + lnz * lnz
 							if amode == 1 then
-								pass_area = (lsq >= LOCAL_AREA_COARSE_SQ)
+								pass_area = (lsq >= LOCAL_AREA_FAR_SQ)
+							elseif amode == 2 then
+								pass_area = (lsq >= LOCAL_AREA_COARSE_SQ and lsq < LOCAL_AREA_FAR_SQ)
 							else
 								pass_area = (lsq >= LOCAL_AREA_DEGEN_SQ and lsq < LOCAL_AREA_COARSE_SQ)
 							end
@@ -1039,13 +1070,15 @@ region text
 		return true
 	end
 
-	// Evaluates dry terrain tiles inside one 8x8 spatial cell [tx0..tx1) x [tz0..tz1) (64 cells total)
-	function bake_dry_terrain_cell(sink: *VertSink, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, blended: *const u32, cell_id: u32, rc: *BfRegionCache)
+	// Evaluates dry terrain tiles inside one 8x8 spatial cell [tx0..tx1) x [tz0..tz1) (64 cells, full 64x64 stitched via apron!)
+	function bake_dry_terrain_cell(sink: *VertSink, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, sc: *const vpak_scene.VpakScene, cell_id: u32, rc: *BfRegionCache)
+		local blended: *const u32 = vpak_scene.vpak_scene_blended_underlay(sc)
+		local apron: *const terr_mod.TerrainSeamApron = vpak_scene.vpak_scene_seam(sc)
 		local has_bl: bool = (blended as u64) ~= 0
 		local cx_c: u32 = (cell_id & 7) << 3
 		local cz_c: u32 = ((cell_id >> 3) & 7) << 3
-		local tx_end: u32 = cx_c + 8; if tx_end > 63 then tx_end = 63 end
-		local tz_end: u32 = cz_c + 8; if tz_end > 63 then tz_end = 63 end
+		local tx_end: u32 = cx_c + 8; if tx_end > 64 then tx_end = 64 end
+		local tz_end: u32 = cz_c + 8; if tz_end > 64 then tz_end = 64 end
 
 		local q: QuadCorner4
 		local tc: TileEmitCtx
@@ -1056,10 +1089,7 @@ region text
 		local tz: u32 = cz_c
 		while tz < tz_end do
 			local z_row: usize = (tz as usize) << 6
-			local zp_row: usize = ((tz + 1) as usize) << 6
-			local zm: usize = 0
-			if tz > 0 then zm = (tz - 1) as usize end
-			local zm_row: usize = zm << 6
+			local itz: i32 = tz as i32
 			local fz0: f32 = tz as f32
 			local fz1: f32 = (tz + 1) as f32
 			local tx: u32 = cx_c
@@ -1070,14 +1100,12 @@ region text
 					end
 					wc += 1
 				else
+					local itx: i32 = tx as i32
 					local ix0: usize = tx as usize
-					local ix1: usize = ix0 + 1
-					local xm: usize = 0
-					if tx > 0 then xm = ix0 - 1 end
-					local h_xm: i32 = chunk.tiles[z_row | xm].height_q8 as i32
-					local h_xp: i32 = chunk.tiles[z_row | ix1].height_q8 as i32
-					local h_zm: i32 = chunk.tiles[zm_row | ix0].height_q8 as i32
-					local h_zp: i32 = chunk.tiles[zp_row | ix0].height_q8 as i32
+					local h_xm: i32 = terr_mod.terrain_seam_height_p0(chunk, apron, itx - 1, itz) as i32
+					local h_xp: i32 = terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz) as i32
+					local h_zm: i32 = terr_mod.terrain_seam_height_p0(chunk, apron, itx, itz - 1) as i32
+					local h_zp: i32 = terr_mod.terrain_seam_height_p0(chunk, apron, itx, itz + 1) as i32
 					local nx: f32 = ((h_xm - h_xp) as f32) * 0.00390625
 					local nz: f32 = ((h_zm - h_zp) as f32) * 0.00390625
 
@@ -1094,9 +1122,9 @@ region text
 					local poff: u32 = ((tx << 6) | tz) << 12
 
 					local h00: f32 = (chunk.tiles[tile_idx].height_q8 as f32) * 0.00390625
-					local h10: f32 = (chunk.tiles[z_row | ix1].height_q8 as f32) * 0.00390625
-					local h01: f32 = (chunk.tiles[zp_row | ix0].height_q8 as f32) * 0.00390625
-					local h11: f32 = (chunk.tiles[zp_row | ix1].height_q8 as f32) * 0.00390625
+					local h10: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz) as f32) * 0.00390625
+					local h01: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx, itz + 1) as f32) * 0.00390625
+					local h11: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz + 1) as f32) * 0.00390625
 					local fx0: f32 = tx as f32
 					local fx1: f32 = (tx + 1) as f32
 
@@ -1141,12 +1169,13 @@ region text
 		rc.water_count = wc
 	end
 
-	// Bakes upper-floor slabs for a specific effective plane (0..3)
+	// Bakes upper-floor slabs for a specific effective plane (0..3), full 64x64 stitched via apron!
 	function bake_upper_floors_plane(sink: *VertSink, sc: *const vpak_scene.VpakScene, pal: *const rs578.Rs578Palette, target_eff_p: u32)
 		if sc.heights_raw == (0 as *i16) or sc.upper_tiles == (0 as *u32) or pal == (0 as *const rs578.Rs578Palette) or pal.loaded == 0 then
 			return
 		end
 		local heights: *const i16 = sc.heights_raw
+		local apron: *const terr_mod.TerrainSeamApron = vpak_scene.vpak_scene_seam(sc)
 		local utiles: *const u32 = sc.upper_tiles
 		local q: QuadCorner4
 		local tc: TileEmitCtx
@@ -1155,16 +1184,15 @@ region text
 
 		local pl: u32 = 1
 		while pl <= 3 do
-			local hbase: usize = (pl as usize) << 12
 			local ubase: usize = ((pl - 1) as usize) << 12
 			local tz: u32 = 0
-			while tz < 63 do
+			while tz < 64 do
 				local z_row: usize = (tz as usize) << 6
-				local zp_row: usize = ((tz + 1) as usize) << 6
+				local itz: i32 = tz as i32
 				local fz0: f32 = tz as f32
 				local fz1: f32 = (tz + 1) as f32
 				local tx: u32 = 0
-				while tx < 63 do
+				while tx < 64 do
 					local idx: usize = z_row | (tx as usize)
 					local packed: u32 = utiles[ubase | idx]
 					if packed ~= 0 then
@@ -1196,10 +1224,11 @@ region text
 							end
 
 							if draw_kind ~= 0 then
-								local h00: f32 = (heights[hbase | idx] as f32) * 0.00390625 + 0.004
-								local h10: f32 = (heights[hbase | (z_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
-								local h01: f32 = (heights[hbase | (zp_row | (tx as usize))] as f32) * 0.00390625 + 0.004
-								local h11: f32 = (heights[hbase | (zp_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
+								local itx: i32 = tx as i32
+								local h00: f32 = (terr_mod.terrain_seam_height_plane(heights, apron, pl, itx, itz) as f32) * 0.00390625 + 0.004
+								local h10: f32 = (terr_mod.terrain_seam_height_plane(heights, apron, pl, itx + 1, itz) as f32) * 0.00390625 + 0.004
+								local h01: f32 = (terr_mod.terrain_seam_height_plane(heights, apron, pl, itx, itz + 1) as f32) * 0.00390625 + 0.004
+								local h11: f32 = (terr_mod.terrain_seam_height_plane(heights, apron, pl, itx + 1, itz + 1) as f32) * 0.00390625 + 0.004
 								local fx0: f32 = tx as f32
 								local fx1: f32 = (tx + 1) as f32
 								local poff: u32 = ((tx << 6) | tz) << 12
@@ -1311,11 +1340,11 @@ region text
 			out_xf.pick_id = rast.pick_pack(terr_mod.PICK_LOC, loc.obj_id, 0)
 		end
 
-		// Pack metadata: [0..1]=eff_pl, [2]=is_roof, [3]=force_p0, [4]=is_dynamic, [5]=is_wind, [6]=is_gdecor
+		// Pack metadata: [0..1]=eff_pl, [2]=is_roof, [3]=force_p0, [4]=is_dynamic, [5]=is_wind, [6]=is_gdecor (ground+wall decor)
 		local is_dyn: u32 = 0
 		local is_wind: u32 = 0
 		local is_gdecor: u32 = 0
-		if pl == 0 and ltype == 22 then is_gdecor = 1 end
+		if (pl == 0 and ltype == 22) or (ltype >= 4 and ltype <= 8) then is_gdecor = 1 end
 		local anim_slot: u32 = (aux >> 20) & 0xFFF
 		if anim_slot > 0 then
 			is_dyn = 1
@@ -1335,15 +1364,16 @@ region text
 		return ((cz as u32) << 4) | (cx as u32)
 	end
 
-	// Counts coarse opaque, micro-detail opaque, and translucent vertices for an RS578 model in O(fc)
-	function count_model_bands(model: *const rs578.Rs578Model, out_op_c: *u32, out_op_d: *u32, out_tr: *u32)
+	// Counts [far_op, mid_op, micro_op, tr] vertices for an RS578 model in O(fc)
+	function count_model_bands3(model: *const rs578.Rs578Model, out4: *u32)
+		out4[0] = 0; out4[1] = 0; out4[2] = 0; out4[3] = 0
 		local vc: u32 = model.vert_count as u32
 		local fc: u32 = model.face_count as u32
 		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
-			out_op_c[0] = 0; out_op_d[0] = 0; out_tr[0] = 0
 			return
 		end
-		local op_c: u32 = 0
+		local op_f: u32 = 0
+		local op_m: u32 = 0
 		local op_d: u32 = 0
 		local tr: u32 = 0
 		local fi: u32 = 0
@@ -1370,8 +1400,10 @@ region text
 						local lny: f32 = l1z * l2x - l1x * l2z
 						local lnz: f32 = l1x * l2y - l1y * l2x
 						local lsq: f32 = lnx * lnx + lny * lny + lnz * lnz
-						if lsq >= LOCAL_AREA_COARSE_SQ then
-							op_c += 3
+						if lsq >= LOCAL_AREA_FAR_SQ then
+							op_f += 3
+						elseif lsq >= LOCAL_AREA_COARSE_SQ then
+							op_m += 3
 						elseif lsq >= LOCAL_AREA_DEGEN_SQ then
 							op_d += 3
 						end
@@ -1380,9 +1412,10 @@ region text
 			end
 			fi += 1
 		end
-		out_op_c[0] = op_c
-		out_op_d[0] = op_d
-		out_tr[0]   = tr
+		out4[0] = op_f
+		out4[1] = op_m
+		out4[2] = op_d
+		out4[3] = tr
 	end
 
 	// Computes exact tight bounding sphere (cx, cy, cz, radius) from a baked vertex range
@@ -1423,11 +1456,10 @@ region text
 		sink.cursor = 0
 		sink.count_only = 1
 
-		local blended: *const u32 = vpak_scene.vpak_scene_blended_underlay(sc)
 		local cid: u32 = 0
 		while cid < 64 do
 			local s0: u32 = sink.cursor
-			bake_dry_terrain_cell(&sink, chunk, pal, blended, cid, rc)
+			bake_dry_terrain_cell(&sink, chunk, pal, sc as *const vpak_scene.VpakScene, cid, rc)
 			cell_dry_v[cid as usize] = sink.cursor - s0
 			cid += 1
 		end
@@ -1449,61 +1481,52 @@ region text
 			ep += 1
 		end
 
-		// Step 1C: O(N) single-pass static+wind scenery bucket counting (256 4x4 cells x 256 state keys = 65536 slots/chunk)
+		// Step 1C: O(N) single-pass 3-band [far | mid | micro] static+wind scenery bucket counting
 		local num_chunks: u32 = 0
 		if sc.loc_count > 0 then
 			num_chunks = (((sc.loc_count - 1) / (LOC_PICK_CHUNK_SIZE as usize)) + 1) as u32
 		end
 		local total_slots: usize = (num_chunks as usize) * 65536
-		local slot_b: usize = 0
-		local sc_coarse: *u32 = 0 as *u32
-		local sc_detail: *u32 = 0 as *u32
-		local so_coarse: *u32 = 0 as *u32
-		local so_detail: *u32 = 0 as *u32
+		local slot_all_b: usize = 0
+		local slot_all: *u32 = 0 as *u32
+		local sc_far: *u32 = 0 as *u32
+		local sc_mid: *u32 = 0 as *u32
+		local sc_mic: *u32 = 0 as *u32
+		local so_far: *u32 = 0 as *u32
+		local so_mid: *u32 = 0 as *u32
+		local so_mic: *u32 = 0 as *u32
 		if total_slots > 0 then
-			slot_b    = page_align(total_slots * 4)
-			sc_coarse = vm.alloc_rw(slot_b) as *u32
-			sc_detail = vm.alloc_rw(slot_b) as *u32
-			so_coarse = vm.alloc_rw(slot_b) as *u32
-			so_detail = vm.alloc_rw(slot_b) as *u32
-			if (sc_coarse as u64) == 0 or (sc_detail as u64) == 0 or (so_coarse as u64) == 0 or (so_detail as u64) == 0 then
-				if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
-				if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
-				if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
-				if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
+			slot_all_b = page_align(total_slots * 24)
+			slot_all = vm.alloc_rw(slot_all_b) as *u32
+			if (slot_all as u64) == 0 then
 				bf_region_cache_destroy(rc)
 				return false
 			end
-			smem.zero(sc_coarse as *u8, slot_b)
-			smem.zero(sc_detail as *u8, slot_b)
-			smem.zero(so_coarse as *u8, slot_b)
-			smem.zero(so_detail as *u8, slot_b)
+			smem.zero(slot_all as *u8, slot_all_b)
+			local su: u64 = slot_all as u64
+			local s1: u64 = (total_slots * 4) as u64
+			sc_far = su as *u32
+			sc_mid = (su + s1) as *u32
+			sc_mic = (su + s1 * 2) as *u32
+			so_far = (su + s1 * 3) as *u32
+			so_mid = (su + s1 * 4) as *u32
+			so_mic = (su + s1 * 5) as *u32
 		end
 
-		// Precompute per-model (coarse_op, detail_op, tr) once in O(model_count)
-		local mop_b: usize = 0
-		local mop_c: *u32 = 0 as *u32
-		local mop_d: *u32 = 0 as *u32
-		local mtr:   *u32 = 0 as *u32
+		// Precompute per-model (far_op, mid_op, micro_op, tr) once in O(model_count)
+		local mop_all_b: usize = 0
+		local mop_all: *u32 = 0 as *u32
 		if sc.model_count > 0 then
-			mop_b = page_align(sc.model_count * 4)
-			mop_c = vm.alloc_rw(mop_b) as *u32
-			mop_d = vm.alloc_rw(mop_b) as *u32
-			mtr   = vm.alloc_rw(mop_b) as *u32
-			if (mop_c as u64) == 0 or (mop_d as u64) == 0 or (mtr as u64) == 0 then
-				if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
-				if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
-				if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-				if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
-				if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
-				if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
-				if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
+			mop_all_b = page_align(sc.model_count * 16)
+			mop_all = vm.alloc_rw(mop_all_b) as *u32
+			if (mop_all as u64) == 0 then
+				if (slot_all as u64) ~= 0 then vm.free(slot_all as *u8, slot_all_b) end
 				bf_region_cache_destroy(rc)
 				return false
 			end
 			local mi: usize = 0
 			while mi < sc.model_count do
-				count_model_bands(&sc.models[mi], &mop_c[mi], &mop_d[mi], &mtr[mi])
+				count_model_bands3(&sc.models[mi], &mop_all[mi * 4])
 				mi += 1
 			end
 		end
@@ -1525,18 +1548,14 @@ region text
 					local gdec_b: u32 = ((meta >> 6) & 1) << 7
 					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b | gdec_b
 					local slot_base: usize = (ch_i * 65536) + ((cell_i as usize) * 256)
-					local opc: u32 = mop_c[mi]
-					local opd: u32 = mop_d[mi]
-					local trv: u32 = mtr[mi]
-					if opc > 0 then
-						sc_coarse[slot_base + (base_key as usize)] += opc
-					end
-					if opd > 0 then
-						sc_detail[slot_base + (base_key as usize)] += opd
-					end
-					if trv > 0 then
-						sc_coarse[slot_base + ((base_key | 32) as usize)] += trv
-					end
+					local opf: u32 = mop_all[mi * 4 + 0]
+					local opm: u32 = mop_all[mi * 4 + 1]
+					local opd: u32 = mop_all[mi * 4 + 2]
+					local trv: u32 = mop_all[mi * 4 + 3]
+					if opf > 0 then sc_far[slot_base + (base_key as usize)] += opf end
+					if opm > 0 then sc_mid[slot_base + (base_key as usize)] += opm end
+					if opd > 0 then sc_mic[slot_base + (base_key as usize)] += opd end
+					if trv > 0 then sc_far[slot_base + ((base_key | 32) as usize)] += trv end
 				end
 			end
 			li += 1
@@ -1562,17 +1581,19 @@ region text
 			end
 		end
 
-		// Compute exact contiguous [coarse | detail] prefix sums for all non-empty static scenery buckets
+		// Compute exact contiguous [far | mid | micro] prefix sums for all non-empty static scenery buckets
 		local scenery_base: u32 = sink.cursor
 		local cur_v: u32 = scenery_base
 		local si: usize = 0
 		while si < total_slots do
-			local c_cnt: u32 = sc_coarse[si]
-			local d_cnt: u32 = sc_detail[si]
-			local cnt: u32 = c_cnt + d_cnt
+			local f_cnt: u32 = sc_far[si]
+			local m_cnt: u32 = sc_mid[si]
+			local d_cnt: u32 = sc_mic[si]
+			local cnt: u32 = f_cnt + m_cnt + d_cnt
 			if cnt > 0 then
-				so_coarse[si] = cur_v
-				so_detail[si] = cur_v + c_cnt
+				so_far[si] = cur_v
+				so_mid[si] = cur_v + f_cnt
+				so_mic[si] = cur_v + f_cnt + m_cnt
 				local ch_i: u32 = (si / 65536) as u32
 				local rem: u32  = (si % 65536) as u32
 				local cell_i: u32 = rem >> 8
@@ -1581,7 +1602,8 @@ region text
 				smem.zero(&b as *u8, sizeof(BfStaticBucket))
 				b.first_vert   = cur_v
 				b.vert_count   = cnt
-				b.coarse_verts = c_cnt
+				b.far_verts    = f_cnt
+				b.coarse_verts = f_cnt + m_cnt
 				local ch_start_u: u32 = ch_i * LOC_PICK_CHUNK_SIZE
 				if ch_start_u + LOC_PICK_CHUNK_SIZE <= 0x1FFFF then
 					b.pick_base = (terr_mod.PICK_LOC << 29) | (ch_start_u << 12)
@@ -1615,57 +1637,54 @@ region text
 		local total_verts: u32 = cur_v
 		if total_verts == 0 then total_verts = 3 end
 		local slab_bytes: u64 = (total_verts as u64) * (bfr.BF_VERTEX_STRIDE as u64)
-		local stage_bytes: usize = page_align(slab_bytes as usize)
-		local stage_mem: *u8 = vm.alloc_rw(stage_bytes)
-		if (stage_mem as u64) == 0 then
-			if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
-			if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
-			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-			if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
-			if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
-			if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
-			if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
-			bf_region_cache_destroy(rc)
-			return false
-		end
 
-		// Allocate GPU static slab
+		// Allocate GPU static slab first; only use CPU RAM staging copy on discrete WC BAR (BACKEND_AMD)
 		if bf.alloc_slab(&r.dev, slab_bytes, bt.MEM_GPU | bt.MEM_UPLOAD, &rc.static_slab) ~= bt.OK then
-			vm.free(stage_mem, stage_bytes)
-			if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
-			if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
-			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-			if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
-			if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
-			if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
-			if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
+			if (mop_all as u64) ~= 0 then vm.free(mop_all as *u8, mop_all_b) end
+			if (slot_all as u64) ~= 0 then vm.free(slot_all as *u8, slot_all_b) end
 			bf_region_cache_destroy(rc)
 			return false
 		end
 
-		// Pass 2: Emit all vertices into fast CPU RAM staging buffer (zero WC stalls!)
-		local stage_v: *bfr.BfVertex = stage_mem as *bfr.BfVertex
-		sink.base = stage_v
+		local use_stage: bool = (r.caps.kind == bt.BACKEND_AMD)
+		local stage_bytes: usize = 0
+		local stage_mem: *u8 = 0 as *u8
+		local dst_v: *bfr.BfVertex = rc.static_slab.cpu_va as *bfr.BfVertex
+		if use_stage then
+			stage_bytes = page_align(slab_bytes as usize)
+			stage_mem = vm.alloc_rw(stage_bytes)
+			if (stage_mem as u64) == 0 then
+				if (mop_all as u64) ~= 0 then vm.free(mop_all as *u8, mop_all_b) end
+				if (slot_all as u64) ~= 0 then vm.free(slot_all as *u8, slot_all_b) end
+				bf_region_cache_destroy(rc)
+				return false
+			end
+			dst_v = stage_mem as *bfr.BfVertex
+		end
+
+		// Pass 2: Emit all vertices directly into WB RAM (CPU/Metal/Adreno) or staging buffer (AMD WC BAR)
+		sink.base = dst_v
 		sink.cursor = 0
 		sink.count_only = 0
 
-		// 2A. Dry terrain (64 spatial cells with tight AABB bounds)
+		// 2A. Dry terrain (64 spatial cells with tight AABB bounds, full 64x64 stitched)
 		rc.water_count = 0
 		cid = 0
 		while cid < 64 do
 			local c_first: u32 = sink.cursor
-			bake_dry_terrain_cell(&sink, chunk, pal, blended, cid, rc)
+			bake_dry_terrain_cell(&sink, chunk, pal, sc as *const vpak_scene.VpakScene, cid, rc)
 			if cell_dry_v[cid as usize] > 0 then
 				local b: BfStaticBucket
 				smem.zero(&b as *u8, sizeof(BfStaticBucket))
 				b.first_vert   = c_first
 				b.vert_count   = cell_dry_v[cid as usize]
+				b.far_verts    = b.vert_count
 				b.coarse_verts = b.vert_count
 				b.pick_base    = terr_mod.PICK_TILE << 29
 				b.eff_plane    = 0xFF
 				b.force_p0     = 1
 				b.pass_kind    = bfr.BF_PASS_OPAQUE
-				compute_bucket_bounds(stage_v, c_first, b.vert_count, &b)
+				compute_bucket_bounds(dst_v, c_first, b.vert_count, &b)
 				push_bucket(rc, &b)
 			end
 			cid += 1
@@ -1681,19 +1700,20 @@ region text
 				smem.zero(&b as *u8, sizeof(BfStaticBucket))
 				b.first_vert   = uf_first
 				b.vert_count   = uf_verts[ep as usize]
+				b.far_verts    = b.vert_count
 				b.coarse_verts = b.vert_count
 				b.pick_base    = terr_mod.PICK_TILE << 29
 				b.eff_plane    = ep as u8
 				b.two_sided    = 1
 				b.pass_kind    = bfr.BF_PASS_OPAQUE
 				b.is_upper     = 1
-				compute_bucket_bounds(stage_v, uf_first, b.vert_count, &b)
+				compute_bucket_bounds(dst_v, uf_first, b.vert_count, &b)
 				push_bucket(rc, &b)
 			end
 			ep += 1
 		end
 
-		// 2C. Single O(N) scatter of all static+wind scenery placements into [coarse | detail] slices!
+		// 2C. Single O(N) scatter of all static+wind scenery placements into [far | mid | micro] slices!
 		local mc: ModelBakeCtx
 		li = 0
 		while li < sc.loc_count do
@@ -1707,9 +1727,10 @@ region text
 					local gdec_b: u32 = ((meta >> 6) & 1) << 7
 					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b | gdec_b
 					local slot_base: usize = (ch_i * 65536) + ((cell_i as usize) * 256)
-					local opc: u32 = mop_c[mi]
-					local opd: u32 = mop_d[mi]
-					if opc > 0 or opd > 0 then
+					local opf: u32 = mop_all[mi * 4 + 0]
+					local opm: u32 = mop_all[mi * 4 + 1]
+					local opd: u32 = mop_all[mi * 4 + 2]
+					if opf > 0 or opm > 0 or opd > 0 then
 						local slot_i: usize = slot_base + (base_key as usize)
 						local poff: u32 = 0
 						if li < 0x1FFFF then
@@ -1718,50 +1739,65 @@ region text
 							poff = (((sc.locs[li].obj_id as u32) & 0x1FFFF) << 12)
 						end
 						setup_model_bake_ctx(&xf, 0, poff, 0, &mc)
-						if opc > 0 then
+						if opf > 0 then
 							mc.area_mode = 1
-							sink.cursor = so_coarse[slot_i]
+							sink.cursor = so_far[slot_i]
 							sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
-							so_coarse[slot_i] = sink.cursor
+							so_far[slot_i] = sink.cursor
+						end
+						if opm > 0 then
+							mc.area_mode = 2
+							sink.cursor = so_mid[slot_i]
+							sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
+							so_mid[slot_i] = sink.cursor
 						end
 						if opd > 0 then
-							mc.area_mode = 2
-							sink.cursor = so_detail[slot_i]
+							mc.area_mode = 3
+							sink.cursor = so_mic[slot_i]
 							sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
-							so_detail[slot_i] = sink.cursor
+							so_mic[slot_i] = sink.cursor
 						end
 					end
-					if mtr[mi] > 0 then
+					if mop_all[mi * 4 + 3] > 0 then
 						local slot_i: usize = slot_base + ((base_key | 32) as usize)
-						sink.cursor = so_coarse[slot_i]
+						sink.cursor = so_far[slot_i]
 						setup_model_bake_ctx(&xf, 0, 0, 1, &mc)
 						sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
-						so_coarse[slot_i] = sink.cursor
+						so_far[slot_i] = sink.cursor
 					end
 				end
 			end
 			li += 1
 		end
 
-		// Compute exact tight AABB bounding spheres for all scenery buckets
+		// Compute exact tight AABB bounding spheres for all scenery buckets + overall chunk [min_y, max_y]
+		local c_miny: f32 = 1.0e9
+		local c_maxy: f32 = -1.0e9
 		local bi_b: u32 = 0
 		while bi_b < scenery_bucket_cnt do
 			local b: *BfStaticBucket = &rc.buckets[bi_b as usize]
-			compute_bucket_bounds(stage_v, b.first_vert, b.vert_count, b)
+			compute_bucket_bounds(dst_v, b.first_vert, b.vert_count, b)
 			bi_b += 1
 		end
+		bi_b = 0
+		while bi_b < rc.bucket_count do
+			local b: *const BfStaticBucket = &rc.buckets[bi_b as usize]
+			local lo_y: f32 = b.min_y
+			local hi_y: f32 = b.cy + b.radius
+			if lo_y < c_miny then c_miny = lo_y end
+			if hi_y > c_maxy then c_maxy = hi_y end
+			bi_b += 1
+		end
+		if c_miny > c_maxy then c_miny = -8.0; c_maxy = 24.0 end
+		rc.min_y = c_miny
+		rc.max_y = c_maxy
 
-		// Single sequential burst copy from CPU RAM staging -> GPU static_slab!
-		smem.copy(rc.static_slab.cpu_va as *u8, stage_mem as *const u8, slab_bytes as usize)
-
-		vm.free(stage_mem, stage_bytes)
-		if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
-		if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
-		if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-		if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
-		if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
-		if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
-		if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
+		if use_stage and (stage_mem as u64) ~= 0 then
+			smem.copy(rc.static_slab.cpu_va as *u8, stage_mem as *const u8, slab_bytes as usize)
+			vm.free(stage_mem, stage_bytes)
+		end
+		if (mop_all as u64) ~= 0 then vm.free(mop_all as *u8, mop_all_b) end
+		if (slot_all as u64) ~= 0 then vm.free(slot_all as *u8, slot_all_b) end
 
 		rc.built_region_id = sc.region_id
 		rc.scenery_hash    = compute_scenery_hash(sc)
@@ -1796,9 +1832,24 @@ region text
 		return false
 	end
 
-	// Emits ONLY the cached animated water tiles dynamically (usually ~200 tiles, < 0.1 ms)
-	function emit_dynamic_water(rc: *const BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, anim_ms: u32)
+	// Emits ONLY visible cached animated water tiles dynamically (with apron heights, world-wrapped wave phase & distance/trig culling)
+	function emit_dynamic_water_ex(rc: *const BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc, params: *const BfChunkDrawParams)
 		if rc.water_count == 0 or (rc.water_tiles as u64) == 0 then return end
+		local chunk: *const terr_mod.TerrainChunk = desc.chunk
+		local pal: *const rs578.Rs578Palette = desc.pal
+		if (chunk as u64) == 0 or (pal as u64) == 0 then return end
+		local apron: *const terr_mod.TerrainSeamApron = 0 as *const terr_mod.TerrainSeamApron
+		if (desc.sc as u64) ~= 0 then
+			apron = vpak_scene.vpak_scene_seam(desc.sc as *const vpak_scene.VpakScene)
+		end
+
+		local ox: f32 = params.ox
+		local oz: f32 = params.oz
+		local anim_ms: u32 = ((desc.plane_and_ms >> 32) & 0xFFFFFFFF) as u32
+		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local rdist_sq: f32 = (params.render_dist + 2.0) * (params.render_dist + 2.0)
+		local trig_dist_sq: f32 = 1600.0 // skip sin/cos wave trig beyond 40 tiles (huge win on coastal chunks!)
 
 		local ubo_slot: u32 = 0
 		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
@@ -1807,7 +1858,11 @@ region text
 		if chunk.region_y >= 65 then
 			uflags_base = uflags_base | bfr.BF_UBO_FLAG_CAVERN
 		end
-		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, uflags_base)
+		local wpbase: u32 = terr_mod.PICK_TILE << 29
+		if params.is_center == 0 then wpbase = BF_PICK_NEIGHBOR end
+		bfr.bf_ubo_setup_world(u, cam, wpbase, uflags_base)
+		bfr.bf_ubo_set_fog_range(u, params.fog_start, params.fog_end)
+		bfr.bf_ubo_apply_world_offset(u, ox, oz)
 
 		local first_v: u32 = 0
 		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, rc.water_count * 6, &first_v)
@@ -1819,6 +1874,8 @@ region text
 		sink.count_only = 0
 
 		local wave_phase: f32 = ((anim_ms % 6283) as f32) * 0.001
+		local wbase_x: f32 = (((chunk.region_x as u32) & 63) * 64) as f32
+		local wbase_z: f32 = (((chunk.region_y as u32) & 63) * 64) as f32
 		local p9: [9]f32
 		local n3: [3]f32
 		n3[0] = 0.0; n3[1] = 1.0; n3[2] = 0.0
@@ -1828,48 +1885,55 @@ region text
 			local pk: u32 = rc.water_tiles[wi as usize] as u32
 			local tx: u32 = pk & 63
 			local tz: u32 = (pk >> 6) & 63
-			local idx00: usize = ((tz as usize) << 6) | (tx as usize)
-			local idx10: usize = ((tz as usize) << 6) | ((tx + 1) as usize)
-			local idx01: usize = (((tz + 1) as usize) << 6) | (tx as usize)
-			local idx11: usize = (((tz + 1) as usize) << 6) | ((tx + 1) as usize)
-
 			local fx0: f32 = tx as f32; local fx1: f32 = (tx + 1) as f32
 			local fz0: f32 = tz as f32; local fz1: f32 = (tz + 1) as f32
+			local ddx: f32 = (fx0 + 0.5 + ox) - cx
+			local ddz: f32 = (fz0 + 0.5 + oz) - cz
+			local dsq: f32 = ddx * ddx + ddz * ddz
+			if dsq <= rdist_sq then
+				local itx: i32 = tx as i32
+				local itz: i32 = tz as i32
+				local idx00: usize = ((tz as usize) << 6) | (tx as usize)
+				local h00: f32 = (chunk.tiles[idx00].height_q8 as f32) * 0.00390625
+				local h10: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz) as f32) * 0.00390625
+				local h01: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx, itz + 1) as f32) * 0.00390625
+				local h11: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz + 1) as f32) * 0.00390625
 
-			local h00: f32 = (chunk.tiles[idx00].height_q8 as f32) * 0.00390625
-			local h10: f32 = (chunk.tiles[idx10].height_q8 as f32) * 0.00390625
-			local h01: f32 = (chunk.tiles[idx01].height_q8 as f32) * 0.00390625
-			local h11: f32 = (chunk.tiles[idx11].height_q8 as f32) * 0.00390625
+				local ov: u8 = chunk.tiles[idx00].overlay_id
+				local base_col: u32 = 0xFF2872A8
+				if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+					base_col = pal.overlay_rgb[ov as usize]
+				end
+				local wcol: u32 = base_col
 
-			if is_vertex_interior_water(chunk, pal, tx, tz) then
-				h00 += 0.036 * cam_mod.sin_f32(wave_phase + fx0 * 0.85 + fz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx0 * 0.55 + fz0 * 0.95)
-			end
-			if is_vertex_interior_water(chunk, pal, tx + 1, tz) then
-				h10 += 0.036 * cam_mod.sin_f32(wave_phase + fx1 * 0.85 + fz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx1 * 0.55 + fz0 * 0.95)
-			end
-			if is_vertex_interior_water(chunk, pal, tx, tz + 1) then
-				h01 += 0.036 * cam_mod.sin_f32(wave_phase + fx0 * 0.85 + fz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx0 * 0.55 + fz1 * 0.95)
-			end
-			if is_vertex_interior_water(chunk, pal, tx + 1, tz + 1) then
-				h11 += 0.036 * cam_mod.sin_f32(wave_phase + fx1 * 0.85 + fz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx1 * 0.55 + fz1 * 0.95)
-			end
+				if dsq <= trig_dist_sq then
+					local wx0: f32 = wbase_x + fx0; local wx1: f32 = wbase_x + fx1
+					local wz0: f32 = wbase_z + fz0; local wz1: f32 = wbase_z + fz1
+					if is_vertex_interior_water_apron(chunk, apron, itx, itz) then
+						h00 += 0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz0 * 0.95)
+					end
+					if is_vertex_interior_water_apron(chunk, apron, itx + 1, itz) then
+						h10 += 0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz0 * 0.95)
+					end
+					if is_vertex_interior_water_apron(chunk, apron, itx, itz + 1) then
+						h01 += 0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz1 * 0.95)
+					end
+					if is_vertex_interior_water_apron(chunk, apron, itx + 1, itz + 1) then
+						h11 += 0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz1 * 0.95)
+					end
+					wcol = apply_water_fx(chunk, pal, tx, tz, base_col, wave_phase)
+				end
 
-			local ov: u8 = chunk.tiles[idx00].overlay_id
-			local base_col: u32 = 0xFF2872A8
-			if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
-				base_col = pal.overlay_rgb[ov as usize]
+				local poff: u32 = ((tx << 6) | tz) << 12
+				p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+				p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+				p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+				sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+				p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+				p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+				p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+				sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
 			end
-			local wcol: u32 = apply_water_fx(chunk, pal, tx, tz, base_col, wave_phase)
-			local poff: u32 = ((tx << 6) | tz) << 12
-
-			p9[0] = fx0; p9[1] = h00; p9[2] = fz0
-			p9[3] = fx0; p9[4] = h01; p9[5] = fz1
-			p9[6] = fx1; p9[7] = h10; p9[8] = fz0
-			sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
-			p9[0] = fx1; p9[1] = h10; p9[2] = fz0
-			p9[3] = fx0; p9[4] = h01; p9[5] = fz1
-			p9[6] = fx1; p9[7] = h11; p9[8] = fz1
-			sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
 			wi += 1
 		end
 
@@ -1886,100 +1950,210 @@ region text
 		end
 	end
 
-	// Main entry point: renders cached dry terrain + upper floors + static scenery + dynamic water + dynamic scenery!
-	export function bf_region_cache_render(rc: *BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc)
-		if (rc as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 then
+	// Explicitly bakes a region into rc without rendering (used by BfChunkPool for frame-budgeted neighbor streaming).
+	export function bf_region_cache_bake(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette): bool
+		if (rc as u64) == 0 or (r as u64) == 0 or (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
+			return false
+		end
+		return build_region_cache(rc, r, sc, chunk, pal)
+	end
+
+	// Renders an already-baked BfRegionCache at world offset (params.ox, params.oz) with 2-level frustum+distance culling,
+	// 3-band LOD [far | mid | micro], per-chunk UBO deduplication, and PICK_NEIGHBOR safety!
+	export function bf_region_cache_render_ex(rc: *BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc, params: *const BfChunkDrawParams)
+		if (rc as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 or (params as u64) == 0 then
 			return
 		end
 		local sc: *vpak_scene.VpakScene = desc.sc
 		local chunk: *const terr_mod.TerrainChunk = desc.chunk
 		local pal: *const rs578.Rs578Palette = desc.pal
-		if (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
+		if (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
 			return
 		end
 
-		// Rebuild static cache automatically on first frame, region stream change, or door/tree toggle!
-		local cur_hash: u64 = compute_scenery_hash(sc)
-		if rc.built == 0 or rc.built_region_id ~= sc.region_id or rc.scenery_hash ~= cur_hash or (rc.dev as u64) ~= (&r.dev as u64) then
-			if not build_region_cache(rc, r, sc, chunk, pal) then
-				return
+		// Active chunk: auto-build/rebuild on first frame, region change, or door/tree toggle!
+		if params.is_center ~= 0 then
+			if (sc as u64) == 0 or sc.has_region == 0 then return end
+			local cur_hash: u64 = compute_scenery_hash(sc)
+			if rc.built == 0 or rc.built_region_id ~= sc.region_id or rc.scenery_hash ~= cur_hash or (rc.dev as u64) ~= (&r.dev as u64) then
+				if not build_region_cache(rc, r, sc, chunk, pal) then
+					return
+				end
 			end
+		elseif rc.built == 0 or (rc.dev as u64) ~= (&r.dev as u64) then
+			return
 		end
 
+		local ox: f32 = params.ox
+		local oz: f32 = params.oz
 		local active_plane: u32 = (desc.plane_and_ms & 3) as u32
 		local anim_ms: u32 = ((desc.plane_and_ms >> 32) & 0xFFFFFFFF) as u32
 		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
-		local under_roof: bool = check_under_roof(sc, cam, cx, cz, active_plane)
+		local rdist: f32 = params.render_dist
+		if rdist < 32.0 then rdist = 64.0 end
 
-		// 1. Submit all visible static+wind buckets (tight 8x8 spatial-cell frustum + distance cull!)
+		// Level-1 Chunk AABB + closest-point distance reject (instantly culls 4-6 of 9 chunks!)
+		local clx: f32 = cx
+		if clx < ox then clx = ox elseif clx > ox + 64.0 then clx = ox + 64.0 end
+		local clz: f32 = cz
+		if clz < oz then clz = oz elseif clz > oz + 64.0 then clz = oz + 64.0 end
+		local cdx: f32 = clx - cx
+		local cdz: f32 = clz - cz
+		if (cdx * cdx + cdz * cdz) > (rdist * rdist) then
+			return
+		end
+		local f6: *const bfr.BfFrustum6 = params.frustum
+		local local_f6: bfr.BfFrustum6
+		if (f6 as u64) == 0 then
+			bfr.bf_frustum_extract(cam, &local_f6)
+			f6 = &local_f6
+		end
+		local bmin: [3]f32
+		local bmax: [3]f32
+		bmin[0] = ox - 2.0;        bmin[1] = rc.min_y - 1.0; bmin[2] = oz - 2.0
+		bmax[0] = ox + 66.0;       bmax[1] = rc.max_y + 1.0; bmax[2] = oz + 66.0
+		if bfr.bf_frustum_aabb_outside(f6, &bmin[0], &bmax[0]) then
+			return
+		end
+
+		local under_roof: bool = (params.under_roof ~= 0)
+		local uflags_base: u32 = bfr.BF_UBO_FLAG_FOG
+		if chunk.region_y >= 65 then
+			uflags_base = uflags_base | bfr.BF_UBO_FLAG_CAVERN
+		end
+
+		// Per-chunk UBO deduplication cache for non-wind buckets (cuts ~540 UBOs/chunk -> ~5-12 UBOs/chunk!)
+		local uc_pbase:  [8]u32
+		local uc_prelit: [8]u8
+		local uc_slot:   [8]u32
+		local uc_cnt:    u32 = 0
+
+		// 1. Submit all visible static+wind buckets (Level-2 frustum + distance + 3-band LOD!)
 		local static_va: u64 = rc.static_slab.gpu_va
 		local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
+		local wbase_x: f32 = (((chunk.region_x as u32) & 63) * 64) as f32
+		local wbase_z: f32 = (((chunk.region_y as u32) & 63) * 64) as f32
+		local mid_lod: f32 = params.mid_lod_dist
+		local far_lod: f32 = params.far_lod_dist
+		if mid_lod < 8.0 then mid_lod = 20.0 end
+		if far_lod < mid_lod then far_lod = 40.0 end
+
 		local bi: u32 = 0
 		while bi < rc.bucket_count do
 			local b: *const BfStaticBucket = &rc.buckets[bi as usize]
-			local vis: bool = true
-			if b.eff_plane ~= 0xFF then
-				if under_roof and b.force_p0 == 0 then
-					if (b.eff_plane as u32) > active_plane or b.is_roof ~= 0 then
-						vis = false
+			if b.vert_count > 0 then
+				local wx_b: f32 = b.cx + ox
+				local wz_b: f32 = b.cz + oz
+				local bdx: f32 = wx_b - cx
+				local bdz: f32 = wz_b - cz
+				local dsq2: f32 = bdx * bdx + bdz * bdz
+
+				local vis: bool = true
+				if b.eff_plane ~= 0xFF then
+					// Hide roofs only within 40 tiles of the player (covers multi-chunk buildings while keeping distant towns roofed!)
+					if under_roof and b.force_p0 == 0 and dsq2 <= 1600.0 then
+						if (b.eff_plane as u32) > active_plane or b.is_roof ~= 0 then
+							vis = false
+						end
 					end
 				end
-			end
-			if vis and b.vert_count > 0 then
-				local bdx: f32 = b.cx - cx
-				local bdz: f32 = b.cz - cz
-				local max_r: f32 = 56.0 + b.radius
-				if b.is_gdecor ~= 0 then max_r = 36.0 + b.radius end
-				if (bdx * bdx + bdz * bdz) <= (max_r * max_r) and not sphere_outside_frustum(cam, b.cx, b.cy, b.cz, b.radius) then
-					local draw_cnt: u32 = b.vert_count
-					if b.coarse_verts < b.vert_count then
-						local edx: f32 = b.cx - cam.eye_x
-						local edy: f32 = b.cy - cam.eye_y
-						local edz: f32 = b.cz - cam.eye_z
-						local lod_r: f32 = 22.0 + b.radius
-						if (edx * edx + edy * edy + edz * edz) > (lod_r * lod_r) then
-							draw_cnt = b.coarse_verts
-						end
+
+				if vis then
+					local max_r: f32 = rdist + b.radius
+					if b.is_gdecor ~= 0 then
+						local gmax: f32 = 36.0 + b.radius
+						if gmax < max_r then max_r = gmax end
 					end
-					if draw_cnt > 0 then
-						local pbase: u32 = b.pick_base
-						if b.is_upper ~= 0 and (b.eff_plane as u32) ~= active_plane then
-							pbase = 0
-						end
-						local ubo_slot: u32 = 0
-						local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
-						if (u as u64) ~= 0 then
-							local uflags: u32 = bfr.BF_UBO_FLAG_FOG
-							if chunk.region_y >= 65 then
-								uflags = uflags | bfr.BF_UBO_FLAG_CAVERN
+					if dsq2 <= (max_r * max_r) and not bfr.bf_frustum_sphere_outside(f6, wx_b, b.cy, wz_b, b.radius) then
+						local draw_cnt: u32 = b.vert_count
+						if b.far_verts < b.vert_count or b.coarse_verts < b.vert_count then
+							local edx: f32 = wx_b - cam.eye_x
+							local edy: f32 = b.cy - cam.eye_y
+							local edz: f32 = wz_b - cam.eye_z
+							local edsq: f32 = edx * edx + edy * edy + edz * edz
+							local fl_r: f32 = far_lod + b.radius
+							local ml_r: f32 = mid_lod + b.radius
+							if edsq > (fl_r * fl_r) then
+								draw_cnt = b.far_verts
+							elseif edsq > (ml_r * ml_r) then
+								draw_cnt = b.coarse_verts
 							end
-							if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
-							bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
-							if b.is_wind ~= 0 then
-								// Zero-CPU-vertex canopy wind sway: apply ShearY(wx_sh, wz_sh) directly in MVP!
-								local wx_sh: f32 = cam_mod.sin_f32(wphase + b.cx * 0.37 + b.cz * 0.53) * 0.028
-								local wz_sh: f32 = cam_mod.cos_f32(wphase * 2.0 + b.cx * 0.51 - b.cz * 0.33) * 0.020
-								local y0: f32 = b.min_y
-								local r_i: usize = 0
-								while r_i < 4 do
-									local m0: f32 = u.mvp[r_i * 4 + 0]
-									local m2: f32 = u.mvp[r_i * 4 + 2]
-									local sh: f32 = m0 * wx_sh + m2 * wz_sh
-									u.mvp[r_i * 4 + 1] += sh
-									u.mvp[r_i * 4 + 3] -= sh * y0
-									r_i += 1
+						end
+
+						if draw_cnt > 0 then
+							local pbase: u32 = b.pick_base
+							if params.is_center == 0 then
+								if b.pass_kind == bfr.BF_PASS_OPAQUE then
+									pbase = BF_PICK_NEIGHBOR
+								else
+									pbase = 0
+								end
+							elseif b.is_upper ~= 0 and (b.eff_plane as u32) ~= active_plane then
+								pbase = BF_PICK_NEIGHBOR
+							end
+
+							// Skip per-bucket canopy wind sway beyond 48 tiles (shares static chunk UBO!)
+							local do_wind: bool = (b.is_wind ~= 0 and dsq2 <= 2304.0)
+							local ubo_slot: u32 = 0
+							local got_ubo: bool = false
+
+							if not do_wind then
+								local ui: u32 = 0
+								while ui < uc_cnt do
+									if uc_pbase[ui as usize] == pbase and uc_prelit[ui as usize] == b.prelit then
+										ubo_slot = uc_slot[ui as usize]
+										got_ubo = true
+										break
+									end
+									ui += 1
 								end
 							end
-							local rec: bfr.BfDrawRec
-							smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
-							rec.vb_va      = static_va
-							rec.ubo_slot   = ubo_slot
-							rec.first_vert = b.first_vert
-							rec.count      = draw_cnt
-							rec.pass_kind  = b.pass_kind
-							rec.two_sided  = b.two_sided
-							bfr.bf_push_draw(r, &rec)
+
+							if not got_ubo then
+								local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+								if (u as u64) ~= 0 then
+									local uflags: u32 = uflags_base
+									if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
+									bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
+									bfr.bf_ubo_set_fog_range(u, params.fog_start, params.fog_end)
+									bfr.bf_ubo_apply_world_offset(u, ox, oz)
+									if do_wind then
+										local wx_w: f32 = wbase_x + b.cx
+										local wz_w: f32 = wbase_z + b.cz
+										local wx_sh: f32 = cam_mod.sin_f32(wphase + wx_w * 0.37 + wz_w * 0.53) * 0.028
+										local wz_sh: f32 = cam_mod.cos_f32(wphase * 2.0 + wx_w * 0.51 - wz_w * 0.33) * 0.020
+										local y0: f32 = b.min_y
+										local r_i: usize = 0
+										while r_i < 4 do
+											local m0: f32 = u.mvp[r_i * 4 + 0]
+											local m2: f32 = u.mvp[r_i * 4 + 2]
+											local sh: f32 = m0 * wx_sh + m2 * wz_sh
+											u.mvp[r_i * 4 + 1] += sh
+											u.mvp[r_i * 4 + 3] -= sh * y0
+											r_i += 1
+										end
+									elseif uc_cnt < 8 then
+										uc_pbase[uc_cnt as usize]  = pbase
+										uc_prelit[uc_cnt as usize] = b.prelit
+										uc_slot[uc_cnt as usize]   = ubo_slot
+										uc_cnt += 1
+									end
+									got_ubo = true
+								end
+							end
+
+							if got_ubo then
+								local rec: bfr.BfDrawRec
+								smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+								rec.vb_va      = static_va
+								rec.ubo_slot   = ubo_slot
+								rec.first_vert = b.first_vert
+								rec.count      = draw_cnt
+								rec.pass_kind  = b.pass_kind
+								rec.two_sided  = b.two_sided
+								bfr.bf_push_draw(r, &rec)
+							end
 						end
 					end
 				end
@@ -1987,10 +2161,13 @@ region text
 			bi += 1
 		end
 
-		// 2. Emit dynamic animated water tiles
-		emit_dynamic_water(rc, r, cam, chunk, pal, anim_ms)
+		// 2. Emit dynamic animated water tiles (distance- & trig-culled, apron-stitched!)
+		emit_dynamic_water_ex(rc, r, cam, desc, params)
 
-		// 3. Evaluate unique animated scenery models once per frame & draw dynamic locs (wind trees + animated windmills/flags)
+		// 3. Active chunk only: evaluate animated scenery models & draw dynamic skeletal locs
+		if params.is_center == 0 or (sc as u64) == 0 then
+			return
+		end
 		if sc.scenery_anim_count > 0 and sc.scenery_anims ~= (0 as *vpak_scene.SceneryAnimSlot) and sc.scenery_posed ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) then
 			local pbase_i: u64 = sc.skel_pose_buf as u64
 			local sctx: skel.SkelEvalCtx
@@ -2014,7 +2191,6 @@ region text
 		end
 
 		if rc.dyn_loc_count > 0 and (rc.dyn_locs as u64) ~= 0 then
-			local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
 			local xf: rast.RsModelXform
 			local meta: u32 = 0
 			local di: u32 = 0
@@ -2045,6 +2221,34 @@ region text
 				di += 1
 			end
 		end
+	end
+
+	// Backward-compatible single-chunk entry point (used by test_bifrost_world & existing callers).
+	export function bf_region_cache_render(rc: *BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc)
+		if (rc as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 then
+			return
+		end
+		local active_plane: u32 = (desc.plane_and_ms & 3) as u32
+		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local f6: bfr.BfFrustum6
+		bfr.bf_frustum_extract(cam, &f6)
+		local params: BfChunkDrawParams
+		params.frustum      = &f6
+		params.ox           = 0.0
+		params.oz           = 0.0
+		params.render_dist  = 64.0
+		params.fog_start    = 36.0
+		params.fog_end      = 62.0
+		params.mid_lod_dist = 20.0
+		params.far_lod_dist = 36.0
+		params.is_center    = 1
+		params.under_roof   = 0
+		if (desc.sc as u64) ~= 0 and check_under_roof(desc.sc as *const vpak_scene.VpakScene, cam, cx, cz, active_plane) then
+			params.under_roof = 1
+		end
+		params._pad[0] = 0; params._pad[1] = 0
+		bf_region_cache_render_ex(rc, r, cam, desc, &params)
 	end
 
 end
