@@ -5284,13 +5284,6 @@ region text
 				broadcast_res_node_changes(r)
 				broadcast_shop_updates(r)
 			end
-			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
-				handle_hot_reload(r)
-			end
-			// Persist monotonic world.tick_count periodically when token auth is active so even SIGKILL cannot resurrect expired tokens
-			if r.persist ~= (0 as *persist.PersistStore) and r.require_auth_token ~= 0 and (r.world.tick_count % 2) == 0 then
-				persist.persist_save_world_tick(r.persist, r.world.tick_count, false)
-			end
 			r.next_tick_ns += r.tick_ns
 			if now_ns >= r.next_tick_ns + r.tick_ns * 4 then
 				r.next_tick_ns = now_ns + r.tick_ns
@@ -5419,6 +5412,14 @@ region text
 					end
 				end
 				i += 1
+			end
+
+			// Run non-urgent hot-reload check & periodic world-tick WAL checkpoint AFTER S2C_GPI_SYNC is flushed to all clients!
+			if (r.world.tick_count % 10) == 0 and r.cs ~= (0 as *content.ContentStore) and r.rpak_path ~= (0 as *const u8) then
+				handle_hot_reload(r)
+			end
+			if r.persist ~= (0 as *persist.PersistStore) and r.require_auth_token ~= 0 and (r.world.tick_count % 25) == 0 then
+				persist.persist_save_world_tick(r.persist, r.world.tick_count, false)
 			end
 		end
 

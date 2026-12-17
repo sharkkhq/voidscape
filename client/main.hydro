@@ -4342,9 +4342,6 @@ region text
             local p_attacking: bool = false
             if online_ready then
                 wep_id = nc.equip_id[3]
-                if nc.local_player.active ~= 0 and (nc.local_player.prev_x ~= nc.local_player.curr_x or nc.local_player.prev_y ~= nc.local_player.curr_y) then
-                    p_moving = true
-                end
                 if nc.local_player.anim_kind == 1 and ws.now_ns >= nc.local_player.anim_start_ns and ws.now_ns < nc.local_player.anim_start_ns + 700_000_000 then
                     p_attacking = true
                 end
@@ -6432,6 +6429,7 @@ region text
                         local _rs: bool = netc.net_client_send_walk(nc, walk_pred.dest_x, walk_pred.dest_y, run_mode)
                         walk_pred.target_gen = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
                         walk_pred.seq_acked = 0
+                        wpred.walk_pred_set_start_ns(walk_pred, ostime.clock_monotonic_ns())
                     else
                         local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, run_mode)
                     end
@@ -6919,7 +6917,14 @@ region text
             if wp.is_interact == 0 then
                 wp.run_mode = pa.run_mode
                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                    local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, pa.run_mode)
+                    if wp.active ~= 0 then
+                        local _rs: bool = netc.net_client_send_walk(nc, wp.dest_x, wp.dest_y, pa.run_mode)
+                        wp.target_gen = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
+                        wp.seq_acked = 0
+                        wpred.walk_pred_set_start_ns(wp, ostime.clock_monotonic_ns())
+                    else
+                        local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, pa.run_mode)
+                    end
                 end
             end
         elseif kind == uiviews.UI_ACT_PLAY_TRACK then
@@ -8121,6 +8126,8 @@ region text
                         snap_region_pred_xy(nc as *const netc.NetClient, &walk_pred, bfs_ptr, &snap_xy[0])
                         player_x = snap_xy[0]
                         player_z = snap_xy[1]
+                        pm.x = player_x
+                        pm.z = player_z
                         pm.moving = 0
                         if vfx_st ~= nil then
                             vfx.vfx_init(vfx_st)

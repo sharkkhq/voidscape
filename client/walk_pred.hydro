@@ -336,9 +336,12 @@ region text
 			if nc.npcs[i].active ~= 0 and nc.npcs[i].plane == plane then
 				local ox: i32 = nc.npcs[i].curr_x as i32
 				local oy: i32 = nc.npcs[i].curr_y as i32
+				local osz: i32 = 1
+				local ont: u16 = nc.npcs[i].npc_type
+				if ont == 81 or ont == 86 then osz = 2 end
 				// Skip the targeted NPC footprint itself
 				if not (ox >= tnx and ox < tnx + tsz and oy >= tny and oy < tny + tsz) then
-					if cx == ox and cy == oy then
+					if cx >= ox and cx < ox + osz and cy >= oy and cy < oy + osz then
 						return true
 					end
 				end
@@ -417,6 +420,8 @@ region text
 			return false
 		end
 		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, ((nc.local_player.curr_x & 63) as f32) + 0.5, ((nc.local_player.curr_y & 63) as f32) + 0.5)
 			return false
 		end
 		local nx: u32 = npc_pk & 63
@@ -508,6 +513,8 @@ region text
 			return false
 		end
 		if cg == (0 as *const col.CollisionPlane) or pred.bfs == (0 as *pathfind.BfsScratch) then
+			pred.flag_active = 0
+			handoff_to_auth_c0(pred, pm_x, pm_z, ((nc.local_player.curr_x & 63) as f32) + 0.5, ((nc.local_player.curr_y & 63) as f32) + 0.5)
 			return false
 		end
 		local lx: u32        = loc_pk & 63
