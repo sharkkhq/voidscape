@@ -1515,6 +1515,8 @@ region text
                             verb_s = "Climb-up"
                         elseif ent.label_id == 2 then
                             verb_s = "Climb-down"
+                        elseif ent.label_id == 3 and act_ptr[0] == 0 then
+                            verb_s = "Enter"
                         elseif act_ptr[0] ~= 0 then
                             verb_s = act_ptr
                         else
@@ -2311,7 +2313,8 @@ region text
                                     local flags: u8 = chunk.tiles[tidx].flags
                                     local ov: u8 = chunk.tiles[tidx].overlay_id
                                     local ul: u8 = chunk.tiles[tidx].underlay_id
-                                    if chunk.region_y >= 65 and ul == 0 and ov == 0 then
+                                    local has_mm_ov: bool = ov > 0 and (bank.palette.overlay_rgb[ov as usize] >> 24) ~= 0
+                                    if chunk.region_y >= 65 and ul == 0 and not has_mm_ov then
                                         col = 0xFF080810
                                     elseif (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
                                         col = 0xFF285898
@@ -3223,7 +3226,8 @@ region text
                         local ov: u8 = chunk.tiles[tidx].overlay_id
                         local ul: u8 = chunk.tiles[tidx].underlay_id
                         local tcol: u32 = 0xFF3E6A30
-                        if chunk.region_y >= 65 and ul == 0 and ov == 0 then
+                        local has_wm_ov: bool = ov > 0 and (ws.assets.palette.overlay_rgb[ov as usize] >> 24) ~= 0
+                        if chunk.region_y >= 65 and ul == 0 and not has_wm_ov then
                             tcol = 0xFF080810
                         elseif (flags_w & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
                             tcol = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &ws.assets.palette, tidx)
@@ -4289,7 +4293,7 @@ region text
         end
 
         // 3. Render Local Player skeletal avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
-        local hp: f32 = rast.terrain_surface_height(chunk, ws.player_x, ws.player_z)
+        local hp: f32 = vpak_scene.vpak_scene_plane_height(ws.vsc, chunk, ws.player_x, ws.player_z, ws.player_plane)
         local local_idx: u32 = 1
         local online: bool = nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0
         local online_ready: bool = online and nc.logged_in ~= 0
@@ -4391,10 +4395,10 @@ region text
         if online_ready then
             local ri: u32 = 0
             while ri < netc.MAX_NET_PLAYERS do
-                if nc.remote_players[ri as usize].active ~= 0 then
+                if nc.remote_players[ri as usize].active ~= 0 and (nc.remote_players[ri as usize].plane & 3) == (ws.player_plane & 3) then
                     local rx: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_x, nc.remote_players[ri as usize].curr_x, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
                     local rz: f32 = netc.net_client_interp_f32(nc.remote_players[ri as usize].prev_y, nc.remote_players[ri as usize].curr_y, nc.remote_players[ri as usize].step_tick_ns, ws.now_ns)
-                    local rh: f32 = rast.terrain_surface_height(chunk, rx, rz)
+                    local rh: f32 = vpak_scene.vpak_scene_plane_height(ws.vsc, chunk, rx, rz, nc.remote_players[ri as usize].plane)
                     local rpid: u32 = rast.pick_pack(terr_mod.PICK_PLAYER, nc.remote_players[ri as usize].entity_id as u32, 0)
                     local r_moving: bool = (nc.remote_players[ri as usize].prev_x ~= nc.remote_players[ri as usize].curr_x or nc.remote_players[ri as usize].prev_y ~= nc.remote_players[ri as usize].curr_y) and ws.now_ns < nc.remote_players[ri as usize].step_tick_ns + 700_000_000
                     local ryaw: f32 = nc.remote_players[ri as usize].yaw
@@ -4417,10 +4421,10 @@ region text
 
             local ni: u32 = 0
             while ni < netc.MAX_NET_NPCS do
-                if nc.npcs[ni as usize].active ~= 0 then
+                if nc.npcs[ni as usize].active ~= 0 and (nc.npcs[ni as usize].plane & 3) == (ws.player_plane & 3) then
                     local nx: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_x, nc.npcs[ni as usize].curr_x, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
                     local nz: f32 = netc.net_client_interp_f32(nc.npcs[ni as usize].prev_y, nc.npcs[ni as usize].curr_y, nc.npcs[ni as usize].step_tick_ns, ws.now_ns)
-                    local nh: f32 = rast.terrain_surface_height(chunk, nx, nz)
+                    local nh: f32 = vpak_scene.vpak_scene_plane_height(ws.vsc, chunk, nx, nz, nc.npcs[ni as usize].plane)
                     local npid: u32 = rast.pick_pack(terr_mod.PICK_NPC, nc.npcs[ni as usize].entity_id as u32, 0)
                     local ntype: u16 = nc.npcs[ni as usize].npc_type
                     local n_moving: bool = (nc.npcs[ni as usize].prev_x ~= nc.npcs[ni as usize].curr_x or nc.npcs[ni as usize].prev_y ~= nc.npcs[ni as usize].curr_y) and ws.now_ns < nc.npcs[ni as usize].step_tick_ns + 700_000_000
@@ -4519,7 +4523,7 @@ region text
                         if im ~= (0 as *const rs578.Rs578Model) then
                             local gx: f32 = (nc.ground_items[gi as usize].x as f32) + 0.5
                             local gz: f32 = (nc.ground_items[gi as usize].y as f32) + 0.5
-                            local gh: f32 = rast.terrain_surface_height(chunk, gx, gz)
+                            local gh: f32 = vpak_scene.vpak_scene_plane_height(ws.vsc, chunk, gx, gz, p_pl)
                             local ixf: rast.RsModelXform
                             ixf.wx        = gx
                             ixf.wy        = gh + 0.08
@@ -4538,7 +4542,7 @@ region text
                     gi = gi + 1
                 end
             end
-        elseif not online and rkind == 0 then
+        elseif not online and chunk.region_x == 50 and chunk.region_y == 50 and ws.player_plane == 0 then
             local hg: f32 = rast.terrain_surface_height(chunk, 35.5, 30.5)
             local goblin_pid: u32 = rast.pick_pack(terr_mod.PICK_NPC, 42, 0)
             ad.wx = 35.5; ad.wy = hg; ad.wz = 30.5; ad.yaw_rad = 0.0
@@ -5955,6 +5959,15 @@ region text
                 e_loc._pad = 0
                 e_loc.target_id = loc_id
                 e_loc.label_id = 0
+                if has_any_lk and not loc_has_primary_action(vsc, resolved_loc_oid) then
+                    if has_up_lk then
+                        e_loc.label_id = 1
+                    elseif has_dn_lk then
+                        e_loc.label_id = 2
+                    else
+                        e_loc.label_id = 3
+                    end
+                end
                 inp.ctx_menu_push(router, &e_loc)
             end
         end
@@ -6468,6 +6481,31 @@ region text
         if (mask & 8) ~= 0 then cam_mod.camera_orbit(cam, 0.0, -0.03) end
     end
 
+    function resolve_active_plane(nc: *const netc.NetClient, offline_plane: u8): u8
+        if nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+            return nc.local_player.plane & 3
+        end
+        return offline_plane & 3
+    end
+
+    function update_login_orbit_cam(cam: *cam_mod.OrbitCamera, login_st: *login_mod.LoginState, vsc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, dt_s: f32)
+        login_st.orbit_yaw += dt_s * 0.14
+        if login_st.orbit_yaw > 6.2831853 then login_st.orbit_yaw -= 6.2831853 end
+        local lx: f32 = 32.5
+        local lz: f32 = 32.5
+        if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.has_region ~= 0 then
+            lx = 22.5
+            lz = 18.5
+        end
+        local lh: f32 = rast.terrain_surface_height(chunk, lx, lz)
+        cam.target_x  = lx
+        cam.target_y  = lh + 0.9
+        cam.target_z  = lz
+        cam.yaw_rad   = login_st.orbit_yaw
+        cam.pitch_rad = 0.50
+        cam.dist      = 16.0
+    end
+
     function handle_pointer_axis(ev_a: i32, hud_state: *hud_mod.HudState, ui_st: *uiviews.UiState, char_preview: *char_mod.CharPreviewBuf, cam: *cam_mod.OrbitCamera)
         if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
             if ev_a > 0 then
@@ -6539,7 +6577,11 @@ region text
     end
 
     function loc_allows_same_tile_client(vsc: *const vpak_scene.VpakScene, obj_id: u32, lx: u8, ly: u8, pl: u8): u32
-        if vpak_scene.vpak_scene_has_link_at(vsc, obj_id, lx, ly, pl) then return 1 end
+        local lk: *const vpak.VpakRegionLink = vpak_scene.vpak_scene_find_link_at(vsc, obj_id, lx, ly, pl, 0)
+        if lk ~= (0 as *const vpak.VpakRegionLink) then
+            if (lk.flags & 1) ~= 0 then return 1 end
+            return 0
+        end
         if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return 1 end
         if obj_id >= 36773 and obj_id <= 36778 then return 1 end
         if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return 1 end
@@ -6556,8 +6598,6 @@ region text
             return
         end
         local loc_p: *const vpak.VpakLocPlacement = &vsc.locs[li]
-        local plane_opt_run: u16 = ((loc_p.plane as u16) & 3) | ((rov & 3) << 2) | ((opt & 3) << 8)
-        local _s: bool = netc.net_client_send_interact_loc(nc, loc_p.obj_id, loc_p.x as u16, loc_p.y as u16, plane_opt_run)
         local cg: *const col.CollisionPlane = 0 as *const col.CollisionPlane
         if vsc.has_coll ~= 0 then
             cg = vpak_scene.vpak_scene_coll_plane(vsc, nc.local_player.plane)
@@ -6622,6 +6662,10 @@ region text
                 eff_pl_c -= 1
             end
         end
+        local wire_pl: u16 = (loc_p.plane as u16) & 3
+        if is_door == 0 then wire_pl = (eff_pl_c as u16) & 3 end
+        local plane_opt_run: u16 = wire_pl | ((rov & 3) << 2) | ((opt & 3) << 8)
+        local _s: bool = netc.net_client_send_interact_loc(nc, loc_p.obj_id, loc_p.x as u16, loc_p.y as u16, plane_opt_run)
         local allow_same: u32 = loc_allows_same_tile_client(vsc, loc_p.obj_id, loc_p.x, loc_p.y, eff_pl_c)
         local loc_pk: u32 = ((loc_p.x as u32) & 63) | (other_rot << 6) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | (has_other << 22) | (allow_same << 23) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
@@ -7986,8 +8030,10 @@ region text
         local last_net_rx: u16 = 0
         local last_net_ry: u16 = 0
         if vpak_active then
-            last_net_rx = 50
-            last_net_ry = 50
+            last_net_rx = chunk.region_x
+            last_net_ry = chunk.region_y
+            rstream.cur_rx = chunk.region_x
+            rstream.cur_ry = chunk.region_y
         end
         local last_ping_ns: u64 = 0
         local net_drain: NetEventDrain
@@ -8660,6 +8706,7 @@ region text
             local player_anim_slot: u8 = pm.anim_slot
             if (nc == (0 as *netc.NetClient) or nc.connected == 0) and check_offline_border_stream(vsc, bank as *const assets.Rs578AssetBank, chunk, &player_x, &player_z, &chunk_is_rs578) then
                 target_x = player_x; target_z = player_z
+                rstream.cur_rx = chunk.region_x; rstream.cur_ry = chunk.region_y
             end
 
             sync_net_appearance(nc, vsc, &char_app)
@@ -8672,25 +8719,11 @@ region text
             end
 
             if prepare_interactive_rt(&bf_ctx, &fbs, cur_w, cur_h, &rt) then
+                local p_plane_cur: u8 = resolve_active_plane(nc as *const netc.NetClient, player_plane)
                 if login_st.active ~= 0 then
-                    // Slow-orbiting 3D Lumbridge Castle Courtyard flyby (eye_y - ground_y >= 6.5 prevents roof popping!)
-                    login_st.orbit_yaw += dt_s * 0.14
-                    if login_st.orbit_yaw > 6.2831853 then login_st.orbit_yaw -= 6.2831853 end
-                    local lx: f32 = 32.5
-                    local lz: f32 = 32.5
-                    if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 then
-                        lx = 22.5
-                        lz = 18.5
-                    end
-                    local lh: f32 = rast.terrain_surface_height(chunk, lx, lz)
-                    cam.target_x  = lx
-                    cam.target_y  = lh + 0.9
-                    cam.target_z  = lz
-                    cam.yaw_rad   = login_st.orbit_yaw
-                    cam.pitch_rad = 0.50
-                    cam.dist      = 16.0
+                    update_login_orbit_cam(&cam, login_st, vsc as *const vpak_scene.VpakScene, chunk as *const terr_mod.TerrainChunk, dt_s)
                 else
-                    local hp: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
+                    local hp: f32 = vpak_scene.vpak_scene_plane_height(vsc as *const vpak_scene.VpakScene, chunk, player_x, player_z, p_plane_cur)
                     cam.target_x = player_x
                     cam.target_y = hp + 0.9
                     cam.target_z = player_z
@@ -8730,13 +8763,6 @@ region text
                 ws.login_st          = login_st as *const login_mod.LoginState
                 ws.bf_r              = bf_ctx.r
                 ws.bf_rc             = bf_ctx.rc
-                local p_plane_cur: u8 = player_plane
-                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                    p_plane_cur = nc.local_player.plane
-                    if p_plane_cur >= 4 then
-                        p_plane_cur = 3
-                    end
-                end
                 ws.player_plane      = p_plane_cur
                 resolve_player_anim(&anim_ctrl, player_anim_slot, player_moving, now_ns, &ws)
                 ui_st.fullscreen = 0

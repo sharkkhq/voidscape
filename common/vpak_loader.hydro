@@ -384,7 +384,7 @@ region text
 		if v.is_sharded == 0 then
 			return true
 		end
-		local zx: u16 = ((region_id >> 8) >> 3) as u16
+		local zx: u16 = (((region_id >> 8) & 0xFF) >> 3) as u16
 		local zy: u16 = ((region_id & 0xFF) >> 3) as u16
 		if v.zone_loaded ~= 0 and v.cur_zx == zx and v.cur_zy == zy then
 			return true

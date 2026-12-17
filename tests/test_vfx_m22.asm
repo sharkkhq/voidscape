@@ -61,6 +61,7 @@ emit rs578.text
 emit rfast.text
 emit rast.text
 emit assets.text
+emit assets.rodata
 emit vfx.text
 emit tmain.text
 

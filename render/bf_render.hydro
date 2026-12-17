@@ -831,6 +831,12 @@ region text
 				return false
 			end
 		end
+		if r.sky_bot_argb == BF_CAVERN_BOT_ARGB and rec.ubo_slot < r.ubo_used and r.ubo_slab.cpu_va ~= 0 then
+			local u_fix: *BfGameUniforms = (r.ubo_slab.cpu_va + ((rec.ubo_slot as u64) * BF_UBO_STRIDE)) as *BfGameUniforms
+			if (u_fix.fog_packed >> 24) ~= 0 then
+				u_fix.fog_packed = (1 << 24) | BF_CAVERN_FOG_RGB
+			end
+		end
 		r.draws[idx as usize] = rec[0]
 		r.draw_count = idx + 1
 		if rec.pass_kind == BF_PASS_OPAQUE then

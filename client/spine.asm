@@ -89,6 +89,7 @@ mach_hdr:
 	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
+	emit assets.rodata
 	emit skel_mod.text
 	emit rfast.text
 	emit rast.text
@@ -240,6 +241,7 @@ _start:
 	emit vpak.text
 	emit rs578.text
 	emit rs578.rodata
+	emit assets.rodata
 	emit skel_mod.text
 	emit rfast.text
 	emit rast.text
@@ -413,6 +415,7 @@ text_end:
 
 rdata_start:
 	emit rs578.rodata
+	emit assets.rodata
 	emit rhi.rodata
 	emit netc.rodata
 	emit uiviews.rodata

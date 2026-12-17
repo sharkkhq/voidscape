@@ -587,6 +587,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	local rmem: *u8 = vm.alloc_rw(REACTOR_ARENA_BYTES)
 	if rmem == (0 as *u8) then
 		world.world_free_doors(w)
+		world.world_free_links(w)
+		if assets_open then vpak.vpak_close(&assets_arc) end
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for Reactor failed\n")
 		return 2
@@ -597,6 +599,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	if lfd < 0 then
 		vm.free(rmem, REACTOR_ARENA_BYTES)
 		world.world_free_doors(w)
+		world.world_free_links(w)
+		if assets_open then vpak.vpak_close(&assets_arc) end
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] tcp_listen failed\n")
 		return 3
@@ -608,6 +612,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		osnet.close(lfd as i32)
 		vm.free(rmem, REACTOR_ARENA_BYTES)
 		world.world_free_doors(w)
+		world.world_free_links(w)
+		if assets_open then vpak.vpak_close(&assets_arc) end
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] reactor_init failed\n")
 		return 4
@@ -619,6 +625,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			osnet.close(lfd as i32)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
 			world.world_free_doors(w)
+			world.world_free_links(w)
+			if assets_open then vpak.vpak_close(&assets_arc) end
 			vm.free(mem, WORLD_ARENA_BYTES)
 			print_cstr(STDERR_FD, "[ERR] reactor_configure_auth rejected --auth-pubkey\n")
 			return 1
@@ -634,6 +642,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		osnet.close(lfd as i32)
 		vm.free(rmem, REACTOR_ARENA_BYTES)
 		world.world_free_doors(w)
+		world.world_free_links(w)
+		if assets_open then vpak.vpak_close(&assets_arc) end
 		vm.free(mem, WORLD_ARENA_BYTES)
 		print_cstr(STDERR_FD, "[ERR] vm.alloc_rw for SimWorld/QuestVm failed\n")
 		return 5
@@ -657,6 +667,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
 			world.world_free_doors(w)
+			world.world_free_links(w)
+			if assets_open then vpak.vpak_close(&assets_arc) end
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 6
 		end
@@ -676,6 +688,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
 			world.world_free_doors(w)
+			world.world_free_links(w)
+			if assets_open then vpak.vpak_close(&assets_arc) end
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 6
 		end
@@ -697,6 +711,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 				vm.free(sim_mem, SIM_ARENA_BYTES)
 				vm.free(rmem, REACTOR_ARENA_BYTES)
 				world.world_free_doors(w)
+				world.world_free_links(w)
+				if assets_open then vpak.vpak_close(&assets_arc) end
 				vm.free(mem, WORLD_ARENA_BYTES)
 				return 7
 			end
@@ -780,6 +796,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			vm.free(sim_mem, SIM_ARENA_BYTES)
 			vm.free(rmem, REACTOR_ARENA_BYTES)
 			world.world_free_doors(w)
+			world.world_free_links(w)
+			if assets_open then vpak.vpak_close(&assets_arc) end
 			vm.free(mem, WORLD_ARENA_BYTES)
 			return 8
 		end

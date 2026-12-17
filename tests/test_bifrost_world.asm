@@ -77,6 +77,7 @@ emit swfb.text
 emit rfast.text
 emit rast.text
 emit assets.text
+emit assets.rodata
 emit vpak_scene.text
 emit vpak_scene.rodata
 emit bfr.text

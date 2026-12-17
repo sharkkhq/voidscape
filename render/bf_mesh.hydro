@@ -1087,7 +1087,7 @@ region text
 					local shape: u8 = chunk.tiles[tile_idx].shape
 					local rot: u8 = chunk.tiles[tile_idx].rot & 3
 					local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
-					if chunk.region_y >= 65 and ul_id == 0 and ov == 0 then
+					if chunk.region_y >= 65 and ul_id == 0 and not has_ov then
 						tx += 1
 						continue
 					end

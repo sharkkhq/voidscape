@@ -4000,22 +4000,31 @@ def solve_global_region_links(
         return False
 
     def find_walkable_landing(wx: int, wy: int, pl: int, sx: int = 1, sy: int = 1, rot: int = 0) -> Optional[Tuple[int, int]]:
-        # Check cardinal ring around footprint [wx..wx+sx-1] x [wy..wy+sy-1] first, then own tiles, then radius 2
-        cands: List[Tuple[int, int]] = []
+        # Pass 1: Wall-free cardinal ring around footprint [wx..wx+sx-1] x [wy..wy+sy-1]
         # Preferred facing direction by RS2 rot (0=W,1=N,2=E,3=S)
-        sides = [
-            [(wx - 1, wy + dy) for dy in range(sy)],
-            [(wx + dx, wy + sy) for dx in range(sx)],
-            [(wx + sx, wy + dy) for dy in range(sy)],
-            [(wx + dx, wy - 1) for dx in range(sx)],
+        # Each entry: (adj_cx, adj_cy, fp_fx, fp_fy, fp_wall_bit, adj_wall_bit)
+        side_edges = [
+            [(wx - 1, wy + dy, wx, wy + dy, CLIP_WALL_WEST, CLIP_WALL_EAST) for dy in range(sy)],
+            [(wx + dx, wy + sy, wx + dx, wy + sy - 1, CLIP_WALL_NORTH, CLIP_WALL_SOUTH) for dx in range(sx)],
+            [(wx + sx, wy + dy, wx + sx - 1, wy + dy, CLIP_WALL_EAST, CLIP_WALL_WEST) for dy in range(sy)],
+            [(wx + dx, wy - 1, wx + dx, wy, CLIP_WALL_SOUTH, CLIP_WALL_NORTH) for dx in range(sx)],
         ]
         for k in range(4):
-            cands.extend(sides[(rot + k) & 3])
-        # Own tile(s) (e.g. walkable trapdoor / portal)
+            for cx, cy, fx, fy, wbit, rbit in side_edges[(rot + k) & 3]:
+                ffl = tile_flags_at(fx, fy, pl)
+                cfl = tile_flags_at(cx, cy, pl)
+                if ffl is not None and cfl is not None and (ffl & wbit) == 0 and (cfl & rbit) == 0:
+                    if is_walkable_with_exit(cx, cy, pl):
+                        return (cx, cy)
+
+        # Pass 2: Own tile(s) (e.g. walkable trapdoor / portal), then cardinal/diagonal/ring-2 fallback
+        cands: List[Tuple[int, int]] = []
         for dx in range(sx):
             for dy in range(sy):
                 cands.append((wx + dx, wy + dy))
-        # Diagonals & ring 2
+        for k in range(4):
+            for cx, cy, _fx, _fy, _wb, _rb in side_edges[(rot + k) & 3]:
+                cands.append((cx, cy))
         for rad in (1, 2):
             for dx in range(-rad, sx + rad):
                 for dy in range(-rad, sy + rad):
@@ -4040,7 +4049,7 @@ def solve_global_region_links(
         loc_meta[(oid, wx, wy, pl)] = (sx, sy, rot)
 
     links_by_rid: Dict[int, List[Tuple[int, int, int, int, int, int, int, int, int]]] = {}
-    seen_key: Set[Tuple[int, int, int, int, int]] = set()  # (rid, lx, ly, eff_p, dir_k) -> unique per (loc, dir)
+    seen_key: Set[Tuple[int, int, int, int, int, int]] = set()  # (rid, oid, lx, ly, eff_p, dir_k)
     linked_ug_exit: Set[Tuple[int, int, int, int]] = set()  # (oid, wx, wy, eff_p)
 
     def add_link(src_oid: int, src_wx: int, src_wy: int, src_p: int, dir_k: int, dst_wx: int, dst_wy: int, dst_p: int, same_tile: bool) -> bool:
@@ -4049,19 +4058,23 @@ def solve_global_region_links(
         if srid not in coll_by_rid or drid not in coll_by_rid:
             return False
         lx, ly = src_wx & 63, src_wy & 63
-        key = (srid, lx, ly, src_p, dir_k)
+        key = (srid, src_oid, lx, ly, src_p, dir_k)
         if key in seen_key:
             return False
         seen_key.add(key)
-        flags = LINK_FLAG_SAME_TILE if same_tile else 0
+        lsx, lsy, _ = loc_meta.get((src_oid, src_wx, src_wy, src_p), (1, 1, 0))
+        flags = (LINK_FLAG_SAME_TILE if same_tile else 0) | (((min(max(lsx, 1), 4) - 1) & 3) << 2) | (((min(max(lsy, 1), 4) - 1) & 3) << 4)
         links_by_rid.setdefault(srid, []).append((lx, ly, src_p, dir_k, src_oid, dst_wx, dst_wy, dst_p, flags))
         return True
 
     # ---- Tier A: Curated Special / Non-+6400 / Wide-Offset Portals ----
     tier_a_cnt = 0
     for a_oid, a_wx, a_wy, a_p, b_oid, b_wx, b_wy, b_p, a_dir, b_dir in CURATED_WORLD_PORTALS:
-        bsx, bsy, brot = loc_meta.get((b_oid, b_wx, b_wy, b_p), (1, 1, 0)) if b_oid else (1, 1, 0)
-        land_b = find_walkable_landing(b_wx, b_wy, b_p, bsx, bsy, brot)
+        if b_oid == 0 and is_walkable_with_exit(b_wx, b_wy, b_p):
+            land_b: Optional[Tuple[int, int]] = (b_wx, b_wy)
+        else:
+            bsx, bsy, brot = loc_meta.get((b_oid, b_wx, b_wy, b_p), (1, 1, 0)) if b_oid else (1, 1, 0)
+            land_b = find_walkable_landing(b_wx, b_wy, b_p, bsx, bsy, brot)
         if land_b is not None and add_link(a_oid, a_wx, a_wy, a_p, a_dir, land_b[0], land_b[1], b_p, True):
             tier_a_cnt += 1
             if a_wy >= 4200 and b_wy < 4200:
@@ -5368,9 +5381,10 @@ def _compute_shard_input_digest(
     zx: int,
     zy: int,
     region_ids: Sequence[int],
+    xteas_sig: str = "",
 ) -> str:
     h = hashlib.sha256()
-    h.update(f"{PIPELINE_SCHEMA_VER}|zone_{zx}_{zy}|script={_script_sha256()}\n".encode("utf-8"))
+    h.update(f"{PIPELINE_SCHEMA_VER}|zone_{zx}_{zy}|script={_script_sha256()}|xteas={xteas_sig}\n".encode("utf-8"))
     for rel in ("255/5.dat", "255/16.dat", "26/0.dat", "255/20.dat", "255/0.dat"):
         h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
     for rid in sorted(region_ids):
@@ -5497,12 +5511,13 @@ def convert_world_sharded(
     shard_metas: Dict[str, Dict[str, Any]] = {}
     pending_shards: List[Tuple[int, int, List[int], str, str]] = []
     skipped_shards = 0
+    xteas_sig = _file_stat_sig(xteas_path) if xteas_path else "none"
     for zx, zy in sorted(sectors.keys()):
         sname = f"zone_{zx}_{zy}"
         fname = f"{sname}.rpak"
         spath = os.path.join(out_dir, fname)
         rids = sorted(sectors[(zx, zy)])
-        sdigest = _compute_shard_input_digest(cache_dir, names5, xteas, zx, zy, rids)
+        sdigest = _compute_shard_input_digest(cache_dir, names5, xteas, zx, zy, rids, xteas_sig=xteas_sig)
         prev_entry = prev_shards.get(sname)
         if (
             os.path.exists(spath)

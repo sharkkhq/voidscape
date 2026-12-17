@@ -1340,10 +1340,31 @@ region text
 					end
 					local srx: u16 = (r.save_scratch._v4_pad[0] as u16) | ((r.save_scratch._v4_pad[1] as u16) << 8)
 					local sry: u16 = (r.save_scratch._v4_pad[2] as u16) | ((r.save_scratch._v4_pad[3] as u16) << 8)
-					if srx > 0 and sry > 0 and (srx ~= r.world.grids[0].region_x or sry ~= r.world.grids[0].region_y) then
-						queue_region_req(r, srx, sry, r.save_scratch.x, r.save_scratch.y, r.save_scratch.plane)
+					if srx == 0 or sry == 0 or srx > 255 or sry > 255 then
+						srx = 50; sry = 50
+					end
+					if srx ~= r.world.grids[0].region_x or sry ~= r.world.grids[0].region_y then
+						local other_online: bool = false
+						local oi: u32 = 0
+						while oi < MAX_CONNS do
+							if oi ~= slot_idx and r.conns[oi as usize].state == CONN_IN_WORLD then
+								other_online = true
+							end
+							oi += 1
+						end
+						if not other_online then
+							queue_region_req(r, srx, sry, r.save_scratch.x, r.save_scratch.y, r.save_scratch.plane)
+						else
+							local wp_in: u32 = world.world_find_nearest_walkable(r.world as *const world.WorldState, r.world.players[pid].x, r.world.players[pid].y, r.world.players[pid].plane)
+							r.world.players[pid].x = (wp_in & 0xFFFF) as u16
+							r.world.players[pid].y = ((wp_in >> 16) & 0xFFFF) as u16
+						end
 					end
 					loaded_social = true
+				elseif r.world.grids[0].region_x ~= 50 or r.world.grids[0].region_y ~= 50 then
+					local wp_new: u32 = world.world_find_nearest_walkable(r.world as *const world.WorldState, r.world.players[pid].x, r.world.players[pid].y, r.world.players[pid].plane)
+					r.world.players[pid].x = (wp_new & 0xFFFF) as u16
+					r.world.players[pid].y = ((wp_new >> 16) & 0xFFFF) as u16
 				end
 			end
 		end
@@ -1802,7 +1823,7 @@ region text
 			end
 			// Friendly Lumbridge NPC dialogue (Kahlua region_vm first, then authentic fallback greetings)
 			local said: bool = false
-			if r.rvm ~= (0 as *region_vm.RegionVm) and r.world ~= (0 as *world.WorldState) then
+			if r.rvm ~= (0 as *region_vm.RegionVm) and r.rvm.loaded ~= 0 and r.world ~= (0 as *world.WorldState) and r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
 				local p_t: *const world.PlayerSlot = &r.world.players[slot.pid as usize]
 				local pos_pk: u64 = region_vm.region_pack_pos(3200 + (p_t.x as u32), 3200 + (p_t.y as u32), p_t.plane as u32)
 				local nres: region_vm.RegionActionResult
@@ -3423,11 +3444,17 @@ region text
 				return 1
 			end
 			local dg: *const col.CollisionPlane = world.world_grid(r.world, dst_pl)
-			if (col.clip_get(dg, dst_lx as u32, dst_ly as u32) & (types.CLIP_GROUND | types.CLIP_LOC)) ~= 0 then
+			if (col.clip_get(dg, dst_lx as u32, dst_ly as u32) & types.CLIP_WALK_BLOCKED) ~= 0 then
 				return 1
+			end
+			slot.shop_open = 0
+			if r.sim ~= (0 as *gameplay.SimWorld) and slot.pid < gameplay.SIM_MAX_PLAYERS then
+				r.sim.players[slot.pid as usize].target_npc = 0
 			end
 			p.x = dst_lx
 			p.y = dst_ly
+			p.prev_x = dst_lx
+			p.prev_y = dst_ly
 			p.plane = dst_pl
 			p.steps.count = 0
 			p.steps.head = 0
@@ -3672,12 +3699,57 @@ region text
 	end
 
 	function loc_allows_same_tile(w: *const world.WorldState, obj_id: u32, lx: u8, ly: u8, pl: u8): bool
-		// Any region transition link (ladders, stairs, trapdoors, manholes, portals) or Lumbridge fallback allows standing on the tile
-		if world.world_has_link_at(w, obj_id, lx, ly, pl) then return true end
+		// Only links explicitly marked LINK_FLAG_SAME_TILE (trapdoors, portals, walkable grates) allow standing on the loc tile
+		local lk: *const world.RegionLink = world.world_find_link_at(w, obj_id, lx, ly, pl, 0)
+		if lk ~= (0 as *const world.RegionLink) then
+			return (lk.flags & world.LINK_FLAG_SAME_TILE) ~= 0
+		end
 		if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return true end
 		if obj_id >= 36773 and obj_id <= 36778 then return true end
 		if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return true end
 		return false
+	end
+
+	function loc_footprint_reach(w: *const world.WorldState, obj_id: u32, lx_ly_pl: u32, px: u32, py: u32): u32
+		// Returns: 0 = too far, 1 = in range but LOS blocked, 2 = reachable!
+		local lx: u32 = lx_ly_pl & 0xFF
+		local ly: u32 = (lx_ly_pl >> 8) & 0xFF
+		local pl: u8  = ((lx_ly_pl >> 16) & 3) as u8
+		local lk: *const world.RegionLink = world.world_find_link_at(w, obj_id, lx as u8, ly as u8, pl, 0)
+		local lsx: u32 = 1
+		local lsy: u32 = 1
+		if lk ~= (0 as *const world.RegionLink) then
+			lsx = (((lk.flags >> 2) & 3) as u32) + 1
+			lsy = (((lk.flags >> 4) & 3) as u32) + 1
+		end
+		local same_t: bool = (px == lx and py == ly)
+		if same_t and not loc_allows_same_tile(w, obj_id, lx as u8, ly as u8, pl) then
+			return 0
+		end
+		local dx: u32 = 0
+		if px < lx then
+			dx = lx - px
+		elseif px >= (lx + lsx) then
+			dx = px - (lx + lsx - 1)
+		end
+		local dy: u32 = 0
+		if py < ly then
+			dy = ly - py
+		elseif py >= (ly + lsy) then
+			dy = py - (ly + lsy - 1)
+		end
+		if dx > 3 or dy > 3 then
+			return 0
+		end
+		local pg: *const col.CollisionPlane = world.world_grid(w, pl)
+		local vis: bool = false
+		if lsx > 1 or lsy > 1 then
+			vis = col.clip_can_see_placement(pg, px, py, col.clip_pack_loc_los(lx, ly, lsx, lsy, 10))
+		else
+			vis = col.clip_can_see_loc(pg, px, py, lx, ly)
+		end
+		if vis then return 2 end
+		return 1
 	end
 
 	function handle_interact_loc(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32, xy_plane_opt: u32): i32
@@ -3718,10 +3790,9 @@ region text
 			end
 			return 1
 		end
-		local pg_loc: *const col.CollisionPlane = world.world_grid(r.world, pl)
-		local same_tile_loc: bool = ((p.x as u32) == (lx as u32) and (p.y as u32) == (ly as u32))
 		local allow_same: bool = loc_allows_same_tile(r.world, obj_id, lx, ly, pl)
-		if (same_tile_loc and not allow_same) or abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
+		local rch: u32 = loc_footprint_reach(r.world as *const world.WorldState, obj_id, xy_plane_opt, p.x as u32, p.y as u32)
+		if rch == 0 then
 			local queued_loc: bool = false
 			if allow_same then
 				queued_loc = world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
@@ -3738,8 +3809,7 @@ region text
 				slot.pend_loc_xy_pl = xy_plane_opt
 			end
 			return 1
-		end
-		if not col.clip_can_see_loc(pg_loc, p.x as u32, p.y as u32, lx as u32, ly as u32) then
+		elseif rch == 1 then
 			if not send_chat_msg(r, slot, slot_idx, "I can't reach that!") then
 				return -1
 			end
@@ -5147,33 +5217,25 @@ region text
 						end
 					elseif aslot.pend_kind == 3 then
 						local loc_packed: u32 = aslot.pend_loc_xy_pl
-						local plx: u32 = loc_packed & 0xFF
-						local ply: u32 = (loc_packed >> 8) & 0xFF
 						local ppl: u8  = ((loc_packed >> 16) & 3) as u8
 						local ap: *const world.PlayerSlot = &r.world.players[apid]
 						local lobj_p: u32 = aslot.pend_id
-						local on_same_disallowed: bool = ((ap.x as u32) == plx and (ap.y as u32) == ply and not loc_allows_same_tile(r.world, lobj_p, plx as u8, ply as u8, ppl))
 						if ap.plane ~= ppl then
 							aslot.pend_kind = 0
-						elseif not on_same_disallowed and abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
-							local lobj: u32 = aslot.pend_id
-							aslot.pend_kind = 0
-							local pg_arr: *const col.CollisionPlane = world.world_grid(r.world, ppl)
-							if col.clip_can_see_loc(pg_arr, ap.x as u32, ap.y as u32, plx, ply) then
+						else
+							local prch: u32 = loc_footprint_reach(r.world as *const world.WorldState, lobj_p, loc_packed, ap.x as u32, ap.y as u32)
+							if prch == 2 then
+								aslot.pend_kind = 0
 								r.world.players[apid].steps.count = 0
 								r.world.players[apid].steps.head  = 0
-								if dispatch_region_loc_action(r, aslot, pi_arr, lobj, loc_packed) < 0 then
+								if dispatch_region_loc_action(r, aslot, pi_arr, lobj_p, loc_packed) < 0 then
 									conn_close(r, pi_arr)
 								end
-							else
+							elseif prch == 1 or ap.steps.head >= ap.steps.count then
+								aslot.pend_kind = 0
 								if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
 									conn_close(r, pi_arr)
 								end
-							end
-						elseif ap.steps.head >= ap.steps.count then
-							aslot.pend_kind = 0
-							if not send_chat_msg(r, aslot, pi_arr, "I can't reach that!") then
-								conn_close(r, pi_arr)
 							end
 						end
 					elseif aslot.pend_kind == 4 then
@@ -5617,6 +5679,9 @@ region text
 							ok = send_noise_pkt(r, slot, i, proto.S2C_GNI_SYNC, &sync_buf[0], nl)
 							slot.known_npcs = new_nm
 						end
+					end
+					if ok then
+						ok = send_ground_items_snapshot(r, slot, i)
 					end
 					if ok then
 						ok = send_chat_msg(r, slot, i, wmsg)

@@ -368,6 +368,11 @@ region text
 		w.door_count = 0
 		w.door_cap = 0
 		w.doors_alloc = 0
+		w.links_raw = 0 as *u8
+		w.links_alloc = 0
+		w.links = 0 as *RegionLink
+		w.link_count = 0
+		w._link_pad = 0
 	end
 
 	function is_stationary_blocking_npc(npc_type: u16): bool
@@ -571,12 +576,17 @@ region text
 
 	// Finds nearest walkable tile around (sx, sy) on plane pl (radius 0..10); returns packed (wx | (wy << 16)).
 	export function world_find_nearest_walkable(w: *const WorldState, sx: u16, sy: u16, plane: u8): u32
+		local pl: usize = (plane & 3) as usize
+		local blk: u32 = types.CLIP_WALK_BLOCKED
+		if sx < 64 and sy < 64 then
+			if (col.clip_get(&w.grids[pl], sx as u32, sy as u32) & blk) == 0 then
+				return (sx as u32) | ((sy as u32) << 16)
+			end
+		end
 		local cx: i32 = sx as i32
 		local cy: i32 = sy as i32
 		if cx < 1 then cx = 1 elseif cx > 62 then cx = 62 end
 		if cy < 1 then cy = 1 elseif cy > 62 then cy = 62 end
-		local pl: usize = (plane & 3) as usize
-		local blk: u32 = types.CLIP_WALK_BLOCKED
 		if (col.clip_get(&w.grids[pl], cx as u32, cy as u32) & blk) == 0 then
 			return (cx as u32) | ((cy as u32) << 16)
 		end

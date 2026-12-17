@@ -1722,23 +1722,27 @@ region text
 			return false
 		end
 		if sc.arc.is_sharded ~= 0 and (sc.loaded_defs_zx ~= sc.arc.cur_zx or sc.loaded_defs_zy ~= sc.arc.cur_zy) then
-			local _ok_defs: bool = reload_loc_defs_and_anims(sc)
-			sc.loaded_defs_zx = sc.arc.cur_zx
-			sc.loaded_defs_zy = sc.arc.cur_zy
+			if reload_loc_defs_and_anims(sc) then
+				sc.loaded_defs_zx = sc.arc.cur_zx
+				sc.loaded_defs_zy = sc.arc.cur_zy
+			else
+				sc.loaded_defs_zx = 0xFFFF
+				sc.loaded_defs_zy = 0xFFFF
+			end
 		end
-		vpak_scene_unload_region(sc)
-
 		local scratch: *u8 = vm.alloc_rw(VPAK_SCRATCH_BYTES)
 		if scratch == (0 as *u8) then
 			return false
 		end
 
-		// 1. Extract RPAK_TYPE_REGION_MAP (21, region_id) -> 114,688 B
+		// 1. Extract RPAK_TYPE_REGION_MAP (21, region_id) -> 114,688 B BEFORE unloading active region
 		local map_got: isize = vpak.vpak_extract_chunk(&sc.arc, rpak.RPAK_TYPE_REGION_MAP, region_id, scratch, VPAK_SCRATCH_BYTES)
 		if map_got ~= (VPAK_REGION_MAP_BYTES as isize) then
 			vm.free(scratch, VPAK_SCRATCH_BYTES)
 			return false
 		end
+
+		vpak_scene_unload_region(sc)
 
 		// Preserve exact 4-plane Q8 heights (offset 0, 32768 B) and tile flags (offset 98304, 16384 B)
 		local heights_mem: *u8 = vm.alloc_rw(VPAK_HEIGHTS_BYTES)
@@ -2322,6 +2326,38 @@ region text
 		sc.has_region = 1
 		vm.free(scratch, VPAK_SCRATCH_BYTES)
 		return true
+	end
+
+	export function vpak_scene_plane_height(sc: *const VpakScene, chunk: *const terr.TerrainChunk, wx: f32, wz: f32, plane: u8): f32
+		local pl: u8 = plane & 3
+		if pl == 0 then
+			return rast.terrain_surface_height(chunk, wx, wz)
+		end
+		if sc == (0 as *const VpakScene) or sc.has_region == 0 or sc.heights_raw == (0 as *i16) then
+			return rast.terrain_surface_height(chunk, wx, wz) + (pl as f32) * 1.875
+		end
+		local cx: f32 = wx
+		local cz: f32 = wz
+		if cx < 0.0 then cx = 0.0 elseif cx > 62.999 then cx = 62.999 end
+		if cz < 0.0 then cz = 0.0 elseif cz > 62.999 then cz = 62.999 end
+		local tx: usize = cx as usize
+		local tz: usize = cz as usize
+		local fx: f32 = cx - (tx as f32)
+		local fz: f32 = cz - (tz as f32)
+		local rpl: usize = pl as usize
+		if sc.flags_raw ~= (0 as *u8) and rpl < 3 then
+			if (sc.flags_raw[4096 + ((tz << 6) | tx)] & 2) ~= 0 then
+				rpl += 1
+			end
+		end
+		local pbase: usize = rpl << 12
+		local h00: f32 = (sc.heights_raw[pbase | (tz << 6) | tx] as f32) * 0.00390625
+		local h10: f32 = (sc.heights_raw[pbase | (tz << 6) | (tx + 1)] as f32) * 0.00390625
+		local h01: f32 = (sc.heights_raw[pbase | ((tz + 1) << 6) | tx] as f32) * 0.00390625
+		local h11: f32 = (sc.heights_raw[pbase | ((tz + 1) << 6) | (tx + 1)] as f32) * 0.00390625
+		local h0: f32 = h00 + (h10 - h00) * fx
+		local h1: f32 = h01 + (h11 - h01) * fx
+		return h0 + (h1 - h0) * fz
 	end
 
 	export function vpak_scene_blended_underlay(sc: *const VpakScene): *const u32

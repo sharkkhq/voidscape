@@ -314,10 +314,14 @@ region text
 		local cargs: ClearRowArgs
 		cargs.count = w
 
+		local horizon_col: u32 = FOG_HORIZON_RGBA
+		if sky_rgba == 0xFF06060C then
+			horizon_col = 0xFF080810
+		end
 		local y: u32 = 0
 		while y < h do
 			local t_q8: u32 = (y << 8) / h
-			cargs.row_col = lerp_rgba(sky_rgba, FOG_HORIZON_RGBA, t_q8)
+			cargs.row_col = lerp_rgba(sky_rgba, horizon_col, t_q8)
 			cargs.color = col_p as *u32
 			cargs.depth = dep_p as *f32
 			cargs.pick  = pck_p as *u32
@@ -1509,10 +1513,17 @@ region text
 						local light: u32 = sun_light_q8(nx * inv_n, 2.0 * inv_n, nz * inv_n)
 
 						local tile_idx: usize = z_row | ix0
+						local ul_sw: u8 = chunk.tiles[tile_idx].underlay_id
 						local ov: u8 = chunk.tiles[tile_idx].overlay_id
 						local shape: u8 = chunk.tiles[tile_idx].shape
 						local rot: u8 = chunk.tiles[tile_idx].rot & 3
 						local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
+						if chunk.region_y >= 65 and ul_sw == 0 and not has_ov then
+							tx += 1
+							continue
+						end
+						local sw_fog_col: u32 = FOG_HORIZON_RGBA
+						if chunk.region_y >= 65 then sw_fog_col = 0xFF080810 end
 						local is_water: bool = is_tile_water(chunk, pal, utx, utz)
 						local pid: u32 = pick_pack(terr_mod.PICK_TILE, (utx << 6) | utz, 0)
 
@@ -1555,8 +1566,8 @@ region text
 							end
 							local ov_final: u32 = shade_rgba(ov_col, light)
 							if fog_q8 > 0 then
-								ul_final = lerp_rgba(ul_final, FOG_HORIZON_RGBA, fog_q8)
-								ov_final = lerp_rgba(ov_final, FOG_HORIZON_RGBA, fog_q8)
+								ul_final = lerp_rgba(ul_final, sw_fog_col, fog_q8)
+								ov_final = lerp_rgba(ov_final, sw_fog_col, fog_q8)
 							end
 
 							if all_front then
@@ -1605,7 +1616,7 @@ region text
 							end
 							local final_col: u32 = shade_rgba(base_col, light)
 							if fog_q8 > 0 then
-								final_col = lerp_rgba(final_col, FOG_HORIZON_RGBA, fog_q8)
+								final_col = lerp_rgba(final_col, sw_fog_col, fog_q8)
 							end
 
 							if all_front then

@@ -1,0 +1,413 @@
+// tests/test_world_full.hydro — End-to-End Full Build 578 World Verification Suite
+// Proves every pillar of the sharded 1,337-region world port with real execution (zero mocks):
+//   Gate 1: Sharded VpakArchive cross-sector streaming (8 distant shards: Lumbridge, Taverley,
+//           East Ardougne, TzHaar City, Lumbridge Cellar, Dwarven Mine, Canifis, Edgeville Wildy)
+//           + nonexistent shard error safety preserving active shard.
+//   Gate 2: Removed premium/members/toll border gates walkable via real Smart BFS across baked
+//           plane-0 collision (Taverley, Al Kharid Toll, Shantay Pass, Arandar, Ardougne Wall,
+//           Edgeville Dungeon Wilderness Gate).
+//   Gate 3: Live TCP/Noise_XX multi-floor stairs (Lumbridge Castle 36773/36774/36775 p0->p1->p2->p1->p0
+//           using opt=1 UP & opt=2 DOWN), Surface <-> Underground round-trip (Lumbridge Kitchen
+//           Trapdoor 36687 -> 50_150 Cellar -> Ladder 29355 -> 50_50), Falador <-> Dwarven Mine &
+//           Karamja/TzHaar cross-shard links, `::tzhaar` teleport, and KKV `_v4_pad` region save!
+
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as ostime
+import "std/os/vm.asm" as vm
+import "std/os/net.asm" as osnet
+import "std/str.asm" as sstr
+import "std/mem.asm" as smem
+import "std/crypto/noise.asm" as noise
+import "build/gen/common/types.hydro.asm" as types
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/engine/world/collision.hydro.asm" as col
+import "build/gen/engine/world/pathfind.hydro.asm" as pathfind
+import "build/gen/server/world.hydro.asm" as world
+import "build/gen/server/gameplay.hydro.asm" as gameplay
+import "build/gen/server/persist.hydro.asm" as persist
+import "build/gen/server/reactor.hydro.asm" as reactor
+import "build/gen/client/net_client.hydro.asm" as netc
+
+const STDOUT_FD: i64             = 1
+const LOOPBACK_IPV4: u32         = 0x0100007F
+const TICK_NS: u64               = 600_000_000
+const SIM_ALLOC_BYTES: usize     = 262144
+const GRID4_ALLOC_BYTES: usize   = 73728
+const SCRATCH_ALLOC_BYTES: usize = 24576
+const MAP_CHUNK_BYTES: usize     = 114688
+const PERSIST_ALLOC_BYTES: usize = 65536
+
+region text
+
+	function _abi_fp_guard(): i32
+		local g: f64 = 1.0
+		if g < 0.0 then return 1 end
+		return 0
+	end
+
+	function write_msg(s: *const u8)
+		osfs.write(STDOUT_FD, s, sstr.len(s))
+	end
+
+	function rd_le32_u8(p: *const u8, off: usize): u32
+		return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+	end
+
+	function load_links_into_world(arc: *const vpak.VpakArchive, rid: u32, w: *world.WorldState): u32
+		world.world_free_links(w)
+		local llen: usize = 0
+		local lalloc: usize = 0
+		local lraw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_REGION_LINKS, rid, &llen, &lalloc)
+		if lraw == (0 as *u8) or llen < 4 then
+			if lraw ~= (0 as *u8) and lalloc > 0 then vm.free(lraw, lalloc) end
+			return 0
+		end
+		local cnt: u32 = rd_le32_u8(lraw as *const u8, 0)
+		local max_cnt: usize = (llen - 4) / sizeof(world.RegionLink)
+		if (cnt as usize) > max_cnt then cnt = max_cnt as u32 end
+		if cnt == 0 then
+			if lalloc > 0 then vm.free(lraw, lalloc) end
+			return 0
+		end
+		world.world_set_links_buf(w, lraw, lalloc, cnt)
+		return cnt
+	end
+
+	function apply_region_switch(arc: *vpak.VpakArchive, w: *world.WorldState, r: *reactor.Reactor): bool
+		if r.region_req_on == 0 then return false end
+		local nrx: u16 = r.region_req_rx
+		local nry: u16 = r.region_req_ry
+		local sx: u16  = r.region_req_x
+		local sy: u16  = r.region_req_y
+		local pl: u8   = r.region_req_pl & 3
+		r.region_req_on = 0
+		local nrid: u32 = ((nrx as u32) << 8) | (nry as u32)
+		if not vpak.vpak_ensure_region(arc, nrid) then return false end
+		if not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, nrid, &w.grids[0]) then return false end
+		local _lc: u32 = load_links_into_world(arc as *const vpak.VpakArchive, nrid, w)
+		world.world_populate_f2p_region(w, nrid)
+		if r.sim ~= (0 as *gameplay.SimWorld) then
+			gameplay.sim_populate_from_world(r.sim, w)
+		end
+		reactor.reactor_finish_region_switch(r, nrx, nry, sx, sy, pl)
+		return true
+	end
+
+	function pump(c: *netc.NetClient, r: *reactor.Reactor, t: u64)
+		local k: u32 = 0
+		while k < 8 do
+			reactor.reactor_step(r, t, 2)
+			if c.connected ~= 0 then
+				netc.net_client_poll(c, t)
+			end
+			k += 1
+		end
+	end
+
+	// Gate 1: Sharded VpakArchive cross-sector streaming across 8 distant shards + invalid-shard resilience
+	function test_gate1_sharded_streaming(arc: *vpak.VpakArchive): i64
+		if arc.is_sharded == 0 then return 10 end
+		local gmem: *u8 = vm.alloc_rw(GRID4_ALLOC_BYTES)
+		if gmem == (0 as *u8) then return 11 end
+		local grids: *col.CollisionPlane = (gmem as u64) as *col.CollisionPlane
+
+		local rids: [8]u32
+		rids[0] = 12850 // 50_50  Lumbridge (zone_6_6)
+		rids[1] = 11573 // 45_53  Taverley (zone_5_6)
+		rids[2] = 10547 // 41_51  East Ardougne (zone_5_6)
+		rids[3] = 9808  // 38_80  TzHaar City (zone_4_10)
+		rids[4] = 12950 // 50_150 Lumbridge Cellar (zone_6_18)
+		rids[5] = 12184 // 47_152 Dwarven Mine South (zone_5_19)
+		rids[6] = 13878 // 54_54  Canifis (zone_6_6)
+		rids[7] = 12442 // 48_154 Edgeville Dungeon Wildy (zone_6_19)
+
+		local err: i64 = 0
+		local i: usize = 0
+		while i < 8 and err == 0 do
+			local rid: u32 = rids[i]
+			if not vpak.vpak_ensure_region(arc, rid) then
+				err = 12
+			elseif not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, rid, grids) then
+				err = 13
+			else
+				local mlen: usize = 0
+				local malloc_sz: usize = 0
+				local mbuf: *u8 = vpak.vpak_extract_alloc(arc as *const vpak.VpakArchive, rpak.RPAK_TYPE_REGION_MAP, rid, &mlen, &malloc_sz)
+				if mbuf == (0 as *u8) or mlen ~= MAP_CHUNK_BYTES then
+					err = 14
+				end
+				if mbuf ~= (0 as *u8) and malloc_sz > 0 then vm.free(mbuf, malloc_sz) end
+
+				if err == 0 then
+					local dlen: usize = 0
+					local dalloc: usize = 0
+					local dbuf: *u8 = vpak.vpak_extract_alloc(arc as *const vpak.VpakArchive, rpak.RPAK_TYPE_LOC_DEFS, 0, &dlen, &dalloc)
+					if dbuf == (0 as *u8) or dlen < 4 or rd_le32_u8(dbuf as *const u8, 0) < 10 then
+						err = 15
+					end
+					if dbuf ~= (0 as *u8) and dalloc > 0 then vm.free(dbuf, dalloc) end
+				end
+			end
+			i += 1
+		end
+
+		// Missing shard (250_250) must fail cleanly without invalidating the active zone_6_19 shard
+		if err == 0 then
+			if vpak.vpak_ensure_region(arc, (250 << 8) | 250) then
+				err = 16
+			elseif not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, 12442, grids) then
+				err = 17
+			end
+		end
+
+		vm.free(gmem, GRID4_ALLOC_BYTES)
+		return err
+	end
+
+	function check_gate_bfs(arc: *vpak.VpakArchive, grid: *col.CollisionPlane, scratch: *pathfind.BfsScratch, rid: u32, src_xy: u32, dst_xy: u32): bool
+		if not vpak.vpak_ensure_region(arc, rid) then return false end
+		if not vpak.vpak_load_collision_plane(arc as *const vpak.VpakArchive, rid, 0, grid) then return false end
+		local steps: pathfind.StepQueue
+		if not pathfind.bfs_find_path(grid, scratch, src_xy, dst_xy, &steps) then return false end
+		if steps.count < 4 then return false end
+		return true
+	end
+
+	// Gate 2: All 6 iconic removed premium/members/toll border gates walkable via real Smart BFS
+	function test_gate2_premium_gates(arc: *vpak.VpakArchive): i64
+		local gmem: *u8 = vm.alloc_rw(GRID4_ALLOC_BYTES)
+		if gmem == (0 as *u8) then return 20 end
+		local smem_b: *u8 = vm.alloc_rw(SCRATCH_ALLOC_BYTES)
+		if smem_b == (0 as *u8) then
+			vm.free(gmem, GRID4_ALLOC_BYTES)
+			return 21
+		end
+		local grid: *col.CollisionPlane = (gmem as u64) as *col.CollisionPlane
+		local scratch: *pathfind.BfsScratch = (smem_b as u64) as *pathfind.BfsScratch
+
+		local err: i64 = 0
+		// 2a. Taverley Members Gate (45_53): (52,58) -> (58,58)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (45 << 8) | 53, pathfind.pack_xy(52, 58), pathfind.pack_xy(58, 58)) then err = 22 end
+		// 2b. Al Kharid 10gp Toll Gate (51_50): (2,27) -> (7,27)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (51 << 8) | 50, pathfind.pack_xy(2, 27), pathfind.pack_xy(7, 27)) then err = 23 end
+		// 2c. Shantay Pass Desert Barrier (51_48): (40,41) -> (40,47)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (51 << 8) | 48, pathfind.pack_xy(40, 41), pathfind.pack_xy(40, 47)) then err = 24 end
+		// 2d. Arandar Pass Elf Lands Gate (37_52): (17,4) -> (17,8)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (37 << 8) | 52, pathfind.pack_xy(17, 4), pathfind.pack_xy(17, 8)) then err = 25 end
+		// 2e. East <-> West Ardougne Wall (39_51): (59,36) -> (63,36)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (39 << 8) | 51, pathfind.pack_xy(59, 36), pathfind.pack_xy(63, 36)) then err = 26 end
+		// 2f. Edgeville Dungeon Wilderness Members Gate (48_154): (59,59) -> (59,63)
+		if err == 0 and not check_gate_bfs(arc, grid, scratch, (48 << 8) | 154, pathfind.pack_xy(59, 59), pathfind.pack_xy(59, 63)) then err = 27 end
+
+		vm.free(smem_b, SCRATCH_ALLOC_BYTES)
+		vm.free(gmem, GRID4_ALLOC_BYTES)
+		return err
+	end
+
+	function verify_link_landing_walkable(arc: *vpak.VpakArchive, w: *world.WorldState, src_rid: u32, obj_id: u32, lx_ly_pl: u32, exp_dst_rid: u32): bool
+		if not vpak.vpak_ensure_region(arc, src_rid) then return false end
+		local lc: u32 = load_links_into_world(arc as *const vpak.VpakArchive, src_rid, w)
+		if lc == 0 then return false end
+		local lx: u8 = (lx_ly_pl & 63) as u8
+		local ly: u8 = ((lx_ly_pl >> 8) & 63) as u8
+		local pl: u8 = ((lx_ly_pl >> 16) & 3) as u8
+		local lk: *const world.RegionLink = world.world_find_link_at(w as *const world.WorldState, obj_id, lx, ly, pl, 0)
+		if lk == (0 as *const world.RegionLink) then return false end
+		local drx: u32 = (lk.dst_wx >> 6) as u32
+		local dry: u32 = (lk.dst_wy >> 6) as u32
+		local drid: u32 = (drx << 8) | dry
+		if drid ~= exp_dst_rid then return false end
+		if not vpak.vpak_ensure_region(arc, drid) then return false end
+		if not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, drid, &w.grids[0]) then return false end
+		local dst_flags: u32 = col.clip_get(&w.grids[(lk.dst_plane & 3) as usize], (lk.dst_wx & 63) as u32, (lk.dst_wy & 63) as u32)
+		if (dst_flags & types.CLIP_WALK_BLOCKED) ~= 0 then return false end
+		return true
+	end
+
+	// Gate 3: Live TCP/Noise_XX multi-floor stairs, Surface <-> Underground round-trips, ::tzhaar & KKV save
+	function test_gate3_live_links_and_save(arc: *vpak.VpakArchive): i64
+		local w_mem: *u8 = vm.alloc_rw(world.WORLD_ALLOC_BYTES)
+		local r_mem: *u8 = vm.alloc_rw(reactor.REACTOR_ARENA_BYTES)
+		local s_mem: *u8 = vm.alloc_rw(SIM_ALLOC_BYTES)
+		local c_mem: *u8 = vm.alloc_rw(netc.NET_CLIENT_ALLOC_BYTES)
+		local p_mem: *u8 = vm.alloc_rw(PERSIST_ALLOC_BYTES)
+		if w_mem == (0 as *u8) or r_mem == (0 as *u8) or s_mem == (0 as *u8) or c_mem == (0 as *u8) or p_mem == (0 as *u8) then
+			if p_mem ~= (0 as *u8) then vm.free(p_mem, PERSIST_ALLOC_BYTES) end
+			if c_mem ~= (0 as *u8) then vm.free(c_mem, netc.NET_CLIENT_ALLOC_BYTES) end
+			if s_mem ~= (0 as *u8) then vm.free(s_mem, SIM_ALLOC_BYTES) end
+			if r_mem ~= (0 as *u8) then vm.free(r_mem, reactor.REACTOR_ARENA_BYTES) end
+			if w_mem ~= (0 as *u8) then vm.free(w_mem, world.WORLD_ALLOC_BYTES) end
+			return 30
+		end
+
+		local w: *world.WorldState = (w_mem as u64) as *world.WorldState
+		local r: *reactor.Reactor = (r_mem as u64) as *reactor.Reactor
+		local sim: *gameplay.SimWorld = (s_mem as u64) as *gameplay.SimWorld
+		local c1: *netc.NetClient = (c_mem as u64) as *netc.NetClient
+		local ps: *persist.PersistStore = (p_mem as u64) as *persist.PersistStore
+
+		local kkv_path: *const u8 = "/tmp/opencode/test_world_full.kkv"
+		osfs.unlink(kkv_path)
+
+		world.world_init(w)
+		gameplay.sim_init(sim)
+
+		local err: i64 = 0
+		if not persist.persist_open(ps, kkv_path) then err = 31 end
+
+		// Verify cross-shard underground links (Falador <-> Dwarven Mine & Karamja Volcano / TzHaar)
+		if err == 0 and not verify_link_landing_walkable(arc, w, (47 << 8) | 52, 30944, 51 | (48 << 8), (47 << 8) | 152) then err = 32 end
+		if err == 0 and not verify_link_landing_walkable(arc, w, (47 << 8) | 152, 30943, 51 | (48 << 8), (47 << 8) | 52) then err = 33 end
+		if err == 0 and not verify_link_landing_walkable(arc, w, (44 << 8) | 49, 492, 40 | (32 << 8), (44 << 8) | 149) then err = 34 end
+		if err == 0 and not verify_link_landing_walkable(arc, w, (38 << 8) | 80, 9359, 47 | (56 << 8), (44 << 8) | 149) then err = 35 end
+
+		// Load Lumbridge 50_50 collision + links into live authoritative WorldState
+		if err == 0 then
+			if not vpak.vpak_ensure_region(arc, 12850) then err = 36
+			elseif not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, 12850, &w.grids[0]) then err = 37
+			elseif load_links_into_world(arc as *const vpak.VpakArchive, 12850, w) < 10 then err = 38 end
+		end
+
+		local lfd: i64 = -1
+		if err == 0 then
+			lfd = osnet.tcp_listen(LOOPBACK_IPV4, 0, 8)
+			if lfd < 0 then err = 39 end
+		end
+		if err == 0 then
+			osnet.set_nonblock(lfd, 1)
+			local port: u16 = osnet.local_port(lfd) as u16
+			local now_ns: u64 = ostime.clock_monotonic_ns()
+			if not reactor.reactor_init(r, w, lfd, now_ns, TICK_NS) then
+				osnet.close(lfd as i32)
+				err = 40
+			else
+				reactor.reactor_attach_sim(r, sim, nil)
+				reactor.reactor_attach_services(r, ps, nil, nil)
+				local st: noise.NoiseState
+				if not netc.net_client_connect_begin(c1, &st, LOOPBACK_IPV4, port) then
+					err = 41
+				else
+					reactor.reactor_step(r, now_ns + 1_000_000, 5)
+					if not netc.net_client_connect_finish_account(c1, &st, 7777, now_ns + 2_000_000) then
+						err = 42
+					else
+						pump(c1, r, now_ns + 4_000_000)
+						if c1.logged_in == 0 then err = 43 end
+					end
+				end
+
+				// 3a. Multi-floor spiral staircase (36773 p0->p1, 36774 p1->p2 via opt=1 UP, 36775 p2->p1, 36774 p1->p0 via opt=2 DOWN)
+				if err == 0 then
+					w.players[1].x = 5; w.players[1].y = 9; w.players[1].plane = 0
+					if not netc.net_client_send_interact_loc(c1, 36773, 4, 7, 0) then err = 44 end
+					pump(c1, r, now_ns + 1 * TICK_NS)
+					if err == 0 and (w.players[1].plane ~= 1 or w.players[1].x ~= 5 or w.players[1].y ~= 9) then err = 45 end
+				end
+				if err == 0 then
+					// opt=1 (Climb-up) on 36774 at p=1 -> p=2
+					if not netc.net_client_send_interact_loc(c1, 36774, 4, 7, 1 | (1 << 8)) then err = 46 end
+					pump(c1, r, now_ns + 2 * TICK_NS)
+					if err == 0 and (w.players[1].plane ~= 2 or w.players[1].x ~= 5 or w.players[1].y ~= 9) then err = 47 end
+				end
+				if err == 0 then
+					// 36775 at p=2 -> p=1
+					if not netc.net_client_send_interact_loc(c1, 36775, 4, 7, 2) then err = 48 end
+					pump(c1, r, now_ns + 3 * TICK_NS)
+					if err == 0 and (w.players[1].plane ~= 1 or w.players[1].x ~= 5 or w.players[1].y ~= 9) then err = 49 end
+				end
+				if err == 0 then
+					// opt=2 (Climb-down) on 36774 at p=1 -> p=0
+					if not netc.net_client_send_interact_loc(c1, 36774, 4, 7, 1 | (2 << 8)) then err = 50 end
+					pump(c1, r, now_ns + 4 * TICK_NS)
+					if err == 0 and (w.players[1].plane ~= 0 or w.players[1].x ~= 5 or w.players[1].y ~= 9) then err = 51 end
+				end
+
+				// 3b. Surface <-> Underground round-trip: Trapdoor 36687 (50_50 -> 50_150) & Ladder 29355 (50_150 -> 50_50)
+				if err == 0 then
+					w.players[1].x = 9; w.players[1].y = 15; w.players[1].plane = 0
+					if not netc.net_client_send_interact_loc(c1, 36687, 9, 16, 0) then err = 52 end
+					pump(c1, r, now_ns + 5 * TICK_NS)
+					if err == 0 and (r.region_req_on == 0 or r.region_req_rx ~= 50 or r.region_req_ry ~= 150) then err = 53 end
+					if err == 0 and not apply_region_switch(arc, w, r) then err = 54 end
+					pump(c1, r, now_ns + 6 * TICK_NS)
+					if err == 0 and (c1.region_x ~= 50 or c1.region_y ~= 150 or w.players[1].x ~= 9 or w.players[1].y ~= 15) then err = 55 end
+				end
+				if err == 0 then
+					// Climb Cellar Ladder 29355 back to Lumbridge Kitchen 50_50!
+					if not netc.net_client_send_interact_loc(c1, 29355, 9, 16, 0) then err = 56 end
+					pump(c1, r, now_ns + 7 * TICK_NS)
+					if err == 0 and (r.region_req_on == 0 or r.region_req_rx ~= 50 or r.region_req_ry ~= 50) then err = 57 end
+					if err == 0 and not apply_region_switch(arc, w, r) then err = 58 end
+					pump(c1, r, now_ns + 8 * TICK_NS)
+					if err == 0 and (c1.region_x ~= 50 or c1.region_y ~= 50 or w.players[1].x ~= 9 or w.players[1].y ~= 15) then err = 59 end
+				end
+
+				// 3c. ::tzhaar teleport across shards (zone_6_6 -> zone_4_10) + KKV _v4_pad region persistence
+				if err == 0 then
+					if not netc.net_client_send_chat(c1, "::tzhaar") then err = 60 end
+					pump(c1, r, now_ns + 9 * TICK_NS)
+					if err == 0 and (r.region_req_on == 0 or r.region_req_rx ~= 38 or r.region_req_ry ~= 80) then err = 61 end
+					if err == 0 and not apply_region_switch(arc, w, r) then err = 62 end
+					pump(c1, r, now_ns + 10 * TICK_NS)
+					if err == 0 and (c1.region_x ~= 38 or c1.region_y ~= 80) then err = 63 end
+				end
+
+				// Disconnect client -> triggers reactor KKV save; verify _v4_pad stores (rx=38, ry=80)!
+				netc.net_client_disconnect(c1)
+				pump(c1, r, now_ns + 11 * TICK_NS)
+				if err == 0 then
+					local loaded_blob: persist.PlayerSaveBlob
+					if not persist.persist_load_blob(ps, 7777, &loaded_blob) then
+						err = 64
+					else
+						local saved_rx: u16 = (loaded_blob._v4_pad[0] as u16) | ((loaded_blob._v4_pad[1] as u16) << 8)
+						local saved_ry: u16 = (loaded_blob._v4_pad[2] as u16) | ((loaded_blob._v4_pad[3] as u16) << 8)
+						if saved_rx ~= 38 or saved_ry ~= 80 then err = 65 end
+					end
+				end
+
+				reactor.reactor_close(r)
+			end
+		end
+
+		persist.persist_close(ps)
+		osfs.unlink(kkv_path)
+		world.world_free_links(w)
+		world.world_free_doors(w)
+		vm.free(p_mem, PERSIST_ALLOC_BYTES)
+		vm.free(c_mem, netc.NET_CLIENT_ALLOC_BYTES)
+		vm.free(s_mem, SIM_ALLOC_BYTES)
+		vm.free(r_mem, reactor.REACTOR_ARENA_BYTES)
+		vm.free(w_mem, world.WORLD_ALLOC_BYTES)
+		return err
+	end
+
+	export function run_test(): i64
+		if _abi_fp_guard() ~= 0 then return 99 end
+		if osfs.file_size("build/world/core.rpak") <= 0 then
+			write_msg("[SKIP] test_world_full (build/world/core.rpak not built)\n")
+			return 0
+		end
+
+		local arc: vpak.VpakArchive
+		if vpak.vpak_open_file("build/world", &arc) ~= 0 then
+			write_msg("[FAIL] test_world_full: failed to open sharded build/world\n")
+			return 1
+		end
+
+		local rc: i64 = test_gate1_sharded_streaming(&arc)
+		if rc == 0 then rc = test_gate2_premium_gates(&arc) end
+		if rc == 0 then rc = test_gate3_live_links_and_save(&arc) end
+
+		vpak.vpak_close(&arc)
+
+		if rc ~= 0 then
+			write_msg("[FAIL] test_world_full\n")
+			return rc
+		end
+		write_msg("[PASS] test_world_full (8-shard streaming, 6 removed premium gates BFS, multi-floor opt1/opt2 stairs, Surface<->UG round-trip, ::tzhaar & KKV region save)\n")
+		return 0
+	end
+
+end

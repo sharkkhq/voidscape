@@ -152,6 +152,7 @@ emit rs578.rodata
 emit rfast.text
 emit rast.text
 emit assets.text
+emit assets.rodata
 emit netc.text
 emit netc.rodata
 emit uiviews.text
