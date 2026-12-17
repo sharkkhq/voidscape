@@ -126,6 +126,26 @@ end
 const assert(sizeof(DoorEntry) == 16)
 const assert(alignof(DoorEntry) == 4)
 
+export const LINK_DIR_UP: u8         = 1
+export const LINK_DIR_DOWN: u8       = 2
+export const LINK_DIR_PORTAL: u8     = 3
+export const LINK_FLAG_SAME_TILE: u8 = 1
+
+export struct RegionLink
+	src_lx:    u8
+	src_ly:    u8
+	src_plane: u8
+	dir_kind:  u8
+	src_oid:   u32
+	dst_wx:    u16
+	dst_wy:    u16
+	dst_plane: u8
+	flags:     u8
+	_pad:      u16
+end
+const assert(sizeof(RegionLink) == 16)
+const assert(alignof(RegionLink) == 4)
+
 export const WORLD_ALLOC_BYTES: usize = 131072
 
 export struct WorldState
@@ -147,6 +167,11 @@ export struct WorldState
 	ground_dirty_mask:   u64
 	npc_atk_range:       [64]u8
 	player_interact_npc: [16]u16
+	links_raw:           *u8
+	links_alloc:         usize
+	links:               *RegionLink
+	link_count:          u32
+	_link_pad:           u32
 end
 const assert(sizeof(WorldState) <= WORLD_ALLOC_BYTES)
 const assert(alignof(WorldState) == 8)
@@ -1830,6 +1855,59 @@ region text
 			d.flags = d.flags & (~DOOR_FLAG_TOGGLED)
 		end
 		return true
+	end
+
+	export function world_free_links(w: *WorldState)
+		if w == (0 as *WorldState) then
+			return
+		end
+		if w.links_raw ~= (0 as *u8) and w.links_alloc > 0 then
+			vm.free(w.links_raw, w.links_alloc)
+		end
+		w.links_raw = 0 as *u8
+		w.links_alloc = 0
+		w.links = 0 as *RegionLink
+		w.link_count = 0
+	end
+
+	// Takes ownership of a page-rounded RPAK_TYPE_REGION_LINKS (35) buffer (header u32 count at +0, records at +4).
+	export function world_set_links_buf(w: *WorldState, raw_buf: *u8, raw_alloc: usize, count: u32)
+		if w == (0 as *WorldState) then
+			if raw_buf ~= (0 as *u8) and raw_alloc > 0 then vm.free(raw_buf, raw_alloc) end
+			return
+		end
+		world_free_links(w)
+		if raw_buf == (0 as *u8) or count == 0 then
+			if raw_buf ~= (0 as *u8) and raw_alloc > 0 then vm.free(raw_buf, raw_alloc) end
+			return
+		end
+		w.links_raw = raw_buf
+		w.links_alloc = raw_alloc
+		w.links = ((raw_buf as u64) + 4) as *RegionLink
+		w.link_count = count
+	end
+
+	// Queries active region's data-driven RegionLink table for (obj_id, lx, ly, plane).
+	// dir_filter: 0 = first match, 1 = UP, 2 = DOWN, 3 = PORTAL.
+	export function world_find_link_at(w: *const WorldState, obj_id: u32, lx: u8, ly: u8, plane: u8, dir_filter: u8): *const RegionLink
+		if w == (0 as *const WorldState) or w.links == (0 as *RegionLink) or w.link_count == 0 then
+			return 0 as *const RegionLink
+		end
+		local i: u32 = 0
+		while i < w.link_count do
+			local lk: *const RegionLink = &w.links[i as usize]
+			if lk.src_lx == lx and lk.src_ly == ly and lk.src_plane == plane and (obj_id == 0 or lk.src_oid == obj_id) then
+				if dir_filter == 0 or lk.dir_kind == dir_filter then
+					return lk
+				end
+			end
+			i += 1
+		end
+		return 0 as *const RegionLink
+	end
+
+	export function world_has_link_at(w: *const WorldState, obj_id: u32, lx: u8, ly: u8, plane: u8): bool
+		return world_find_link_at(w, obj_id, lx, ly, plane, 0) ~= (0 as *const RegionLink)
 	end
 
 end

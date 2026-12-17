@@ -141,7 +141,8 @@ emit region_vm.text
 emit persist.text
 emit auth.text
 emit reactor.text
-emit gameplay.rodata
+emit world.rodata
+	emit gameplay.rodata
 	emit reactor.rodata
 emit swfb.text
 emit cam_mod.text

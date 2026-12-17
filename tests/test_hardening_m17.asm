@@ -68,7 +68,8 @@ emit script_host.rodata
 emit content.rodata
 emit qvm_mod.rodata
 emit region_vm.rodata
-emit gameplay.rodata
+emit world.rodata
+	emit gameplay.rodata
 	emit reactor.rodata
 emit netc.rodata
 emit tmain.rodata

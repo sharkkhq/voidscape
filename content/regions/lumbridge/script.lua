@@ -98,8 +98,6 @@ local function on_loc_action(obj_id: ObjId, act_slot: integer, px: integer, py: 
 		return EFFECT_MESSAGE, px, py, plane, "You give the Lumbridge spinning wheel a quick turn."
 	elseif obj_id == 36976 then
 		return EFFECT_MESSAGE, px, py, plane, "You pull the rope and the Lumbridge church bell tolls across the town."
-	elseif obj_id == 36687 then
-		return EFFECT_MESSAGE, px, py, plane, "The Lumbridge Castle cellar trapdoor is firmly bolted shut."
 	elseif obj_id == 45246 then
 		return EFFECT_MESSAGE, px, py, plane, "You browse the shelves filled with old histories of Misthalin."
 	elseif obj_id == 6910 then

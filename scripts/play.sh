@@ -15,7 +15,7 @@ fi
 ACCOUNT="${VOIDSCAPE_ACCOUNT:-}"
 SAVE_DB="${VOIDSCAPE_SAVE_DB:-build/world.kkv}"
 RPAK_PATH="${VOIDSCAPE_RPAK:-build/voidscape.rpak}"
-ASSETS_RPAK="${VOIDSCAPE_ASSETS:-build/voidscape-assets.rpak}"
+ASSETS_RPAK="${VOIDSCAPE_ASSETS:-build/world}"
 ASSETS_EXPLICIT=0
 if [ -n "${VOIDSCAPE_ASSETS:-}" ]; then
 	ASSETS_EXPLICIT=1
@@ -108,16 +108,23 @@ if [ -z "$XTEAS_JSON" ]; then
 	fi
 fi
 
-# 2c. Resolve adjacent prebuilt asset pack (../voidscape-cache/voidscape-assets.rpak) before raw conversion
-if [ "$ASSETS_EXPLICIT" -eq 0 ] && [ ! -f "$ASSETS_RPAK" ] && [ -f "$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak" ]; then
-	ASSETS_RPAK="$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak"
+# 2c. Resolve prebuilt sharded world or adjacent prebuilt asset pack before raw conversion
+assets_ready() {
+	[ -f "$1/core.rpak" ] || [ -f "$1" ]
+}
+if [ "$ASSETS_EXPLICIT" -eq 0 ] && ! assets_ready "$ASSETS_RPAK"; then
+	if [ -f "build/voidscape-assets.rpak" ]; then
+		ASSETS_RPAK="build/voidscape-assets.rpak"
+	elif [ -f "$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak" ]; then
+		ASSETS_RPAK="$ROOT_DIR/../voidscape-cache/voidscape-assets.rpak"
+	fi
 fi
 
-# 2d. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
-if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
-	echo "[sys] converting 58-region Build 578 world into $ASSETS_RPAK..."
+# 2d. Convert full 1,337-region Build 578 world into sharded build/world if missing
+if ! assets_ready "$ASSETS_RPAK" && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
+	echo "[sys] converting full Build 578 world into $ASSETS_RPAK..."
 	JOBS="$(nproc 2>/dev/null || echo 4)"
-	CONV_ARGS=(--config content/pipeline.toml --preset f2p --cache "$CACHE_DIR" --out "$ASSETS_RPAK" --jobs "$JOBS")
+	CONV_ARGS=(--config content/pipeline.toml --preset world-all --cache "$CACHE_DIR" --out-dir "$ASSETS_RPAK" --jobs "$JOBS")
 	if [ -n "$XTEAS_JSON" ]; then
 		CONV_ARGS+=(--xteas "$XTEAS_JSON")
 	fi
@@ -143,7 +150,7 @@ start_server_on() {
 	local req_port="$1"
 	: > "$SRV_LOG"
 	local srv_args=(--listen "$req_port" --rpak "$RPAK_PATH" --save-db "$SAVE_DB")
-	if [ -f "$ASSETS_RPAK" ]; then
+	if assets_ready "$ASSETS_RPAK"; then
 		srv_args+=(--assets "$ASSETS_RPAK")
 	fi
 	"$SERVER_BIN" "${srv_args[@]}" >"$SRV_LOG" 2>&1 &
@@ -191,7 +198,7 @@ CLIENT_ARGS=(--connect "127.0.0.1:$PORT")
 if [ -n "$ACCOUNT" ]; then
 	CLIENT_ARGS+=(--account "$ACCOUNT")
 fi
-if [ -f "$ASSETS_RPAK" ]; then
+if assets_ready "$ASSETS_RPAK"; then
 	CLIENT_ARGS+=(--assets "$ASSETS_RPAK")
 elif [ -n "$CACHE_DIR" ]; then
 	CLIENT_ARGS+=(--cache "$CACHE_DIR")

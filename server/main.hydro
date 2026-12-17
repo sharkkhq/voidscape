@@ -347,7 +347,7 @@ function cmd_smoke(envp: **const u8, assets_path: *const u8): i64
 		end
 		local aw: *world.WorldState = (amem as u64) as *world.WorldState
 		world.world_init(aw)
-		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &aw.grids[0])
+		local coll_ok: bool = vpak.vpak_ensure_region(&assets_arc, 12850) and vpak.vpak_load_collision_planes(&assets_arc, 12850, &aw.grids[0])
 		vpak.vpak_close(&assets_arc)
 		vm.free(amem, WORLD_ARENA_BYTES)
 		if not coll_ok then
@@ -481,7 +481,29 @@ function load_region_doors_from_vpak(arc: *const vpak.VpakArchive, region_id: u3
 	return added
 end
 
-function handle_region_switch(arc: *const vpak.VpakArchive, w: *world.WorldState, r: *reactor.Reactor)
+function load_region_links_from_vpak(arc: *const vpak.VpakArchive, region_id: u32, w: *world.WorldState): u32
+	world.world_free_links(w)
+	local lks_len: usize = 0
+	local lks_alloc: usize = 0
+	local lks_raw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_REGION_LINKS, region_id, &lks_len, &lks_alloc)
+	if lks_raw == (0 as *u8) or lks_len < 4 then
+		if lks_raw ~= (0 as *u8) and lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
+		return 0
+	end
+	local cnt: u32 = rd_le32_u8(lks_raw as *const u8, 0)
+	local max_cnt: usize = (lks_len - 4) / sizeof(world.RegionLink)
+	if (cnt as usize) > max_cnt then
+		cnt = max_cnt as u32
+	end
+	if cnt == 0 then
+		if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
+		return 0
+	end
+	world.world_set_links_buf(w, lks_raw, lks_alloc, cnt)
+	return cnt
+end
+
+function handle_region_switch(arc: *vpak.VpakArchive, w: *world.WorldState, r: *reactor.Reactor)
 	local new_rx: u16 = r.region_req_rx
 	local new_ry: u16 = r.region_req_ry
 	local sx: u16     = r.region_req_x
@@ -490,12 +512,13 @@ function handle_region_switch(arc: *const vpak.VpakArchive, w: *world.WorldState
 	r.region_req_on = 0
 
 	local new_rid: u32 = ((new_rx as u32) << 8) | (new_ry as u32)
-	if not vpak.vpak_load_collision_planes(arc, new_rid, &w.grids[0]) then
+	if not vpak.vpak_ensure_region(arc, new_rid) or not vpak.vpak_load_collision_planes(arc as *const vpak.VpakArchive, new_rid, &w.grids[0]) then
 		reactor.reactor_broadcast_chat(r, "You have reached the edge of the imported world.")
 		return
 	end
 	world.world_free_doors(w)
-	local _dc: u32 = load_region_doors_from_vpak(arc, new_rid, w)
+	local _dc: u32 = load_region_doors_from_vpak(arc as *const vpak.VpakArchive, new_rid, w)
+	local _lc: u32 = load_region_links_from_vpak(arc as *const vpak.VpakArchive, new_rid, w)
 	world.world_populate_f2p_region(w, new_rid)
 	if r.sim ~= (0 as *gameplay.SimWorld) then
 		gameplay.sim_populate_from_world(r.sim, w)
@@ -542,15 +565,17 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			print_cstr(STDERR_FD, "[ERR] failed to open --assets archive\n")
 			return 6
 		end
-		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &w.grids[0])
+		local coll_ok: bool = vpak.vpak_ensure_region(&assets_arc, 12850) and vpak.vpak_load_collision_planes(&assets_arc, 12850, &w.grids[0])
 		if coll_ok then
 			local _ = load_region_doors_from_vpak(&assets_arc, 12850, w)
+			local _lk: u32 = load_region_links_from_vpak(&assets_arc, 12850, w)
 			assets_open = true
 		else
 			vpak.vpak_close(&assets_arc)
 		end
 		if not coll_ok then
 			world.world_free_doors(w)
+			world.world_free_links(w)
 			vm.free(mem, WORLD_ARENA_BYTES)
 			print_cstr(STDERR_FD, "[ERR] failed to load Lumbridge collision plane 12850 from --assets\n")
 			return 6
@@ -802,6 +827,7 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 	vm.free(sim_mem, SIM_ARENA_BYTES)
 	vm.free(rmem, REACTOR_ARENA_BYTES)
 	world.world_free_doors(w)
+	world.world_free_links(w)
 	vm.free(mem, WORLD_ARENA_BYTES)
 	return 0
 end

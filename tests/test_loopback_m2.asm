@@ -1122,6 +1122,7 @@ emit world.text
 emit osnet.text
 emit vm.text
 emit io.text
+emit world.rodata
 
 align host.PAGE_SIZE
 text_end:

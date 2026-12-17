@@ -125,7 +125,8 @@ emit region_vm.text
 emit persist.text
 emit auth.text
 emit reactor.text
-emit gameplay.rodata
+emit world.rodata
+	emit gameplay.rodata
 	emit reactor.rodata
 emit netc.text
 emit netc.rodata

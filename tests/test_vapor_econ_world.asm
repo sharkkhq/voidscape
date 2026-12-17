@@ -99,7 +99,8 @@ host_main:
 
 emit crc32c.rodata
 emit content.rodata
-emit gameplay.rodata
+emit world.rodata
+	emit gameplay.rodata
 emit vscn.rodata
 emit tmain.rodata
 

@@ -1338,6 +1338,11 @@ region text
 						world.world_remove_player(r.world, pid)
 						return -1
 					end
+					local srx: u16 = (r.save_scratch._v4_pad[0] as u16) | ((r.save_scratch._v4_pad[1] as u16) << 8)
+					local sry: u16 = (r.save_scratch._v4_pad[2] as u16) | ((r.save_scratch._v4_pad[3] as u16) << 8)
+					if srx > 0 and sry > 0 and (srx ~= r.world.grids[0].region_x or sry ~= r.world.grids[0].region_y) then
+						queue_region_req(r, srx, sry, r.save_scratch.x, r.save_scratch.y, r.save_scratch.plane)
+					end
 					loaded_social = true
 				end
 			end
@@ -2359,6 +2364,12 @@ region text
 			r.save_scratch.social_flags = soc.lootshare
 			smem.copy(&r.save_scratch.friends[0], &soc.friends[0], 256)
 			smem.copy(&r.save_scratch.ignores[0], &soc.ignores[0], 256)
+			local crx_s: u16 = r.world.grids[0].region_x
+			local cry_s: u16 = r.world.grids[0].region_y
+			r.save_scratch._v4_pad[0] = (crx_s & 0xFF) as u8
+			r.save_scratch._v4_pad[1] = ((crx_s >> 8) & 0xFF) as u8
+			r.save_scratch._v4_pad[2] = (cry_s & 0xFF) as u8
+			r.save_scratch._v4_pad[3] = ((cry_s >> 8) & 0xFF) as u8
 			persist.persist_save_blob_nosync(r.persist, slot.account_id, &r.save_scratch)
 		end
 	end
@@ -3379,15 +3390,72 @@ region text
 		return 1
 	end
 
-	function dispatch_region_loc_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, act_slot: u32, obj_id: u32): i32
+	function dispatch_region_loc_action(r: *Reactor, slot: *ConnSlot, slot_idx: u32, obj_id: u32, xy_plane_opt: u32): i32
 		if r.world == (0 as *world.WorldState) or slot.pid == 0 or slot.pid >= world.MAX_PLAYERS then
 			return 1
 		end
+		local lx: u8 = (xy_plane_opt & 0xFF) as u8
+		local ly: u8 = ((xy_plane_opt >> 8) & 0xFF) as u8
+		local pl: u8 = ((xy_plane_opt >> 16) & 3) as u8
+		local act_slot: u32 = (xy_plane_opt >> 24) & 3
 		local p: *world.PlayerSlot = &r.world.players[slot.pid as usize]
+
+		// 0. Universal data-driven ladder / stair / trapdoor / cave / underground transition check (RPAK_TYPE_REGION_LINKS = 35)
+		local dir_f: u8 = 0
+		if act_slot == 1 then
+			dir_f = world.LINK_DIR_UP
+		elseif act_slot == 2 then
+			dir_f = world.LINK_DIR_DOWN
+		end
+		local lk: *const world.RegionLink = world.world_find_link_at(r.world, obj_id, lx, ly, pl, dir_f)
+		if lk == (0 as *const world.RegionLink) and dir_f ~= 0 then
+			lk = world.world_find_link_at(r.world, obj_id, lx, ly, pl, 0)
+		end
+		if lk ~= (0 as *const world.RegionLink) then
+			local dst_rx: u16 = lk.dst_wx >> 6
+			local dst_ry: u16 = lk.dst_wy >> 6
+			local dst_lx: u16 = lk.dst_wx & 63
+			local dst_ly: u16 = lk.dst_wy & 63
+			local dst_pl: u8  = lk.dst_plane & 3
+			slot.bank_open = 0
+			if dst_rx ~= r.world.grids[0].region_x or dst_ry ~= r.world.grids[0].region_y then
+				queue_region_req(r, dst_rx, dst_ry, dst_lx, dst_ly, dst_pl)
+				return 1
+			end
+			local dg: *const col.CollisionPlane = world.world_grid(r.world, dst_pl)
+			if (col.clip_get(dg, dst_lx as u32, dst_ly as u32) & (types.CLIP_GROUND | types.CLIP_LOC)) ~= 0 then
+				return 1
+			end
+			p.x = dst_lx
+			p.y = dst_ly
+			p.plane = dst_pl
+			p.steps.count = 0
+			p.steps.head = 0
+			p.move_kind = 3
+			local clear_m: u16 = (((1 as u32) << (slot.pid & 15)) as u16) ^ 0xFFFF
+			local ci_lk: u32 = 0
+			while ci_lk < MAX_CONNS do
+				if r.conns[ci_lk as usize].state == CONN_IN_WORLD then
+					r.conns[ci_lk as usize].known_players = r.conns[ci_lk as usize].known_players & clear_m
+				end
+				ci_lk += 1
+			end
+			local tbuf_lk: [256]u8
+			local new_pm_lk: u16 = 0
+			local tlen_lk: usize = world.world_build_gpi_masked(r.world, slot.pid, slot.known_players, &new_pm_lk, &tbuf_lk[0], 256)
+			if tlen_lk > 0 then
+				if not send_noise_pkt(r, slot, slot_idx, proto.S2C_GPI_SYNC, &tbuf_lk[0], tlen_lk) then
+					return -1
+				end
+				slot.known_players = new_pm_lk
+			end
+			return 1
+		end
+
 		local ares: region_vm.RegionActionResult
 		ares.ok = 0
 		ares.effect = region_vm.REGION_EFFECT_NONE
-		if r.rvm ~= (0 as *region_vm.RegionVm) and r.rvm.loaded ~= 0 then
+		if r.rvm ~= (0 as *region_vm.RegionVm) and r.rvm.loaded ~= 0 and r.world.grids[0].region_x == 50 and r.world.grids[0].region_y == 50 then
 			local wx: u32 = (p.x as u32) + 3200
 			local wy: u32 = (p.y as u32) + 3200
 			if not region_vm.region_vm_on_loc_action(r.rvm, obj_id, act_slot, region_vm.region_pack_pos(wx, wy, p.plane as u32), &ares) then
@@ -3603,8 +3671,9 @@ region text
 		return 1
 	end
 
-	function loc_allows_same_tile(obj_id: u32): bool
-		// Ladders, stairs, and floor trapdoors legitimately allow standing on the loc tile
+	function loc_allows_same_tile(w: *const world.WorldState, obj_id: u32, lx: u8, ly: u8, pl: u8): bool
+		// Any region transition link (ladders, stairs, trapdoors, manholes, portals) or Lumbridge fallback allows standing on the tile
+		if world.world_has_link_at(w, obj_id, lx, ly, pl) then return true end
 		if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return true end
 		if obj_id >= 36773 and obj_id <= 36778 then return true end
 		if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return true end
@@ -3651,11 +3720,14 @@ region text
 		end
 		local pg_loc: *const col.CollisionPlane = world.world_grid(r.world, pl)
 		local same_tile_loc: bool = ((p.x as u32) == (lx as u32) and (p.y as u32) == (ly as u32))
-		local allow_same: bool = loc_allows_same_tile(obj_id)
+		local allow_same: bool = loc_allows_same_tile(r.world, obj_id, lx, ly, pl)
 		if (same_tile_loc and not allow_same) or abs_diff_u32(p.x as u32, lx as u32) > 3 or abs_diff_u32(p.y as u32, ly as u32) > 3 then
 			local queued_loc: bool = false
 			if allow_same then
 				queued_loc = world.world_queue_walk(r.world, slot.pid, lx as u16, ly as u16, p.run_enabled)
+				if not queued_loc then
+					queued_loc = world.world_queue_walk_to_loc_adj(r.world, slot.pid, lx as u32, ly as u32)
+				end
 			else
 				queued_loc = world.world_queue_walk_to_loc_adj(r.world, slot.pid, lx as u32, ly as u32)
 			end
@@ -3675,7 +3747,7 @@ region text
 		end
 		p.steps.count = 0
 		p.steps.head  = 0
-		return dispatch_region_loc_action(r, slot, slot_idx, (opt as u32) & 3, obj_id)
+		return dispatch_region_loc_action(r, slot, slot_idx, obj_id, xy_plane_opt)
 	end
 
 	function handle_cast_spell(r: *Reactor, slot: *ConnSlot, slot_idx: u32, spell_id: u16, target_idx: u16): i32
@@ -5074,13 +5146,13 @@ region text
 							end
 						end
 					elseif aslot.pend_kind == 3 then
-						local plx: u32 = aslot.pend_loc_xy_pl & 0xFF
-						local ply: u32 = (aslot.pend_loc_xy_pl >> 8) & 0xFF
-						local ppl: u8  = ((aslot.pend_loc_xy_pl >> 16) & 3) as u8
-						local popt: u32 = (aslot.pend_loc_xy_pl >> 24) & 3
+						local loc_packed: u32 = aslot.pend_loc_xy_pl
+						local plx: u32 = loc_packed & 0xFF
+						local ply: u32 = (loc_packed >> 8) & 0xFF
+						local ppl: u8  = ((loc_packed >> 16) & 3) as u8
 						local ap: *const world.PlayerSlot = &r.world.players[apid]
 						local lobj_p: u32 = aslot.pend_id
-						local on_same_disallowed: bool = ((ap.x as u32) == plx and (ap.y as u32) == ply and not loc_allows_same_tile(lobj_p))
+						local on_same_disallowed: bool = ((ap.x as u32) == plx and (ap.y as u32) == ply and not loc_allows_same_tile(r.world, lobj_p, plx as u8, ply as u8, ppl))
 						if ap.plane ~= ppl then
 							aslot.pend_kind = 0
 						elseif not on_same_disallowed and abs_diff_u32(ap.x as u32, plx) <= 3 and abs_diff_u32(ap.y as u32, ply) <= 3 then
@@ -5090,7 +5162,7 @@ region text
 							if col.clip_can_see_loc(pg_arr, ap.x as u32, ap.y as u32, plx, ply) then
 								r.world.players[apid].steps.count = 0
 								r.world.players[apid].steps.head  = 0
-								if dispatch_region_loc_action(r, aslot, pi_arr, popt, lobj) < 0 then
+								if dispatch_region_loc_action(r, aslot, pi_arr, lobj, loc_packed) < 0 then
 									conn_close(r, pi_arr)
 								end
 							else
@@ -5366,6 +5438,52 @@ region text
 			queue_region_req(r, 48, 49, 36, 26, 0); return true
 		elseif str_eq_ci_lit(buf, len, "::karamja") then
 			queue_region_req(r, 45, 49, 36, 24, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::taverley") or str_eq_ci_lit(buf, len, "::tav") then
+			queue_region_req(r, 45, 53, 18, 52, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::burthorpe") then
+			queue_region_req(r, 45, 55, 18, 22, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::catherby") then
+			queue_region_req(r, 43, 53, 58, 46, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::camelot") or str_eq_ci_lit(buf, len, "::seers") then
+			queue_region_req(r, 42, 54, 42, 22, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::ardougne") or str_eq_ci_lit(buf, len, "::ardy") then
+			queue_region_req(r, 41, 51, 36, 40, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::yanille") then
+			queue_region_req(r, 40, 48, 46, 20, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::gnome") then
+			queue_region_req(r, 38, 53, 28, 30, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::rellekka") then
+			queue_region_req(r, 41, 57, 36, 26, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::canifis") then
+			queue_region_req(r, 54, 54, 38, 28, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::brimhaven") then
+			queue_region_req(r, 43, 49, 28, 42, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::shantay") then
+			queue_region_req(r, 51, 48, 40, 48, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::pollnivneach") or str_eq_ci_lit(buf, len, "::poll") then
+			queue_region_req(r, 52, 46, 30, 42, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::sophanem") then
+			queue_region_req(r, 51, 43, 26, 42, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::zanaris") then
+			queue_region_req(r, 37, 69, 44, 18, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::tzhaar") then
+			queue_region_req(r, 38, 80, 48, 55, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::keldagrim") then
+			queue_region_req(r, 45, 159, 24, 24, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::dorgeshkaan") or str_eq_ci_lit(buf, len, "::dorg") then
+			queue_region_req(r, 42, 83, 28, 12, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::cellar") then
+			queue_region_req(r, 50, 150, 9, 16, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::dwarven") then
+			queue_region_req(r, 47, 153, 11, 58, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::edgevilledungeon") or str_eq_ci_lit(buf, len, "::edgedung") then
+			queue_region_req(r, 48, 154, 25, 11, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::wildy") then
+			queue_region_req(r, 48, 55, 24, 24, 0); return true
+		elseif str_eq_ci_lit(buf, len, "::gwd") then
+			queue_region_req(r, 45, 82, 4, 63, 2); return true
+		elseif str_eq_ci_lit(buf, len, "::barrows") then
+			queue_region_req(r, 55, 51, 44, 30, 0); return true
 		elseif len >= 10 and str_eq_ci_lit(buf, 8, "::region") and buf[8] == 32 then
 			local p: usize = 9
 			local rx: u16 = 0
@@ -5413,6 +5531,23 @@ region text
 		elseif rid == 12082 then return "Welcome to Port Sarim."
 		elseif rid == 11826 then return "Welcome to Rimmington."
 		elseif rid == 11569 or rid == 11570 or rid == 11313 then return "Welcome to Karamja."
+		elseif rid == 11573 then return "Welcome to Taverley."
+		elseif rid == 11575 then return "Welcome to Burthorpe."
+		elseif rid == 11061 then return "Welcome to Catherby."
+		elseif rid == 10806 then return "Welcome to Seers' Village."
+		elseif rid == 10547 or rid == 10291 then return "Welcome to Ardougne."
+		elseif rid == 10288 then return "Welcome to Yanille."
+		elseif rid == 9781 or rid == 9780 then return "Welcome to the Tree Gnome Stronghold."
+		elseif rid == 10553 then return "Welcome to Rellekka."
+		elseif rid == 13878 then return "Welcome to Canifis."
+		elseif rid == 11057 then return "Welcome to Brimhaven."
+		elseif rid == 13104 then return "Welcome to Shantay Pass."
+		elseif rid == 13358 then return "Welcome to Pollnivneach."
+		elseif rid == 13099 then return "Welcome to Sophanem."
+		elseif rid == 9541 or rid == 9797 then return "Welcome to Zanaris."
+		elseif rid == 9808 or rid == 9809 then return "Welcome to TzHaar City."
+		elseif rid == 12950 then return "Welcome to the Lumbridge Castle Cellar."
+		elseif (rid & 0xFF) >= 141 then return "Entering underground cavern."
 		end
 		return "Entering new region."
 	end
