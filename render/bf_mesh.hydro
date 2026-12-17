@@ -789,10 +789,14 @@ region text
 								local ny: f32 = e1z * e2x - e1x * e2z
 								local nz: f32 = e1x * e2y - e1y * e2x
 
-								if (nx * nx + ny * ny + nz * nz) < 0.0000000001 then
+								local n2: f32 = nx * nx + ny * ny + nz * nz
+								if n2 < 0.0000000001 then
 									nx = 0.0; ny = 1.0; nz = 0.0
-								elseif two_s then
-									if (nx * 0.45 + ny * 0.80 + nz * 0.395) < 0.0 then
+								else
+									// Pre-normalize at bake time so small triangles never hit game_vs max(|N|^2, 1e-5) dark clamp!
+									local inv_n: f32 = 1.0 / cam_mod.sqrt_f32(n2)
+									nx = nx * inv_n; ny = ny * inv_n; nz = nz * inv_n
+									if two_s and (nx * 0.45 + ny * 0.80 + nz * 0.395) < 0.0 then
 										nx = -nx; ny = -ny; nz = -nz
 									end
 								end
@@ -1506,7 +1510,7 @@ region text
 	end
 
 	// O(N) single-pass 4x4 spatial-cell + 2-band contiguous LOD region baker + CPU staging burst upload!
-	function build_region_cache(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette): bool
+	function build_region_cache(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, bake_dyn_static: bool): bool
 		bf_region_cache_destroy(rc)
 		rc.dev = &r.dev
 
@@ -1600,7 +1604,7 @@ region text
 		local li: usize = 0
 		while li < sc.loc_count do
 			if resolve_loc_xf(sc, chunk, li, &xf, &meta) then
-				if ((meta >> 4) & 1) ~= 0 then
+				if (not bake_dyn_static) and ((meta >> 4) & 1) ~= 0 then
 					dyn_cnt += 1
 				else
 					local mi: usize = (sc.loc_model_idx[li] & 0xFFFFFF) as usize
@@ -1780,7 +1784,7 @@ region text
 		li = 0
 		while li < sc.loc_count do
 			if resolve_loc_xf(sc, chunk, li, &xf, &meta) then
-				if ((meta >> 4) & 1) == 0 then
+				if bake_dyn_static or ((meta >> 4) & 1) == 0 then
 					local mi: usize = (sc.loc_model_idx[li] & 0xFFFFFF) as usize
 					local ch_i: usize = li / (LOC_PICK_CHUNK_SIZE as usize)
 					local ch_start: usize = ch_i * (LOC_PICK_CHUNK_SIZE as usize)
@@ -1864,6 +1868,7 @@ region text
 		rc.built_region_id = sc.region_id
 		rc.scenery_hash    = compute_scenery_hash(sc)
 		rc.built           = 1
+		if bake_dyn_static then rc._pad[0] = 1 else rc._pad[0] = 0 end
 		return true
 	end
 
@@ -2036,16 +2041,16 @@ region text
 		end
 	end
 
-	// Explicitly bakes a region into rc without rendering (used by BfChunkPool for frame-budgeted neighbor streaming).
+	// Explicitly bakes a neighbor region into rc without rendering (includes rest-pose animated scenery so windmills/flags are visible!).
 	export function bf_region_cache_bake(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette): bool
 		if (rc as u64) == 0 or (r as u64) == 0 or (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
 			return false
 		end
-		return build_region_cache(rc, r, sc, chunk, pal)
+		return build_region_cache(rc, r, sc, chunk, pal, true)
 	end
 
 	// Renders an already-baked BfRegionCache at world offset (params.ox, params.oz) with 2-level frustum+distance culling,
-	// 3-band LOD [far | mid | micro], per-chunk UBO deduplication, and PICK_NEIGHBOR safety!
+	// intact meshes (zero Swiss-cheese LOD holes), per-chunk UBO deduplication, and PICK_NEIGHBOR safety!
 	export function bf_region_cache_render_ex(rc: *BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc, params: *const BfChunkDrawParams)
 		if (rc as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 or (params as u64) == 0 then
 			return
@@ -2057,12 +2062,12 @@ region text
 			return
 		end
 
-		// Active chunk: auto-build/rebuild on first frame, region change, or door/tree toggle!
+		// Active chunk: auto-build/rebuild on first frame, region change, door/tree toggle, or promoting a static-dyn neighbor!
 		if params.is_center ~= 0 then
 			if (sc as u64) == 0 or sc.has_region == 0 then return end
 			local cur_hash: u64 = compute_scenery_hash(sc)
-			if rc.built == 0 or rc.built_region_id ~= sc.region_id or rc.scenery_hash ~= cur_hash or (rc.dev as u64) ~= (&r.dev as u64) then
-				if not build_region_cache(rc, r, sc, chunk, pal) then
+			if rc.built == 0 or rc._pad[0] ~= 0 or rc.built_region_id ~= sc.region_id or rc.scenery_hash ~= cur_hash or (rc.dev as u64) ~= (&r.dev as u64) then
+				if not build_region_cache(rc, r, sc, chunk, pal, false) then
 					return
 				end
 			end
@@ -2147,25 +2152,20 @@ region text
 
 				if vis then
 					local max_r: f32 = rdist + b.radius
-					if b.is_gdecor ~= 0 then
-						local gmax: f32 = 36.0 + b.radius
-						if gmax < max_r then max_r = gmax end
-					end
-					if dsq2 <= (max_r * max_r) and not bfr.bf_frustum_sphere_outside(f6, wx_b, b.cy, wz_b, b.radius) then
-						local draw_cnt: u32 = b.vert_count
-						if b.far_verts < b.vert_count or b.coarse_verts < b.vert_count then
-							local edx: f32 = wx_b - cam.eye_x
-							local edy: f32 = b.cy - cam.eye_y
-							local edz: f32 = wz_b - cam.eye_z
-							local edsq: f32 = edx * edx + edy * edy + edz * edz
-							local fl_r: f32 = far_lod + b.radius
-							local ml_r: f32 = mid_lod + b.radius
-							if edsq > (fl_r * fl_r) then
-								draw_cnt = b.far_verts
-							elseif edsq > (ml_r * ml_r) then
-								draw_cnt = b.coarse_verts
-							end
+					local in_range: bool = (dsq2 <= (max_r * max_r))
+					if in_range and b.is_gdecor ~= 0 then
+						// Measure decor cull from cam.eye (matching horizon fog!) so rugs/paintings never pop near the lens
+						local edx: f32 = wx_b - cam.eye_x
+						local edy: f32 = b.cy - cam.eye_y
+						local edz: f32 = wz_b - cam.eye_z
+						local gmax: f32 = 42.0 + b.radius
+						if (edx * edx + edy * edy + edz * edz) > (gmax * gmax) then
+							in_range = false
 						end
+					end
+					if in_range and not bfr.bf_frustum_sphere_outside(f6, wx_b, b.cy, wz_b, b.radius) then
+						// Always draw 100% of intact bucket triangles (never punch Swiss-cheese holes into rugs/walls/paintings!)
+						local draw_cnt: u32 = b.vert_count
 
 						if draw_cnt > 0 then
 							local pbase: u32 = b.pick_base
