@@ -1,0 +1,1222 @@
+// render/bf_render.hydro — Voidscape Core Bifrost 3D Renderer (GPU + Multi-Core CPU SIMD)
+// Target-agnostic portable Hydro (all 6 ABIs, zero artificial limits, Win64 stack-probe safe).
+// Handles:
+//   - AMD RDNA2/3, Adreno A7xx, Apple Metal, and Multi-Core CPU AVX2/SSE2/NEON via std/bifrost/
+//   - 64px linear alignment for AMD targets + exact viewport/scissor clipping for arbitrary sizes
+//   - 3-pass frame graph (Sky -> Opaque [+MRT1 R32U on GPU] -> Translucent/VFX) with 0-draw safety
+//   - Fast 1-MRT SIMD (.wb_fast4) + 2x2-quad scissored R32U pick-on-demand on driver_cpu
+//   - Dynamically growable uniform, vertex, and draw buffers (no artificial caps)
+
+import "std/mem.asm" as smem
+import "std/os/vm.asm" as vm
+import "std/bifrost/types.asm" as bt
+import "std/bifrost/bifrost.asm" as bf
+import "std/bifrost/auto.asm" as bfa
+import "render/bf_shaders.asm" as bfsh
+import "build/gen/render/camera.hydro.asm" as cam_mod
+
+export const BF_MODE_AUTO: u32 = 0
+export const BF_MODE_GPU:  u32 = 1
+export const BF_MODE_CPU:  u32 = 2
+export const BF_MODE_SIM:  u32 = 3
+
+export const BF_VERTEX_STRIDE: u32 = 48
+export const BF_UBO_STRIDE:    u64 = 256
+
+export const BF_PASS_OPAQUE:     u8 = 0
+export const BF_PASS_TRANS:      u8 = 1
+export const BF_PASS_VFX_OPAQUE: u8 = 2
+
+export const BF_UBO_FLAG_FOG:    u32 = 1
+export const BF_UBO_FLAG_PRELIT: u32 = 2
+
+export const BF_FOG_HORIZON_RGB: u32 = 0xB8CFE0
+export const BF_SKY_TOP_ARGB:    u32 = 0xFF6FA8DC
+export const BF_SKY_BOT_ARGB:    u32 = 0xFFB8CFE0
+
+const DEV_ARENA_BYTES:    usize = 262144  // 256 KiB device arena for Bifrost DriverOps + ResTable
+const CMD_IB_BYTES:       u64   = 2097152 // 2 MiB command IB
+const SKY_SLAB_BYTES:     u64   = 4096    // 3 sky verts (144 B) + 256 B sky UBO
+const INIT_UBO_SLOTS:     u32   = 1024    // 256 KiB initial uniform ring (grows 2x on demand)
+const INIT_DYN_VERTS:     u32   = 65536   // 3 MiB initial dynamic VB (grows 2x on demand)
+const INIT_DRAW_CAP:      u32   = 1024    // 40 KiB initial draw list (grows 2x on demand)
+
+// 48-byte hardware vertex matching std/bifrost/shaders.hydro `game_vs`
+export struct BfVertex
+	px: f32
+	py: f32
+	pz: f32
+	pw: f32
+	nx: f32
+	ny: f32
+	nz: f32
+	nw: f32 // sNaN-safe packed R8 + G8 * 256.0
+	u:  f32
+	v:  f32
+	cr: f32 // sNaN-safe packed B8 + A8 * 256.0
+	cg: f32 // 24-bit pick_offset as f32 (< 2^24)
+end
+const assert(sizeof(BfVertex) == 48)
+const assert(offsetof(BfVertex, nx) == 16)
+const assert(offsetof(BfVertex, u) == 32)
+
+// 256-byte uniform block matching std/bifrost/shaders.hydro `GameUniforms` & `DrawUniforms`
+export struct BfGameUniforms
+	mvp:            [16]f32 // +0   row-major MVP (transposed from OrbitCamera.view_proj)
+	model:          [16]f32 // +64  row-major model matrix (identity for world-space vertices)
+	base_color:     [4]f32  // +128 RGBA tint (or sky zenith color in sky_fs)
+	emissive_rough: [4]f32  // +144 sky horizon color in sky_fs
+	cam_pos_metal:  [4]f32  // +160 eye_x, eye_y, eye_z, 0.0
+	light_dir_int:  [4]f32  // +176 surface-to-sun (nx, ny, nz), directional intensity
+	light_col_amb:  [4]f32  // +192 light_r, light_g, light_b, ambient
+	pt_pos_int:     [4]f32  // +208 unused (0)
+	pt_col_pad:     [4]f32  // +224 [0..2]=0, [3]=fog_start
+	extra0:         u32     // +240
+	fog_packed:     u32     // +244 (mode << 24) | 0xRRGGBB
+	pick_base:      u32     // +248 32-bit pick base added to u32(Vertex.cg)
+	fog_inv_range:  f32     // +252 1.0 / (fog_end - fog_start)
+end
+const assert(sizeof(BfGameUniforms) == 256)
+const assert(offsetof(BfGameUniforms, base_color) == 128)
+const assert(offsetof(BfGameUniforms, cam_pos_metal) == 160)
+const assert(offsetof(BfGameUniforms, light_dir_int) == 176)
+const assert(offsetof(BfGameUniforms, pt_col_pad) == 224)
+const assert(offsetof(BfGameUniforms, extra0) == 240)
+const assert(offsetof(BfGameUniforms, pick_base) == 248)
+
+export struct BfDrawRec
+	vb_va:      u64
+	ib_va:      u64
+	ubo_slot:   u32
+	first_vert: u32
+	count:      u32
+	pass_kind:  u8
+	two_sided:  u8
+	idx_type:   u8
+	_pad0:      u8
+	_pad1:      u32
+end
+const assert(sizeof(BfDrawRec) == 40)
+
+export struct BfRenderer
+	dev:                  bt.Device
+	caps:                 bt.Caps
+	dev_arena:            *u8
+	dev_arena_bytes:      usize
+	shaders:              bfsh.BfShaderSet
+	shader_entries:       *u8
+	color_tex:            bt.Texture
+	depth_tex:            bt.Texture
+	pick_tex:             bt.Texture
+	vp_w:                 u32
+	vp_h:                 u32
+	tex_w:                u32
+	tex_h:                u32
+	use_mrt_pick:         u8
+	pick_ready:           u8
+	has_targets:          u8
+	inited:               u8
+	sky_pipe:             bt.Handle
+	opaque_cull_pipe:     bt.Handle
+	opaque_twosided_pipe: bt.Handle
+	trans_cull_pipe:      bt.Handle
+	trans_twosided_pipe:  bt.Handle
+	vfx_opaque_pipe:      bt.Handle
+	pick_cull_pipe:       bt.Handle
+	pick_twosided_pipe:   bt.Handle
+	ib_slab:              bt.Slab
+	ib_buf:               bt.Buffer
+	sky_slab:             bt.Slab
+	ubo_slab:             bt.Slab
+	ubo_cap:              u32
+	ubo_used:             u32
+	dyn_vb_slab:          bt.Slab
+	dyn_vb_cap:           u32
+	dyn_vb_used:          u32
+	draws:                *BfDrawRec
+	draws_bytes:          usize
+	draw_cap:             u32
+	draw_count:           u32
+	opaque_count:         u32
+	pass3_count:          u32
+	sky_top_argb:         u32
+	sky_bot_argb:         u32
+	frame_seq:            u64
+	last_fence:           bt.Fence
+end
+
+export const BF_RENDERER_ALLOC_BYTES: usize = 8192
+const assert(sizeof(BfRenderer) <= BF_RENDERER_ALLOC_BYTES)
+
+region text
+
+	function pack_handle(h: *const bt.Handle): u64
+		return (h.id as u64) | ((h.gen as u64) << 32)
+	end
+
+	function handle_valid(h: *const bt.Handle): bool
+		return h.gen ~= 0
+	end
+
+	function align64_w(w: u32): u32
+		if w <= 64 then
+			return 64
+		end
+		return (w + 63) & 0xFFFFFFC0
+	end
+
+	function page_align(n: usize): usize
+		return (n + 4095) & (~(4095 as usize))
+	end
+
+	function ubo_bind_ptr(r: *const BfRenderer, slot: u32): *const u8
+		local off: u64 = (slot as u64) * BF_UBO_STRIDE
+		if r.caps.kind == bt.BACKEND_ADRENO or r.caps.kind == bt.BACKEND_CPU then
+			return (r.ubo_slab.cpu_va + off) as *const u8
+		end
+		return (r.ubo_slab.gpu_va + off) as *const u8
+	end
+
+	function sky_ubo_bind_ptr(r: *const BfRenderer): *const u8
+		if r.caps.kind == bt.BACKEND_ADRENO or r.caps.kind == bt.BACKEND_CPU then
+			return (r.sky_slab.cpu_va + 256) as *const u8
+		end
+		return (r.sky_slab.gpu_va + 256) as *const u8
+	end
+
+	function free_targets(r: *BfRenderer)
+		if r.has_targets == 0 then
+			return
+		end
+		if handle_valid(&r.pick_tex.handle) then
+			bf.free_texture(&r.dev, &r.pick_tex)
+			r.pick_tex.handle.id = 0
+			r.pick_tex.handle.gen = 0
+			r.pick_tex.cpu_va = 0
+			r.pick_tex.gpu_va = 0
+		end
+		if handle_valid(&r.depth_tex.handle) then
+			bf.free_texture(&r.dev, &r.depth_tex)
+			r.depth_tex.handle.id = 0
+			r.depth_tex.handle.gen = 0
+			r.depth_tex.cpu_va = 0
+			r.depth_tex.gpu_va = 0
+		end
+		if handle_valid(&r.color_tex.handle) then
+			bf.free_texture(&r.dev, &r.color_tex)
+			r.color_tex.handle.id = 0
+			r.color_tex.handle.gen = 0
+			r.color_tex.cpu_va = 0
+			r.color_tex.gpu_va = 0
+		end
+		r.has_targets = 0
+		r.pick_ready = 0
+	end
+
+	function alloc_targets(r: *BfRenderer, vp_w: u32, vp_h: u32): i32
+		if vp_w == 0 or vp_h == 0 or vp_w > 16384 or vp_h > 16384 then
+			return bt.ERR_INVALID
+		end
+		local tw: u32 = align64_w(vp_w)
+		local th: u32 = vp_h
+
+		local ctd: bt.TextureDesc
+		smem.zero(&ctd as *u8, sizeof(bt.TextureDesc))
+		ctd.width  = tw
+		ctd.height = th
+		ctd.format = bt.FMT_BGRA8
+		// MEM_GPU | MEM_UPLOAD | MEM_READBACK places AMD BOs in CPU WB-cached GTT (fast HUD compositing!)
+		ctd.mem    = bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK
+		local rc: i32 = bf.new_texture(&r.dev, &ctd, &r.color_tex)
+		if rc ~= bt.OK then
+			return rc
+		end
+
+		local dtd: bt.TextureDesc
+		smem.zero(&dtd as *u8, sizeof(bt.TextureDesc))
+		dtd.width  = tw
+		dtd.height = th
+		dtd.format = bt.FMT_D32F
+		// Pure MEM_GPU keeps depth in local GDDR6 VRAM on AMD; driver_cpu always provides cpu_va != 0.
+		dtd.mem    = bt.MEM_GPU
+		rc = bf.new_texture(&r.dev, &dtd, &r.depth_tex)
+		if rc ~= bt.OK then
+			bf.free_texture(&r.dev, &r.color_tex)
+			smem.zero(&r.color_tex as *u8, sizeof(bt.Texture))
+			return rc
+		end
+
+		local ptd: bt.TextureDesc
+		smem.zero(&ptd as *u8, sizeof(bt.TextureDesc))
+		ptd.width  = tw
+		ptd.height = th
+		ptd.format = bt.FMT_R32U
+		ptd.mem    = bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK
+		rc = bf.new_texture(&r.dev, &ptd, &r.pick_tex)
+		if rc ~= bt.OK then
+			bf.free_texture(&r.dev, &r.depth_tex)
+			bf.free_texture(&r.dev, &r.color_tex)
+			smem.zero(&r.depth_tex as *u8, sizeof(bt.Texture))
+			smem.zero(&r.color_tex as *u8, sizeof(bt.Texture))
+			return rc
+		end
+
+		r.vp_w = vp_w
+		r.vp_h = vp_h
+		r.tex_w = tw
+		r.tex_h = th
+		r.has_targets = 1
+		r.pick_ready = 0
+		return bt.OK
+	end
+
+	function create_pipelines(r: *BfRenderer): i32
+		local gd: bt.GfxDesc
+		local rc: i32 = bt.OK
+
+		// 1. Sky fullscreen gradient pass (color_count=1, depth_write=OFF, cull=NONE)
+		smem.zero(&gd as *u8, sizeof(bt.GfxDesc))
+		gd.vs = r.shaders.sky_vs
+		gd.fs = r.shaders.sky_fs
+		gd.color_fmt[0] = bt.FMT_BGRA8
+		gd.color_count  = 1
+		gd.depth_fmt    = bt.FMT_D32F
+		gd.cull         = bt.CULL_NONE
+		gd.front        = 0 // bt.Front.CCW
+		gd.blend        = bt.BLEND_OPAQUE
+		gd.depth_cmp    = 6 // bt.Compare.ALWAYS
+		gd.depth_write  = bt.DEPTH_WRITE_OFF
+		gd.vb_stride    = BF_VERTEX_STRIDE
+		rc = bf.new_gfx(&r.dev, &gd, &r.sky_pipe)
+		if rc ~= bt.OK then return rc end
+
+		// 2. Opaque world pipelines (2-MRT game_pick_fs on GPU; 1-MRT game_fs on CPU for .wb_fast4 SIMD!)
+		smem.zero(&gd as *u8, sizeof(bt.GfxDesc))
+		gd.vs = r.shaders.game_vs
+		if r.use_mrt_pick ~= 0 then
+			gd.fs = r.shaders.game_pick_fs
+			gd.color_fmt[0] = bt.FMT_BGRA8
+			gd.color_fmt[1] = bt.FMT_R32U
+			gd.color_count  = 2
+		else
+			gd.fs = r.shaders.game_fs
+			gd.color_fmt[0] = bt.FMT_BGRA8
+			gd.color_count  = 1
+		end
+		gd.depth_fmt   = bt.FMT_D32F
+		gd.cull        = bt.CULL_BACK
+		gd.front       = 0 // bt.Front.CCW
+		gd.blend       = bt.BLEND_OPAQUE
+		gd.depth_cmp   = 1 // bt.Compare.LESS
+		gd.depth_write = bt.DEPTH_WRITE_ON
+		gd.vb_stride   = BF_VERTEX_STRIDE
+		rc = bf.new_gfx(&r.dev, &gd, &r.opaque_cull_pipe)
+		if rc ~= bt.OK then return rc end
+
+		gd.cull = bt.CULL_NONE
+		rc = bf.new_gfx(&r.dev, &gd, &r.opaque_twosided_pipe)
+		if rc ~= bt.OK then return rc end
+
+		// 3. Translucent world pipelines (1-MRT, depth_write=OFF, straight BLEND_ALPHA)
+		smem.zero(&gd as *u8, sizeof(bt.GfxDesc))
+		gd.vs           = r.shaders.game_vs
+		gd.fs           = r.shaders.game_fs
+		gd.color_fmt[0] = bt.FMT_BGRA8
+		gd.color_count  = 1
+		gd.depth_fmt    = bt.FMT_D32F
+		gd.cull         = bt.CULL_BACK
+		gd.front        = 0
+		gd.blend        = bt.BLEND_ALPHA
+		gd.depth_cmp    = 1 // bt.Compare.LESS
+		gd.depth_write  = bt.DEPTH_WRITE_OFF
+		gd.vb_stride    = BF_VERTEX_STRIDE
+		rc = bf.new_gfx(&r.dev, &gd, &r.trans_cull_pipe)
+		if rc ~= bt.OK then return rc end
+
+		gd.cull = bt.CULL_NONE
+		rc = bf.new_gfx(&r.dev, &gd, &r.trans_twosided_pipe)
+		if rc ~= bt.OK then return rc end
+
+		// 4. Opaque 3D VFX pipeline (1-MRT: writes color + depth, never overwrites pick_tex)
+		gd.blend       = bt.BLEND_OPAQUE
+		gd.depth_write = bt.DEPTH_WRITE_ON
+		gd.cull        = bt.CULL_NONE
+		rc = bf.new_gfx(&r.dev, &gd, &r.vfx_opaque_pipe)
+		if rc ~= bt.OK then return rc end
+
+		// 5. Pick-only R32U pipelines (used for 2x2 scissored CPU picking & single-MRT fallback)
+		smem.zero(&gd as *u8, sizeof(bt.GfxDesc))
+		gd.vs           = r.shaders.game_vs
+		gd.fs           = r.shaders.pick_only_fs
+		gd.color_fmt[0] = bt.FMT_R32U
+		gd.color_count  = 1
+		gd.depth_fmt    = bt.FMT_D32F
+		gd.cull         = bt.CULL_BACK
+		gd.front        = 0
+		gd.blend        = bt.BLEND_OPAQUE
+		gd.depth_cmp    = 1 // bt.Compare.LESS
+		gd.depth_write  = bt.DEPTH_WRITE_ON
+		gd.vb_stride    = BF_VERTEX_STRIDE
+		rc = bf.new_gfx(&r.dev, &gd, &r.pick_cull_pipe)
+		if rc ~= bt.OK then return rc end
+
+		gd.cull = bt.CULL_NONE
+		rc = bf.new_gfx(&r.dev, &gd, &r.pick_twosided_pipe)
+		return rc
+	end
+
+	function init_sky_geometry(r: *BfRenderer)
+		// Fullscreen CCW triangle in NDC: (-1,-1), (3,-1), (-1,3)
+		local verts: *BfVertex = r.sky_slab.cpu_va as *BfVertex
+		smem.zero(verts as *u8, 144)
+		verts[0].px = -1.0; verts[0].py = -1.0; verts[0].pz = 0.0; verts[0].pw = 1.0
+		verts[1].px =  3.0; verts[1].py = -1.0; verts[1].pz = 0.0; verts[1].pw = 1.0
+		verts[2].px = -1.0; verts[2].py =  3.0; verts[2].pz = 0.0; verts[2].pw = 1.0
+	end
+
+	function write_sky_ubo(r: *BfRenderer, top_argb: u32, bot_argb: u32)
+		local u: *BfGameUniforms = (r.sky_slab.cpu_va + 256) as *BfGameUniforms
+		smem.zero(u as *u8, sizeof(BfGameUniforms))
+		local inv255: f32 = 0.0039215686
+		// sky_fs mixes u.emissive_rough (t=0, bottom) -> u.base_color (t=1, top)
+		u.base_color[0]     = (((top_argb >> 16) & 0xFF) as f32) * inv255
+		u.base_color[1]     = (((top_argb >> 8) & 0xFF) as f32) * inv255
+		u.base_color[2]     = ((top_argb & 0xFF) as f32) * inv255
+		u.base_color[3]     = 1.0
+		u.emissive_rough[0] = (((bot_argb >> 16) & 0xFF) as f32) * inv255
+		u.emissive_rough[1] = (((bot_argb >> 8) & 0xFF) as f32) * inv255
+		u.emissive_rough[2] = ((bot_argb & 0xFF) as f32) * inv255
+		u.emissive_rough[3] = 1.0
+	end
+
+	export function bf_destroy(r: *BfRenderer)
+		if (r as u64) == 0 then
+			return
+		end
+		if r.inited ~= 0 then
+			if r.last_fence.value ~= 0 then
+				bf.wait(&r.dev, &r.last_fence, 0xFFFFFFFFFFFFFFFF)
+			end
+			free_targets(r)
+			if handle_valid(&r.pick_twosided_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.pick_twosided_pipe)) end
+			if handle_valid(&r.pick_cull_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.pick_cull_pipe)) end
+			if handle_valid(&r.vfx_opaque_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.vfx_opaque_pipe)) end
+			if handle_valid(&r.trans_twosided_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.trans_twosided_pipe)) end
+			if handle_valid(&r.trans_cull_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.trans_cull_pipe)) end
+			if handle_valid(&r.opaque_twosided_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.opaque_twosided_pipe)) end
+			if handle_valid(&r.opaque_cull_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.opaque_cull_pipe)) end
+			if handle_valid(&r.sky_pipe) then bf.free_pipeline(&r.dev, pack_handle(&r.sky_pipe)) end
+			if r.dyn_vb_slab.size ~= 0 then bf.free_slab(&r.dev, &r.dyn_vb_slab) end
+			if r.ubo_slab.size ~= 0 then bf.free_slab(&r.dev, &r.ubo_slab) end
+			if r.sky_slab.size ~= 0 then bf.free_slab(&r.dev, &r.sky_slab) end
+			if r.ib_slab.size ~= 0 then bf.free_slab(&r.dev, &r.ib_slab) end
+			bf.close(&r.dev)
+		end
+		if (r.draws as u64) ~= 0 and r.draws_bytes ~= 0 then
+			vm.free(r.draws as *u8, r.draws_bytes)
+		end
+		if (r.shader_entries as u64) ~= 0 then
+			vm.free(r.shader_entries, 4096)
+		end
+		if (r.dev_arena as u64) ~= 0 and r.dev_arena_bytes ~= 0 then
+			vm.free(r.dev_arena, r.dev_arena_bytes)
+		end
+		smem.zero(r as *u8, sizeof(BfRenderer))
+	end
+
+	export function bf_init(r: *BfRenderer, mode: u32, vp_w: u32, vp_h: u32, dev_flags: u32): i32
+		if (r as u64) == 0 or vp_w == 0 or vp_h == 0 or vp_w > 16384 or vp_h > 16384 then
+			return bt.ERR_INVALID
+		end
+		smem.zero(r as *u8, sizeof(BfRenderer))
+
+		r.dev_arena = vm.alloc_rw(DEV_ARENA_BYTES)
+		if (r.dev_arena as u64) == 0 then
+			return bt.ERR_OOM
+		end
+		r.dev_arena_bytes = DEV_ARENA_BYTES
+
+		r.shader_entries = vm.alloc_rw(4096)
+		if (r.shader_entries as u64) == 0 then
+			bf_destroy(r)
+			return bt.ERR_OOM
+		end
+		if bfsh.bf_fill_shaders(&r.shaders, r.shader_entries) == 0 then
+			bf_destroy(r)
+			return bt.ERR_INVALID
+		end
+
+		local ddesc: bt.DeviceDesc
+		smem.zero(&ddesc as *u8, sizeof(bt.DeviceDesc))
+		ddesc.mem       = r.dev_arena as u64
+		ddesc.mem_bytes = DEV_ARENA_BYTES as u64
+		ddesc.power     = bt.POWER_HIGH
+
+		local rc: i32 = bt.ERR_NO_DEVICE
+		if mode == BF_MODE_CPU then
+			ddesc.kind  = bt.BACKEND_CPU
+			ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX
+			rc = bfa.open(&r.dev, &ddesc)
+		elseif mode == BF_MODE_SIM then
+			ddesc.kind  = bt.BACKEND_SIM
+			ddesc.flags = dev_flags
+			rc = bfa.open(&r.dev, &ddesc)
+		elseif mode == BF_MODE_GPU then
+			ddesc.kind  = bt.BACKEND_AUTO
+			ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX | bt.DEV_FLAG_REQUIRE_MRT
+			rc = bfa.open(&r.dev, &ddesc)
+			if rc == bt.OK then
+				bf.caps(&r.dev, &r.caps)
+				if r.caps.kind == bt.BACKEND_CPU or r.caps.kind == bt.BACKEND_SIM then
+					bf.close(&r.dev)
+					rc = bt.ERR_NO_DEVICE
+				end
+			end
+		else
+			// BF_MODE_AUTO: try highest-scoring GPU with GFX+MRT, fall back cleanly to multi-core CPU
+			ddesc.kind  = bt.BACKEND_AUTO
+			ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX | bt.DEV_FLAG_REQUIRE_MRT
+			rc = bfa.open(&r.dev, &ddesc)
+			if rc ~= bt.OK then
+				smem.zero(r.dev_arena, DEV_ARENA_BYTES)
+				ddesc.kind  = bt.BACKEND_CPU
+				ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX
+				rc = bfa.open(&r.dev, &ddesc)
+			end
+		end
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+		r.inited = 1
+
+		rc = bf.caps(&r.dev, &r.caps)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+
+		// Use 2-MRT single-pass picking on hardware GPUs (free in silicon);
+		// use 1-MRT .wb_fast4 SIMD + 2x2 scissored on-demand pick pass on driver_cpu!
+		if r.caps.kind ~= bt.BACKEND_CPU and r.caps.max_mrts >= 2 then
+			r.use_mrt_pick = 1
+		else
+			r.use_mrt_pick = 0
+		end
+
+		// Allocate command IB, sky geometry/UBO, uniform ring, dynamic VB, and draw list
+		local ib_sz: u64 = CMD_IB_BYTES
+		local ubo_init: u32 = INIT_UBO_SLOTS
+		local dyn_init: u32 = INIT_DYN_VERTS
+		if r.caps.kind == bt.BACKEND_SIM then
+			ib_sz    = 4096
+			ubo_init = 16
+			dyn_init = 64
+		end
+		rc = bf.alloc_slab(&r.dev, ib_sz, bt.MEM_UPLOAD | bt.MEM_CMD, &r.ib_slab)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+		rc = bf.slice_buffer(&r.ib_slab, 0, ib_sz, &r.ib_buf)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+
+		rc = bf.alloc_slab(&r.dev, SKY_SLAB_BYTES, bt.MEM_GPU | bt.MEM_UPLOAD, &r.sky_slab)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+		init_sky_geometry(r)
+
+		rc = bf.alloc_slab(&r.dev, (ubo_init as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD, &r.ubo_slab)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+		r.ubo_cap = ubo_init
+
+		rc = bf.alloc_slab(&r.dev, (dyn_init as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD, &r.dyn_vb_slab)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+		r.dyn_vb_cap = dyn_init
+
+		local db: usize = page_align((INIT_DRAW_CAP as usize) * sizeof(BfDrawRec))
+		r.draws = vm.alloc_rw(db) as *BfDrawRec
+		if (r.draws as u64) == 0 then
+			bf_destroy(r)
+			return bt.ERR_OOM
+		end
+		r.draws_bytes = db
+		r.draw_cap = INIT_DRAW_CAP
+
+		rc = create_pipelines(r)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+
+		rc = alloc_targets(r, vp_w, vp_h)
+		if rc ~= bt.OK then
+			bf_destroy(r)
+			return rc
+		end
+
+		return bt.OK
+	end
+
+	export function bf_resize(r: *BfRenderer, vp_w: u32, vp_h: u32): i32
+		if (r as u64) == 0 or r.inited == 0 then
+			return bt.ERR_INVALID
+		end
+		if vp_w == 0 or vp_h == 0 or vp_w > 16384 or vp_h > 16384 then
+			return bt.ERR_INVALID
+		end
+		if r.has_targets ~= 0 and r.vp_w == vp_w and r.vp_h == vp_h then
+			return bt.OK
+		end
+		if r.last_fence.value ~= 0 then
+			bf.wait(&r.dev, &r.last_fence, 0xFFFFFFFFFFFFFFFF)
+		end
+		local new_tw: u32 = align64_w(vp_w)
+		if r.has_targets ~= 0 and new_tw == r.tex_w and vp_h == r.tex_h then
+			r.vp_w = vp_w
+			r.vp_h = vp_h
+			r.pick_ready = 0
+			return bt.OK
+		end
+		free_targets(r)
+		return alloc_targets(r, vp_w, vp_h)
+	end
+
+	export function bf_begin_frame(r: *BfRenderer, sky_top_argb: u32, sky_bot_argb: u32): i32
+		if (r as u64) == 0 or r.inited == 0 or r.has_targets == 0 then
+			return bt.ERR_INVALID
+		end
+		r.ubo_used     = 0
+		r.dyn_vb_used  = 0
+		r.draw_count   = 0
+		r.opaque_count = 0
+		r.pass3_count  = 0
+		r.pick_ready   = 0
+		r.sky_top_argb = sky_top_argb
+		r.sky_bot_argb = sky_bot_argb
+		write_sky_ubo(r, sky_top_argb, sky_bot_argb)
+		return bt.OK
+	end
+
+	function grow_ubo_slab(r: *BfRenderer, need_slots: u32): bool
+		local new_cap: u32 = r.ubo_cap
+		if new_cap == 0 then new_cap = INIT_UBO_SLOTS end
+		while new_cap < need_slots do
+			if new_cap > 0x3FFFFFFF then return false end
+			new_cap = new_cap * 2
+		end
+		local new_sl: bt.Slab
+		smem.zero(&new_sl as *u8, sizeof(bt.Slab))
+		if bf.alloc_slab(&r.dev, (new_cap as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD, &new_sl) ~= bt.OK then
+			return false
+		end
+		if r.ubo_used > 0 and r.ubo_slab.cpu_va ~= 0 then
+			smem.copy(new_sl.cpu_va as *u8, r.ubo_slab.cpu_va as *const u8, ((r.ubo_used as u64) * BF_UBO_STRIDE) as usize)
+		end
+		if r.ubo_slab.size ~= 0 then
+			bf.free_slab(&r.dev, &r.ubo_slab)
+		end
+		r.ubo_slab = new_sl
+		r.ubo_cap  = new_cap
+		return true
+	end
+
+	export function bf_alloc_ubo(r: *BfRenderer, out_slot: *u32): *BfGameUniforms
+		if (r as u64) == 0 or (out_slot as u64) == 0 or r.inited == 0 then
+			return 0 as *BfGameUniforms
+		end
+		local slot: u32 = r.ubo_used
+		if slot >= r.ubo_cap then
+			if not grow_ubo_slab(r, slot + 1) then
+				return 0 as *BfGameUniforms
+			end
+		end
+		r.ubo_used = slot + 1
+		out_slot[0] = slot
+		local u: *BfGameUniforms = (r.ubo_slab.cpu_va + ((slot as u64) * BF_UBO_STRIDE)) as *BfGameUniforms
+		smem.zero(u as *u8, sizeof(BfGameUniforms))
+		return u
+	end
+
+	// Populates GameUniforms from OrbitCamera (transposes column-major view_proj -> row-major mvp).
+	export function bf_ubo_setup_world(u: *BfGameUniforms, cam: *const cam_mod.OrbitCamera, pick_base: u32, flags: u32)
+		if (u as u64) == 0 or (cam as u64) == 0 then
+			return
+		end
+		smem.zero(u as *u8, sizeof(BfGameUniforms))
+
+		// Transpose OrbitCamera.view_proj (column-major) -> GameUniforms.mvp (row-major)
+		u.mvp[0]  = cam.view_proj[0];  u.mvp[1]  = cam.view_proj[4];  u.mvp[2]  = cam.view_proj[8];  u.mvp[3]  = cam.view_proj[12]
+		u.mvp[4]  = cam.view_proj[1];  u.mvp[5]  = cam.view_proj[5];  u.mvp[6]  = cam.view_proj[9];  u.mvp[7]  = cam.view_proj[13]
+		u.mvp[8]  = cam.view_proj[2];  u.mvp[9]  = cam.view_proj[6];  u.mvp[10] = cam.view_proj[10]; u.mvp[11] = cam.view_proj[14]
+		u.mvp[12] = cam.view_proj[3];  u.mvp[13] = cam.view_proj[7];  u.mvp[14] = cam.view_proj[11]; u.mvp[15] = cam.view_proj[15]
+
+		// Identity world-space model matrix
+		u.model[0]  = 1.0
+		u.model[5]  = 1.0
+		u.model[10] = 1.0
+		u.model[15] = 1.0
+
+		u.base_color[0] = 1.0
+		u.base_color[1] = 1.0
+		u.base_color[2] = 1.0
+		u.base_color[3] = 1.0
+
+		u.cam_pos_metal[0] = cam.eye_x
+		u.cam_pos_metal[1] = cam.eye_y
+		u.cam_pos_metal[2] = cam.eye_z
+		u.cam_pos_metal[3] = 0.0
+
+		if (flags & BF_UBO_FLAG_PRELIT) ~= 0 then
+			// Passthrough pre-lit vertex colors: ambient = 1.0, directional intensity = 0.0
+			u.light_dir_int[0] = 0.0
+			u.light_dir_int[1] = 1.0
+			u.light_dir_int[2] = 0.0
+			u.light_dir_int[3] = 0.0
+			u.light_col_amb[0] = 1.0
+			u.light_col_amb[1] = 1.0
+			u.light_col_amb[2] = 1.0
+			u.light_col_amb[3] = 1.0
+		else
+			// Exact Voidscape RS2 directional sun (0.45, 0.80, 0.395) normalized, 0.42 ambient + 0.58 diffuse
+			u.light_dir_int[0] = 0.45033
+			u.light_dir_int[1] = 0.80059
+			u.light_dir_int[2] = 0.39529
+			u.light_dir_int[3] = 0.58
+			u.light_col_amb[0] = 1.0
+			u.light_col_amb[1] = 1.0
+			u.light_col_amb[2] = 1.0
+			u.light_col_amb[3] = 0.42
+		end
+
+		u.pick_base = pick_base
+
+		if (flags & BF_UBO_FLAG_FOG) ~= 0 then
+			// Unified Voidscape linear horizon fog: 36.0 .. 62.0 tiles toward 0xFFB8CFE0
+			u.pt_col_pad[3] = 36.0
+			u.fog_packed    = (1 << 24) | BF_FOG_HORIZON_RGB
+			u.fog_inv_range = 0.03846154
+		else
+			u.pt_col_pad[3] = 0.0
+			u.fog_packed    = 0
+			u.fog_inv_range = 0.0
+		end
+	end
+
+	// Packs Voidscape 0xAARRGGBB color + 24-bit pick_offset into sNaN-safe BfVertex fields.
+	export function bf_vertex_set_color(v: *BfVertex, argb: u32, pick_offset: u32)
+		local r8: u32 = (argb >> 16) & 0xFF
+		local g8: u32 = (argb >> 8) & 0xFF
+		local b8: u32 = argb & 0xFF
+		local a8: u32 = (argb >> 24) & 0xFF
+		v.nw = (r8 + (g8 << 8)) as f32
+		v.cr = (b8 + (a8 << 8)) as f32
+		v.cg = (pick_offset & 0xFFFFFF) as f32
+	end
+
+	function grow_dyn_vb(r: *BfRenderer, need_verts: u32): bool
+		local new_cap: u32 = r.dyn_vb_cap
+		if new_cap == 0 then new_cap = INIT_DYN_VERTS end
+		while new_cap < need_verts do
+			if new_cap > 0x07FFFFFF then return false end
+			new_cap = new_cap * 2
+		end
+		local new_sl: bt.Slab
+		smem.zero(&new_sl as *u8, sizeof(bt.Slab))
+		if bf.alloc_slab(&r.dev, (new_cap as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD, &new_sl) ~= bt.OK then
+			return false
+		end
+		if r.dyn_vb_used > 0 and r.dyn_vb_slab.cpu_va ~= 0 then
+			smem.copy(new_sl.cpu_va as *u8, r.dyn_vb_slab.cpu_va as *const u8, ((r.dyn_vb_used as u64) * (BF_VERTEX_STRIDE as u64)) as usize)
+		end
+		// Rebase any already-recorded dynamic draws in the current frame to the new slab gpu_va
+		local old_va: u64 = r.dyn_vb_slab.gpu_va
+		local i: u32 = 0
+		while i < r.draw_count do
+			if r.draws[i as usize].vb_va == old_va then
+				r.draws[i as usize].vb_va = new_sl.gpu_va
+			end
+			i += 1
+		end
+		if r.dyn_vb_slab.size ~= 0 then
+			bf.free_slab(&r.dev, &r.dyn_vb_slab)
+		end
+		r.dyn_vb_slab = new_sl
+		r.dyn_vb_cap  = new_cap
+		return true
+	end
+
+	export function bf_dyn_alloc_verts(r: *BfRenderer, count: u32, out_first: *u32): *BfVertex
+		if (r as u64) == 0 or (out_first as u64) == 0 or count == 0 or r.inited == 0 then
+			return 0 as *BfVertex
+		end
+		local first: u32 = r.dyn_vb_used
+		local need: u64 = (first as u64) + (count as u64)
+		if need > 0x0FFFFFFF then
+			return 0 as *BfVertex
+		end
+		if (need as u32) > r.dyn_vb_cap then
+			if not grow_dyn_vb(r, need as u32) then
+				return 0 as *BfVertex
+			end
+		end
+		r.dyn_vb_used = need as u32
+		out_first[0] = first
+		return (r.dyn_vb_slab.cpu_va + ((first as u64) * (BF_VERTEX_STRIDE as u64))) as *BfVertex
+	end
+
+	export function bf_dyn_vb_va(r: *const BfRenderer): u64
+		if (r as u64) == 0 then
+			return 0
+		end
+		return r.dyn_vb_slab.gpu_va
+	end
+
+	function grow_draws(r: *BfRenderer, need: u32): bool
+		local new_cap: u32 = r.draw_cap
+		if new_cap == 0 then new_cap = INIT_DRAW_CAP end
+		while new_cap < need do
+			if new_cap > 0x1FFFFFFF then return false end
+			new_cap = new_cap * 2
+		end
+		local new_bytes: usize = page_align((new_cap as usize) * sizeof(BfDrawRec))
+		local np: *BfDrawRec = vm.alloc_rw(new_bytes) as *BfDrawRec
+		if (np as u64) == 0 then
+			return false
+		end
+		if r.draw_count > 0 and (r.draws as u64) ~= 0 then
+			smem.copy(np as *u8, r.draws as *const u8, (r.draw_count as usize) * sizeof(BfDrawRec))
+		end
+		if (r.draws as u64) ~= 0 and r.draws_bytes ~= 0 then
+			vm.free(r.draws as *u8, r.draws_bytes)
+		end
+		r.draws       = np
+		r.draws_bytes = new_bytes
+		r.draw_cap    = new_cap
+		return true
+	end
+
+	export function bf_push_draw(r: *BfRenderer, rec: *const BfDrawRec): bool
+		if (r as u64) == 0 or (rec as u64) == 0 or r.inited == 0 then
+			return false
+		end
+		if rec.count == 0 or rec.vb_va == 0 or rec.ubo_slot >= r.ubo_used then
+			return false
+		end
+		local idx: u32 = r.draw_count
+		if idx >= r.draw_cap then
+			if not grow_draws(r, idx + 1) then
+				return false
+			end
+		end
+		r.draws[idx as usize] = rec[0]
+		r.draw_count = idx + 1
+		if rec.pass_kind == BF_PASS_OPAQUE then
+			r.opaque_count += 1
+		else
+			r.pass3_count += 1
+		end
+		return true
+	end
+
+	function record_draw(r: *BfRenderer, cmd: *bt.Cmd, rec: *const BfDrawRec, pipe: *const bt.Handle): i32
+		local uptr: *const u8 = ubo_bind_ptr(r, rec.ubo_slot)
+		local rc: i32 = bf.constants(cmd, 3, uptr, BF_UBO_STRIDE as u32) // bt.Stage.ALL_GFX = 3
+		if rc ~= bt.OK then return rc end
+
+		local dr: bt.Draw
+		smem.zero(&dr as *u8, sizeof(bt.Draw))
+		dr.pipeline     = pipe[0]
+		if rec.idx_type == 0 then
+			dr.vb_va        = rec.vb_va + ((rec.first_vert as u64) * (BF_VERTEX_STRIDE as u64))
+			dr.first_vertex = 0
+		else
+			dr.vb_va        = rec.vb_va
+			dr.first_vertex = rec.first_vert
+		end
+		dr.ib_va        = rec.ib_va
+		dr.idx_type     = rec.idx_type as u32
+		dr.count        = rec.count
+		dr.instances    = 1
+		dr.vb_stride    = BF_VERTEX_STRIDE
+		return bf.draw(cmd, &dr)
+	end
+
+	export function bf_end_frame(r: *BfRenderer): i32
+		if (r as u64) == 0 or r.inited == 0 or r.has_targets == 0 then
+			return bt.ERR_INVALID
+		end
+
+		local cmd: bt.Cmd
+		smem.zero(&cmd as *u8, sizeof(bt.Cmd))
+		local rc: i32 = bf.begin(&r.dev, &cmd, &r.ib_buf)
+		if rc ~= bt.OK then return rc end
+
+		local vp: bt.Viewport
+		vp.x = 0; vp.y = 0; vp.w = r.vp_w; vp.h = r.vp_h
+		local sc: bt.Rect
+		sc.x = 0; sc.y = 0; sc.w = r.vp_w; sc.h = r.vp_h
+
+		// ---- Pass 1: Sky fullscreen gradient + Depth CLEAR to 1.0f ----
+		local p1: bt.Pass
+		smem.zero(&p1 as *u8, sizeof(bt.Pass))
+		p1.color[0].tex   = r.color_tex.handle
+		p1.color[0].load  = bt.LOAD_DISCARD
+		p1.color[0].store = bt.STORE_KEEP
+		p1.color_count    = 1
+		p1.depth_tex      = r.depth_tex.handle
+		p1.depth_load     = bt.LOAD_CLEAR
+		p1.depth_store    = bt.STORE_KEEP
+		p1.clear_depth    = 1.0
+		p1.vp             = vp
+
+		rc = bf.begin_pass(&cmd, &p1)
+		if rc ~= bt.OK then return rc end
+		bf.viewport(&cmd, &vp)
+		bf.scissor(&cmd, &sc)
+		rc = bf.constants(&cmd, 3, sky_ubo_bind_ptr(r), BF_UBO_STRIDE as u32)
+		if rc ~= bt.OK then return rc end
+		local sky_dr: bt.Draw
+		smem.zero(&sky_dr as *u8, sizeof(bt.Draw))
+		sky_dr.pipeline  = r.sky_pipe
+		sky_dr.vb_va     = r.sky_slab.gpu_va
+		sky_dr.count     = 3
+		sky_dr.instances = 1
+		sky_dr.vb_stride = BF_VERTEX_STRIDE
+		rc = bf.draw(&cmd, &sky_dr)
+		if rc ~= bt.OK then return rc end
+		rc = bf.end_pass(&cmd)
+		if rc ~= bt.OK then return rc end
+
+		// ---- Pass 2: Opaque World (+ MRT1 R32U picking on GPU when use_mrt_pick != 0) ----
+		if r.opaque_count > 0 then
+			local p2: bt.Pass
+			smem.zero(&p2 as *u8, sizeof(bt.Pass))
+			p2.color[0].tex   = r.color_tex.handle
+			p2.color[0].load  = bt.LOAD_KEEP
+			p2.color[0].store = bt.STORE_KEEP
+			if r.use_mrt_pick ~= 0 then
+				p2.color[1].tex     = r.pick_tex.handle
+				p2.color[1].load    = bt.LOAD_CLEAR
+				p2.color[1].store   = bt.STORE_KEEP
+				p2.color[1].clear_r = 0.0
+				p2.color[1].clear_g = 0.0
+				p2.color[1].clear_b = 0.0
+				p2.color[1].clear_a = 0.0
+				p2.color_count      = 2
+			else
+				p2.color_count = 1
+			end
+			p2.depth_tex   = r.depth_tex.handle
+			p2.depth_load  = bt.LOAD_KEEP
+			p2.depth_store = bt.STORE_KEEP
+			p2.vp          = vp
+
+			rc = bf.begin_pass(&cmd, &p2)
+			if rc ~= bt.OK then return rc end
+			bf.viewport(&cmd, &vp)
+			bf.scissor(&cmd, &sc)
+
+			local i: u32 = 0
+			while i < r.draw_count do
+				local rec: *const BfDrawRec = &r.draws[i as usize]
+				if rec.pass_kind == BF_PASS_OPAQUE then
+					local pipe: *const bt.Handle = &r.opaque_cull_pipe
+					if rec.two_sided ~= 0 then
+						pipe = &r.opaque_twosided_pipe
+					end
+					rc = record_draw(r, &cmd, rec, pipe)
+					if rc ~= bt.OK then return rc end
+				end
+				i += 1
+			end
+			rc = bf.end_pass(&cmd)
+			if rc ~= bt.OK then return rc end
+		elseif r.use_mrt_pick ~= 0 then
+			// AMD 0-draw pass skips LOAD_CLEAR: explicitly zero pick_tex via CP-DMA COPY_FILL_U32!
+			local cpy: bt.Copy
+			smem.zero(&cpy as *u8, sizeof(bt.Copy))
+			cpy.src_va = 0
+			cpy.dst_va = r.pick_tex.gpu_va
+			cpy.bytes  = (r.pick_tex.pitch as u64) * (r.pick_tex.height as u64)
+			cpy.kind   = bt.COPY_FILL_U32
+			bf.copy(&cmd, &cpy)
+		end
+
+		// ---- Pass 3: Translucent + Opaque 3D VFX (1-MRT, never touches pick_tex!) ----
+		if r.pass3_count > 0 then
+			local p3: bt.Pass
+			smem.zero(&p3 as *u8, sizeof(bt.Pass))
+			p3.color[0].tex   = r.color_tex.handle
+			p3.color[0].load  = bt.LOAD_KEEP
+			p3.color[0].store = bt.STORE_KEEP
+			p3.color_count    = 1
+			p3.depth_tex      = r.depth_tex.handle
+			p3.depth_load     = bt.LOAD_KEEP
+			p3.depth_store    = bt.STORE_KEEP
+			p3.vp             = vp
+
+			rc = bf.begin_pass(&cmd, &p3)
+			if rc ~= bt.OK then return rc end
+			bf.viewport(&cmd, &vp)
+			bf.scissor(&cmd, &sc)
+
+			// First draw opaque VFX (depth_write=ON, no pick), then translucent alpha draws (depth_write=OFF)
+			local pass_sub: u8 = BF_PASS_VFX_OPAQUE
+			local sub_i: u32 = 0
+			while sub_i < 2 do
+				local i: u32 = 0
+				while i < r.draw_count do
+					local rec: *const BfDrawRec = &r.draws[i as usize]
+					if rec.pass_kind == pass_sub then
+						local pipe: *const bt.Handle = &r.vfx_opaque_pipe
+						if pass_sub == BF_PASS_TRANS then
+							if rec.two_sided ~= 0 then
+								pipe = &r.trans_twosided_pipe
+							else
+								pipe = &r.trans_cull_pipe
+							end
+						end
+						rc = record_draw(r, &cmd, rec, pipe)
+						if rc ~= bt.OK then return rc end
+					end
+					i += 1
+				end
+				pass_sub = BF_PASS_TRANS
+				sub_i += 1
+			end
+
+			rc = bf.end_pass(&cmd)
+			if rc ~= bt.OK then return rc end
+		end
+
+		bf.barrier(&cmd, bt.BARRIER_TO_HOST)
+		rc = bf.finish(&cmd)
+		if rc ~= bt.OK then return rc end
+
+		smem.zero(&r.last_fence as *u8, sizeof(bt.Fence))
+		rc = bf.submit(&r.dev, bt.QUEUE_GFX, &cmd, &r.last_fence)
+		if rc ~= bt.OK then return rc end
+		rc = bf.wait(&r.dev, &r.last_fence, 0xFFFFFFFFFFFFFFFF)
+		if rc ~= bt.OK then return rc end
+
+		r.frame_seq += 1
+		if r.use_mrt_pick ~= 0 then
+			r.pick_ready = 1
+		end
+		return bt.OK
+	end
+
+	// On-demand 2x2-quad scissored R32U pick pass for driver_cpu (preserves 1-MRT .wb_fast4 SIMD on main pass!)
+	function cpu_pick_sample_scissored(r: *BfRenderer, px: u32, py: u32): u32
+		if r.opaque_count == 0 then
+			return 0
+		end
+		if r.depth_tex.cpu_va == 0 or r.pick_tex.cpu_va == 0 then
+			return 0
+		end
+
+		// Align 2x2 quad box inside [0..vp_w) x [0..vp_h)
+		local qx: u32 = px & 0xFFFFFFFE
+		local qy: u32 = py & 0xFFFFFFFE
+		local qw: u32 = 2
+		local qh: u32 = 2
+		if qx + qw > r.vp_w then qw = r.vp_w - qx end
+		if qy + qh > r.vp_h then qh = r.vp_h - qy end
+		if qw == 0 or qh == 0 then
+			return 0
+		end
+
+		// Reset only the 2x2 quad in depth_tex (1.0f) and pick_tex (0) — zero full-screen clear!
+		local dpitch: u64 = r.depth_tex.pitch as u64
+		local ppitch: u64 = r.pick_tex.pitch as u64
+		local dy: u32 = 0
+		while dy < qh do
+			local drow: *f32 = (r.depth_tex.cpu_va + (((qy + dy) as u64) * dpitch)) as *f32
+			local prow: *u32 = (r.pick_tex.cpu_va  + (((qy + dy) as u64) * ppitch)) as *u32
+			local dx: u32 = 0
+			while dx < qw do
+				drow[(qx + dx) as usize] = 1.0
+				prow[(qx + dx) as usize] = 0
+				dx += 1
+			end
+			dy += 1
+		end
+
+		local cmd: bt.Cmd
+		smem.zero(&cmd as *u8, sizeof(bt.Cmd))
+		if bf.begin(&r.dev, &cmd, &r.ib_buf) ~= bt.OK then
+			return 0
+		end
+
+		local vp: bt.Viewport
+		vp.x = 0; vp.y = 0; vp.w = r.vp_w; vp.h = r.vp_h
+		local sc: bt.Rect
+		sc.x = qx as i32; sc.y = qy as i32; sc.w = qw; sc.h = qh
+
+		local p: bt.Pass
+		smem.zero(&p as *u8, sizeof(bt.Pass))
+		p.color[0].tex   = r.pick_tex.handle
+		p.color[0].load  = bt.LOAD_KEEP
+		p.color[0].store = bt.STORE_KEEP
+		p.color_count    = 1
+		p.depth_tex      = r.depth_tex.handle
+		p.depth_load     = bt.LOAD_KEEP
+		p.depth_store    = bt.STORE_KEEP
+		p.vp             = vp
+
+		if bf.begin_pass(&cmd, &p) ~= bt.OK then
+			return 0
+		end
+		bf.viewport(&cmd, &vp)
+		bf.scissor(&cmd, &sc)
+
+		local i: u32 = 0
+		while i < r.draw_count do
+			local rec: *const BfDrawRec = &r.draws[i as usize]
+			if rec.pass_kind == BF_PASS_OPAQUE then
+				local pipe: *const bt.Handle = &r.pick_cull_pipe
+				if rec.two_sided ~= 0 then
+					pipe = &r.pick_twosided_pipe
+				end
+				record_draw(r, &cmd, rec, pipe)
+			end
+			i += 1
+		end
+
+		bf.end_pass(&cmd)
+		bf.finish(&cmd)
+		local fen: bt.Fence
+		smem.zero(&fen as *u8, sizeof(bt.Fence))
+		bf.submit(&r.dev, bt.QUEUE_GFX, &cmd, &fen)
+		bf.wait(&r.dev, &fen, 0xFFFFFFFFFFFFFFFF)
+
+		local out_row: *const u32 = (r.pick_tex.cpu_va + ((py as u64) * ppitch)) as *const u32
+		return out_row[px as usize]
+	end
+
+	// On-demand full pick pass fallback for single-MRT non-CPU GPUs (cached for the frame).
+	function gpu_pick_fallback_full(r: *BfRenderer): bool
+		if r.opaque_count == 0 then
+			if r.pick_tex.cpu_va ~= 0 then
+				smem.zero(r.pick_tex.cpu_va as *u8, ((r.pick_tex.pitch as u64) * (r.pick_tex.height as u64)) as usize)
+			end
+			r.pick_ready = 1
+			return true
+		end
+
+		local cmd: bt.Cmd
+		smem.zero(&cmd as *u8, sizeof(bt.Cmd))
+		if bf.begin(&r.dev, &cmd, &r.ib_buf) ~= bt.OK then
+			return false
+		end
+		local vp: bt.Viewport
+		vp.x = 0; vp.y = 0; vp.w = r.vp_w; vp.h = r.vp_h
+		local sc: bt.Rect
+		sc.x = 0; sc.y = 0; sc.w = r.vp_w; sc.h = r.vp_h
+
+		local p: bt.Pass
+		smem.zero(&p as *u8, sizeof(bt.Pass))
+		p.color[0].tex   = r.pick_tex.handle
+		p.color[0].load  = bt.LOAD_CLEAR
+		p.color[0].store = bt.STORE_KEEP
+		p.color_count    = 1
+		p.depth_tex      = r.depth_tex.handle
+		p.depth_load     = bt.LOAD_CLEAR
+		p.depth_store    = bt.STORE_KEEP
+		p.clear_depth    = 1.0
+		p.vp             = vp
+
+		if bf.begin_pass(&cmd, &p) ~= bt.OK then
+			return false
+		end
+		bf.viewport(&cmd, &vp)
+		bf.scissor(&cmd, &sc)
+
+		local i: u32 = 0
+		while i < r.draw_count do
+			local rec: *const BfDrawRec = &r.draws[i as usize]
+			if rec.pass_kind == BF_PASS_OPAQUE then
+				local pipe: *const bt.Handle = &r.pick_cull_pipe
+				if rec.two_sided ~= 0 then
+					pipe = &r.pick_twosided_pipe
+				end
+				record_draw(r, &cmd, rec, pipe)
+			end
+			i += 1
+		end
+		bf.end_pass(&cmd)
+		bf.barrier(&cmd, bt.BARRIER_TO_HOST)
+		bf.finish(&cmd)
+		local fen: bt.Fence
+		smem.zero(&fen as *u8, sizeof(bt.Fence))
+		if bf.submit(&r.dev, bt.QUEUE_GFX, &cmd, &fen) ~= bt.OK then
+			return false
+		end
+		if bf.wait(&r.dev, &fen, 0xFFFFFFFFFFFFFFFF) ~= bt.OK then
+			return false
+		end
+		r.pick_ready = 1
+		return true
+	end
+
+	export function bf_pick_sample(r: *BfRenderer, px: u32, py: u32): u32
+		if (r as u64) == 0 or r.inited == 0 or r.has_targets == 0 then
+			return 0
+		end
+		if px >= r.vp_w or py >= r.vp_h then
+			return 0
+		end
+		if r.pick_ready ~= 0 then
+			if r.pick_tex.cpu_va == 0 then
+				return 0
+			end
+			local row: *const u32 = (r.pick_tex.cpu_va + ((py as u64) * (r.pick_tex.pitch as u64))) as *const u32
+			return row[px as usize]
+		end
+		if r.caps.kind == bt.BACKEND_CPU then
+			return cpu_pick_sample_scissored(r, px, py)
+		end
+		if gpu_pick_fallback_full(r) then
+			if r.pick_tex.cpu_va == 0 then
+				return 0
+			end
+			local row: *const u32 = (r.pick_tex.cpu_va + ((py as u64) * (r.pick_tex.pitch as u64))) as *const u32
+			return row[px as usize]
+		end
+		return 0
+	end
+
+	export function bf_color_pixels(r: *const BfRenderer): *u32
+		if (r as u64) == 0 or r.has_targets == 0 then
+			return 0 as *u32
+		end
+		return r.color_tex.cpu_va as *u32
+	end
+
+	export function bf_color_stride_px(r: *const BfRenderer): u32
+		if (r as u64) == 0 or r.has_targets == 0 then
+			return 0
+		end
+		return r.color_tex.pitch >> 2
+	end
+
+	export function bf_backend_kind(r: *const BfRenderer): u32
+		if (r as u64) == 0 or r.inited == 0 then
+			return 0
+		end
+		return r.caps.kind
+	end
+
+end

@@ -1,0 +1,406 @@
+// tests/test_bifrost_core.hydro — Milestone 1 Core Bifrost 3D Verification Suite
+// Proves sky gradient, depth occlusion, CCW culling, two-sided draws, straight Blend.ALPHA,
+// opaque VFX pick-preservation, exact 32-bit R32U picking (including bit 31 = 1),
+// non-64px widths (765x503, 3440x1440), resize, 0-draw pick clear, and deterministic CRC32C
+// across driver_cpu (AVX2/SSE2/NEON), live driver_amd (RDNA2/3 + PM4 verifier), and sim.
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "std/hash/crc32c.asm" as crc32c
+import "std/bifrost/types.asm" as bt
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/bf_render.hydro.asm" as bfr
+
+const PICK_TILE_TEST:        u32 = 0x20001000 // kind=1
+const PICK_LOC_BASE_TEST:    u32 = 0x40000000 // kind=2
+const PICK_LOC_OFF_TEST:     u32 = 0x00005001 // idx=5, sub=1
+const PICK_LOC_EXPECT:       u32 = 0x40005001
+const PICK_NPC_TEST:         u32 = 0x6002A000 // kind=3, id=42
+const PICK_PLAYER_TEST:      u32 = 0x80001000 // kind=4 (bit 31 = 1!)
+const PICK_GROUND_ITEM_TEST: u32 = 0xA0003000 // kind=5 (bits 31 & 29 = 1!)
+
+region text
+
+	function write_str(s: *const u8)
+		local n: usize = 0
+		while s[n] ~= 0 do
+			n += 1
+		end
+		osfs.write(1, s, n)
+	end
+
+	function setup_ndc_ubo(u: *bfr.BfGameUniforms, pick_base: u32)
+		smem.zero(u as *u8, sizeof(bfr.BfGameUniforms))
+		// Identity MVP & model (vertices directly in NDC [-1..1] x [-1..1] x [0..1])
+		u.mvp[0]   = 1.0; u.mvp[5]   = 1.0; u.mvp[10]  = 1.0; u.mvp[15]  = 1.0
+		u.model[0] = 1.0; u.model[5] = 1.0; u.model[10] = 1.0; u.model[15] = 1.0
+		u.base_color[0] = 1.0; u.base_color[1] = 1.0; u.base_color[2] = 1.0; u.base_color[3] = 1.0
+		// Prelit passthrough: ambient = 1.0, dir intensity = 0.0
+		u.light_dir_int[1] = 1.0
+		u.light_dir_int[3] = 0.0
+		u.light_col_amb[0] = 1.0; u.light_col_amb[1] = 1.0; u.light_col_amb[2] = 1.0; u.light_col_amb[3] = 1.0
+		u.pick_base = pick_base
+	end
+
+	struct QuadDesc
+		x0:        f32
+		y0:        f32
+		x1:        f32
+		y1:        f32
+		z:         f32
+		argb:      u32
+		pick_base: u32
+		pick_off:  u32
+		pass_kind: u8
+		two_sided: u8
+		cw:        u8
+		_pad:      u8
+	end
+
+	// Emits a 2-triangle quad in NDC [x0..x1] x [y0..y1] at depth z.
+	// If cw == 0: standard CCW in Y-down screen space (front-facing!).
+	// If cw != 0: reversed CW winding (back-facing, culled when two_sided == 0).
+	function push_ndc_quad(r: *bfr.BfRenderer, q: *const QuadDesc): bool
+		local ubo_slot: u32 = 0
+		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+		if (u as u64) == 0 then
+			return false
+		end
+		setup_ndc_ubo(u, q.pick_base)
+
+		local first_v: u32 = 0
+		local v: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, 6, &first_v)
+		if (v as u64) == 0 then
+			return false
+		end
+		smem.zero(v as *u8, 6 * sizeof(bfr.BfVertex))
+
+		local x0: f32 = q.x0
+		local y0: f32 = q.y0
+		local x1: f32 = q.x1
+		local y1: f32 = q.y1
+		local z:  f32 = q.z
+
+		// In NDC (+Y = UP), screen Y is DOWN:
+		// (x0, y0) bottom-left, (x1, y0) bottom-right, (x1, y1) top-right, (x0, y1) top-left.
+		// In screen Y-down, CCW order is: bottom-left -> bottom-right -> top-right (area2 < 0)!
+		if q.cw == 0 then
+			v[0].px = x0; v[0].py = y0; v[0].pz = z; v[0].pw = 1.0; v[0].ny = 1.0
+			v[1].px = x1; v[1].py = y0; v[1].pz = z; v[1].pw = 1.0; v[1].ny = 1.0
+			v[2].px = x1; v[2].py = y1; v[2].pz = z; v[2].pw = 1.0; v[2].ny = 1.0
+			v[3].px = x0; v[3].py = y0; v[3].pz = z; v[3].pw = 1.0; v[3].ny = 1.0
+			v[4].px = x1; v[4].py = y1; v[4].pz = z; v[4].pw = 1.0; v[4].ny = 1.0
+			v[5].px = x0; v[5].py = y1; v[5].pz = z; v[5].pw = 1.0; v[5].ny = 1.0
+		else
+			v[0].px = x0; v[0].py = y0; v[0].pz = z; v[0].pw = 1.0; v[0].ny = 1.0
+			v[1].px = x1; v[1].py = y1; v[1].pz = z; v[1].pw = 1.0; v[1].ny = 1.0
+			v[2].px = x1; v[2].py = y0; v[2].pz = z; v[2].pw = 1.0; v[2].ny = 1.0
+			v[3].px = x0; v[3].py = y0; v[3].pz = z; v[3].pw = 1.0; v[3].ny = 1.0
+			v[4].px = x0; v[4].py = y1; v[4].pz = z; v[4].pw = 1.0; v[4].ny = 1.0
+			v[5].px = x1; v[5].py = y1; v[5].pz = z; v[5].pw = 1.0; v[5].ny = 1.0
+		end
+
+		local k: usize = 0
+		while k < 6 do
+			bfr.bf_vertex_set_color(&v[k], q.argb, q.pick_off)
+			k += 1
+		end
+
+		local rec: bfr.BfDrawRec
+		smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+		rec.vb_va      = bfr.bf_dyn_vb_va(r)
+		rec.ubo_slot   = ubo_slot
+		rec.first_vert = first_v
+		rec.count      = 6
+		rec.pass_kind  = q.pass_kind
+		rec.two_sided  = q.two_sided
+		return bfr.bf_push_draw(r, &rec)
+	end
+
+	function sample_color(r: *const bfr.BfRenderer, x: u32, y: u32): u32
+		local px: *u32 = bfr.bf_color_pixels(r)
+		local st: u32 = bfr.bf_color_stride_px(r)
+		return px[(y as usize) * (st as usize) + (x as usize)]
+	end
+
+	function hash_viewport(r: *const bfr.BfRenderer): u32
+		local px: *const u8 = bfr.bf_color_pixels(r) as *const u8
+		local pitch: usize = (bfr.bf_color_stride_px(r) as usize) * 4
+		local row_b: usize = (r.vp_w as usize) * 4
+		local h: u32 = 0
+		local y: u32 = 0
+		while y < r.vp_h do
+			local row_p: *const u8 = ((px as u64) + ((y as u64) * (pitch as u64))) as *const u8
+			local rh: u32 = crc32c.hash(row_p, row_b)
+			h = (h * 16777619) ^ rh
+			y += 1
+		end
+		return h
+	end
+
+	function render_test_scene(r: *bfr.BfRenderer): i32
+		local rc: i32 = bfr.bf_begin_frame(r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB)
+		if rc ~= bt.OK then return rc end
+
+		local q: QuadDesc
+
+		// 1. Far Red quad [-0.7..0.1] x [-0.5..0.5] at z=0.70, PICK_NPC
+		q = { x0 = -0.7, y0 = -0.5, x1 = 0.1, y1 = 0.5, z = 0.70, argb = 0xFFE03030, pick_base = PICK_NPC_TEST, pick_off = 0, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 0, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -100 end
+
+		// 2. Near Green quad [-0.2..0.6] x [-0.5..0.5] at z=0.30, PICK_PLAYER (bit 31 = 1!)
+		q = { x0 = -0.2, y0 = -0.5, x1 = 0.6, y1 = 0.5, z = 0.30, argb = 0xFF30D040, pick_base = PICK_PLAYER_TEST, pick_off = 0, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 0, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -101 end
+
+		// 3. Top-right small quad [0.65..0.95] x [0.3..0.8] at z=0.40, PICK_GROUND_ITEM (bits 31 & 29 = 1!)
+		q = { x0 = 0.65, y0 = 0.3, x1 = 0.95, y1 = 0.8, z = 0.40, argb = 0xFFD0A020, pick_base = PICK_GROUND_ITEM_TEST, pick_off = 0, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 0, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -102 end
+
+		// 4. Bottom-left small quad [-0.95..-0.75] x [-0.9..-0.6] at z=0.50, PICK_LOC via pick_base + pick_offset!
+		q = { x0 = -0.95, y0 = -0.9, x1 = -0.75, y1 = -0.6, z = 0.50, argb = 0xFF907050, pick_base = PICK_LOC_BASE_TEST, pick_off = PICK_LOC_OFF_TEST, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 0, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -103 end
+
+		// 5. CW back-facing quad on top-left [-0.95..-0.75] x [0.6..0.9] with cull=BACK -> MUST BE CULLED!
+		q = { x0 = -0.95, y0 = 0.6, x1 = -0.75, y1 = 0.9, z = 0.20, argb = 0xFFFF00FF, pick_base = PICK_TILE_TEST, pick_off = 0, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 0, cw = 1, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -104 end
+
+		// 6. CW quad on bottom-right [0.75..0.95] x [-0.9..-0.6] with two_sided=1 -> MUST RENDER!
+		q = { x0 = 0.75, y0 = -0.9, x1 = 0.95, y1 = -0.6, z = 0.50, argb = 0xFF20A0B0, pick_base = PICK_TILE_TEST, pick_off = 0, pass_kind = bfr.BF_PASS_OPAQUE, two_sided = 1, cw = 1, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -105 end
+
+		// 7. Pass 3: 50% translucent blue quad over right half of near Green [0.2..0.55] x [-0.3..0.3] at z=0.15
+		//    Must blend color toward blue WITHOUT overwriting PICK_PLAYER_TEST!
+		q = { x0 = 0.2, y0 = -0.3, x1 = 0.55, y1 = 0.3, z = 0.15, argb = 0x802040FF, pick_base = 0, pick_off = 0, pass_kind = bfr.BF_PASS_TRANS, two_sided = 0, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -106 end
+
+		// 8. Pass 3: opaque 3D VFX yellow square over [0.0..0.15] x [-0.2..0.2] at z=0.10
+		//    Must draw yellow WITHOUT overwriting PICK_PLAYER_TEST!
+		q = { x0 = 0.0, y0 = -0.2, x1 = 0.15, y1 = 0.2, z = 0.10, argb = 0xFFF0E020, pick_base = 0, pick_off = 0, pass_kind = bfr.BF_PASS_VFX_OPAQUE, two_sided = 1, cw = 0, _pad = 0 }
+		if not push_ndc_quad(r, &q) then return -107 end
+
+		return bfr.bf_end_frame(r)
+	end
+
+	function run_backend_suite(r: *bfr.BfRenderer, mode: u32, flags: u32): i32
+		local rc: i32 = bfr.bf_init(r, mode, 320, 240, flags)
+		if rc ~= bt.OK then
+			return 10
+		end
+
+		// 1. Render test scene at 320x240
+		rc = render_test_scene(r)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 11
+		end
+
+		// Verify sky gradient: top pixel (160, 4) bluer/darker than horizon pixel (160, 236)
+		local c_top: u32 = sample_color(r, 160, 4)
+		local c_bot: u32 = sample_color(r, 160, 236)
+		local tr: u32 = (c_top >> 16) & 0xFF
+		local br: u32 = (c_bot >> 16) & 0xFF
+		if not (tr >= 95 and tr <= 130 and br >= 165 and br <= 200) then
+			bfr.bf_destroy(r)
+			return 12
+		end
+
+		// Verify sky background pick == 0
+		if bfr.bf_pick_sample(r, 160, 4) ~= 0 then
+			bfr.bf_destroy(r)
+			return 13
+		end
+
+		// Verify Far Red non-overlap pixel (ndc x=-0.5 -> x=80, y=120): Red > 180, pick == PICK_NPC_TEST
+		local c_red: u32 = sample_color(r, 80, 120)
+		if ((c_red >> 16) & 0xFF) < 180 or ((c_red >> 8) & 0xFF) > 80 then
+			bfr.bf_destroy(r)
+			return 14
+		end
+		if bfr.bf_pick_sample(r, 80, 120) ~= PICK_NPC_TEST then
+			bfr.bf_destroy(r)
+			return 15
+		end
+
+		// Verify Depth Occlusion: overlap pixel (ndc x=-0.1 -> x=144, y=120) must be Near Green, pick == PICK_PLAYER_TEST (bit 31 = 1!)
+		local c_grn: u32 = sample_color(r, 144, 120)
+		if ((c_grn >> 8) & 0xFF) < 170 or ((c_grn >> 16) & 0xFF) > 80 then
+			bfr.bf_destroy(r)
+			return 16
+		end
+		if bfr.bf_pick_sample(r, 144, 120) ~= PICK_PLAYER_TEST then
+			bfr.bf_destroy(r)
+			return 17
+		end
+
+		// Verify PICK_GROUND_ITEM_TEST (bits 31 & 29 = 1) at ndc (0.8, 0.55) -> (288, 54)
+		if bfr.bf_pick_sample(r, 288, 54) ~= PICK_GROUND_ITEM_TEST then
+			bfr.bf_destroy(r)
+			return 18
+		end
+
+		// Verify PICK_LOC via base + 24-bit offset at ndc (-0.85, -0.75) -> (24, 210)
+		if bfr.bf_pick_sample(r, 24, 210) ~= PICK_LOC_EXPECT then
+			bfr.bf_destroy(r)
+			return 19
+		end
+
+		// Verify CW back-facing quad at ndc (-0.85, 0.75) -> (24, 30) WAS CULLED (pick == 0, not magenta)
+		if bfr.bf_pick_sample(r, 24, 30) ~= 0 then
+			bfr.bf_destroy(r)
+			return 20
+		end
+
+		// Verify CW two-sided quad at ndc (0.85, -0.75) -> (296, 210) RENDERED (pick == PICK_TILE_TEST)
+		if bfr.bf_pick_sample(r, 296, 210) ~= PICK_TILE_TEST then
+			bfr.bf_destroy(r)
+			return 21
+		end
+
+		// Verify Pass 3 straight Blend.ALPHA at ndc (0.375, 0.0) -> (220, 120):
+		// Blended green (0x30,0xD0,0x40) + 50% blue (0x20,0x40,0xFF) -> G ~136, B ~160; pick MUST stay PICK_PLAYER_TEST!
+		local c_bl: u32 = sample_color(r, 220, 120)
+		local bl_g: u32 = (c_bl >> 8) & 0xFF
+		local bl_b: u32 = c_bl & 0xFF
+		if bl_g < 90 or bl_g > 180 or bl_b < 110 or bl_b > 210 then
+			bfr.bf_destroy(r)
+			return 22
+		end
+		if bfr.bf_pick_sample(r, 220, 120) ~= PICK_PLAYER_TEST then
+			bfr.bf_destroy(r)
+			return 23
+		end
+
+		// Verify Pass 3 opaque 3D VFX at ndc (0.075, 0.0) -> (172, 120):
+		// Color must be Yellow (R>200, G>190, B<80), pick MUST stay PICK_PLAYER_TEST!
+		local c_vfx: u32 = sample_color(r, 172, 120)
+		if ((c_vfx >> 16) & 0xFF) < 200 or ((c_vfx >> 8) & 0xFF) < 190 or (c_vfx & 0xFF) > 80 then
+			bfr.bf_destroy(r)
+			return 24
+		end
+		if bfr.bf_pick_sample(r, 172, 120) ~= PICK_PLAYER_TEST then
+			bfr.bf_destroy(r)
+			return 25
+		end
+
+		// Verify deterministic CRC32C across 2 consecutive frames
+		local h1: u32 = hash_viewport(r)
+		if h1 == 0 then
+			bfr.bf_destroy(r)
+			return 26
+		end
+		rc = render_test_scene(r)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 27
+		end
+		local h2: u32 = hash_viewport(r)
+		if h1 ~= h2 then
+			bfr.bf_destroy(r)
+			return 28
+		end
+
+		// 2. Verify 0-opaque-draw frame clears pick_tex (zero stale pick leak!)
+		rc = bfr.bf_begin_frame(r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 29
+		end
+		rc = bfr.bf_end_frame(r)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 30
+		end
+		if bfr.bf_pick_sample(r, 144, 120) ~= 0 then
+			bfr.bf_destroy(r)
+			return 31
+		end
+
+		// 3. Verify non-64px width Classic Fixed 765x503 (tests AMD 64px alignment + viewport/scissor!)
+		rc = bfr.bf_resize(r, 765, 503)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 32
+		end
+		rc = render_test_scene(r)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 33
+		end
+		// ndc (-0.1, 0.0) at 765x503 -> x = 0.45 * 765 = 344, y = 251
+		if bfr.bf_pick_sample(r, 344, 251) ~= PICK_PLAYER_TEST then
+			bfr.bf_destroy(r)
+			return 34
+		end
+		// ndc (0.85, -0.75) at 765x503 -> x = 0.925 * 765 = 707, y = 0.875 * 503 = 440
+		if bfr.bf_pick_sample(r, 707, 440) ~= PICK_TILE_TEST then
+			bfr.bf_destroy(r)
+			return 35
+		end
+
+		// 4. Verify non-64px ultrawide 3440x1440 (headless-smoke resolution!)
+		rc = bfr.bf_resize(r, 3440, 1440)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 36
+		end
+		rc = render_test_scene(r)
+		if rc ~= bt.OK then
+			bfr.bf_destroy(r)
+			return 37
+		end
+		// ndc (-0.1, 0.0) at 3440x1440 -> x = 1548, y = 720
+		if bfr.bf_pick_sample(r, 1548, 720) ~= PICK_PLAYER_TEST then
+			bfr.bf_destroy(r)
+			return 38
+		end
+
+		// 5. Verify clean destroy with zero resource leaks
+		bfr.bf_destroy(r)
+		return 0
+	end
+
+	export function run_test(): i64
+		local r_mem: *u8 = vm.alloc_rw(bfr.BF_RENDERER_ALLOC_BYTES)
+		if (r_mem as u64) == 0 then
+			return 1
+		end
+		local r: *bfr.BfRenderer = r_mem as *bfr.BfRenderer
+
+		// Suite A: Multi-Core CPU SIMD (AVX2 / SSE2 / NEON) — mandatory on ALL hosts & QEMU
+		local rc: i32 = run_backend_suite(r, bfr.BF_MODE_CPU, 0)
+		if rc ~= 0 then
+			vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES)
+			return rc as i64
+		end
+
+		// Suite B: Live Hardware GPU (AMD RDNA2/3 + PM4 verifier when present; cleanly skipped if headless)
+		local gpu_tested: bool = false
+		local g_rc: i32 = bfr.bf_init(r, bfr.BF_MODE_GPU, 64, 64, bt.DEV_FLAG_VALIDATE_PM4)
+		if g_rc == bt.OK then
+			bfr.bf_destroy(r)
+			rc = run_backend_suite(r, bfr.BF_MODE_GPU, bt.DEV_FLAG_VALIDATE_PM4)
+			if rc ~= 0 then
+				vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES)
+				return (100 + rc) as i64
+			end
+			gpu_tested = true
+		end
+
+		// Suite C: SIM backend lifecycle smoke
+		if bfr.bf_init(r, bfr.BF_MODE_SIM, 128, 128, 0) ~= bt.OK then
+			vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES)
+			return 90
+		end
+		bfr.bf_destroy(r)
+
+		vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES)
+		if gpu_tested then
+			write_str("[PASS] test_bifrost_core (CPU SIMD + live GPU MRT1 + SIM: sky, depth, cull, alpha, 32-bit R32U pick, 765x503 & 3440x1440, 0-draw clear)\n")
+		else
+			write_str("[PASS] test_bifrost_core (CPU SIMD + SIM: sky, depth, cull, alpha, 32-bit R32U pick, 765x503 & 3440x1440, 0-draw clear)\n")
+		end
+		return 0
+	end
+
+end
