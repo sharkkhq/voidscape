@@ -29,6 +29,10 @@ import "std/crypto/noise.asm" as noise
 import "std/crypto/xtea.asm" as xtea
 import "std/crypto/random.asm" as rng
 import "std/enc/bitstream.asm" as bs
+import "std/bifrost/types.asm" as bt
+import "std/bifrost/bifrost.asm" as bf
+import "std/bifrost/auto.asm" as bfa
+import "render/bf_shaders.asm" as bfsh
 import "render/rhi.asm" as rhi
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
@@ -44,6 +48,8 @@ import "render/raster_fast.asm" as rfast
 import "build/gen/render/raster3d.hydro.asm" as rast
 import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
+import "build/gen/render/bf_render.hydro.asm" as bfr
+import "build/gen/render/bf_mesh.hydro.asm" as bfmesh
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
@@ -73,24 +79,6 @@ mach_hdr:
 
 	emit mo_exe.start_main(entry_fn=_client_entry)
 
-	contract _client_entry
-		inputs    abi.arg0, abi.arg1, abi.arg2
-		outputs   abi.ret0
-		clobbers  abi.volatile, abi.lr, flags
-		stack_net 0
-	end
-
-	align 4
-_client_entry:
-	do
-		let a3 @ abi.arg3
-		frame save abi.lr, align 16
-			addr.near @a3, data_seg
-			invoke cmain.client_run
-		end
-		ret
-	end
-
 	emit mixer_mod.text
 	emit fb.text
 	emit cam_mod.text
@@ -106,6 +94,12 @@ _client_entry:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
+	emit vpak_scene.rodata
+	emit bfa.core
+	emit bf.swapchain
+	emit bfsh.text
+	emit bfr.text
+	emit bfmesh.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -133,7 +127,6 @@ _client_entry:
 	emit win.text
 	emit mac.text
 	emit mem.text
-	emit vm.text
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
@@ -159,6 +152,24 @@ _client_entry:
 	emit crc32c.text
 	emit crc32c.rodata
 	emit cli.text
+
+	contract _client_entry
+		inputs    abi.arg0, abi.arg1, abi.arg2
+		outputs   abi.ret0
+		clobbers  abi.volatile, abi.lr, flags
+		stack_net 0
+	end
+
+	align 4
+_client_entry:
+	do
+		let a3 @ abi.arg3
+		frame save abi.lr, align 16
+			addr.near @a3, data_seg
+			invoke cmain.client_run
+		end
+		ret
+	end
 
 text_end:
 	if_arch aarch64
@@ -234,6 +245,12 @@ _start:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
+	emit vpak_scene.rodata
+	emit bfa.core
+	emit bf.swapchain
+	emit bfsh.text
+	emit bfr.text
+	emit bfmesh.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -266,7 +283,6 @@ _start:
 	emit wl.text
 	emit x11_os.text
 	emit lwin.text
-	emit vm.text
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
@@ -342,6 +358,12 @@ _start:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
+	emit vpak_scene.rodata
+	emit bfa.core
+	emit bf.swapchain
+	emit bfsh.text
+	emit bfr.text
+	emit bfmesh.text
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
@@ -356,7 +378,6 @@ _start:
 	emit wcsd.text
 	emit mem.text
 	emit sstr.text
-	emit vm.text
 	emit osfs.text
 	emit ostime.text
 	emit osnet.text
@@ -403,7 +424,7 @@ rdata_start:
 	emit crc32c.rodata
 	emit deflate.rodata
 	emit bzip2.rodata
-	emit vm.rdata
+	emit bfa.pe_rdata
 	emit osfs.rdata
 	emit ostime.rdata
 	emit osnet.rdata
@@ -411,7 +432,7 @@ rdata_start:
 	emit rng.rdata
 	align 8
 iat_start:
-	emit vm.iat
+	emit bfa.pe_iat
 	emit osfs.iat
 	emit ostime.iat
 	emit osnet.iat
@@ -420,7 +441,7 @@ iat_start:
 iat_end:
 	align 4
 idt_start:
-	emit vm.idt
+	emit bfa.pe_idt
 	emit osfs.idt
 	emit ostime.idt
 	emit osnet.idt

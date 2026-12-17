@@ -20,12 +20,15 @@ import "std/os/time.asm" as ostime
 import "std/mem.asm" as mem
 import "std/hash/crc32c.asm" as crc32c
 import "std/cli.asm" as cli
+import "std/bifrost/types.asm" as bt
 import "render/rhi.asm" as rhi
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/render/bf_render.hydro.asm" as bfr
+import "build/gen/render/bf_mesh.hydro.asm" as bfmesh
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/net/proto.hydro.asm" as proto
@@ -152,13 +155,28 @@ struct PresentBuf
     cap:    usize
 end
 
+const RENDERER_LEGACY:      u32 = 0
+const RENDERER_AUTO:        u32 = 1
+const RENDERER_BIFROST_GPU: u32 = 2
+const RENDERER_BIFROST_CPU: u32 = 3
+
+struct BfClientCtx
+    r:      *bfr.BfRenderer
+    rc:     *bfmesh.BfRegionCache
+    mode:   u32
+    active: u8
+    _pad:   [3]u8
+end
+
 struct ClientLaunchCfg
-    connect_arg: *const u8
-    account_id:  u64
-    cache_dir:   *const u8
-    token_ptr:   *u8
-    xteas_path:  *const u8
-    assets_path: *const u8
+    connect_arg:   *const u8
+    account_id:    u64
+    cache_dir:     *const u8
+    token_ptr:     *u8
+    xteas_path:    *const u8
+    assets_path:   *const u8
+    renderer_mode: u32
+    _pad:          u32
 end
 
 const TALK_HEAD_SZ:          u32   = 156
@@ -227,6 +245,8 @@ struct WorldState
     flag_x:              u16
     flag_z:              u16
     login_st:            *const login_mod.LoginState
+    bf_r:                *bfr.BfRenderer
+    bf_rc:               *bfmesh.BfRegionCache
 end
 
 region text
@@ -237,6 +257,167 @@ region text
             n = n + 1
         end
         return n
+    end
+
+    function cstr_eq(a: *const u8, b: *const u8): bool
+        if (a as u64) == 0 or (b as u64) == 0 then
+            return false
+        end
+        local i: usize = 0
+        while true do
+            local ca: u8 = a[i]
+            local cb: u8 = b[i]
+            if ca ~= cb then return false end
+            if ca == 0 then return true end
+            i += 1
+        end
+        return false
+    end
+
+    function parse_renderer_flag(argc: u64, argv: **const u8, default_mode: u32, out_mode: *u32): bool
+        local val: *const u8 = cli.find_flag(argc, argv, "--renderer")
+        if cli.has_flag(argc, argv, "--renderer") == 0 and (val as u64) == 0 then
+            out_mode[0] = default_mode
+            return true
+        end
+        if (val as u64) == 0 or val[0] == 0 or val[0] == 45 then
+            write_stderr("[ERR] --renderer requires auto|bifrost-gpu|bifrost-cpu|legacy\n")
+            return false
+        end
+        if cstr_eq(val, "auto") then
+            out_mode[0] = RENDERER_AUTO
+            return true
+        elseif cstr_eq(val, "bifrost-gpu") then
+            out_mode[0] = RENDERER_BIFROST_GPU
+            return true
+        elseif cstr_eq(val, "bifrost-cpu") then
+            out_mode[0] = RENDERER_BIFROST_CPU
+            return true
+        elseif cstr_eq(val, "legacy") then
+            out_mode[0] = RENDERER_LEGACY
+            return true
+        end
+        write_stderr("[ERR] invalid --renderer value (expected auto|bifrost-gpu|bifrost-cpu|legacy)\n")
+        return false
+    end
+
+    function bf_ctx_destroy(ctx: *BfClientCtx)
+        if (ctx as u64) == 0 then return end
+        if (ctx.rc as u64) ~= 0 then
+            bfmesh.bf_region_cache_destroy(ctx.rc)
+            vm.free(ctx.rc as *u8, bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
+            ctx.rc = 0 as *bfmesh.BfRegionCache
+        end
+        if (ctx.r as u64) ~= 0 then
+            bfr.bf_destroy(ctx.r)
+            vm.free(ctx.r as *u8, bfr.BF_RENDERER_ALLOC_BYTES)
+            ctx.r = 0 as *bfr.BfRenderer
+        end
+        ctx.active = 0
+    end
+
+    function bf_ctx_init(ctx: *BfClientCtx, mode: u32, vp_w: u32, vp_h: u32): bool
+        mem.zero(ctx as *u8, sizeof(BfClientCtx))
+        ctx.mode = mode
+        if mode == RENDERER_LEGACY then
+            return true
+        end
+        local r_mem: *u8 = vm.alloc_rw(bfr.BF_RENDERER_ALLOC_BYTES)
+        local rc_mem: *u8 = vm.alloc_rw(bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
+        if (r_mem as u64) == 0 or (rc_mem as u64) == 0 then
+            if (r_mem as u64) ~= 0 then vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES) end
+            if (rc_mem as u64) ~= 0 then vm.free(rc_mem, bfmesh.BF_REGION_CACHE_ALLOC_BYTES) end
+            return false
+        end
+        mem.zero(rc_mem, bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
+        ctx.r  = r_mem as *bfr.BfRenderer
+        ctx.rc = rc_mem as *bfmesh.BfRegionCache
+
+        local bf_mode: u32 = bfr.BF_MODE_AUTO
+        if mode == RENDERER_BIFROST_GPU then
+            bf_mode = bfr.BF_MODE_GPU
+        elseif mode == RENDERER_BIFROST_CPU then
+            bf_mode = bfr.BF_MODE_CPU
+        end
+        if bfr.bf_init(ctx.r, bf_mode, vp_w, vp_h, 0) ~= bt.OK then
+            bf_ctx_destroy(ctx)
+            return false
+        end
+        ctx.active = 1
+        return true
+    end
+
+    function bf_ctx_ensure_size(ctx: *BfClientCtx, w: u32, h: u32): bool
+        if ctx.active == 0 then return true end
+        return bfr.bf_resize(ctx.r, w, h) == bt.OK
+    end
+
+    function init_interactive_render_bufs(bf_ctx: *BfClientCtx, fbs: *FrameBuffers, mode: u32): bool
+        mem.zero(fbs as *u8, sizeof(FrameBuffers))
+        if not bf_ctx_init(bf_ctx, mode, 1280, 720) then
+            write_stderr("[ERR] voidscape-client: Bifrost renderer init failed\n")
+            return false
+        end
+        if bf_ctx.active == 0 then
+            if not fb_alloc(fbs, INITIAL_BUF_BYTES) then
+                bf_ctx_destroy(bf_ctx)
+                return false
+            end
+        end
+        return true
+    end
+
+    function prepare_interactive_rt(bf_ctx: *BfClientCtx, fbs: *FrameBuffers, cur_w: u32, cur_h: u32, rt: *rast.RenderTarget3D): bool
+        if cur_w == 0 or cur_h == 0 then
+            return false
+        end
+        if bf_ctx.active ~= 0 then
+            if not bf_ctx_ensure_size(bf_ctx, cur_w, cur_h) then
+                return false
+            end
+            rt.color     = bfr.bf_color_pixels(bf_ctx.r)
+            rt.depth     = 0 as *f32
+            rt.pick      = 0 as *u32
+            rt.width     = cur_w
+            rt.height    = cur_h
+            rt.stride_px = bfr.bf_color_stride_px(bf_ctx.r)
+            rt._pad      = 0
+            return true
+        end
+        if not fb_ensure(fbs, cur_w, cur_h) then
+            return false
+        end
+        rt.color     = fbs.color as *u32
+        rt.depth     = fbs.depth as *f32
+        rt.pick      = fbs.pick as *u32
+        rt.width     = cur_w
+        rt.height    = cur_h
+        rt.stride_px = cur_w
+        rt._pad      = 0
+        return true
+    end
+
+    function bf_ctx_pick_sample(ctx: *BfClientCtx, rt: *const rast.RenderTarget3D, px: u32, py: u32): u32
+        if (ctx as u64) ~= 0 and ctx.active ~= 0 and (ctx.r as u64) ~= 0 then
+            return bfr.bf_pick_sample(ctx.r, px, py)
+        end
+        return rast.pick_sample(rt, px, py)
+    end
+
+    function emit_box_rt(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, box6: *const f32, col: u32, pick_id: u32)
+        if (bf_r as u64) ~= 0 then
+            bfmesh.bf_emit_box_entity(bf_r, cam, box6, col, pick_id)
+        else
+            rast.render_box_entity(rt, cam, box6, col, pick_id)
+        end
+    end
+
+    function emit_model_rt(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const rast.RsModelXform, extra_flags: u32)
+        if (bf_r as u64) ~= 0 then
+            bfmesh.bf_emit_rs578_model(bf_r, cam, model, xf, extra_flags)
+        else
+            rast.render_rs578_model(rt, cam, model, xf)
+        end
     end
 
     function write_stdout(s: *const u8)
@@ -661,10 +842,12 @@ region text
         if ev.b < 0 then ev.b = 0 elseif ev.b >= (rh as i32) then ev.b = (rh as i32) - 1 end
     end
 
-    // Presents fbs.color (rw x rh) to window (client_w x client_h) with optional 28px CSD titlebar and full-bleed adaptive scaling (zero black bars).
-    function present_client_frame(window: *wabi.Window, fbs: *const FrameBuffers, pbuf: *PresentBuf, bank: *const assets.Rs578AssetBank, r_wh: u64)
-        local rw: u32 = (r_wh & 0xFFFFFFFF) as u32
-        local rh: u32 = ((r_wh >> 32) & 0xFFFFFFFF) as u32
+    // Presents rt.color (rt.width x rt.height, row stride rt.stride_px) to window (client_w x client_h) with optional 28px CSD titlebar and full-bleed adaptive scaling.
+    function present_client_frame(window: *wabi.Window, rt: *const rast.RenderTarget3D, pbuf: *PresentBuf, bank: *const assets.Rs578AssetBank)
+        local rw: u32 = rt.width
+        local rh: u32 = rt.height
+        local rstride: u32 = rt.stride_px
+        if rstride < rw then rstride = rw end
         local ww: u32 = window.client_w
         local wh: u32 = window.client_h
         if ww == 0 then ww = rw end
@@ -678,11 +861,11 @@ region text
         local surf: wabi.Surface
         surf._reserved = 0
         if ch == 0 and rw == ww and rh == vp_h then
-            surf.pixels       = fbs.color as u64
+            surf.pixels       = rt.color as u64
             surf.width        = rw
             surf.height       = rh
-            surf.stride_bytes = rw * 4
-            surf.byte_len     = fbs.cap as u64
+            surf.stride_bytes = rstride * 4
+            surf.byte_len     = (rstride as u64) * (rh as u64) * 4
             win.present(window, &surf, nil, wabi.WIN_PRESENT_OPAQUE)
             return
         end
@@ -695,14 +878,25 @@ region text
         end
 
         local dst_px: *u32 = pbuf.pixels as *u32
-        local src_px: *const u32 = fbs.color as *const u32
+        local src_px: *const u32 = rt.color as *const u32
         local ww_u: usize = ww as usize
-        local rw_u: usize = rw as usize
+        local rs_u: usize = rstride as usize
         local vp_off_bytes: usize = ((ch as usize) * ww_u) * 4
 
         if rw == ww and rh == vp_h then
-            local dst_b: *u8 = ((pbuf.pixels as u64) + (vp_off_bytes as u64)) as *u8
-            mem.copy(dst_b, fbs.color as *const u8, (ww_u * (vp_h as usize)) * 4)
+            if rstride == rw then
+                local dst_b: *u8 = ((pbuf.pixels as u64) + (vp_off_bytes as u64)) as *u8
+                mem.copy(dst_b, rt.color as *const u8, (ww_u * (vp_h as usize)) * 4)
+            else
+                local row_bytes: usize = ww_u * 4
+                local y: u32 = 0
+                while y < vp_h do
+                    local d_row: *u8 = (&dst_px[((ch + y) as usize) * ww_u]) as *u8
+                    local s_row: *const u8 = (&src_px[(y as usize) * rs_u]) as *const u8
+                    mem.copy(d_row, s_row, row_bytes)
+                    y += 1
+                end
+            end
         else
             local step_x_q16: u64 = ((rw as u64) << 16) / (ww as u64)
             local step_y_q16: u64 = ((rh as u64) << 16) / (vp_h as u64)
@@ -711,7 +905,7 @@ region text
             while y < vp_h do
                 local sy: u32 = (v_q16 >> 16) as u32
                 if sy >= rh then sy = rh - 1 end
-                local s_row: usize = (sy as usize) * rw_u
+                local s_row: usize = (sy as usize) * rs_u
                 local d_row: usize = ((ch + y) as usize) * ww_u
                 local u_q16: u64 = 0
                 local x: u32 = 0
@@ -3135,7 +3329,10 @@ region text
         return false
     end
 
-    function draw_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+    function draw_tree(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
         local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
@@ -3147,7 +3344,7 @@ region text
         box[3] = 0.45
         box[4] = 1.8
         box[5] = 0.45
-        rast.render_box_entity(rt, cam, &box[0], TREE_TRUNK_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], TREE_TRUNK_COL, pid)
 
         // Canopy
         box[0] = wx
@@ -3156,10 +3353,13 @@ region text
         box[3] = 1.8
         box[4] = 1.8
         box[5] = 1.8
-        rast.render_box_entity(rt, cam, &box[0], TREE_CANOPY_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], TREE_CANOPY_COL, pid)
     end
 
-    function draw_willow_tree(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+    function draw_willow_tree(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
         local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
@@ -3170,7 +3370,7 @@ region text
         box[3] = 0.45
         box[4] = 1.8
         box[5] = 0.45
-        rast.render_box_entity(rt, cam, &box[0], WILLOW_TRUNK_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], WILLOW_TRUNK_COL, pid)
 
         box[0] = wx
         box[1] = h + 1.6
@@ -3178,10 +3378,13 @@ region text
         box[3] = 1.9
         box[4] = 1.8
         box[5] = 1.9
-        rast.render_box_entity(rt, cam, &box[0], WILLOW_CANOPY_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], WILLOW_CANOPY_COL, pid)
     end
 
-    function draw_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+    function draw_pillar(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
         local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
@@ -3191,10 +3394,13 @@ region text
         box[3] = 1.2
         box[4] = 4.2
         box[5] = 1.2
-        rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], CASTLE_STONE_COL, pid)
     end
 
-    function draw_sandstone_pillar(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+    function draw_sandstone_pillar(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
         local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
@@ -3204,10 +3410,13 @@ region text
         box[3] = 1.2
         box[4] = 4.2
         box[5] = 1.2
-        rast.render_box_entity(rt, cam, &box[0], SANDSTONE_PILLAR_COL, pid)
+        emit_box_rt(rt, bf_r, cam, &box[0], SANDSTONE_PILLAR_COL, pid)
     end
 
-    function draw_scenery_box(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, wx: f32, wz: f32, loc_id: u32)
+    function draw_scenery_box(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, packed: u64)
+        local wx: f32 = ((packed & 0xFFFF) as f32) * 0.0625
+        local wz: f32 = (((packed >> 16) & 0xFFFF) as f32) * 0.0625
+        local loc_id: u32 = ((packed >> 32) & 0x0FFFFFFF) as u32
         local h: f32 = rast.terrain_surface_height(chunk, wx, wz)
         local pid: u32 = rast.pick_pack(terr_mod.PICK_LOC, loc_id, 0)
         local box: [6]f32
@@ -3218,10 +3427,10 @@ region text
         box[5] = 0.95
         if loc_id == 240 then
             box[4] = 1.35
-            rast.render_box_entity(rt, cam, &box[0], CASTLE_STONE_COL, pid)
+            emit_box_rt(rt, bf_r, cam, &box[0], CASTLE_STONE_COL, pid)
         else
             box[4] = 1.15
-            rast.render_box_entity(rt, cam, &box[0], 0xFF3E3A36, pid)
+            emit_box_rt(rt, bf_r, cam, &box[0], 0xFF3E3A36, pid)
         end
     end
 
@@ -3272,7 +3481,7 @@ region text
         return false
     end
 
-    function draw_bone_box(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, b: *const kit_mod.BoneTransform, d: *const BoneBoxDesc)
+    function draw_bone_box(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, b: *const kit_mod.BoneTransform, d: *const BoneBoxDesc)
         local sc: f32 = (b.scale_q8 as f32) * 0.00390625
         if sc <= 0.01 then
             return
@@ -3293,7 +3502,7 @@ region text
         box[3] = rsx
         box[4] = rsy
         box[5] = rsz
-        rast.render_box_entity(rt, cam, &box[0], d.col, d.pick_id)
+        emit_box_rt(rt, bf_r, cam, &box[0], d.col, d.pick_id)
     end
 
     function walk_cycle_t_q15(now_ns: u64): u32
@@ -3334,7 +3543,7 @@ region text
         end
     end
 
-    function draw_skeletal_actor(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, pose: *const kit_mod.BonePose16, ad: *const ActorDesc)
+    function draw_skeletal_actor(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, pose: *const kit_mod.BonePose16, ad: *const ActorDesc)
         local bd: BoneBoxDesc
         bd.wx = ad.wx
         bd.wy = ad.wy
@@ -3345,34 +3554,34 @@ region text
 
         // Left & Right Legs
         bd.sx = 0.20; bd.sy = 0.62; bd.sz = 0.22; bd.col = ad.pants_col
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_LEFT_LEG],  &bd)
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_RIGHT_LEG], &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_LEFT_LEG],  &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_RIGHT_LEG], &bd)
 
         // Torso
         bd.sx = 0.50; bd.sy = 0.66; bd.sz = 0.34; bd.col = ad.tunic_col
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_TORSO], &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_TORSO], &bd)
 
         // Left & Right Arms
         bd.sx = 0.18; bd.sy = 0.56; bd.sz = 0.20; bd.col = ad.tunic_col
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_LEFT_ARM],  &bd)
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_RIGHT_ARM], &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_LEFT_ARM],  &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_RIGHT_ARM], &bd)
 
         // Head
         bd.sx = 0.36; bd.sy = 0.36; bd.sz = 0.36; bd.col = ad.skin_col
-        draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_HEAD], &bd)
+        draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_HEAD], &bd)
 
         // Cook's Tall White Chef Hat
         if ad.is_cook ~= 0 then
             bd.sx = 0.44; bd.sy = 0.34; bd.sz = 0.44; bd.col = COOK_HAT_RGBA
-            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_HAT], &bd)
+            draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_HAT], &bd)
         end
 
         // Goblin Spear & Shield, or Player Equipped Weapon Blade
         if ad.is_goblin ~= 0 then
             bd.sx = 0.09; bd.sy = 1.10; bd.sz = 0.09; bd.col = 0xFF8B5E3C
-            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
+            draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
             bd.sx = 0.10; bd.sy = 0.46; bd.sz = 0.42; bd.col = 0xFF6B4423
-            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_SHIELD], &bd)
+            draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_SHIELD], &bd)
         elseif ad.weapon_id ~= 0 then
             local blade_col: u32 = 0xFFB8C4D0
             if ad.weapon_id == 1321 then
@@ -3381,7 +3590,7 @@ region text
                 blade_col = 0xFF56C2C8
             end
             bd.sx = 0.10; bd.sy = 0.70; bd.sz = 0.18; bd.col = blade_col
-            draw_bone_box(rt, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
+            draw_bone_box(rt, bf_r, cam, &pose.bones[kit_mod.BONE_WEAPON], &bd)
         end
     end
 
@@ -3494,13 +3703,18 @@ region text
             if vsc.anims[slot as usize].loaded ~= 0 then
                 local t_ms: u32 = ((ws.now_ns / 1000000) & 0xFFFFFFFF) as u32
                 local akey: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_GOBLIN, 0, 0, t_ms)
-                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.goblin_merged, akey, xf)
+                if (ws.bf_r as u64) ~= 0 then
+                    local sm: *const rs578.Rs578Model = vpak_scene.vpak_skin_anim(vsc, vsc.goblin_merged, akey)
+                    if (sm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(ws.bf_r, cam, sm, xf, 0) end
+                else
+                    vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.goblin_merged, akey, xf)
+                end
                 return
             end
         end
         local pi: usize = 0
         while pi < 6 do
-            rast.render_rs578_model(rt, cam, &ws.assets.goblin_parts[pi], xf)
+            emit_model_rt(rt, ws.bf_r, cam, &ws.assets.goblin_parts[pi], xf, 0)
             pi = pi + 1
         end
     end
@@ -3548,30 +3762,45 @@ region text
                     save_p = save_p | 2 // non-looping clamp_end=1 for 1.0x attack/skilling/emote playback
                 end
                 local body_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_PLAYER, b_q8, save_p, t_ms)
-                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
+                if (ws.bf_r as u64) ~= 0 then
+                    local sm: *const rs578.Rs578Model = vpak_scene.vpak_skin_anim(vsc, vsc.player_merged, body_key)
+                    if (sm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(ws.bf_r, cam, sm, &xf, 0) end
+                else
+                    vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.player_merged, body_key, &xf)
+                end
                 return
             elseif vsc.remote_player_merged ~= nil then
                 local rpid: u32 = (ad.pick_id >> 12) & 0x1FFFF
                 if rpid > 0 and rpid < 16 and vsc.remote_models ~= nil and (vsc.remote_valid_mask & (((1 as u32) << rpid) as u16)) ~= 0 then
                     local rc_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_REMOTE_BASE + rpid, 0, 0, wall_ms)
-                    vpak_scene.vpak_render_anim(rt, cam, vsc, &vsc.remote_models[rpid as usize], rc_key, &xf)
+                    if (ws.bf_r as u64) ~= 0 then
+                        local sm: *const rs578.Rs578Model = vpak_scene.vpak_skin_anim(vsc, &vsc.remote_models[rpid as usize], rc_key)
+                        if (sm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(ws.bf_r, cam, sm, &xf, 0) end
+                    else
+                        vpak_scene.vpak_render_anim(rt, cam, vsc, &vsc.remote_models[rpid as usize], rc_key, &xf)
+                    end
                     return
                 end
                 local r_key: u64 = vpak_scene.vpak_pack_skel_key(slot, vpak_scene.VPAK_ACTOR_REMOTE_PLAYER, 0, 0, wall_ms)
-                vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.remote_player_merged, r_key, &xf)
+                if (ws.bf_r as u64) ~= 0 then
+                    local sm: *const rs578.Rs578Model = vpak_scene.vpak_skin_anim(vsc, vsc.remote_player_merged, r_key)
+                    if (sm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(ws.bf_r, cam, sm, &xf, 0) end
+                else
+                    vpak_scene.vpak_render_anim(rt, cam, vsc, vsc.remote_player_merged, r_key, &xf)
+                end
                 return
             end
         end
 
         local pi: usize = 0
         while pi < 7 do
-            rast.render_rs578_model(rt, cam, &bank.player_parts[pi], &xf)
+            emit_model_rt(rt, ws.bf_r, cam, &bank.player_parts[pi], &xf, 0)
             pi = pi + 1
         end
         if ad.weapon_id == 1321 and bank.has_bronze_scim ~= 0 then
-            rast.render_rs578_model(rt, cam, &bank.scim_bronze, &xf)
+            emit_model_rt(rt, ws.bf_r, cam, &bank.scim_bronze, &xf, 0)
         elseif ad.weapon_id == 1333 and bank.has_rune_scim ~= 0 then
-            rast.render_rs578_model(rt, cam, &bank.scim_rune, &xf)
+            emit_model_rt(rt, ws.bf_r, cam, &bank.scim_rune, &xf, 0)
         end
     end
 
@@ -3581,7 +3810,7 @@ region text
         return (x_q4 as u64) | ((z_q4 as u64) << 16) | (((loc_id & 0x0FFFFFFF) as u64) << 32) | (((kind & 0xF) as u64) << 60)
     end
 
-    function draw_rs578_scenery(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, packed: u64)
+    function draw_rs578_scenery(rt: *rast.RenderTarget3D, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, packed: u64)
         if bank == (0 as *const assets.Rs578AssetBank) or bank.loaded == 0 then
             return
         end
@@ -3604,19 +3833,19 @@ region text
         xf._pad[2]   = 0
         if kind == 1 then
             xf.two_sided = 0
-            rast.render_rs578_model(rt, cam, &bank.rock_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.rock_model, &xf, 0)
         elseif kind == 2 then
-            rast.render_rs578_model(rt, cam, &bank.bank_booth_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.bank_booth_model, &xf, 0)
         elseif kind == 3 then
-            rast.render_rs578_model(rt, cam, &bank.range_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.range_model, &xf, 0)
         elseif kind == 4 then
-            rast.render_rs578_model(rt, cam, &bank.pillar_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.pillar_model, &xf, 0)
         elseif kind == 5 then
-            rast.render_rs578_model(rt, cam, &bank.willow_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.willow_model, &xf, 0)
         elseif kind == 6 then
-            rast.render_rs578_model(rt, cam, &bank.fountain_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.fountain_model, &xf, 0)
         else
-            rast.render_rs578_model(rt, cam, &bank.tree_model, &xf)
+            emit_model_rt(rt, bf_r, cam, &bank.tree_model, &xf, 0)
         end
     end
 
@@ -3913,19 +4142,118 @@ region text
         return false
     end
 
+    function render_vfx_3d_bf(v: *vfx.VfxState, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, now_ns: u64)
+        if v == nil or (bf_r as u64) == 0 or cam == nil then return end
+        local has_m: bool = bank ~= nil and bank.loaded ~= 0 and bank.has_vfx_models ~= 0
+        local xf: rast.RsModelXform
+        xf.yaw_rad = 0.0; xf.pick_id = 0; xf.tint_rgb = 0; xf.two_sided = 1
+        xf._pad[0] = 0; xf._pad[1] = 0; xf._pad[2] = 0
+
+        local active_projs: u32 = 0
+        local i: usize = 0
+        while i < vfx.VFX_MAX_PROJ do
+            if v.projs[i].active ~= 0 then
+                if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+                    v.projs[i].active = 0
+                else
+                    local t: f32 = ((now_ns - v.projs[i].start_ns) as f32) / (v.projs[i].dur_ns as f32)
+                    if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
+                    local wx: f32 = v.projs[i].sx + (v.projs[i].tx - v.projs[i].sx) * t
+                    local wz: f32 = v.projs[i].sz + (v.projs[i].tz - v.projs[i].sz) * t
+                    local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
+                    local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+                    local gy: f32 = sy_g + t * (ty_g - sy_g)
+                    local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
+                    if has_m and (v.projs[i].spell_id < 100 or v.projs[i].spell_id > 109) then
+                        xf.wx = wx; xf.wy = wy; xf.wz = wz; xf.scale = 0.80; xf.tint_rgb = 0
+                        bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_fire_surge, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                    else
+                        local b6: [6]f32
+                        b6[0] = wx; b6[1] = wy - 0.12; b6[2] = wz; b6[3] = 0.24; b6[4] = 0.24; b6[5] = 0.24
+                        bfmesh.bf_emit_box_entity(bf_r, cam, &b6[0], 0xFFFFB030, 0)
+                    end
+                    active_projs += 1
+                end
+            end
+            i += 1
+        end
+        v.active_proj_count = active_projs
+
+        local any_ice: u8 = 0
+        xf.tint_rgb = 0; xf.yaw_rad = 0.0; xf.scale = 0.85
+        i = 0
+        while i < vfx.VFX_MAX_ICE do
+            if v.ice_blocks[i].active ~= 0 then
+                if now_ns >= v.ice_blocks[i].until_ns then
+                    v.ice_blocks[i].active = 0
+                else
+                    local ice_gy: f32 = rast.terrain_surface_height(chunk, v.ice_blocks[i].x, v.ice_blocks[i].z)
+                    if has_m then
+                        xf.wx = v.ice_blocks[i].x; xf.wy = ice_gy; xf.wz = v.ice_blocks[i].z
+                        bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_ice_barrage, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                    else
+                        local b6: [6]f32
+                        b6[0] = v.ice_blocks[i].x; b6[1] = ice_gy; b6[2] = v.ice_blocks[i].z
+                        b6[3] = 0.9; b6[4] = 1.6; b6[5] = 0.9
+                        bfmesh.bf_emit_box_entity(bf_r, cam, &b6[0], 0xC080E8FF, 0)
+                    end
+                    any_ice = 1
+                end
+            end
+            i += 1
+        end
+        v.ice_active = any_ice
+    end
+
+    function render_vengeance_3d_bf(v: *const vfx.VfxState, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, pos: *const vfx.VfxPos3, bank: *const assets.Rs578AssetBank, now_ns: u64)
+        if v == nil or (bf_r as u64) == 0 or cam == nil or pos == nil or bank == nil then return end
+        if bank.loaded == 0 or bank.has_vfx_models == 0 or now_ns >= v.veng_until_ns then return end
+        local phase: u64 = (now_ns / 16000000) % 628
+        local xf: rast.RsModelXform
+        xf.wx = pos.x; xf.wy = pos.y + 0.40; xf.wz = pos.z
+        xf.yaw_rad = (phase as f32) * 0.01; xf.scale = 0.85
+        xf.pick_id = 0; xf.tint_rgb = 0; xf.two_sided = 1
+        xf._pad[0] = 0; xf._pad[1] = 0; xf._pad[2] = 0
+        bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_vengeance, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+    end
+
     // Renders the complete 3D world + skeletal actors + RHI cmd ring + anchored RS2 HD HUD overlay + context menu
     function render_world_frame(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient)
-        // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
-        rast.rt3d_clear(rt, SKY_RGBA)
+        local bf_r: *bfr.BfRenderer = ws.bf_r
+        local use_bf: bool = (bf_r as u64) ~= 0
 
         local has_assets: bool = ws.assets ~= (0 as *const assets.Rs578AssetBank) and ws.assets.loaded ~= 0
         local anim_ms: u32 = ws.tick * 600
         if ws.now_ns ~= 0 then
             anim_ms = ((ws.now_ns / 1_000_000) & 0xFFFFFFFF) as u32
         end
+        local has_vpak_locs: bool = ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and ws.vsc.loc_count > 0
 
-        // 2. Render visible 64x64 region terrain tiles (real Build 578 palette ONLY when RS578 chunk loaded)
-        if has_assets and ws.chunk_is_rs578 ~= 0 then
+        // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
+        if use_bf then
+            local _ = bfr.bf_begin_frame(bf_r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB)
+        else
+            rast.rt3d_clear(rt, SKY_RGBA)
+        end
+
+        // 2. Render visible 64x64 region terrain tiles (and cached .rpak scenery when Bifrost is active)
+        if use_bf then
+            if has_assets and ws.chunk_is_rs578 ~= 0 and ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and (ws.bf_rc as u64) ~= 0 then
+                local rcx_q4: u32 = 0
+                if ws.player_x > 0.0 then rcx_q4 = (ws.player_x * 16.0) as u32 end
+                local rcz_q4: u32 = 0
+                if ws.player_z > 0.0 then rcz_q4 = (ws.player_z * 16.0) as u32 end
+                local rdesc: bfmesh.BfRegionRenderDesc
+                rdesc.sc            = ((ws.vsc as u64) as *vpak_scene.VpakScene)
+                rdesc.chunk         = chunk
+                rdesc.pal           = &ws.assets.palette
+                rdesc.center_packed = (rcx_q4 as u64) | ((rcz_q4 as u64) << 32)
+                rdesc.plane_and_ms  = (ws.player_plane as u64) | ((anim_ms as u64) << 32)
+                bfmesh.bf_region_cache_render(ws.bf_rc, bf_r, cam, &rdesc)
+            else
+                bfmesh.bf_emit_terrain_procedural(bf_r, cam, chunk, ws.tick)
+            end
+        elseif has_assets and ws.chunk_is_rs578 ~= 0 then
             rast.render_terrain_visible_pal_anim(rt, cam, chunk, &ws.assets.palette, anim_ms, vpak_scene.vpak_scene_blended_underlay(ws.vsc))
             if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 then
                 local ucx_q4: u32 = 0
@@ -3997,7 +4325,12 @@ region text
                 dxf._pad[0]   = 0
                 dxf._pad[1]   = 0
                 dxf._pad[2]   = 0
-                vpak_scene.vpak_render_player_death(rt, cam, ws.vsc, d_ms, &dxf)
+                if use_bf then
+                    local dm: *const rs578.Rs578Model = vpak_scene.vpak_skin_player_death(ws.vsc, d_ms)
+                    if (dm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(bf_r, cam, dm, &dxf, 0) end
+                else
+                    vpak_scene.vpak_render_player_death(rt, cam, ws.vsc, d_ms, &dxf)
+                end
             elseif has_assets and ws.assets.has_player ~= 0 then
                 local p_slot_anim: u32 = ws.player_anim_slot as u32
                 if p_slot_anim == vpak_scene.VPAK_ANIM_PLAYER_STAND and p_moving then
@@ -4011,7 +4344,7 @@ region text
                     ad.weapon_id = 0
                 end
                 compute_actor_pose(&pose, 0, p_moving, p_attacking, ws.now_ns)
-                draw_skeletal_actor(rt, cam, &pose, &ad)
+                draw_skeletal_actor(rt, bf_r, cam, &pose, &ad)
                 if use_real_bronze or use_real_rune then
                     local wxf: rast.RsModelXform
                     wxf.wx        = ws.player_x
@@ -4026,9 +4359,9 @@ region text
                     wxf._pad[1]   = 0
                     wxf._pad[2]   = 0
                     if use_real_bronze then
-                        rast.render_rs578_model(rt, cam, &ws.assets.scim_bronze, &wxf)
+                        emit_model_rt(rt, bf_r, cam, &ws.assets.scim_bronze, &wxf, 0)
                     else
-                        rast.render_rs578_model(rt, cam, &ws.assets.scim_rune, &wxf)
+                        emit_model_rt(rt, bf_r, cam, &ws.assets.scim_rune, &wxf, 0)
                     end
                 end
             end
@@ -4062,7 +4395,7 @@ region text
                         draw_rs578_player(rt, cam, ws, &ad, r_slot)
                     else
                         compute_actor_pose(&pose, 0, r_moving, false, ws.now_ns)
-                        draw_skeletal_actor(rt, cam, &pose, &ad)
+                        draw_skeletal_actor(rt, bf_r, cam, &pose, &ad)
                     end
                 end
                 ri = ri + 1
@@ -4120,7 +4453,12 @@ region text
                         nxf._pad[0]   = 0
                         nxf._pad[1]   = 0
                         nxf._pad[2]   = 0
-                        vpak_scene.vpak_render_npc(rt, cam, ws.vsc, ntype, (nmode << 32) | (n_anim_ms as u64), &nxf)
+                        if use_bf then
+                            local nm: *const rs578.Rs578Model = vpak_scene.vpak_skin_npc(ws.vsc, ntype, (nmode << 32) | (n_anim_ms as u64))
+                            if (nm as u64) ~= 0 then bfmesh.bf_emit_rs578_model(bf_r, cam, nm, &nxf, 0) end
+                        else
+                            vpak_scene.vpak_render_npc(rt, cam, ws.vsc, ntype, (nmode << 32) | (n_anim_ms as u64), &nxf)
+                        end
                     elseif ntype == NPC_TYPE_COOK and has_assets and ws.assets.has_cook ~= 0 then
                         local cxf: rast.RsModelXform
                         cxf.wx        = nx
@@ -4134,7 +4472,7 @@ region text
                         cxf._pad[0]   = 0
                         cxf._pad[1]   = 0
                         cxf._pad[2]   = 0
-                        rast.render_rs578_model(rt, cam, &ws.assets.cook_model, &cxf)
+                        emit_model_rt(rt, bf_r, cam, &ws.assets.cook_model, &cxf, 0)
                     elseif ntype == NPC_TYPE_GOBLIN and has_assets and ws.assets.has_goblin ~= 0 then
                         local gxf: rast.RsModelXform
                         gxf.wx        = nx
@@ -4153,7 +4491,7 @@ region text
                         local g_flag: u32 = 1
                         if ntype == NPC_TYPE_COOK then g_flag = 0 end
                         compute_actor_pose(&pose, g_flag, n_moving, false, ws.now_ns)
-                        draw_skeletal_actor(rt, cam, &pose, &ad)
+                        draw_skeletal_actor(rt, bf_r, cam, &pose, &ad)
                     end
                 end
                 ni = ni + 1
@@ -4182,7 +4520,7 @@ region text
                             ixf._pad[0]   = 0
                             ixf._pad[1]   = 0
                             ixf._pad[2]   = 0
-                            rast.render_rs578_model(rt, cam, im, &ixf)
+                            emit_model_rt(rt, bf_r, cam, im, &ixf, 0)
                         end
                     end
                     gi = gi + 1
@@ -4211,121 +4549,147 @@ region text
                 draw_rs578_goblin(rt, cam, ws, &gxf, false)
             else
                 compute_actor_pose(&pose, 1, false, false, ws.now_ns)
-                draw_skeletal_actor(rt, cam, &pose, &ad)
+                draw_skeletal_actor(rt, bf_r, cam, &pose, &ad)
             end
         end
 
         // 5. Render full .rpak 3D region placements (or fallback decorative landmarks) (PICK_LOC)
-        local has_vpak_locs: bool = ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and ws.vsc.loc_count > 0
         if has_vpak_locs then
-            local cx_q4: u32 = 0
-            if ws.player_x > 0.0 then
-                cx_q4 = (ws.player_x * 16.0) as u32
+            if not use_bf then
+                local cx_q4: u32 = 0
+                if ws.player_x > 0.0 then
+                    cx_q4 = (ws.player_x * 16.0) as u32
+                end
+                local cz_q4: u32 = 0
+                if ws.player_z > 0.0 then
+                    cz_q4 = (ws.player_z * 16.0) as u32
+                end
+                local center_packed: u64 = (cx_q4 as u64) | ((cz_q4 as u64) << 32)
+                vpak_scene.vpak_scene_render_anim(ws.vsc, rt, cam, chunk, center_packed, (ws.player_plane as u64) | ((anim_ms as u64) << 32))
             end
-            local cz_q4: u32 = 0
-            if ws.player_z > 0.0 then
-                cz_q4 = (ws.player_z * 16.0) as u32
-            end
-            local center_packed: u64 = (cx_q4 as u64) | ((cz_q4 as u64) << 32)
-            vpak_scene.vpak_scene_render_anim(ws.vsc, rt, cam, chunk, center_packed, (ws.player_plane as u64) | ((anim_ms as u64) << 32))
         elseif rkind == 0 then
             // Lumbridge Castle pillars, meadow trees & mining rocks
             if has_assets and ws.assets.has_pillar ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(25.5, 29.5, 100, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(25.5, 34.5, 101, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(24.5, 27.5, 102, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(24.5, 36.5, 103, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(25.5, 29.5, 100, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(25.5, 34.5, 101, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(24.5, 27.5, 102, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(24.5, 36.5, 103, 4))
             else
-                draw_pillar(rt, cam, chunk, 25.5, 29.5, 100)
-                draw_pillar(rt, cam, chunk, 25.5, 34.5, 101)
-                draw_pillar(rt, cam, chunk, 24.5, 27.5, 102)
-                draw_pillar(rt, cam, chunk, 24.5, 36.5, 103)
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(25.5, 29.5, 100, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(25.5, 34.5, 101, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(24.5, 27.5, 102, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(24.5, 36.5, 103, 0))
             end
 
             if has_assets and ws.assets.has_tree ~= 0 then
                 if ws.chunk_is_rs578 ~= 0 then
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(30.5, 34.5, 200, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(33.5, 37.5, 201, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(35.5, 29.5, 202, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(29.5, 27.5, 203, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(30.5, 34.5, 200, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(33.5, 37.5, 201, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(35.5, 29.5, 202, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(29.5, 27.5, 203, 0))
                 else
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 35.5, 200, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 24.5, 201, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(39.5, 26.5, 202, 0))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(30.5, 39.5, 203, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(37.5, 35.5, 200, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(28.5, 24.5, 201, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(39.5, 26.5, 202, 0))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(30.5, 39.5, 203, 0))
                 end
             else
-                draw_tree(rt, cam, chunk, 37.5, 35.5, 200)
-                draw_tree(rt, cam, chunk, 28.5, 24.5, 201)
-                draw_tree(rt, cam, chunk, 39.5, 26.5, 202)
-                draw_tree(rt, cam, chunk, 30.5, 39.5, 203)
+                draw_tree(rt, bf_r, cam, chunk, pack_scenery(37.5, 35.5, 200, 0))
+                draw_tree(rt, bf_r, cam, chunk, pack_scenery(28.5, 24.5, 201, 0))
+                draw_tree(rt, bf_r, cam, chunk, pack_scenery(39.5, 26.5, 202, 0))
+                draw_tree(rt, bf_r, cam, chunk, pack_scenery(30.5, 39.5, 203, 0))
             end
             if has_assets and ws.assets.has_rock ~= 0 then
                 if ws.chunk_is_rs578 ~= 0 then
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(35.5, 33.5, 220, 1))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.0, 31.5, 221, 1))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(34.5, 35.5, 222, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(35.5, 33.5, 220, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(36.0, 31.5, 221, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(34.5, 35.5, 222, 1))
                 else
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 33.5, 220, 1))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(38.5, 32.5, 221, 1))
-                    draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 31.5, 222, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(36.5, 33.5, 220, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(38.5, 32.5, 221, 1))
+                    draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(37.5, 31.5, 222, 1))
                 end
             end
             if has_assets and ws.assets.has_bank_booth ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(31.5, 31.5, 240, 2))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(31.5, 31.5, 240, 2))
             else
-                draw_scenery_box(rt, cam, chunk, 31.5, 31.5, 240)
+                draw_scenery_box(rt, bf_r, cam, chunk, pack_scenery(31.5, 31.5, 240, 0))
             end
             if has_assets and ws.assets.has_range ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(30.5, 30.5, 241, 3))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(30.5, 30.5, 241, 3))
             else
-                draw_scenery_box(rt, cam, chunk, 30.5, 30.5, 241)
+                draw_scenery_box(rt, bf_r, cam, chunk, pack_scenery(30.5, 30.5, 241, 0))
             end
         elseif rkind == 1 then
             // Draynor: 2 dark willow trees north of the marsh
             if has_assets and ws.assets.has_willow ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(27.5, 42.5, 210, 5))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(37.5, 42.5, 211, 5))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(27.5, 42.5, 210, 5))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(37.5, 42.5, 211, 5))
             else
-                draw_willow_tree(rt, cam, chunk, 27.5, 42.5, 210)
-                draw_willow_tree(rt, cam, chunk, 37.5, 42.5, 211)
+                draw_willow_tree(rt, bf_r, cam, chunk, pack_scenery(27.5, 42.5, 210, 0))
+                draw_willow_tree(rt, bf_r, cam, chunk, pack_scenery(37.5, 42.5, 211, 0))
             end
         elseif rkind == 2 then
             // Al Kharid: 2 sandstone palace pillars
-            draw_sandstone_pillar(rt, cam, chunk, 34.5, 29.5, 110)
-            draw_sandstone_pillar(rt, cam, chunk, 34.5, 34.5, 111)
+            draw_sandstone_pillar(rt, bf_r, cam, chunk, pack_scenery(34.5, 29.5, 110, 0))
+            draw_sandstone_pillar(rt, bf_r, cam, chunk, pack_scenery(34.5, 34.5, 111, 0))
         elseif rkind == 3 then
             // Varrock: 4 grand plaza stone pillars around the fountain
             if has_assets and ws.assets.has_pillar ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 28.5, 120, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 28.5, 121, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(28.5, 36.5, 122, 4))
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(36.5, 36.5, 123, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(28.5, 28.5, 120, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(36.5, 28.5, 121, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(28.5, 36.5, 122, 4))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(36.5, 36.5, 123, 4))
             else
-                draw_pillar(rt, cam, chunk, 28.5, 28.5, 120)
-                draw_pillar(rt, cam, chunk, 36.5, 28.5, 121)
-                draw_pillar(rt, cam, chunk, 28.5, 36.5, 122)
-                draw_pillar(rt, cam, chunk, 36.5, 36.5, 123)
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(28.5, 28.5, 120, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(36.5, 28.5, 121, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(28.5, 36.5, 122, 0))
+                draw_pillar(rt, bf_r, cam, chunk, pack_scenery(36.5, 36.5, 123, 0))
             end
             if has_assets and ws.assets.has_fountain ~= 0 then
-                draw_rs578_scenery(rt, cam, chunk, ws.assets, pack_scenery(32.5, 32.5, 124, 6))
+                draw_rs578_scenery(rt, bf_r, cam, chunk, ws.assets, pack_scenery(32.5, 32.5, 124, 6))
             end
         end
 
         // 5a. M22 3D VFX (real Build 578 spell GFX models, Ice Barrage frost cube, skilling & combat bursts)
         if ws.vfx_state ~= nil then
-            vfx.vfx_render_3d_models(ws.vfx_state, rt, cam, chunk, ws.assets, ws.now_ns)
+            if use_bf then
+                render_vfx_3d_bf(ws.vfx_state, bf_r, cam, chunk, ws.assets, ws.now_ns)
+            else
+                vfx.vfx_render_3d_models(ws.vfx_state, rt, cam, chunk, ws.assets, ws.now_ns)
+            end
         end
 
-        // 5b. M22 3D Vengeance skull & Overhead Prayer / Vengeance badges (underneath 2D HUD)
+        // 5b. M22 3D Vengeance skull -> submit Bifrost 3D passes & wait before 2D HUD compositing!
+        if not online or online_ready then
+            local p_pos_v: vfx.VfxPos3
+            p_pos_v.x = ws.player_x
+            p_pos_v.y = hp
+            p_pos_v.z = ws.player_z
+            if ws.vfx_state ~= nil then
+                if use_bf then
+                    render_vengeance_3d_bf(ws.vfx_state, bf_r, cam, &p_pos_v, ws.assets, ws.now_ns)
+                else
+                    vfx.vfx_render_vengeance_3d(ws.vfx_state, rt, cam, &p_pos_v, ws.assets, ws.now_ns)
+                end
+            end
+        end
+
+        // Submit & synchronize Bifrost 3D passes so 2D HUD / overheads composite directly onto color_tex.cpu_va!
+        if use_bf then
+            local _ = bfr.bf_end_frame(bf_r)
+            rt.color     = bfr.bf_color_pixels(bf_r)
+            rt.stride_px = bfr.bf_color_stride_px(bf_r)
+            rt.depth     = 0 as *f32
+            rt.pick      = 0 as *u32
+        end
+
+        // 5b-2. Overhead Prayer / Vengeance 2D badges (underneath 2D HUD)
         if not online or online_ready then
             local p_pos: vfx.VfxPos3
             p_pos.x = ws.player_x
             p_pos.y = hp
             p_pos.z = ws.player_z
-            if ws.vfx_state ~= nil then
-                vfx.vfx_render_vengeance_3d(ws.vfx_state, rt, cam, &p_pos, ws.assets, ws.now_ns)
-            end
             local ov_fb: fb.SwFb
             rt_to_swfb(rt, &ov_fb)
             local pray_mask: u32 = 0
@@ -4449,9 +4813,15 @@ region text
         end
     end
 
-    function smoke_one_res(fbs: *FrameBuffers, chunk: *terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
-        if not fb_ensure(fbs, w, h) then
-            return false
+    function smoke_one_res(bf_ctx: *BfClientCtx, fbs: *FrameBuffers, chunk: *terr_mod.TerrainChunk, cam: *cam_mod.OrbitCamera, w: u32, h: u32): bool
+        if bf_ctx.active ~= 0 then
+            if not bf_ctx_ensure_size(bf_ctx, w, h) then
+                return false
+            end
+        else
+            if not fb_ensure(fbs, w, h) then
+                return false
+            end
         end
 
         local hud: fb.HudLayout
@@ -4472,13 +4842,23 @@ region text
         cam_mod.camera_update(cam, w, h)
 
         local rt: rast.RenderTarget3D
-        rt.color     = fbs.color as *u32
-        rt.depth     = fbs.depth as *f32
-        rt.pick      = fbs.pick as *u32
-        rt.width     = w
-        rt.height    = h
-        rt.stride_px = w
-        rt._pad      = 0
+        if bf_ctx.active ~= 0 then
+            rt.color     = bfr.bf_color_pixels(bf_ctx.r)
+            rt.depth     = 0 as *f32
+            rt.pick      = 0 as *u32
+            rt.width     = w
+            rt.height    = h
+            rt.stride_px = bfr.bf_color_stride_px(bf_ctx.r)
+            rt._pad      = 0
+        else
+            rt.color     = fbs.color as *u32
+            rt.depth     = fbs.depth as *f32
+            rt.pick      = fbs.pick as *u32
+            rt.width     = w
+            rt.height    = h
+            rt.stride_px = w
+            rt._pad      = 0
+        end
 
         local ws: WorldState
         ws.player_x          = player_x
@@ -4513,6 +4893,8 @@ region text
         ws.flag_x              = 0
         ws.flag_z              = 0
         ws.login_st            = 0 as *const login_mod.LoginState
+        ws.bf_r                = bf_ctx.r
+        ws.bf_rc               = bf_ctx.rc
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -4523,7 +4905,7 @@ region text
             return false
         end
         local px: u32, py: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
-        local got_player: u32 = rast.pick_sample(&rt, px, py)
+        local got_player: u32 = bf_ctx_pick_sample(bf_ctx, &rt, px, py)
         if got_player ~= rast.pick_pack(terr_mod.PICK_PLAYER, 1, 0) then
             return false
         end
@@ -4534,7 +4916,7 @@ region text
             return false
         end
         local gx: u32, gy: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
-        local got_goblin: u32 = rast.pick_sample(&rt, gx, gy)
+        local got_goblin: u32 = bf_ctx_pick_sample(bf_ctx, &rt, gx, gy)
         if got_goblin ~= rast.pick_pack(terr_mod.PICK_NPC, 42, 0) then
             return false
         end
@@ -4545,27 +4927,27 @@ region text
             return false
         end
         local tx: u32, ty: u32 = cam_mod.camera_ndc_to_px(&ndc[0], w, h)
-        local got_tile: u32 = rast.pick_sample(&rt, tx, ty)
+        local got_tile: u32 = bf_ctx_pick_sample(bf_ctx, &rt, tx, ty)
         if (got_tile >> 29) ~= terr_mod.PICK_TILE then
             return false
         end
 
         // Non-zero deterministic CRC32C check
-        local need: usize = (w as usize) * (h as usize) * 4
-        local crc1: u32 = crc32c.hash(fbs.color as *const u8, need)
+        local need: usize = (rt.stride_px as usize) * (h as usize) * 4
+        local crc1: u32 = crc32c.hash(rt.color as *const u8, need)
         if crc1 == 0 then
             return false
         end
 
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
-        local crc2: u32 = crc32c.hash(fbs.color as *const u8, need)
+        local crc2: u32 = crc32c.hash(rt.color as *const u8, need)
         if crc1 ~= crc2 then
             return false
         end
         return true
     end
 
-    function run_headless_smoke(): i64
+    function run_headless_smoke(renderer_mode: u32): i64
         // 1. Query RHI capabilities and verify native shader blobs + capability flags
         local caps: [8]u32
         local ok_caps: u32 = rhi.rhi_query_caps(&caps[0] as *u8)
@@ -4579,16 +4961,27 @@ region text
             return 1
         end
 
-        // 2. Allocate color, depth, pick buffers and Lumbridge TerrainChunk
-        local fbs: FrameBuffers
-        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
-            write_stdout("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
+        // 2. Initialize Bifrost context (if selected) or legacy framebuffers + Lumbridge TerrainChunk
+        local bf_ctx: BfClientCtx
+        if not bf_ctx_init(&bf_ctx, renderer_mode, 640, 480) then
+            write_stdout("[FAIL] voidscape-client headless-smoke: bf_ctx_init failed\n")
             return 1
+        end
+
+        local fbs: FrameBuffers
+        mem.zero(&fbs as *u8, sizeof(FrameBuffers))
+        if bf_ctx.active == 0 then
+            if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
+                bf_ctx_destroy(&bf_ctx)
+                write_stdout("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
+                return 1
+            end
         end
 
         local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
         if (chunk_mem as u64) == 0 then
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stdout("[FAIL] voidscape-client headless-smoke: terrain alloc failed\n")
             return 1
         end
@@ -4599,46 +4992,62 @@ region text
         local cam: cam_mod.OrbitCamera
         cam_mod.camera_init(&cam, 32.5, hp + 0.9, 32.5)
 
-        if not smoke_one_res(&fbs, chunk, &cam, 640, 480) then
+        if not smoke_one_res(&bf_ctx, &fbs, chunk, &cam, 640, 480) then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stdout("[FAIL] voidscape-client headless-smoke: 640x480 failed\n")
             return 2
         end
-        if not smoke_one_res(&fbs, chunk, &cam, 1920, 1080) then
+        if not smoke_one_res(&bf_ctx, &fbs, chunk, &cam, 1920, 1080) then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stdout("[FAIL] voidscape-client headless-smoke: 1920x1080 failed\n")
             return 3
         end
-        if not smoke_one_res(&fbs, chunk, &cam, 3440, 1440) then
+        if not smoke_one_res(&bf_ctx, &fbs, chunk, &cam, 3440, 1440) then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stdout("[FAIL] voidscape-client headless-smoke: 3440x1440 failed\n")
             return 4
         end
 
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
+        bf_ctx_destroy(&bf_ctx)
         write_stdout("[PASS] voidscape-client headless-smoke: 3D+HUD+pick ok (640x480, 1920x1080, 3440x1440)\n")
         return 0
     end
 
-    function run_bench_lumbridge(assets_path: *const u8): i64
-        local fbs: FrameBuffers
-        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
-            write_stderr("[ERR] --bench-lumbridge: fb_alloc failed\n")
+    function run_bench_lumbridge(assets_path: *const u8, renderer_mode: u32): i64
+        local bf_ctx: BfClientCtx
+        if not bf_ctx_init(&bf_ctx, renderer_mode, 1280, 720) then
+            write_stderr("[ERR] --bench-lumbridge: bf_ctx_init failed\n")
             return 1
         end
-        if not fb_ensure(&fbs, 1280, 720) then
-            fb_free(&fbs)
-            write_stderr("[ERR] --bench-lumbridge: fb_ensure failed\n")
-            return 1
+
+        local fbs: FrameBuffers
+        mem.zero(&fbs as *u8, sizeof(FrameBuffers))
+        if bf_ctx.active == 0 then
+            if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
+                bf_ctx_destroy(&bf_ctx)
+                write_stderr("[ERR] --bench-lumbridge: fb_alloc failed\n")
+                return 1
+            end
+            if not fb_ensure(&fbs, 1280, 720) then
+                fb_free(&fbs)
+                bf_ctx_destroy(&bf_ctx)
+                write_stderr("[ERR] --bench-lumbridge: fb_ensure failed\n")
+                return 1
+            end
         end
 
         local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
         if (chunk_mem as u64) == 0 then
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: terrain alloc failed\n")
             return 1
         end
@@ -4648,6 +5057,7 @@ region text
         if (vsc_mem as u64) == 0 then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: vpak scene alloc failed\n")
             return 1
         end
@@ -4656,6 +5066,7 @@ region text
             vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: vpak_scene_open failed\n")
             return 1
         end
@@ -4666,6 +5077,7 @@ region text
             vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: asset bank alloc failed\n")
             return 1
         end
@@ -4676,6 +5088,7 @@ region text
             vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: vpak_load_asset_bank failed\n")
             return 1
         end
@@ -4689,6 +5102,7 @@ region text
             vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             write_stderr("[ERR] --bench-lumbridge: vpak_scene_load_region(12850) failed\n")
             return 1
         end
@@ -4700,13 +5114,23 @@ region text
         cam_mod.camera_init(&cam, player_x, hp + 0.9, player_z)
 
         local rt: rast.RenderTarget3D
-        rt.color     = fbs.color as *u32
-        rt.depth     = fbs.depth as *f32
-        rt.pick      = fbs.pick as *u32
-        rt.width     = 1280
-        rt.height    = 720
-        rt.stride_px = 1280
-        rt._pad      = 0
+        if bf_ctx.active ~= 0 then
+            rt.color     = bfr.bf_color_pixels(bf_ctx.r)
+            rt.depth     = 0 as *f32
+            rt.pick      = 0 as *u32
+            rt.width     = 1280
+            rt.height    = 720
+            rt.stride_px = bfr.bf_color_stride_px(bf_ctx.r)
+            rt._pad      = 0
+        else
+            rt.color     = fbs.color as *u32
+            rt.depth     = fbs.depth as *f32
+            rt.pick      = fbs.pick as *u32
+            rt.width     = 1280
+            rt.height    = 720
+            rt.stride_px = 1280
+            rt._pad      = 0
+        end
 
         local ws: WorldState
         ws.player_x          = player_x
@@ -4738,69 +5162,125 @@ region text
         ws.player_anim_blend   = 0
         ws.player_anim_time_ms = 0
         ws.flag_active         = 0
-        ws.login_backdrop      = 0
         ws.flag_x              = 0
         ws.flag_z              = 0
         ws.login_st            = 0 as *const login_mod.LoginState
+        ws.bf_r                = bf_ctx.r
+        ws.bf_rc               = bf_ctx.rc
 
         local router: inp.InputRouter
         inp.input_init(&router)
 
-        local clear_ns: u64 = 0
-        local terr_ns: u64 = 0
-        local vpak_ns: u64 = 0
-        local hud_ns: u64 = 0
-        local t0_ns: u64 = ostime.clock_monotonic_ns()
-        local fi: u32 = 0
-        while fi < 30 do
+        if bf_ctx.active ~= 0 then
+            // Warmup frame builds static BfRegionCache once
+            local b0_ns: u64 = ostime.clock_monotonic_ns()
             cam_mod.camera_update(&cam, 1280, 720)
-            ws.tick = fi + 1
-            local bench_ms: u32 = fi * 33
-            local s0: u64 = ostime.clock_monotonic_ns()
-            rast.rt3d_clear(&rt, SKY_RGBA)
-            local s1: u64 = ostime.clock_monotonic_ns()
-            rast.render_terrain_visible_pal_anim(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &bank.palette, bench_ms, vpak_scene.vpak_scene_blended_underlay(vsc as *const vpak_scene.VpakScene))
-            local cpk: u64 = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
-            vpak_scene.vpak_scene_render_upper_floors(vsc as *const vpak_scene.VpakScene, &rt, &cam, &bank.palette, cpk, 0)
-            local s2: u64 = ostime.clock_monotonic_ns()
-            vpak_scene.vpak_scene_render_anim(vsc as *const vpak_scene.VpakScene, &rt, &cam, chunk as *const terr_mod.TerrainChunk, cpk, (bench_ms as u64) << 32)
-            local s3: u64 = ostime.clock_monotonic_ns()
-            draw_live_hud_details(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, 0 as *const netc.NetClient)
-            local s4: u64 = ostime.clock_monotonic_ns()
-            clear_ns += s1 - s0
-            terr_ns  += s2 - s1
-            vpak_ns  += s3 - s2
-            hud_ns   += s4 - s3
-            cam.yaw_rad = cam.yaw_rad + 0.10
-            fi = fi + 1
-        end
-        local t1_ns: u64 = ostime.clock_monotonic_ns()
-        local elapsed_ns: u64 = 0
-        if t1_ns > t0_ns then
-            elapsed_ns = t1_ns - t0_ns
-        end
-        local total_ms: u64 = elapsed_ns / 1000000
-        local avg_ms: u64 = total_ms / 30
+            render_world_frame(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, &router, 0 as *const netc.NetClient)
+            local b1_ns: u64 = ostime.clock_monotonic_ns()
+            local bake_ms: u64 = (b1_ns - b0_ns) / 1000000
 
-        write_stdout("[BENCH] lumbridge 1280x720 30-frame orbit: total_ms=")
-        write_stdout_u64(total_ms)
-        write_stdout(" avg_ms=")
-        write_stdout_u64(avg_ms)
-        write_stdout(" (clear=")
-        write_stdout_u64(clear_ns / 30000000)
-        write_stdout("ms terr=")
-        write_stdout_u64(terr_ns / 30000000)
-        write_stdout("ms vpak=")
-        write_stdout_u64(vpak_ns / 30000000)
-        write_stdout("ms hud=")
-        write_stdout_u64(hud_ns / 30000000)
-        write_stdout("ms)\n")
+            local r3d_ns: u64 = 0
+            local hud_ns: u64 = 0
+            local t0_ns: u64 = ostime.clock_monotonic_ns()
+            local fi: u32 = 0
+            while fi < 30 do
+                cam_mod.camera_update(&cam, 1280, 720)
+                ws.tick = fi + 1
+                local bench_ms: u32 = fi * 33
+                local s0: u64 = ostime.clock_monotonic_ns()
+                local _bf_b: i32 = bfr.bf_begin_frame(bf_ctx.r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB)
+                local rdesc: bfmesh.BfRegionRenderDesc
+                rdesc.sc            = vsc
+                rdesc.chunk         = chunk as *const terr_mod.TerrainChunk
+                rdesc.pal           = &bank.palette
+                rdesc.center_packed = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
+                rdesc.plane_and_ms  = (bench_ms as u64) << 32
+                bfmesh.bf_region_cache_render(bf_ctx.rc, bf_ctx.r, &cam, &rdesc)
+                local _bf_e: i32 = bfr.bf_end_frame(bf_ctx.r)
+                rt.color     = bfr.bf_color_pixels(bf_ctx.r)
+                rt.stride_px = bfr.bf_color_stride_px(bf_ctx.r)
+                local s1: u64 = ostime.clock_monotonic_ns()
+                draw_live_hud_details(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, 0 as *const netc.NetClient)
+                local s2: u64 = ostime.clock_monotonic_ns()
+                r3d_ns += s1 - s0
+                hud_ns += s2 - s1
+                cam.yaw_rad = cam.yaw_rad + 0.10
+                fi = fi + 1
+            end
+            local t1_ns: u64 = ostime.clock_monotonic_ns()
+            local total_ms: u64 = (t1_ns - t0_ns) / 1000000
+            local avg_us: u64 = (t1_ns - t0_ns) / 30000
+            write_stdout("[BENCH] lumbridge 1280x720 bifrost(kind=")
+            write_stdout_u64(bfr.bf_backend_kind(bf_ctx.r) as u64)
+            write_stdout(") 30-frame orbit: total_ms=")
+            write_stdout_u64(total_ms)
+            write_stdout(" avg_us=")
+            write_stdout_u64(avg_us)
+            write_stdout(" (bake=")
+            write_stdout_u64(bake_ms)
+            write_stdout("ms 3d=")
+            write_stdout_u64(r3d_ns / 30000)
+            write_stdout("us hud=")
+            write_stdout_u64(hud_ns / 30000)
+            write_stdout("us)\n")
+        else
+            local clear_ns: u64 = 0
+            local terr_ns: u64 = 0
+            local vpak_ns: u64 = 0
+            local hud_ns: u64 = 0
+            local t0_ns: u64 = ostime.clock_monotonic_ns()
+            local fi: u32 = 0
+            while fi < 30 do
+                cam_mod.camera_update(&cam, 1280, 720)
+                ws.tick = fi + 1
+                local bench_ms: u32 = fi * 33
+                local s0: u64 = ostime.clock_monotonic_ns()
+                rast.rt3d_clear(&rt, SKY_RGBA)
+                local s1: u64 = ostime.clock_monotonic_ns()
+                rast.render_terrain_visible_pal_anim(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &bank.palette, bench_ms, vpak_scene.vpak_scene_blended_underlay(vsc as *const vpak_scene.VpakScene))
+                local cpk: u64 = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
+                vpak_scene.vpak_scene_render_upper_floors(vsc as *const vpak_scene.VpakScene, &rt, &cam, &bank.palette, cpk, 0)
+                local s2: u64 = ostime.clock_monotonic_ns()
+                vpak_scene.vpak_scene_render_anim(vsc as *const vpak_scene.VpakScene, &rt, &cam, chunk as *const terr_mod.TerrainChunk, cpk, (bench_ms as u64) << 32)
+                local s3: u64 = ostime.clock_monotonic_ns()
+                draw_live_hud_details(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, 0 as *const netc.NetClient)
+                local s4: u64 = ostime.clock_monotonic_ns()
+                clear_ns += s1 - s0
+                terr_ns  += s2 - s1
+                vpak_ns  += s3 - s2
+                hud_ns   += s4 - s3
+                cam.yaw_rad = cam.yaw_rad + 0.10
+                fi = fi + 1
+            end
+            local t1_ns: u64 = ostime.clock_monotonic_ns()
+            local elapsed_ns: u64 = 0
+            if t1_ns > t0_ns then
+                elapsed_ns = t1_ns - t0_ns
+            end
+            local total_ms: u64 = elapsed_ns / 1000000
+            local avg_ms: u64 = total_ms / 30
+
+            write_stdout("[BENCH] lumbridge 1280x720 30-frame orbit: total_ms=")
+            write_stdout_u64(total_ms)
+            write_stdout(" avg_ms=")
+            write_stdout_u64(avg_ms)
+            write_stdout(" (clear=")
+            write_stdout_u64(clear_ns / 30000000)
+            write_stdout("ms terr=")
+            write_stdout_u64(terr_ns / 30000000)
+            write_stdout("ms vpak=")
+            write_stdout_u64(vpak_ns / 30000000)
+            write_stdout("ms hud=")
+            write_stdout_u64(hud_ns / 30000000)
+            write_stdout("ms)\n")
+        end
 
         vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
         vpak_scene.vpak_scene_close(vsc)
         vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         fb_free(&fbs)
+        bf_ctx_destroy(&bf_ctx)
         return 0
     end
 
@@ -6772,19 +7252,22 @@ region text
             return 1
         end
 
+        local bf_ctx: BfClientCtx
         local fbs: FrameBuffers
-        if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
+        if not init_interactive_render_bufs(&bf_ctx, &fbs, cfg.renderer_mode) then
             vm.free(backend, BACKEND_BYTES)
             if nc ~= (0 as *netc.NetClient) then
                 netc.net_client_disconnect(nc)
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
+            vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
             return 1
         end
 
         local chunk_mem: *u8 = vm.alloc_rw(CHUNK_ALLOC_BYTES)
         if (chunk_mem as u64) == 0 then
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             vm.free(backend, BACKEND_BYTES)
             if nc ~= (0 as *netc.NetClient) then
                 netc.net_client_disconnect(nc)
@@ -6822,6 +7305,7 @@ region text
         if (evq_mem as u64) == 0 then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             vm.free(backend, BACKEND_BYTES)
             if nc ~= (0 as *netc.NetClient) then
                 netc.net_client_disconnect(nc)
@@ -6835,6 +7319,7 @@ region text
             vm.free(evq_mem, 4096)
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
+            bf_ctx_destroy(&bf_ctx)
             vm.free(backend, BACKEND_BYTES)
             if nc ~= (0 as *netc.NetClient) then
                 netc.net_client_disconnect(nc)
@@ -7338,7 +7823,7 @@ region text
                             local picked_item: bool = build_item_context_menu(&router, &hud, ev_xy, hud_state as *const hud_mod.HudState, &ui_st as *const uiviews.UiState, nc as *const netc.NetClient)
                             local rpid: u32 = 0
                             if not picked_item and ui_st.modal_kind == uiviews.MODAL_NONE and has_pick and not point_in_hud(ev.a, ev.b, &hud) and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
-                                rpid = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                                rpid = bf_ctx_pick_sample(&bf_ctx, &rt, ev.a as u32, ev.b as u32)
                             end
                             local def_wtid: u32 = (((player_x as u32) & 63) << 6) | ((player_z as u32) & 63)
                             build_world_context_menu(&router, nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, rpid, def_wtid)
@@ -7663,7 +8148,7 @@ region text
                                 end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
-                                    local pid: u32 = rast.pick_sample(&rt, ev.a as u32, ev.b as u32)
+                                    local pid: u32 = bf_ctx_pick_sample(&bf_ctx, &rt, ev.a as u32, ev.b as u32)
                                     local pkind: u32 = pid >> 29
                                     local peid: u32 = (pid >> 12) & 0x1FFFF
                                     local psub: u8  = (pid & 0xFF) as u8
@@ -7966,7 +8451,7 @@ region text
                 talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, dlg_ntype, now_ns)
             end
 
-            if cur_w > 0 and cur_h > 0 and fb_ensure(&fbs, cur_w, cur_h) then
+            if prepare_interactive_rt(&bf_ctx, &fbs, cur_w, cur_h, &rt) then
                 if login_st.active ~= 0 then
                     // Slow-orbiting 3D Lumbridge Castle Courtyard flyby (eye_y - ground_y >= 6.5 prevents roof popping!)
                     login_st.orbit_yaw += dt_s * 0.14
@@ -7991,14 +8476,6 @@ region text
                     cam.target_z = player_z
                 end
                 cam_mod.camera_update(&cam, cur_w, cur_h)
-
-                rt.color     = fbs.color as *u32
-                rt.depth     = fbs.depth as *f32
-                rt.pick      = fbs.pick as *u32
-                rt.width     = cur_w
-                rt.height    = cur_h
-                rt.stride_px = cur_w
-                rt._pad      = 0
 
                 local ws: WorldState
                 ws.player_x          = player_x
@@ -8032,6 +8509,8 @@ region text
                 ws.flag_x            = walk_pred.flag_x
                 ws.flag_z            = walk_pred.flag_y
                 ws.login_st          = login_st as *const login_mod.LoginState
+                ws.bf_r              = bf_ctx.r
+                ws.bf_rc             = bf_ctx.rc
                 local p_plane_cur: u8 = 0
                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                     p_plane_cur = nc.local_player.plane
@@ -8045,7 +8524,7 @@ region text
                 if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then ui_st.fullscreen = 1 end
                 has_pick = render_login_or_world(&rt, &cam, chunk, &ws, &router, nc as *const netc.NetClient)
 
-                present_client_frame(&window, &fbs, &pbuf, bank as *const assets.Rs578AssetBank, (cur_w as u64) | ((cur_h as u64) << 32))
+                present_client_frame(&window, &rt, &pbuf, bank as *const assets.Rs578AssetBank)
             end
 
             if audio_host ~= (0 as *audio_mod.AudioHost) then
@@ -8114,6 +8593,7 @@ region text
         vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
         present_buf_free(&pbuf)
         fb_free(&fbs)
+        bf_ctx_destroy(&bf_ctx)
         vm.free(backend, BACKEND_BYTES)
         if nc ~= (0 as *netc.NetClient) then
             netc.net_client_disconnect(nc)
@@ -8130,8 +8610,12 @@ region text
             write_stdout("voidscape-client 1.0.0 (Build 1)\n")
             return 0
         end
+        local renderer_mode: u32 = RENDERER_LEGACY
+        if not parse_renderer_flag(argc, argv, RENDERER_LEGACY, &renderer_mode) then
+            return 1
+        end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then
-            return run_headless_smoke()
+            return run_headless_smoke(renderer_mode)
         end
         if cli.has_flag(argc, argv, "--selftest-audio-soak") ~= 0 then
             return run_selftest_audio_soak()
@@ -8141,7 +8625,7 @@ region text
             if bench_assets == (0 as *const u8) or bench_assets[0] == 0 then
                 bench_assets = "build/voidscape-assets.rpak"
             end
-            return run_bench_lumbridge(bench_assets)
+            return run_bench_lumbridge(bench_assets, renderer_mode)
         end
         local connect_arg: *const u8 = cli.find_flag(argc, argv, "--connect")
         local account_arg: *const u8 = cli.find_flag(argc, argv, "--account")
@@ -8202,12 +8686,14 @@ region text
             end
         end
         local lcfg: ClientLaunchCfg
-        lcfg.connect_arg = connect_arg
-        lcfg.account_id  = account_id
-        lcfg.cache_dir   = cache_arg
-        lcfg.token_ptr   = token_ptr
-        lcfg.xteas_path  = xteas_arg
-        lcfg.assets_path = assets_arg
+        lcfg.connect_arg   = connect_arg
+        lcfg.account_id    = account_id
+        lcfg.cache_dir     = cache_arg
+        lcfg.token_ptr     = token_ptr
+        lcfg.xteas_path    = xteas_arg
+        lcfg.assets_path   = assets_arg
+        lcfg.renderer_mode = renderer_mode
+        lcfg._pad          = 0
         return run_interactive(platform_ctx, &lcfg)
     end
 
