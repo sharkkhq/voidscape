@@ -272,6 +272,49 @@ region text
 		end
 	end
 
+	// Flushes pending live audio frames and returns currently buffered frame count in the ring.
+	export function audio_host_flush_and_avail(ah: *AudioHost): u32
+		if ah == (0 as *AudioHost) or ah.opened == 0 then return 0 end
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		if ah.headless == 0 then
+			local _fl: i64 = os_audio.write_frames(stream, 0 as *const u8, 0)
+		end
+		return os_audio.available_frames(stream)
+	end
+
+	// Pushes a pre-rendered stereo i16 block (up to AUDIO_BLOCK_FRAMES) into the AudioHost stream.
+	export function audio_host_push_pcm(ah: *AudioHost, pcm: *const i16, frames: u32): i32
+		if ah == (0 as *AudioHost) or ah.opened == 0 or pcm == (0 as *const i16) or frames == 0 then
+			return 0
+		end
+		local n: u32 = frames
+		if n > AUDIO_BLOCK_FRAMES then n = AUDIO_BLOCK_FRAMES end
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		local writable: u32 = os_audio.writable_frames(stream)
+		if ah.headless ~= 0 then
+			if writable < n then
+				local need: u32 = n - writable
+				if need > AUDIO_BLOCK_FRAMES then need = AUDIO_BLOCK_FRAMES end
+				local drain: [512]i16
+				os_audio.read_frames(stream, (&drain[0] as u64) as *u8, need)
+			end
+		else
+			if writable < n then
+				return 0
+			end
+		end
+		local wr: i64 = os_audio.write_frames(stream, (pcm as u64) as *const u8, n)
+		if wr < 0 then
+			ah.underruns += 1
+			return wr as i32
+		end
+		if wr < (n as i64) then
+			ah.underruns += 1
+		end
+		ah.frames_mixed += wr as u64
+		return wr as i32
+	end
+
 	// Idempotently unlocks music track `track_id` (0..639).
 	// Increments tracks_unlocked only on newly unlocked tracks, unlocks the Air Guitar emote
 	// the instant tracks_unlocked >= 500, and returns true if newly unlocked.

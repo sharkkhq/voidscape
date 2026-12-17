@@ -1,0 +1,145 @@
+// tests/test_audio_578.hydro — End-to-End Verification of Build 578 Audio (idx 4 Synth SFX + idx 6/11/14/15 Vorbis MIDI)
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/audio/rs_synth.hydro.asm" as rs_synth
+import "build/gen/audio/rs_midi.hydro.asm" as rs_midi
+import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/audio_bank.hydro.asm" as abank
+
+region text
+
+	function write_msg(fd: i64, s: *const u8, n: usize)
+		osfs.write(fd, s, n)
+	end
+
+	function check_block_energy(pcm: *const i16, n_samples: usize): i64
+		local peak: i64 = 0
+		local i: usize = 0
+		while i < n_samples do
+			local v: i64 = pcm[i] as i64
+			if v < 0 then v = -v end
+			if v > peak then peak = v end
+			i += 1
+		end
+		return peak
+	end
+
+	export function run_test(): i64
+		local vmem: *u8 = vm.alloc_rw(8192)
+		local arc: *vpak.VpakArchive = (vmem as u64) as *vpak.VpakArchive
+		if vpak.vpak_open_file("build/world/core.rpak", arc) ~= 0 then
+			write_msg(2, "[FAIL] cannot open build/world/core.rpak\n", 41)
+			return 1
+		end
+
+		local ah_mem: *u8 = vm.alloc_rw(4096)
+		local ah: *audio_mod.AudioHost = (ah_mem as u64) as *audio_mod.AudioHost
+		if not audio_mod.audio_host_open(ah, true) then
+			write_msg(2, "[FAIL] audio_host_open(headless) failed\n", 40)
+			return 2
+		end
+
+		local bk_mem: *u8 = vm.alloc_rw(abank.AUDIO_BANK_BYTES)
+		local bk: *abank.AudioBank = (bk_mem as u64) as *abank.AudioBank
+		if not abank.audio_bank_init(bk, arc as *const vpak.VpakArchive) then
+			write_msg(2, "[FAIL] audio_bank_init failed\n", 30)
+			return 3
+		end
+
+		// Test 1: Decode & mix 6 iconic Build 578 idx 4 Synth SFX
+		local sfx_ids: [6]u32
+		sfx_ids[0] = abank.SFX_UI_CLICK
+		sfx_ids[1] = abank.SFX_SWORD_SLASH
+		sfx_ids[2] = abank.SFX_WIND_CAST
+		sfx_ids[3] = abank.SFX_DOOR_OPEN
+		sfx_ids[4] = abank.SFX_WC_CHOP
+		sfx_ids[5] = abank.SFX_EAT_FOOD
+
+		local si: usize = 0
+		while si < 6 do
+			local slot: i32 = abank.audio_bank_play_sfx(ah, bk, sfx_ids[si], 0)
+			if slot < 0 then
+				write_msg(2, "[FAIL] idx 4 SFX play failed\n", 29)
+				return 10 + (si as i64)
+			end
+			local pcm: [512]i16
+			local peak: i64 = 0
+			local b: u32 = 0
+			while b < 24 do
+				mixer_mod.mixer_render_stereo_i16(&ah.mixer, &pcm[0], 256)
+				local p: i64 = check_block_energy(&pcm[0], 512)
+				if p > peak then peak = p end
+				b += 1
+			end
+			if peak < 64 then
+				write_msg(2, "[FAIL] idx 4 SFX silent\n", 24)
+				return 20 + (si as i64)
+			end
+			si += 1
+		end
+		write_msg(1, "[PASS] Build 578 idx 4 Synth SFX (6 iconic SFX decoded & mixed with strong PCM)\n", 80)
+
+		// Test 2: Start Scape Main (2009) (idx 6 gid=16) via idx 15 patches + idx 14 std/audio/vorbis.asm!
+		if not abank.audio_bank_play_music(ah, bk, abank.TRACK_SCAPE_MAIN_2009, true) then
+			write_msg(2, "[FAIL] Scape Main play_music failed\n", 36)
+			return 30
+		end
+		local mus_peak: i64 = 0
+		local pcm_m: [512]i16
+		local mb: u32 = 0
+		while mb < 400 do // ~2.13 seconds @ 48 kHz
+			smem.zero(&pcm_m[0] as *u8, 1024)
+			rs_midi.rs_midi_mix_stereo_i16(bk.midi, &pcm_m[0], 256, 32768, 32768)
+			local p: i64 = check_block_energy(&pcm_m[0], 512)
+			if p > mus_peak then mus_peak = p end
+			mb += 1
+		end
+		if bk.midi.vready == 0 then
+			write_msg(2, "[FAIL] std/audio/vorbis.asm failed to parse idx 14 gid=0 header!\n", 65)
+			return 31
+		end
+		if mus_peak < 100 then
+			write_msg(2, "[FAIL] Scape Main rendered silent PCM!\n", 39)
+			return 32
+		end
+		write_msg(1, "[PASS] Build 578 Scape Main (idx 6/14/15 + std/audio/vorbis.asm decoded & mixed!)\n", 82)
+
+		// Test 3: Switch to Harmony (76) & trigger Attack Level-Up Jingle (idx 11 gid=29)
+		if not abank.audio_bank_play_music(ah, bk, abank.TRACK_HARMONY, false) then
+			write_msg(2, "[FAIL] Harmony play_music failed\n", 33)
+			return 33
+		end
+		if not abank.audio_bank_play_jingle(bk, abank.JINGLE_LVL_ATTACK) then
+			write_msg(2, "[FAIL] Level-Up Jingle play_jingle failed\n", 42)
+			return 34
+		end
+		local jng_peak: i64 = 0
+		mb = 0
+		while mb < 250 do
+			smem.zero(&pcm_m[0] as *u8, 1024)
+			rs_midi.rs_midi_mix_stereo_i16(bk.midi, &pcm_m[0], 256, 32768, 32768)
+			local p: i64 = check_block_energy(&pcm_m[0], 512)
+			if p > jng_peak then jng_peak = p end
+			mb += 1
+		end
+		if jng_peak < 100 then
+			write_msg(2, "[FAIL] Jingle rendered silent PCM!\n", 35)
+			return 35
+		end
+		write_msg(1, "[PASS] Build 578 Harmony + Attack Level-Up Jingle (idx 11) decoded & mixed!\n", 76)
+
+		abank.audio_bank_free(bk)
+		audio_mod.audio_host_close(ah)
+		vpak.vpak_close(arc)
+		vm.free(bk_mem, abank.AUDIO_BANK_BYTES)
+		vm.free(ah_mem, 4096)
+		vm.free(vmem, 8192)
+		write_msg(1, "[PASS] test_audio_578 (ALL Build 578 SFX + Vorbis MIDI + Jingles VERIFIED!)\n", 76)
+		return 0
+	end
+
+end

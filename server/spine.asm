@@ -156,7 +156,6 @@ rdata_start:
 	emit ed25519.rodata
 	emit script_host.rodata
 	emit world.rodata
-	emit gameplay.rodata
 	emit qvm_mod.rodata
 	emit region_vm.rodata
 	emit content.rodata
@@ -210,7 +209,6 @@ else
 	emit ed25519.rodata
 	emit script_host.rodata
 	emit world.rodata
-	emit gameplay.rodata
 	emit qvm_mod.rodata
 	emit region_vm.rodata
 	emit content.rodata

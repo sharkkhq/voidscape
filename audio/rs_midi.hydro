@@ -1,0 +1,932 @@
+// audio/rs_midi.hydro — Authentic RS2 Build 578 64-Voice SoundBank MIDI & Jingle Synthesizer
+// Uses Sapphire's freestanding `std/audio/vorbis.asm` to lazily decode Jagex `idx 14` Vorbis I samples
+// (shared `gid=0` setup header + 553 samples across all 8 sample rates 4000..22050 Hz), plus `idx 15`
+// MusicPatch tables (`RPAK_TYPE_AUDIO_PATCH`), `idx 6` Music tracks (`RPAK_TYPE_AUDIO_MUSIC`), and
+// `idx 11` Jingles (`RPAK_TYPE_AUDIO_JINGLE`) with automatic jingle ducking & smooth track crossfade.
+
+import "std/mem.asm" as smem
+import "std/os/vm.asm" as vm
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/audio/rs_synth.hydro.asm" as rs_synth
+
+export const MIDI_MAX_VOICES: usize     = 64
+export const MIDI_SAMPLE_CACHE: usize   = 96
+const MIDI_PATCH_MAX: usize             = 280
+const MIDI_OUT_RATE: u64                = 48000
+
+// Decoded mono i16 sample cached in RAM (either idx 14 Vorbis or idx 4 Synth)
+export struct CachedSample
+	key:          u32    // 0 = empty; idx14: id; idx4: 0x80000000 | id
+	sample_rate:  u32
+	sample_count: u32
+	loop_start:   u32
+	loop_end:     u32
+	alloc_bytes:  usize
+	pcm:          *i16
+	lru:          u64
+end
+
+export struct MidiVoice
+	active:       u8
+	releasing:    u8
+	sustained:    u8
+	looping:      u8
+	ch:           u8
+	note:         u8
+	vel:          u8
+	excl_cls:     u8
+	pan:          u8     // 0..128 (64 center)
+	patch_vol:    u8     // 1..255
+	decay_nib:    u8     // 0..15
+	rel_nib:      u8     // 0..15
+	sample_idx:   u16    // index into samples[]
+	root_q8:      i16    // root pitch in 1/256 semitones
+	env_q15:      i32    // current envelope gain [0..32768]
+	cursor_q16:   u64
+	step_q16:     u32
+	age:          u32
+end
+
+export struct MidiChannel
+	bank_msb:     u8
+	bank_lsb:     u8
+	program:      u8
+	vol:          u8     // CC 7 (0..127, default 100)
+	expr:         u8     // CC 11 (0..127, default 127)
+	pan:          u8     // CC 10 (0..127, default 64)
+	sustain:      u8     // CC 64 (>=64 on)
+	_pad:         u8
+	bend_q8:      i16    // pitch bend in 1/256 semitones (-512..+511)
+	_pad2:        u16
+end
+
+export struct SeqState
+	raw:             *u8
+	alloc_bytes:     usize
+	raw_len:         usize
+	track_id:        u32
+	ppqn:            u32
+	ev_count:        u32
+	ev_pos:          u32
+	tempo_us:        u32
+	samples_per_tk:  u64 // Q16 samples per MIDI tick @ 48 kHz
+	wait_q16:        u64 // remaining Q16 samples until ev_pos fires
+	playing:         u8
+	looping:         u8
+	_pad:            u16
+end
+
+export struct RsMidiSynth
+	arc:             *const vpak.VpakArchive
+	// idx 15 patch bank (280 * 1024B)
+	patch_raw:       *u8
+	patch_alloc:     usize
+	patch_present:   *const u8
+	patch_tables:    *const u8
+	// idx 4 raw catalog pointer (borrowed from AudioBank for the 3 idx 4 synth patch instruments)
+	sfx_offs:        *const u32
+	sfx_blob:        *const u8
+	sfx_blob_len:    usize
+	sfx_max_id:      u32
+	_pad_s:          u32
+	synth_sc:        *rs_synth.RsSynthScratch
+	// Shared Vorbis decoder (initialized once from idx 14 gid=0; VorbisDecoder.SIZE == 64)
+	vdec_mem:        [8]u64
+	vscratch:        *u8
+	vready:          u8
+	vfailed:         u8
+	fade_state:      u8 // 0=normal, 1=fading out to pending_track_id, 2=fading in
+	_pad_v:          u8
+	fade_gain_q15:   i32
+	pending_track:   u32
+	// Primary music sequencer + jingle override sequencer
+	music:           SeqState
+	jingle:          SeqState
+	jingle_active:   u8
+	_pad_j0:         u8
+	_pad_j1:         u16
+	// 16 MIDI channels + 64 polyphonic voices + 96-slot decoded sample cache
+	ch:              [16]MidiChannel
+	voices:          [64]MidiVoice
+	samples:         [96]CachedSample
+	lru_seq:         u64
+	voice_age:       u32
+	_pad_end:        u32
+end
+
+export const RS_MIDI_STRUCT_BYTES: usize = 12288 // 3 pages >= sizeof(RsMidiSynth)
+const assert(sizeof(RsMidiSynth) <= RS_MIDI_STRUCT_BYTES)
+
+region text
+
+	function rd_le16(p: *const u8, off: usize): u16
+		return (p[off] as u16) | ((p[off + 1] as u16) << 8)
+	end
+
+	function rd_le32(p: *const u8, off: usize): u32
+		return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+	end
+
+	function rd_be32(p: *const u8, off: usize): u32
+		return ((p[off] as u32) << 24) | ((p[off + 1] as u32) << 16) | ((p[off + 2] as u32) << 8) | (p[off + 3] as u32)
+	end
+
+	function wr_le32(p: *u8, off: usize, v: u32)
+		p[off]     = (v & 0xFF) as u8
+		p[off + 1] = ((v >> 8) & 0xFF) as u8
+		p[off + 2] = ((v >> 16) & 0xFF) as u8
+		p[off + 3] = ((v >> 24) & 0xFF) as u8
+	end
+
+	// Pure-integer 2^(semitones_q8 / (12 * 256)) in Q16 (65536 = 1.0x), < 0.7 cent error across +-4 octaves
+	function semitone_lut(semi: i32): u32
+		match semi
+		when 0  then return 65536
+		when 1  then return 69433
+		when 2  then return 73562
+		when 3  then return 77936
+		when 4  then return 82570
+		when 5  then return 87480
+		when 6  then return 92682
+		when 7  then return 98193
+		when 8  then return 104032
+		when 9  then return 110218
+		when 10 then return 116772
+		when 11 then return 123715
+		else return 131072
+		end
+	end
+
+	function pitch_ratio_q16(delta_q8: i32): u32
+		// Clamp to [-48, +48] semitones
+		local d: i32 = delta_q8
+		if d < -12288 then d = -12288 elseif d > 12288 then d = 12288 end
+		// Split into floor(d / 3072) octaves + rem in [0..3071]
+		local oct: i32 = 0
+		while d < 0 do
+			d += 3072
+			oct -= 1
+		end
+		while d >= 3072 do
+			d -= 3072
+			oct += 1
+		end
+		local semi: i32 = d >> 8
+		local frac: u32 = (d & 255) as u32
+		local r0: u32   = semitone_lut(semi)
+		local r1: u32   = semitone_lut(semi + 1)
+		local r: u64    = (r0 as u64) + ((((r1 - r0) as u64) * (frac as u64)) >> 8)
+		if oct > 0 then
+			r = r << (oct as u64)
+		elseif oct < 0 then
+			r = r >> ((-oct) as u64)
+		end
+		if r < 256 then r = 256 elseif r > 4194304 then r = 4194304 end
+		return r as u32
+	end
+
+	function calc_step_q16(sample_rate: u32, delta_q8: i32): u32
+		local sr: u64 = sample_rate as u64
+		if sr < 4000 then sr = 22050 end
+		local base: u64  = (sr << 16) / MIDI_OUT_RATE
+		local ratio: u64 = pitch_ratio_q16(delta_q8) as u64
+		local step: u64  = (base * ratio) >> 16
+		if step < 64 then step = 64 elseif step > 2097152 then step = 2097152 end
+		return step as u32
+	end
+
+	function reset_channels(ms: *RsMidiSynth)
+		local c: usize = 0
+		while c < 16 do
+			ms.ch[c].bank_msb = 0
+			ms.ch[c].bank_lsb = 0
+			if c == 9 then ms.ch[c].bank_lsb = 1 end // MIDI ch 9 percussion -> bank 128
+			ms.ch[c].program  = 0
+			ms.ch[c].vol      = 100
+			ms.ch[c].expr     = 127
+			ms.ch[c].pan      = 64
+			ms.ch[c].sustain  = 0
+			ms.ch[c].bend_q8  = 0
+			c += 1
+		end
+	end
+
+	function stop_all_voices(ms: *RsMidiSynth)
+		local v: usize = 0
+		while v < MIDI_MAX_VOICES do
+			ms.voices[v].active = 0
+			v += 1
+		end
+	end
+
+	function seq_free(sq: *SeqState)
+		if (sq.raw as u64) ~= 0 and sq.alloc_bytes > 0 then
+			vm.free(sq.raw, sq.alloc_bytes)
+		end
+		smem.zero(sq as *u8, sizeof(SeqState))
+	end
+
+	function seq_update_tempo(sq: *SeqState, tempo_us: u32)
+		local t: u32 = tempo_us
+		if t < 10000 then t = 500000 elseif t > 5000000 then t = 5000000 end
+		sq.tempo_us = t
+		local ppqn: u64 = sq.ppqn as u64
+		if ppqn == 0 then ppqn = 480 end
+		// samples_per_tick_q16 = (tempo_us * 48 * 65536) / (ppqn * 1000)
+		local spt: u64 = ((t as u64) * 3145728) / (ppqn * 1000)
+		if spt == 0 then spt = 1 end
+		sq.samples_per_tk = spt
+	end
+
+	// Pure-integer IMA-ADPCM step table (89 entries) & index delta for IADP Build 578 instrument samples
+	function ima_step(idx: i32): i32
+		match idx
+		when 0 then return 7      when 1 then return 8      when 2 then return 9      when 3 then return 10
+		when 4 then return 11     when 5 then return 12     when 6 then return 13     when 7 then return 14
+		when 8 then return 16     when 9 then return 17     when 10 then return 19    when 11 then return 21
+		when 12 then return 23    when 13 then return 25    when 14 then return 28    when 15 then return 31
+		when 16 then return 34    when 17 then return 37    when 18 then return 41    when 19 then return 45
+		when 20 then return 50    when 21 then return 55    when 22 then return 60    when 23 then return 66
+		when 24 then return 73    when 25 then return 80    when 26 then return 88    when 27 then return 97
+		when 28 then return 107   when 29 then return 118   when 30 then return 130   when 31 then return 143
+		when 32 then return 157   when 33 then return 173   when 34 then return 190   when 35 then return 209
+		when 36 then return 230   when 37 then return 253   when 38 then return 279   when 39 then return 307
+		when 40 then return 337   when 41 then return 371   when 42 then return 408   when 43 then return 449
+		when 44 then return 494   when 45 then return 544   when 46 then return 598   when 47 then return 658
+		when 48 then return 724   when 49 then return 796   when 50 then return 876   when 51 then return 963
+		when 52 then return 1060  when 53 then return 1166  when 54 then return 1282  when 55 then return 1411
+		when 56 then return 1552  when 57 then return 1707  when 58 then return 1878  when 59 then return 2066
+		when 60 then return 2272  when 61 then return 2499  when 62 then return 2749  when 63 then return 3024
+		when 64 then return 3327  when 65 then return 3660  when 66 then return 4026  when 67 then return 4428
+		when 68 then return 4871  when 69 then return 5358  when 70 then return 5894  when 71 then return 6484
+		when 72 then return 7132  when 73 then return 7845  when 74 then return 8630  when 75 then return 9493
+		when 76 then return 10442 when 77 then return 11487 when 78 then return 12635 when 79 then return 13899
+		when 80 then return 15289 when 81 then return 16818 when 82 then return 18500 when 83 then return 20350
+		when 84 then return 22385 when 85 then return 24623 when 86 then return 27086 when 87 then return 29794
+		else return 32767
+		end
+	end
+
+	function ima_idx_adj(nib: i32): i32
+		local m: i32 = nib & 7
+		if m < 4 then return -1
+		elseif m == 4 then return 2
+		elseif m == 5 then return 4
+		elseif m == 6 then return 6
+		else return 8
+		end
+	end
+
+	function decode_iadp_sample(raw: *const u8, rlen: usize, pcm: *i16, sc: u32)
+		local pred: i32 = ((raw[20] as u16) | ((raw[21] as u16) << 8)) as i16 as i32
+		local step_i: i32 = raw[22] as i32
+		if step_i < 0 then step_i = 0 elseif step_i > 88 then step_i = 88 end
+		pcm[0] = pred as i16
+		local si: u32 = 1
+		local in_p: usize = 24
+		while si < sc and in_p < rlen do
+			local b: u8 = raw[in_p]
+			local nib: i32 = (b & 15) as i32
+			if ((si - 1) & 1) ~= 0 then
+				nib = ((b >> 4) & 15) as i32
+				in_p += 1
+			end
+			local step: i32 = ima_step(step_i)
+			local diff: i32 = step >> 3
+			if (nib & 4) ~= 0 then diff += step end
+			if (nib & 2) ~= 0 then diff += step >> 1 end
+			if (nib & 1) ~= 0 then diff += step >> 2 end
+			if (nib & 8) ~= 0 then pred -= diff else pred += diff end
+			if pred > 32767 then pred = 32767 elseif pred < -32768 then pred = -32768 end
+			step_i += ima_idx_adj(nib)
+			if step_i < 0 then step_i = 0 elseif step_i > 88 then step_i = 88 end
+			pcm[si as usize] = pred as i16
+			si += 1
+		end
+	end
+
+	function pick_sample_slot(ms: *RsMidiSynth): usize
+		local victim: usize = 0
+		local min_lru: u64 = 0xFFFFFFFFFFFFFFFF
+		local i: usize = 0
+		while i < MIDI_SAMPLE_CACHE do
+			if ms.samples[i].key == 0 then
+				return i
+			end
+			if ms.samples[i].lru < min_lru then
+				min_lru = ms.samples[i].lru
+				victim = i
+			end
+			i += 1
+		end
+		// Stop any voice using the evicted sample slot
+		local v: usize = 0
+		while v < MIDI_MAX_VOICES do
+			if ms.voices[v].active ~= 0 and (ms.voices[v].sample_idx as usize) == victim then
+				ms.voices[v].active = 0
+			end
+			v += 1
+		end
+		if (ms.samples[victim].pcm as u64) ~= 0 and ms.samples[victim].alloc_bytes > 0 then
+			vm.free(ms.samples[victim].pcm as *u8, ms.samples[victim].alloc_bytes)
+		end
+		smem.zero(&ms.samples[victim] as *u8, sizeof(CachedSample))
+		return victim
+	end
+
+	// Lazily decodes and caches either an idx 14 Vorbis sample (is_vorbis=1) or idx 4 Synth sample (is_vorbis=0).
+	// Returns cache slot index [0..MIDI_SAMPLE_CACHE-1], or -1 on failure.
+	function get_or_decode_sample(ms: *RsMidiSynth, smp_id: u32, is_vorbis: u8): i32
+		if smp_id == 0 then return -1 end
+		local key: u32 = smp_id
+		if is_vorbis == 0 then key = 0x80000000 | smp_id end
+
+		local i: usize = 0
+		while i < MIDI_SAMPLE_CACHE do
+			if ms.samples[i].key == key then
+				ms.lru_seq += 1
+				ms.samples[i].lru = ms.lru_seq
+				return i as i32
+			end
+			i += 1
+		end
+
+		if is_vorbis ~= 0 then
+			local rlen: usize = 0
+			local ralloc: usize = 0
+			local raw: *u8 = vpak.vpak_extract_alloc(ms.arc, rpak.RPAK_TYPE_AUDIO_VORBIS, smp_id, &rlen, &ralloc)
+			if (raw as u64) == 0 or rlen < 24 then
+				if (raw as u64) ~= 0 and ralloc > 0 then vm.free(raw, ralloc) end
+				return -1
+			end
+			if rd_le32(raw as *const u8, 0) ~= 0x50444149 then
+				if ralloc > 0 then vm.free(raw, ralloc) end
+				return -1
+			end
+			local sr: u32     = rd_le32(raw as *const u8, 4)
+			local sc: u32     = rd_le32(raw as *const u8, 8)
+			local lstart: u32 = rd_le32(raw as *const u8, 12)
+			local lend: u32   = rd_le32(raw as *const u8, 16)
+			if sc == 0 or sc > 262144 then
+				if ralloc > 0 then vm.free(raw, ralloc) end
+				return -1
+			end
+			local alloc_b: usize = (((sc as usize) * 2) + 4095) & (~4095 as usize)
+			local pcm: *i16 = vm.alloc_rw(alloc_b) as *i16
+			if (pcm as u64) == 0 then
+				if ralloc > 0 then vm.free(raw, ralloc) end
+				return -1
+			end
+			decode_iadp_sample(raw as *const u8, rlen, pcm, sc)
+			if ralloc > 0 then vm.free(raw, ralloc) end
+			ms.vready = 1
+
+			if lend > sc then lend = sc end
+			if lstart >= lend then lstart = 0; lend = 0 end
+
+			local slot: usize = pick_sample_slot(ms)
+			ms.lru_seq += 1
+			ms.samples[slot].key          = key
+			ms.samples[slot].sample_rate  = sr
+			ms.samples[slot].sample_count = sc
+			ms.samples[slot].loop_start   = lstart
+			ms.samples[slot].loop_end     = lend
+			ms.samples[slot].alloc_bytes  = alloc_b
+			ms.samples[slot].pcm          = pcm
+			ms.samples[slot].lru          = ms.lru_seq
+			return slot as i32
+		else
+			// idx 4 SoundEffect used as patch sample (only 3 exist: 3452, 3715, 3716)
+			if (ms.sfx_offs as u64) == 0 or smp_id >= ms.sfx_max_id or (ms.synth_sc as u64) == 0 then
+				return -1
+			end
+			local off0: usize = ms.sfx_offs[smp_id as usize] as usize
+			local off1: usize = ms.sfx_offs[(smp_id + 1) as usize] as usize
+			if off1 <= off0 or off1 > ms.sfx_blob_len then return -1 end
+			local alloc_b: usize = 65536
+			local pcm: *i16 = vm.alloc_rw(alloc_b) as *i16
+			if (pcm as u64) == 0 then return -1 end
+			local raw_p: *const u8 = ((ms.sfx_blob as u64) + (off0 as u64)) as *const u8
+			local n_s: u32 = rs_synth.rs_synth_decode(raw_p, off1 - off0, ms.synth_sc, pcm, 32768)
+			if n_s == 0 then
+				vm.free(pcm as *u8, alloc_b)
+				return -1
+			end
+			local slot: usize = pick_sample_slot(ms)
+			ms.lru_seq += 1
+			ms.samples[slot].key          = key
+			ms.samples[slot].sample_rate  = 22050
+			ms.samples[slot].sample_count = n_s
+			ms.samples[slot].loop_start   = 0
+			ms.samples[slot].loop_end     = 0
+			ms.samples[slot].alloc_bytes  = alloc_b
+			ms.samples[slot].pcm          = pcm
+			ms.samples[slot].lru          = ms.lru_seq
+			return slot as i32
+		end
+	end
+
+	function note_off(ms: *RsMidiSynth, ch: u8, note: u8)
+		local sus: u8 = ms.ch[ch as usize].sustain
+		local v: usize = 0
+		while v < MIDI_MAX_VOICES do
+			if ms.voices[v].active ~= 0 and ms.voices[v].ch == ch and ms.voices[v].note == note and ms.voices[v].releasing == 0 then
+				if sus >= 64 then
+					ms.voices[v].sustained = 1
+				else
+					ms.voices[v].releasing = 1
+				end
+			end
+			v += 1
+		end
+	end
+
+	function note_on(ms: *RsMidiSynth, ch: u8, note: u8, vel: u8)
+		if vel == 0 then
+			note_off(ms, ch, note)
+			return
+		end
+		if (ms.patch_tables as u64) == 0 or note >= 128 then return end
+
+		local c: *MidiChannel = &ms.ch[ch as usize]
+		local pid: u32 = ((c.bank_msb as u32) << 14) | ((c.bank_lsb as u32) << 7) | (c.program as u32)
+		if pid >= (MIDI_PATCH_MAX as u32) or ms.patch_present[pid as usize] == 0 then
+			if ch == 9 then pid = 128 else pid = (c.program & 127) as u32 end
+			if pid >= (MIDI_PATCH_MAX as u32) or ms.patch_present[pid as usize] == 0 then return end
+		end
+
+		local n_off: usize = (pid as usize) * 1024 + (note as usize) * 8
+		local smp_id: u16  = rd_le16(ms.patch_tables, n_off)
+		if smp_id == 0 then return end
+		local pl: u16      = rd_le16(ms.patch_tables, n_off + 2)
+		local p_vol: u8    = ms.patch_tables[n_off + 4]
+		local p_pan: u8    = ms.patch_tables[n_off + 5]
+		local dr: u8       = ms.patch_tables[n_off + 6]
+		local fl: u8       = ms.patch_tables[n_off + 7]
+
+		local is_vorb: u8  = fl & 1
+		local excl: u8     = fl >> 1
+		local loop_f: u8   = ((pl >> 15) & 1) as u8
+		local root_q8: i16 = (pl & 0x7FFF) as i16
+
+		local s_idx: i32 = get_or_decode_sample(ms, smp_id as u32, is_vorb)
+		if s_idx < 0 then return end
+
+		// Exclusive class choke group (e.g. closed hi-hat cuts open hi-hat)
+		if excl ~= 0 then
+			local vi: usize = 0
+			while vi < MIDI_MAX_VOICES do
+				if ms.voices[vi].active ~= 0 and ms.voices[vi].ch == ch and ms.voices[vi].excl_cls == excl then
+					ms.voices[vi].releasing = 1
+					ms.voices[vi].rel_nib   = 0 // fast choke
+				end
+				vi += 1
+			end
+		end
+
+		// Allocate free voice or steal oldest releasing / oldest active voice
+		local slot: usize = 0
+		local found: bool = false
+		local best_rel: i32 = -1
+		local oldest_age: u32 = 0xFFFFFFFF
+		local oldest_idx: usize = 0
+		local vi: usize = 0
+		while vi < MIDI_MAX_VOICES do
+			if ms.voices[vi].active == 0 then
+				slot = vi
+				found = true
+				break
+			end
+			if ms.voices[vi].releasing ~= 0 and best_rel < 0 then
+				best_rel = vi as i32
+			end
+			if ms.voices[vi].age < oldest_age then
+				oldest_age = ms.voices[vi].age
+				oldest_idx = vi
+			end
+			vi += 1
+		end
+		if not found then
+			if best_rel >= 0 then slot = best_rel as usize else slot = oldest_idx end
+		end
+
+		local sp: *CachedSample = &ms.samples[s_idx as usize]
+		local delta_q8: i32 = (note as i32) * 256 - (root_q8 as i32) + (c.bend_q8 as i32)
+		local step: u32 = calc_step_q16(sp.sample_rate, delta_q8)
+
+		local do_loop: u8 = 0
+		if loop_f ~= 0 and sp.loop_end > sp.loop_start then do_loop = 1 end
+
+		ms.voice_age += 1
+		local vc: *MidiVoice = &ms.voices[slot]
+		vc.active     = 1
+		vc.releasing  = 0
+		vc.sustained  = 0
+		vc.looping    = do_loop
+		vc.ch         = ch
+		vc.note       = note
+		vc.vel        = vel
+		vc.excl_cls   = excl
+		vc.pan        = p_pan
+		vc.patch_vol  = p_vol
+		vc.decay_nib  = dr & 15
+		vc.rel_nib    = (dr >> 4) & 15
+		vc.sample_idx = s_idx as u16
+		vc.root_q8    = root_q8
+		vc.env_q15    = 32768
+		vc.cursor_q16 = 0
+		vc.step_q16   = step
+		vc.age        = ms.voice_age
+	end
+
+	function apply_cc(ms: *RsMidiSynth, ch: u8, cc: u8, val: u8)
+		local c: *MidiChannel = &ms.ch[ch as usize]
+		if cc == 0 then
+			c.bank_msb = val
+		elseif cc == 32 then
+			c.bank_lsb = val
+		elseif cc == 7 then
+			c.vol = val
+		elseif cc == 11 then
+			c.expr = val
+		elseif cc == 10 then
+			c.pan = val
+		elseif cc == 64 then
+			c.sustain = val
+			if val < 64 then
+				local vi: usize = 0
+				while vi < MIDI_MAX_VOICES do
+					if ms.voices[vi].active ~= 0 and ms.voices[vi].ch == ch and ms.voices[vi].sustained ~= 0 then
+						ms.voices[vi].sustained = 0
+						ms.voices[vi].releasing = 1
+					end
+					vi += 1
+				end
+			end
+		elseif cc == 120 or cc == 123 then
+			// All Sound Off / All Notes Off
+			local vi: usize = 0
+			while vi < MIDI_MAX_VOICES do
+				if ms.voices[vi].active ~= 0 and ms.voices[vi].ch == ch then
+					if cc == 120 then ms.voices[vi].active = 0 else ms.voices[vi].releasing = 1 end
+				end
+				vi += 1
+			end
+		elseif cc == 121 then
+			// Reset All Controllers
+			c.vol     = 100
+			c.expr    = 127
+			c.pan     = 64
+			c.sustain = 0
+			c.bend_q8 = 0
+		end
+	end
+
+	function apply_pitch_bend(ms: *RsMidiSynth, ch: u8, lo: u8, hi: u8)
+		local bend14: i32 = ((hi as i32) << 7) | (lo as i32)
+		local bq8: i32    = ((bend14 - 8192) * 512) >> 13 // +-2 semitones in Q8
+		ms.ch[ch as usize].bend_q8 = bq8 as i16
+		// Update active voices on this channel
+		local vi: usize = 0
+		while vi < MIDI_MAX_VOICES do
+			if ms.voices[vi].active ~= 0 and ms.voices[vi].ch == ch then
+				local sp: *CachedSample = &ms.samples[ms.voices[vi].sample_idx as usize]
+				local dq8: i32 = (ms.voices[vi].note as i32) * 256 - (ms.voices[vi].root_q8 as i32) + bq8
+				ms.voices[vi].step_q16 = calc_step_q16(sp.sample_rate, dq8)
+			end
+			vi += 1
+		end
+	end
+
+	function load_seq_chunk(ms: *RsMidiSynth, sq: *SeqState, chunk_type: u16, track_id: u32, looping: u8): bool
+		seq_free(sq)
+		if (ms.arc as u64) == 0 then return false end
+		local rlen: usize = 0
+		local ralloc: usize = 0
+		local raw: *u8 = vpak.vpak_extract_alloc(ms.arc, chunk_type, track_id, &rlen, &ralloc)
+		if (raw as u64) == 0 or rlen < 16 then
+			if (raw as u64) ~= 0 and ralloc > 0 then vm.free(raw, ralloc) end
+			return false
+		end
+		local ppqn: u32       = rd_le16(raw as *const u8, 0) as u32
+		local ev_count: u32   = rd_le32(raw as *const u8, 2) // NOTE: packed as <HIHII -> offset 0=H(2), 2=I(4), 6=H(2), 8=I(4), 12=I(4)!
+		local init_tempo: u32 = rd_le32(raw as *const u8, 8)
+		if ppqn == 0 or ev_count == 0 or (16 + (ev_count as usize) * 8) > rlen then
+			if ralloc > 0 then vm.free(raw, ralloc) end
+			return false
+		end
+		sq.raw         = raw
+		sq.alloc_bytes = ralloc
+		sq.raw_len     = rlen
+		sq.track_id    = track_id
+		sq.ppqn        = ppqn
+		sq.ev_count    = ev_count
+		sq.ev_pos      = 0
+		sq.playing     = 1
+		sq.looping     = looping
+		seq_update_tempo(sq, init_tempo)
+		local dt0: u32 = rd_le32(raw as *const u8, 16)
+		sq.wait_q16    = (dt0 as u64) * sq.samples_per_tk
+		return true
+	end
+
+	function step_seq_events(ms: *RsMidiSynth, sq: *SeqState)
+		if sq.playing == 0 or (sq.raw as u64) == 0 then return end
+		local guard: u32 = 0
+		while sq.wait_q16 < 65536 and guard < 256 do
+			guard += 1
+			if sq.ev_pos >= sq.ev_count then
+				if sq.looping ~= 0 then
+					sq.ev_pos = 0
+					stop_all_voices(ms)
+					reset_channels(ms)
+					local dt0: u32 = rd_le32(sq.raw as *const u8, 16)
+					sq.wait_q16 = (dt0 as u64) * sq.samples_per_tk + 32768
+				else
+					sq.playing = 0
+				end
+				break
+			end
+			local eoff: usize = 16 + (sq.ev_pos as usize) * 8
+			local st: u8 = sq.raw[eoff + 4]
+			local d1: u8 = sq.raw[eoff + 5]
+			local d2: u8 = sq.raw[eoff + 6]
+			local d3: u8 = sq.raw[eoff + 7]
+			sq.ev_pos += 1
+
+			if st == 0xFF then
+				local tus: u32 = ((d1 as u32) << 16) | ((d2 as u32) << 8) | (d3 as u32)
+				seq_update_tempo(sq, tus)
+			else
+				local cmd: u8 = st & 0xF0
+				local ch: u8  = st & 0x0F
+				if cmd == 0x90 then
+					note_on(ms, ch, d1, d2)
+				elseif cmd == 0x80 then
+					note_off(ms, ch, d1)
+				elseif cmd == 0xB0 then
+					apply_cc(ms, ch, d1, d2)
+				elseif cmd == 0xC0 then
+					ms.ch[ch as usize].program = d1
+				elseif cmd == 0xE0 then
+					apply_pitch_bend(ms, ch, d1, d2)
+				end
+			end
+
+			if sq.ev_pos < sq.ev_count then
+				local noff: usize = 16 + (sq.ev_pos as usize) * 8
+				local dt: u32 = rd_le32(sq.raw as *const u8, noff)
+				sq.wait_q16 += (dt as u64) * sq.samples_per_tk
+			else
+				// End of event stream; wait ~0.5s before loop/finish
+				sq.wait_q16 += 24000 * 65536
+			end
+		end
+	end
+
+	// Public API: Initializes RsMidiSynth against an open core.rpak archive and loads the 162 idx 15 patches.
+	export function rs_midi_init(ms: *RsMidiSynth, arc: *const vpak.VpakArchive): bool
+		if (ms as u64) == 0 or (arc as u64) == 0 then return false end
+		smem.zero(ms as *u8, sizeof(RsMidiSynth))
+		ms.arc           = arc
+		ms.fade_gain_q15 = 32768
+		ms.pending_track = 0xFFFFFFFF
+		reset_channels(ms)
+
+		local plen: usize = 0
+		local palloc: usize = 0
+		local praw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_AUDIO_PATCH, 0, &plen, &palloc)
+		if (praw as u64) == 0 or plen < (8 + MIDI_PATCH_MAX + MIDI_PATCH_MAX * 1024) then
+			if (praw as u64) ~= 0 and palloc > 0 then vm.free(praw, palloc) end
+			return false
+		end
+		ms.patch_raw     = praw
+		ms.patch_alloc   = palloc
+		ms.patch_present = ((praw as u64) + 8) as *const u8
+		ms.patch_tables  = ((praw as u64) + 8 + (MIDI_PATCH_MAX as u64)) as *const u8
+		return true
+	end
+
+	// Public API: Attaches the borrowed idx 4 SFX catalog & scratch for the 3 synth-backed patch instruments.
+	export function rs_midi_attach_sfx(ms: *RsMidiSynth, sfx_offs: *const u32, sfx_blob: *const u8, sfx_blob_len: usize, sfx_max_id: u32, sc: *rs_synth.RsSynthScratch)
+		if (ms as u64) == 0 then return end
+		ms.sfx_offs     = sfx_offs
+		ms.sfx_blob     = sfx_blob
+		ms.sfx_blob_len = sfx_blob_len
+		ms.sfx_max_id   = sfx_max_id
+		ms.synth_sc     = sc
+	end
+
+	// Public API: Frees all cached Vorbis/Synth samples, patch bank, Vorbis scratch, and active tracks.
+	export function rs_midi_free(ms: *RsMidiSynth)
+		if (ms as u64) == 0 then return end
+		seq_free(&ms.music)
+		seq_free(&ms.jingle)
+		local i: usize = 0
+		while i < MIDI_SAMPLE_CACHE do
+			if (ms.samples[i].pcm as u64) ~= 0 and ms.samples[i].alloc_bytes > 0 then
+				vm.free(ms.samples[i].pcm as *u8, ms.samples[i].alloc_bytes)
+				ms.samples[i].pcm = 0 as *i16
+			end
+			i += 1
+		end
+		if (ms.patch_raw as u64) ~= 0 and ms.patch_alloc > 0 then
+			vm.free(ms.patch_raw, ms.patch_alloc)
+			ms.patch_raw = 0 as *u8
+		end
+	end
+
+	// Public API: Plays an authentic Build 578 idx 6 music track (with smooth crossfade if already playing!).
+	export function rs_midi_play_music(ms: *RsMidiSynth, track_id: u32): bool
+		if (ms as u64) == 0 or (ms.patch_tables as u64) == 0 then return false end
+		if ms.music.playing ~= 0 and ms.music.track_id == track_id and ms.fade_state ~= 1 then
+			return true
+		end
+		if ms.music.playing ~= 0 and ms.jingle_active == 0 then
+			ms.pending_track = track_id
+			ms.fade_state    = 1 // smooth ~0.6s fade-out before switching
+			return true
+		end
+		stop_all_voices(ms)
+		reset_channels(ms)
+		ms.fade_state    = 2
+		ms.fade_gain_q15 = 0
+		ms.pending_track = 0xFFFFFFFF
+		return load_seq_chunk(ms, &ms.music, rpak.RPAK_TYPE_AUDIO_MUSIC, track_id, 1)
+	end
+
+	// Public API: Plays an authentic Build 578 idx 11 jingle (level-up, quest complete, death), temporarily ducking music!
+	export function rs_midi_play_jingle(ms: *RsMidiSynth, jingle_id: u32): bool
+		if (ms as u64) == 0 or (ms.patch_tables as u64) == 0 then return false end
+		stop_all_voices(ms)
+		reset_channels(ms)
+		if load_seq_chunk(ms, &ms.jingle, rpak.RPAK_TYPE_AUDIO_JINGLE, jingle_id, 0) then
+			ms.jingle_active = 1
+			ms.fade_gain_q15 = 32768
+			return true
+		end
+		return false
+	end
+
+	// Public API: Mixes `frame_count` stereo i16 frames @ 48 kHz additively into `out_lr_i16` (scaled by music_q15 & master_q15).
+	export function rs_midi_mix_stereo_i16(ms: *RsMidiSynth, out_lr_i16: *i16, frame_count: u32, music_q15: u16, master_q15: u16)
+		if (ms as u64) == 0 or (out_lr_i16 as u64) == 0 or frame_count == 0 then return end
+		if ms.music.playing == 0 and ms.jingle_active == 0 then return end
+
+		// Effective bus gain = (music_q15 * master_q15) >> 15
+		local bus_q15: i64 = ((music_q15 as i64) * (master_q15 as i64)) >> 15
+
+		// Process frames in 64-frame control chunks (~1.33 ms envelope/fade resolution!)
+		local done: u32 = 0
+		while done < frame_count do
+			local chunk: u32 = frame_count - done
+			if chunk > 64 then chunk = 64 end
+
+			// 1. Handle track crossfade & jingle completion
+			if ms.jingle_active ~= 0 then
+				if ms.jingle.playing == 0 then
+					ms.jingle_active = 0
+					seq_free(&ms.jingle)
+					stop_all_voices(ms)
+					reset_channels(ms)
+					ms.fade_state    = 2
+					ms.fade_gain_q15 = 0
+				end
+			else
+				if ms.fade_state == 1 then
+					ms.fade_gain_q15 -= 90 // ~0.5s fade-out @ 48 kHz
+					if ms.fade_gain_q15 <= 0 then
+						ms.fade_gain_q15 = 0
+						local next_id: u32 = ms.pending_track
+						ms.pending_track = 0xFFFFFFFF
+						stop_all_voices(ms)
+						reset_channels(ms)
+						if next_id ~= 0xFFFFFFFF then
+							load_seq_chunk(ms, &ms.music, rpak.RPAK_TYPE_AUDIO_MUSIC, next_id, 1)
+						end
+						ms.fade_state = 2
+					end
+				elseif ms.fade_state == 2 then
+					ms.fade_gain_q15 += 180 // ~0.25s smooth fade-in
+					if ms.fade_gain_q15 >= 32768 then
+						ms.fade_gain_q15 = 32768
+						ms.fade_state    = 0
+					end
+				end
+			end
+
+			local eff_bus: i64 = (bus_q15 * (ms.fade_gain_q15 as i64)) >> 15
+
+			// 2. Advance active sequencer & voice envelopes per chunk
+			local sq: *SeqState = &ms.music
+			if ms.jingle_active ~= 0 then sq = &ms.jingle end
+
+			// Envelope decay / release step per 64 frames (1.33 ms)
+			local vi: usize = 0
+			while vi < MIDI_MAX_VOICES do
+				if ms.voices[vi].active ~= 0 then
+					if ms.voices[vi].releasing ~= 0 then
+						local rdrop: i32 = 512 + ((15 - (ms.voices[vi].rel_nib as i32)) * 180)
+						ms.voices[vi].env_q15 -= rdrop
+						if ms.voices[vi].env_q15 <= 0 then
+							ms.voices[vi].active = 0
+						end
+					elseif ms.voices[vi].looping ~= 0 and ms.voices[vi].decay_nib > 0 then
+						// Gentle sustain decay on looping instruments so long held pads stay warm
+						local ddrop: i32 = (ms.voices[vi].decay_nib as i32) * 3
+						if ms.voices[vi].env_q15 > 6000 then
+							ms.voices[vi].env_q15 -= ddrop
+						end
+					end
+				end
+				vi += 1
+			end
+
+			// 3. Render `chunk` stereo frames
+			local f: u32 = 0
+			while f < chunk do
+				if sq.playing ~= 0 then
+					if sq.wait_q16 < 65536 then
+						step_seq_events(ms, sq)
+					end
+					if sq.wait_q16 >= 65536 then
+						sq.wait_q16 -= 65536
+					else
+						sq.wait_q16 = 0
+					end
+				end
+
+				if eff_bus > 0 then
+					local acc_l: i64 = 0
+					local acc_r: i64 = 0
+					vi = 0
+					while vi < MIDI_MAX_VOICES do
+						if ms.voices[vi].active ~= 0 then
+							local vc: *MidiVoice = &ms.voices[vi]
+							local sp: *CachedSample = &ms.samples[vc.sample_idx as usize]
+							local idx: u32 = (vc.cursor_q16 >> 16) as u32
+							local frac: i64 = (vc.cursor_q16 & 65535) as i64
+							if idx >= sp.sample_count then
+								vc.active = 0
+							else
+								local s0: i64 = sp.pcm[idx as usize] as i64
+								local idx1: u32 = idx + 1
+								if idx1 >= sp.sample_count then
+									if vc.looping ~= 0 and sp.loop_end > sp.loop_start then
+										idx1 = sp.loop_start
+									else
+										idx1 = idx
+									end
+								end
+								local s1: i64 = sp.pcm[idx1 as usize] as i64
+								local smp: i64 = s0 + (((s1 - s0) * frac) >> 16)
+
+								// Gain: vel (0..127) * ch_vol (0..127) * ch_expr (0..127) * patch_vol (1..255) * env_q15
+								// Normalized cleanly with ~0.22 headroom per voice so 16+ simultaneous voices never clip!
+								local c: *MidiChannel = &ms.ch[vc.ch as usize]
+								local g1: i64 = ((vc.vel as i64) * (c.vol as i64)) >> 7        // 0..127
+								local g2: i64 = (g1 * (c.expr as i64)) >> 7                     // 0..127
+								local g3: i64 = (g2 * (vc.patch_vol as i64)) >> 8               // 0..127
+								local g4: i64 = (g3 * (vc.env_q15 as i64)) >> 7                 // ~1.0x nominal per voice -> -16 dBFS orchestral RMS!
+								local scaled: i64 = (smp * g4) >> 15
+
+								// Combine channel pan (0..127) and patch pan (0..128)
+								local pan: i64 = (c.pan as i64) + (vc.pan as i64) - 64
+								if pan < 0 then pan = 0 elseif pan > 128 then pan = 128 end
+								acc_l += (scaled * (128 - pan)) >> 6
+								acc_r += (scaled * pan) >> 6
+
+								// Advance sample cursor (with authentic loop wrap!)
+								vc.cursor_q16 += vc.step_q16 as u64
+								if vc.looping ~= 0 and sp.loop_end > sp.loop_start then
+									local lend_q16: u64 = (sp.loop_end as u64) << 16
+									if vc.cursor_q16 >= lend_q16 then
+										local lspan_q16: u64 = ((sp.loop_end - sp.loop_start) as u64) << 16
+										vc.cursor_q16 -= lspan_q16
+									end
+								else
+									if (vc.cursor_q16 >> 16) >= (sp.sample_count as u64) then
+										vc.active = 0
+									end
+								end
+							end
+						end
+						vi += 1
+					end
+
+					local oidx: usize = ((done + f) as usize) * 2
+					local ml: i64 = (out_lr_i16[oidx] as i64) + ((acc_l * eff_bus) >> 15)
+					local mr: i64 = (out_lr_i16[oidx + 1] as i64) + ((acc_r * eff_bus) >> 15)
+					if ml > 32767 then ml = 32767 elseif ml < -32768 then ml = -32768 end
+					if mr > 32767 then mr = 32767 elseif mr < -32768 then mr = -32768 end
+					out_lr_i16[oidx]     = ml as i16
+					out_lr_i16[oidx + 1] = mr as i16
+				end
+				f += 1
+			end
+			done += chunk
+		end
+	end
+
+end

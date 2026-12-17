@@ -36,6 +36,7 @@ import "build/gen/net/proto.hydro.asm" as proto
 import "build/gen/client/net_client.hydro.asm" as netc
 import "build/gen/client/walk_pred.hydro.asm" as wpred
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/audio_bank.hydro.asm" as abank
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/client/cache_assets.hydro.asm" as assets
@@ -5583,6 +5584,109 @@ region text
         audio_mod.audio_host_unlock_track(audio_host, tid)
     end
 
+    function audio_spell_sfx_id(spell_or_proj: u32): u32
+        // 1..32 Modern spells (Wind=1/5/9/13, Water=2/6/10/14, Earth=3/7/11/15, Fire=4/8/12/16), 100..109 Ranged
+        if spell_or_proj >= 106 and spell_or_proj <= 109 then return abank.SFX_CROSSBOW_SHOOT end
+        if spell_or_proj >= 100 and spell_or_proj <= 105 then return abank.SFX_BOW_SHOOT end
+        local elem: u32 = (spell_or_proj - 1) & 3
+        if elem == 0 then return abank.SFX_WIND_CAST
+        elseif elem == 1 then return abank.SFX_WATER_CAST
+        elseif elem == 2 then return abank.SFX_EARTH_CAST
+        else return abank.SFX_FIRE_CAST
+        end
+    end
+
+    function audio_play_attack_sfx(ah: *audio_mod.AudioHost, bk: *abank.AudioBank, anim_slot: u8)
+        if (ah as u64) == 0 or (bk as u64) == 0 then return end
+        local sid: u32 = abank.SFX_SWORD_SLASH
+        local s: u32 = anim_slot as u32
+        if s == vpak_scene.VPAK_ANIM_ATK_PUNCH then sid = abank.SFX_PUNCH
+        elseif s == vpak_scene.VPAK_ANIM_ATK_BOW then sid = abank.SFX_BOW_SHOOT
+        elseif s == vpak_scene.VPAK_ANIM_ATK_CROSSBOW then sid = abank.SFX_CROSSBOW_SHOOT
+        elseif s == vpak_scene.VPAK_ANIM_ATK_STAB then sid = abank.SFX_DAGGER_STAB
+        elseif s == vpak_scene.VPAK_ANIM_PLAYER_CAST then return // cast SFX played on projectile/spell trigger
+        end
+        local _v: i32 = abank.audio_bank_play_sfx(ah, bk, sid, 0)
+    end
+
+    function audio_play_hit_sfx(ah: *audio_mod.AudioHost, bk: *abank.AudioBank, nc: *const netc.NetClient, hx: f32, hz: f32)
+        if (ah as u64) == 0 or (bk as u64) == 0 or (nc as u64) == 0 then return end
+        local sid: u32 = abank.SFX_SWORD_SLASH
+        if nc.hitsplat_kind == 0 then
+            sid = abank.SFX_PLAYER_HURT
+        elseif nc.hitsplat_dmg == 0 then
+            sid = abank.SFX_MAGIC_SPLASH
+        else
+            local ni: usize = nc.hitsplat_npc as usize
+            if ni < netc.MAX_NET_NPCS and nc.npcs[ni].active ~= 0 then
+                local ntype: u32 = nc.npcs[ni].npc_type as u32
+                if ntype == 100 or ntype == 101 or ntype == 102 or ntype == 4261 or ntype == 4262 then
+                    sid = abank.SFX_GOBLIN_HIT
+                elseif ntype == 81 or ntype == 397 or ntype == 1767 then
+                    sid = abank.SFX_COW_HIT
+                elseif ntype == 41 or ntype == 1017 then
+                    sid = abank.SFX_CHICKEN_HIT
+                end
+            end
+        end
+        if hx >= 0.0 and hx <= 64.0 and hz >= 0.0 and hz <= 64.0 then
+            local _v: i32 = abank.audio_bank_play_sfx_spatial(ah, bk, sid, hx as i32, hz as i32)
+        else
+            local _v2: i32 = abank.audio_bank_play_sfx(ah, bk, sid, 0)
+        end
+    end
+
+    function audio_play_levelup_jingle(bk: *abank.AudioBank, skill_id: u8, new_lvl: u8)
+        if (bk as u64) == 0 then return end
+        if new_lvl >= 99 then
+            local _j99: bool = abank.audio_bank_play_jingle(bk, abank.JINGLE_LEVEL_99)
+            return
+        end
+        local jid: u32 = abank.JINGLE_LVL_ATTACK
+        match skill_id
+        when 0  then jid = abank.JINGLE_LVL_ATTACK
+        when 1  then jid = abank.JINGLE_LVL_DEFENCE
+        when 2  then jid = abank.JINGLE_LVL_STRENGTH
+        when 4  then jid = abank.JINGLE_LVL_RANGED
+        when 5  then jid = abank.JINGLE_LVL_PRAYER
+        when 6  then jid = abank.JINGLE_LVL_MAGIC
+        when 8  then jid = abank.JINGLE_LVL_WOODCUTTING
+        when 14 then jid = abank.JINGLE_LVL_MINING
+        else jid = abank.JINGLE_LVL_ATTACK
+        end
+        local _j: bool = abank.audio_bank_play_jingle(bk, jid)
+    end
+
+    function audio_client_frame(ah: *audio_mod.AudioHost, bk: *abank.AudioBank, ui_st: *const uiviews.UiState, mode_rid: u32, px: f32, pz: f32)
+        if (ah as u64) == 0 then return end
+        local login_active: u32 = mode_rid >> 24
+        local region_id: u32    = mode_rid & 0xFFFF
+        if ui_st.music_muted ~= 0 then
+            ah.mixer.master_q15 = 0
+        else
+            local vstep: u32 = 4 - (((ui_st.ui_flags >> 1) & 3) as u32)
+            ah.mixer.master_q15 = ((vstep * 8191) as u16)
+        end
+        if px >= 0.0 and px <= 64.0 and pz >= 0.0 and pz <= 64.0 then
+            mixer_mod.mixer_set_listener(&ah.mixer, px as i32, pz as i32)
+        end
+        if (bk as u64) ~= 0 and bk.ready ~= 0 then
+            if login_active ~= 0 then
+                if bk.cur_track_id ~= abank.TRACK_SCAPE_MAIN_2009 then
+                    local _sm: bool = abank.audio_bank_play_music(ah, bk, abank.TRACK_SCAPE_MAIN_2009, false)
+                end
+            else
+                if bk.cur_track_id == abank.TRACK_SCAPE_MAIN_2009 and bk.manual_track == 0 then
+                    bk.cur_region_id = 0xFFFFFFFF
+                end
+                abank.audio_bank_on_region(ah, bk, region_id)
+            end
+            abank.audio_bank_pump_frame(ah, bk)
+        else
+            audio_mod.audio_host_pump_frame(ah)
+        end
+    end
+
     function snap_region_pred_xy(nc: *const netc.NetClient, walk_pred: *wpred.WalkPredState, bfs_ptr: *pathfind.BfsScratch, out_xy: *f32)
         if nc ~= (0 as *const netc.NetClient) and nc.local_player.active ~= 0 then
             out_xy[0] = (nc.local_player.curr_x as f32) + 0.5
@@ -5862,15 +5966,25 @@ region text
         end
     end
 
-    function handle_item_feedback_act(ui_act: u32, anim_ctrl: *PlayerAnimCtrl, now_ns: u64, chat_log: *examine_mod.ChatLog)
+    function handle_item_feedback_act(ui_act: u32, anim_ctrl: *PlayerAnimCtrl, now_ns: u64, chat_log: *examine_mod.ChatLog, ah: *audio_mod.AudioHost, bk: *abank.AudioBank)
         local kind: u8 = ((ui_act >> 8) & 0xFF) as u8
         local iid: u32 = (ui_act >> 16) & 0xFFFF
         if kind == 1 then
             if iid == 526 or iid == 536 then
                 trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_EMOTE_BOW, 1500, now_ns)
-            elseif iid == 1511 then
+                local _s0: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_BURY_BONES, 0)
+            elseif iid == 1511 or iid == 590 then
                 trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
+                local _s1: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_FM_TINDER, 0)
+            elseif (iid >= 2428 and iid <= 2450) or (iid >= 113 and iid <= 185) then
+                local _s2: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_DRINK_POTION, 0)
+            else
+                local _s3: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_EAT_FOOD, 0)
             end
+        elseif kind == 2 then
+            local _s4: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_DROP_ITEM, 0)
+        elseif kind == 3 then
+            local _s5: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_PICKUP_ITEM, 0)
         end
         if chat_log ~= (0 as *examine_mod.ChatLog) then
             local fb_buf: [96]u8
@@ -6531,18 +6645,19 @@ region text
         return uiviews.ui_click_stone_tab(hud, active_tab, ev_xy, nc, ui_st)
     end
 
-    function handle_legacy_skill_loc_click(nc: *netc.NetClient, chunk: *const terr_mod.TerrainChunk, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, meta_pk: u64)
+    function handle_legacy_skill_loc_click(nc: *netc.NetClient, chunk: *const terr_mod.TerrainChunk, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, bk: *abank.AudioBank, meta_pk: u64)
         local peid: u32 = (meta_pk & 0xFFFFFFFF) as u32
         local chunk_is_rs578: u8 = ((meta_pk >> 32) & 0xFF) as u8
         local is_online_ready: bool = ((meta_pk >> 40) & 1) ~= 0
         local skill_id: u32 = 0
         local burst_id: u8 = 0
+        local sfx_id: u32 = abank.SFX_WC_CHOP
         if peid >= 200 and peid <= 203 then
-            skill_id = 1; burst_id = vfx.VFX_BURST_WOOD
+            skill_id = 1; burst_id = vfx.VFX_BURST_WOOD; sfx_id = abank.SFX_WC_CHOP
         elseif peid >= 220 and peid <= 222 then
-            skill_id = 2; burst_id = vfx.VFX_BURST_ORE
+            skill_id = 2; burst_id = vfx.VFX_BURST_ORE; sfx_id = abank.SFX_MINE_CLINK
         elseif peid == 241 then
-            skill_id = 4; burst_id = vfx.VFX_BURST_FIRE
+            skill_id = 4; burst_id = vfx.VFX_BURST_FIRE; sfx_id = abank.SFX_COOK_SIZZLE
         else
             return
         end
@@ -6554,9 +6669,7 @@ region text
         if vfx_st ~= nil then
             vfx.vfx_spawn_burst(vfx_st, burst_id, &bpos, ostime.clock_monotonic_ns())
         end
-        if audio_host ~= (0 as *audio_mod.AudioHost) and sfx_tone ~= (0 as *const i16) then
-            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
-        end
+        local _sv: i32 = abank.audio_bank_play_sfx_spatial(audio_host, bk, sfx_id, bpos.x as i32, bpos.z as i32)
     end
 
     function apply_minimap_orb_action(mm_act: i32, nc: *netc.NetClient, ui_st: *uiviews.UiState, walk_pred: *wpred.WalkPredState, chat_log: *examine_mod.ChatLog, run_mode: u8)
@@ -6705,7 +6818,7 @@ region text
         end
     end
 
-    function drain_net_proj_events(nc: *netc.NetClient, vfx_st: *vfx.VfxState, anim_ctrl: *PlayerAnimCtrl, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, now_ns: u64)
+    function drain_net_proj_events(nc: *netc.NetClient, vfx_st: *vfx.VfxState, anim_ctrl: *PlayerAnimCtrl, audio_host: *audio_mod.AudioHost, bk: *abank.AudioBank, now_ns: u64)
         local pev: netc.NetProjEvent
         while netc.net_client_pop_proj(nc, &pev) do
             local src_pk: u32 = (pev.src_x as u32) | ((pev.src_y as u32) << 16)
@@ -6722,10 +6835,9 @@ region text
                     trigger_player_oneshot(anim_ctrl, rslot, 1160, now_ns)
                 end
             end
-            if audio_host ~= (0 as *audio_mod.AudioHost) and sfx_tone ~= (0 as *const i16) then
-                if pev.src_x <= 64 and pev.src_y <= 64 then
-                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, pev.src_x as i32, pev.src_y as i32)
-                end
+            if pev.src_x <= 64 and pev.src_y <= 64 then
+                local sid: u32 = audio_spell_sfx_id(pev.proj_kind as u32)
+                local _sv: i32 = abank.audio_bank_play_sfx_spatial(audio_host, bk, sid, pev.src_x as i32, pev.src_y as i32)
             end
         end
     end
@@ -7043,6 +7155,16 @@ region text
             trigger_player_oneshot(pa, vpak_scene.VPAK_ANIM_EMOTE_DANCE, 4080, now_ns)
             if chat_log ~= (0 as *examine_mod.ChatLog) then examine_mod.chat_log_push(chat_log, "You shred an epic Air Guitar solo!", 0xFF103070) end
         else
+        end
+    end
+
+    function handle_ui_audio_act(ui_act: u32, ah: *audio_mod.AudioHost, bk: *abank.AudioBank)
+        local kind: u32 = ui_act & 0xFF
+        local arg: u32 = (ui_act >> 8) & 0xFF
+        local _ck: i32 = abank.audio_bank_play_sfx(ah, bk, abank.SFX_UI_CLICK, 0)
+        if kind == uiviews.UI_ACT_PLAY_TRACK then
+            local tid: u32 = abank.audio_ui_preset_track_id(arg)
+            local _pm: bool = abank.audio_bank_play_music(ah, bk, tid, true)
         end
     end
 
@@ -7606,7 +7728,7 @@ region text
         end
     end
 
-    function handle_spell_vfx_cast(nc: *const netc.NetClient, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, meta_pk: u64, now_ns: u64)
+    function handle_spell_vfx_cast(nc: *const netc.NetClient, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, bk: *abank.AudioBank, meta_pk: u64, now_ns: u64)
         local player_x: f32 = ((meta_pk & 0xFFFF) as u32) as f32 * 0.00390625
         local player_z: f32 = (((meta_pk >> 16) & 0xFFFF) as u32) as f32 * 0.00390625
         local spell_id: u16 = ((meta_pk >> 32) & 0xFFFF) as u16
@@ -7647,8 +7769,11 @@ region text
                 vfx.vfx_spawn_spell(vfx_st, spell_id, vfx.vfx_pack_xz(player_x, player_z), vfx.vfx_pack_xz(gx, gz), now_ns)
             end
             if audio_host ~= (0 as *audio_mod.AudioHost) and muted == 0 then
+                local sid: u32 = audio_spell_sfx_id(spell_id as u32)
                 if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
-                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, player_x as i32, player_z as i32)
+                    local _sv: i32 = abank.audio_bank_play_sfx_spatial(audio_host, bk, sid, player_x as i32, player_z as i32)
+                else
+                    local _sv2: i32 = abank.audio_bank_play_sfx(audio_host, bk, sid, 0)
                 end
             end
         end
@@ -8176,19 +8301,28 @@ region text
 
         local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
         local audio_host: *audio_mod.AudioHost = 0 as *audio_mod.AudioHost
-        local sfx_tone: *i16 = 0 as *i16
+        local audio_bank_mem: *u8 = 0 as *u8
+        local audio_bank: *abank.AudioBank = 0 as *abank.AudioBank
         if (audio_mem as u64) ~= 0 then
             audio_host = audio_mem as *audio_mod.AudioHost
-            sfx_tone = ((audio_mem as u64) + 4096) as *i16
-            synth_sfx_tone(sfx_tone, 256)
             if audio_mod.audio_host_open(audio_host, false) then
-                audio_mod.audio_host_unlock_track(audio_host, 16) // Scape Main (2009)
-                audio_mod.audio_host_unlock_track(audio_host, 76) // Lumbridge: Harmony
+                audio_mod.audio_host_unlock_track(audio_host, abank.TRACK_SCAPE_MAIN_2009)
+                audio_mod.audio_host_unlock_track(audio_host, abank.TRACK_HARMONY)
+                if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                    audio_bank_mem = vm.alloc_rw(abank.AUDIO_BANK_BYTES)
+                    if (audio_bank_mem as u64) ~= 0 then
+                        audio_bank = (audio_bank_mem as u64) as *abank.AudioBank
+                        if not abank.audio_bank_init(audio_bank, &vsc.arc as *const vpak.VpakArchive) then
+                            vm.free(audio_bank_mem, abank.AUDIO_BANK_BYTES)
+                            audio_bank_mem = 0 as *u8
+                            audio_bank = 0 as *abank.AudioBank
+                        end
+                    end
+                end
             else
                 vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
                 audio_mem = nil
                 audio_host = 0 as *audio_mod.AudioHost
-                sfx_tone = 0 as *i16
             end
         end
 
@@ -8286,12 +8420,11 @@ region text
                     end
                 end
                 drain_net_events(nc, &net_drain)
-                local proj_sfx: *const i16 = sfx_tone as *const i16
-                if ui_st.music_muted ~= 0 then proj_sfx = 0 as *const i16 end
-                drain_net_proj_events(nc, vfx_st, &anim_ctrl, audio_host, proj_sfx, now_ns)
+                drain_net_proj_events(nc, vfx_st, &anim_ctrl, audio_host, audio_bank, now_ns)
                 if nc.local_atk_seq ~= last_local_atk_seq then
                     last_local_atk_seq = nc.local_atk_seq
                     trigger_local_attack_anim(&anim_ctrl, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, now_ns)
+                    audio_play_attack_sfx(audio_host, audio_bank, anim_ctrl.oneshot_slot)
                 end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
@@ -8307,11 +8440,7 @@ region text
                         hpos.z = hz
                         vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_HIT, &hpos, now_ns)
                     end
-                    if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                        if hx >= 0.0 and hx <= 64.0 and hz >= 0.0 and hz <= 64.0 then
-                            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, hx as i32, hz as i32)
-                        end
-                    end
+                    audio_play_hit_sfx(audio_host, audio_bank, nc as *const netc.NetClient, hx, hz)
                 end
                 if nc.level_up_seq ~= last_level_up_seq then
                     last_level_up_seq = nc.level_up_seq
@@ -8322,9 +8451,7 @@ region text
                         lpos.z = player_z
                         vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_LEVELUP, &lpos, now_ns)
                     end
-                    if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                        mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, player_x as i32, player_z as i32)
-                    end
+                    audio_play_levelup_jingle(audio_bank, nc.level_up_skill, nc.level_up_lvl)
                 end
             end
 
@@ -8673,16 +8800,17 @@ region text
                                 elseif ui_act == uiviews.UI_ACT_EMOTE then
                                     trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
                                 elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
-                                    handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
+                                    handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log, audio_host, audio_bank)
                                 elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
                                     handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
+                                    handle_ui_audio_act(ui_act, audio_host, audio_bank)
                                     apply_social_ui_prompt(ui_act, &chat_in, nc as *const netc.NetClient)
                                 elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
                                     local spell_id: u16 = (ui_act >> 8) as u16
                                     local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64
                                     local pz_q8: u64 = (((player_z * 256.0) as u32) & 0xFFFF) as u64
                                     local meta_pk: u64 = px_q8 | (pz_q8 << 16) | ((spell_id as u64) << 32) | ((ui_st.music_muted as u64) << 48)
-                                    handle_spell_vfx_cast(nc as *const netc.NetClient, vfx_st, audio_host, sfx_tone as *const i16, meta_pk, now_ns)
+                                    handle_spell_vfx_cast(nc as *const netc.NetClient, vfx_st, audio_host, audio_bank, meta_pk, now_ns)
                                 end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
@@ -8762,12 +8890,10 @@ region text
                                                 hud_state.world_map.open = 0
                                             end
                                         else
-                                            local leg_sfx: *const i16 = sfx_tone as *const i16
-                                            if ui_st.music_muted ~= 0 then leg_sfx = 0 as *const i16 end
                                             local leg_on: u64 = 0
                                             if is_online_ready then leg_on = 1 end
                                             local leg_pk: u64 = (peid as u64) | ((chunk_is_rs578 as u64) << 32) | (leg_on << 40)
-                                            handle_legacy_skill_loc_click(nc, chunk as *const terr_mod.TerrainChunk, vfx_st, audio_host, leg_sfx, leg_pk)
+                                            handle_legacy_skill_loc_click(nc, chunk as *const terr_mod.TerrainChunk, vfx_st, audio_host, audio_bank, leg_pk)
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         local ntype_l: u16 = find_online_npc_type(nc as *const netc.NetClient, peid)
@@ -8963,18 +9089,8 @@ region text
                 present_client_frame(&window, &rt, &pbuf, bank as *const assets.Rs578AssetBank)
             end
 
-            if audio_host ~= (0 as *audio_mod.AudioHost) then
-                if ui_st.music_muted ~= 0 then
-                    audio_host.mixer.master_q15 = 0
-                else
-                    local vstep: u32 = 4 - (((ui_st.ui_flags >> 1) & 3) as u32)
-                    audio_host.mixer.master_q15 = ((vstep * 8191) as u16)
-                end
-                if player_x >= 0.0 and player_x <= 64.0 and player_z >= 0.0 and player_z <= 64.0 then
-                    mixer_mod.mixer_set_listener(&audio_host.mixer, player_x as i32, player_z as i32)
-                end
-                audio_mod.audio_host_pump_frame(audio_host)
-            end
+            local cur_rid_a: u32 = (((chunk.region_x as u32) << 8) | (chunk.region_y as u32)) | ((login_st.active as u32) << 24)
+            audio_client_frame(audio_host, audio_bank, &ui_st as *const uiviews.UiState, cur_rid_a, player_x, player_z)
 
             tick = tick + 1
             local frame_end_ns: u64 = ostime.clock_monotonic_ns()
@@ -8987,6 +9103,10 @@ region text
         end
 
         talk_head_free(&talk_head)
+        if audio_bank ~= (0 as *abank.AudioBank) then
+            abank.audio_bank_free(audio_bank)
+            vm.free(audio_bank_mem, abank.AUDIO_BANK_BYTES)
+        end
         if bfs_mem ~= (0 as *u8) then
             vm.free(bfs_mem, 32768)
         end

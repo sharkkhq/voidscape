@@ -68,7 +68,7 @@ end
 const assert(sizeof(BfBoxDesc) == 36)
 
 // One baked contiguous [far | mid | micro] vertex range inside BfRegionCache.static_slab
-struct BfStaticBucket
+export struct BfStaticBucket
 	first_vert:   u32
 	vert_count:   u32
 	far_verts:    u32 // prefix [0..far_verts) with world area >= 0.025 tile^2 (~11.5% verts -> 6x distant speedup!)
@@ -119,7 +119,7 @@ const assert(sizeof(BfRegionCache) <= BF_REGION_CACHE_ALLOC_BYTES)
 export const BF_CHUNK_POOL_SLOTS: usize = 12
 const BF_MISSING_RING_CAP: usize = 32
 
-struct BfChunkPoolSlot
+export struct BfChunkPoolSlot
 	rc:              BfRegionCache
 	chunk:           *terr_mod.TerrainChunk
 	seam:            *terr_mod.TerrainSeamApron

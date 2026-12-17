@@ -1,0 +1,273 @@
+// tools/idx14_adpcm.hydro — Standalone Sapphire Build 578 `idx 14` Vorbis I -> 4-bit IMA-ADPCM Transcoder
+// Uses Sapphire's freestanding `std/audio/vorbis.asm` to decode Jagex Build 578 `idx 14` Vorbis samples
+// (reading gid=0 setup header + sample N from stdin/files) and encodes high-quality 4-bit IMA-ADPCM (`IADP`).
+// Usage: idx14-adpcm <gid0_raw_path> <in_sample_raw_path> <out_iadp_path>
+
+import "std/os/fs.asm" as osfs
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "std/audio/vorbis.asm" as vorbis
+
+region text
+
+	function rd_be32(p: *const u8, off: usize): u32
+		return ((p[off] as u32) << 24) | ((p[off + 1] as u32) << 16) | ((p[off + 2] as u32) << 8) | (p[off + 3] as u32)
+	end
+
+	function wr_le32(p: *u8, off: usize, v: u32)
+		p[off]     = (v & 0xFF) as u8
+		p[off + 1] = ((v >> 8) & 0xFF) as u8
+		p[off + 2] = ((v >> 16) & 0xFF) as u8
+		p[off + 3] = ((v >> 24) & 0xFF) as u8
+	end
+
+	function ima_step(idx: i32): i32
+		match idx
+		when 0 then return 7      when 1 then return 8      when 2 then return 9      when 3 then return 10
+		when 4 then return 11     when 5 then return 12     when 6 then return 13     when 7 then return 14
+		when 8 then return 16     when 9 then return 17     when 10 then return 19    when 11 then return 21
+		when 12 then return 23    when 13 then return 25    when 14 then return 28    when 15 then return 31
+		when 16 then return 34    when 17 then return 37    when 18 then return 41    when 19 then return 45
+		when 20 then return 50    when 21 then return 55    when 22 then return 60    when 23 then return 66
+		when 24 then return 73    when 25 then return 80    when 26 then return 88    when 27 then return 97
+		when 28 then return 107   when 29 then return 118   when 30 then return 130   when 31 then return 143
+		when 32 then return 157   when 33 then return 173   when 34 then return 190   when 35 then return 209
+		when 36 then return 230   when 37 then return 253   when 38 then return 279   when 39 then return 307
+		when 40 then return 337   when 41 then return 371   when 42 then return 408   when 43 then return 449
+		when 44 then return 494   when 45 then return 544   when 46 then return 598   when 47 then return 658
+		when 48 then return 724   when 49 then return 796   when 50 then return 876   when 51 then return 963
+		when 52 then return 1060  when 53 then return 1166  when 54 then return 1282  when 55 then return 1411
+		when 56 then return 1552  when 57 then return 1707  when 58 then return 1878  when 59 then return 2066
+		when 60 then return 2272  when 61 then return 2499  when 62 then return 2749  when 63 then return 3024
+		when 64 then return 3327  when 65 then return 3660  when 66 then return 4026  when 67 then return 4428
+		when 68 then return 4871  when 69 then return 5358  when 70 then return 5894  when 71 then return 6484
+		when 72 then return 7132  when 73 then return 7845  when 74 then return 8630  when 75 then return 9493
+		when 76 then return 10442 when 77 then return 11487 when 78 then return 12635 when 79 then return 13899
+		when 80 then return 15289 when 81 then return 16818 when 82 then return 18500 when 83 then return 20350
+		when 84 then return 22385 when 85 then return 24623 when 86 then return 27086 when 87 then return 29794
+		else return 32767
+		end
+	end
+
+	function ima_idx_adj(nib: i32): i32
+		local m: i32 = nib & 7
+		if m < 4 then return -1
+		elseif m == 4 then return 2
+		elseif m == 5 then return 4
+		elseif m == 6 then return 6
+		else return 8
+		end
+	end
+
+	function read_entire_file(path: *const u8, out_len: *usize, out_alloc: *usize): *u8
+		local sz: i64 = osfs.file_size(path)
+		if sz <= 0 or sz > 67108864 then
+			return 0 as *u8
+		end
+		local alloc_b: usize = ((sz as usize) + 4095) & (~4095 as usize)
+		local buf: *u8 = vm.alloc_rw(alloc_b)
+		if (buf as u64) == 0 then
+			return 0 as *u8
+		end
+		local got: isize = osfs.read_file_buf(path, buf, sz as usize)
+		if got <= 0 then
+			vm.free(buf, alloc_b)
+			return 0 as *u8
+		end
+		out_len[0] = got as usize
+		out_alloc[0] = alloc_b
+		return buf
+	end
+
+	// Batch mode: reads binary pack file `<in_batch.bin>` containing:
+	//   u32 gid0_len, u8[gid0_len], u32 count, followed by `count` entries: (u32 id, u32 raw_len, u8[raw_len])
+	// Writes `<out_batch.bin>` containing:
+	//   u32 count, followed by `count` entries: (u32 id, u32 iadp_len, u8[iadp_len])
+	// Each `iadp` blob is 24-byte header + ((sc + 1) / 2) bytes of 4-bit IMA-ADPCM:
+	//   [0..4]  magic = 0x50444149 ("IADP")
+	//   [4..8]  sample_rate (u32 LE)
+	//   [8..12] sample_count (u32 LE)
+	//   [12..16] loop_start (u32 LE)
+	//   [16..20] loop_end (u32 LE)
+	//   [20..22] init_pred (i16 LE)
+	//   [22]     init_idx (u8)
+	//   [23]     reserved (0)
+	export function run_main(argc: i64, argv: **const u8): i64
+		if argc < 3 then
+			osfs.write(2, "usage: idx14-adpcm <in_batch.bin> <out_batch.bin>\n", 50)
+			return 1
+		end
+		local in_len: usize = 0
+		local in_alloc: usize = 0
+		local in_buf: *u8 = read_entire_file(argv[1], &in_len, &in_alloc)
+		if (in_buf as u64) == 0 or in_len < 16 then
+			osfs.write(2, "[FAIL] cannot read input batch\n", 31)
+			return 2
+		end
+
+		local pos: usize = 0
+		local g0_len: usize = ((in_buf[0] as u32) | ((in_buf[1] as u32) << 8) | ((in_buf[2] as u32) << 16) | ((in_buf[3] as u32) << 24)) as usize
+		pos = 4
+		if g0_len < 64 or pos + g0_len + 4 > in_len then return 3 end
+		local g0: *const u8 = ((in_buf as u64) + 4) as *const u8
+		pos += g0_len
+		local cnt: u32 = (in_buf[pos] as u32) | ((in_buf[pos + 1] as u32) << 8) | ((in_buf[pos + 2] as u32) << 16) | ((in_buf[pos + 3] as u32) << 24)
+		pos += 4
+
+		// Initialize shared Vorbis decoder ONCE from gid=0
+		local vsc: *u8 = vm.alloc_rw(vorbis.SCRATCH_BYTES as usize)
+		local vdec_mem: [8]u64
+		local vdec: *vorbis.VorbisDecoder = (&vdec_mem[0] as u64) as *vorbis.VorbisDecoder
+		if vorbis.init(vdec, vsc, vorbis.SCRATCH_BYTES as usize) ~= vorbis.OK then return 4 end
+
+		local id_pkt: [30]u8
+		smem.zero(&id_pkt[0], 30)
+		id_pkt[0] = 1
+		id_pkt[1] = 118; id_pkt[2] = 111; id_pkt[3] = 114; id_pkt[4] = 98; id_pkt[5] = 105; id_pkt[6] = 115
+		id_pkt[11] = 1
+		wr_le32(&id_pkt[0], 12, 22050)
+		id_pkt[28] = g0[0]
+		id_pkt[29] = 1
+
+		local cm_pkt: [16]u8
+		smem.zero(&cm_pkt[0], 16)
+		cm_pkt[0] = 3
+		cm_pkt[1] = 118; cm_pkt[2] = 111; cm_pkt[3] = 114; cm_pkt[4] = 98; cm_pkt[5] = 105; cm_pkt[6] = 115
+		cm_pkt[15] = 1
+
+		local su_len: usize = 7 + (g0_len - 1)
+		local su_alloc: usize = (su_len + 4095) & (~4095 as usize)
+		local su_pkt: *u8 = vm.alloc_rw(su_alloc)
+		su_pkt[0] = 5
+		su_pkt[1] = 118; su_pkt[2] = 111; su_pkt[3] = 114; su_pkt[4] = 98; su_pkt[5] = 105; su_pkt[6] = 115
+		smem.copy(((su_pkt as u64) + 7) as *u8, ((g0 as u64) + 1) as *const u8, g0_len - 1)
+
+		local r1: i64 = vorbis.parse_header(vdec, &id_pkt[0], 30)
+		local r2: i64 = vorbis.parse_header(vdec, &cm_pkt[0], 16)
+		local r3: i64 = vorbis.parse_header(vdec, su_pkt as *const u8, su_len)
+		vm.free(su_pkt, su_alloc)
+		if r1 ~= vorbis.OK or r2 ~= vorbis.OK or r3 ~= vorbis.OK then return 5 end
+
+		local out_fd: i64 = osfs.open_write_trunc(argv[2])
+		if out_fd < 0 then return 6 end
+		local hdr4: [4]u8
+		wr_le32(&hdr4[0], 0, cnt)
+		osfs.write(out_fd, &hdr4[0], 4)
+
+		// Reusable 512 KiB PCM buffer (up to 262,144 samples) + 256 KiB ADPCM output buffer
+		local pcm_buf: *i16 = vm.alloc_rw(524288) as *i16
+		local adp_buf: *u8  = vm.alloc_rw(262144)
+
+		local idx_i: u32 = 0
+		while idx_i < cnt and pos + 8 <= in_len do
+			local gid: u32 = (in_buf[pos] as u32) | ((in_buf[pos + 1] as u32) << 8) | ((in_buf[pos + 2] as u32) << 16) | ((in_buf[pos + 3] as u32) << 24)
+			local rlen: usize = ((in_buf[pos + 4] as u32) | ((in_buf[pos + 5] as u32) << 8) | ((in_buf[pos + 6] as u32) << 16) | ((in_buf[pos + 7] as u32) << 24)) as usize
+			pos += 8
+			if pos + rlen > in_len then break end
+			local raw: *const u8 = ((in_buf as u64) + (pos as u64)) as *const u8
+			pos += rlen
+
+			local iadp_len: usize = 0
+			if rlen >= 24 then
+				local sr: u32     = rd_be32(raw, 0)
+				local sc: u32     = rd_be32(raw, 4)
+				local lstart: u32 = rd_be32(raw, 8)
+				local lend_i: i32 = rd_be32(raw, 12) as i32
+				local npkt: u32   = rd_be32(raw, 16)
+				local lend: u32   = 0
+				if lend_i < 0 then lend = (-lend_i) as u32 else lend = lend_i as u32 end
+
+				vorbis.reset_decoder(vdec)
+				local rpos: usize = 20
+				local written: usize = 0
+				local pi: u32 = 0
+				while pi < npkt and rpos < rlen do
+					local plen: usize = 0
+					while rpos < rlen do
+						local b: u8 = raw[rpos]; rpos += 1
+						plen += b as usize
+						if b ~= 255 then break end
+					end
+					if rpos + plen > rlen then break end
+					if written < 262000 then
+						local dst: *i16 = ((pcm_buf as u64) + (written as u64) * 2) as *i16
+						local pkt_p: *const u8 = ((raw as u64) + (rpos as u64)) as *const u8
+						local got: isize = vorbis.decode_packet_i16(vdec, pkt_p, plen, dst, 262000 - written)
+						if got > 0 then written += got as usize end
+					end
+					rpos += plen
+					pi += 1
+				end
+
+				local final_sc: u32 = sc
+				if (written as u32) < final_sc then final_sc = written as u32 end
+				if lend > final_sc then lend = final_sc end
+				if lstart >= lend then lstart = 0; lend = 0 end
+
+				if final_sc > 0 then
+					// Encode 4-bit IMA-ADPCM into adp_buf[0..]
+					wr_le32(adp_buf, 0, 0x50444149) // "IADP"
+					wr_le32(adp_buf, 4, sr)
+					wr_le32(adp_buf, 8, final_sc)
+					wr_le32(adp_buf, 12, lstart)
+					wr_le32(adp_buf, 16, lend)
+					local pred: i32 = pcm_buf[0] as i32
+					adp_buf[20] = (pred & 0xFF) as u8
+					adp_buf[21] = ((pred >> 8) & 0xFF) as u8
+					adp_buf[22] = 0
+					adp_buf[23] = 0
+					local step_i: i32 = 0
+					local out_p: usize = 24
+					local cur_byte: u8 = 0
+					local si: u32 = 1
+					while si < final_sc do
+						local step: i32 = ima_step(step_i)
+						local diff: i32 = (pcm_buf[si as usize] as i32) - pred
+						local nib: i32 = 0
+						if diff < 0 then nib = 8; diff = -diff end
+						local vpdiff: i32 = step >> 3
+						if diff >= step then nib |= 4; diff -= step; vpdiff += step end
+						step >>= 1
+						if diff >= step then nib |= 2; diff -= step; vpdiff += step end
+						step >>= 1
+						if diff >= step then nib |= 1; vpdiff += step end
+						if (nib & 8) ~= 0 then pred -= vpdiff else pred += vpdiff end
+						if pred > 32767 then pred = 32767 elseif pred < -32768 then pred = -32768 end
+						step_i += ima_idx_adj(nib)
+						if step_i < 0 then step_i = 0 elseif step_i > 88 then step_i = 88 end
+
+						if ((si - 1) & 1) == 0 then
+							cur_byte = (nib & 15) as u8
+						else
+							adp_buf[out_p] = cur_byte | (((nib & 15) as u8) << 4)
+							out_p += 1
+						end
+						si += 1
+					end
+					if ((final_sc - 1) & 1) ~= 0 then
+						adp_buf[out_p] = cur_byte
+						out_p += 1
+					end
+					iadp_len = out_p
+				end
+			end
+
+			local ehdr: [8]u8
+			wr_le32(&ehdr[0], 0, gid)
+			wr_le32(&ehdr[0], 4, iadp_len as u32)
+			osfs.write(out_fd, &ehdr[0], 8)
+			if iadp_len > 0 then
+				osfs.write(out_fd, adp_buf as *const u8, iadp_len)
+			end
+			idx_i += 1
+		end
+
+		osfs.close(out_fd)
+		vm.free(adp_buf, 262144)
+		vm.free(pcm_buf as *u8, 524288)
+		vm.free(vsc, vorbis.SCRATCH_BYTES as usize)
+		vm.free(in_buf, in_alloc)
+		return 0
+	end
+
+end

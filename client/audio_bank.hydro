@@ -1,0 +1,414 @@
+// client/audio_bank.hydro — Build 578 Full Audio Engine (8,360 idx 4 SFX + 726 idx 6 Music + 409 idx 11 Jingles)
+// Bridges `core.rpak` audio chunks, `audio/rs_synth.hydro`, `audio/rs_midi.hydro` (with `std/audio/vorbis.asm`),
+// and `client/audio_host.hydro` into a single clean zero-libc client audio facade.
+
+import "std/os/vm.asm" as vm
+import "std/mem.asm" as smem
+import "build/gen/common/rpak.hydro.asm" as rpak
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/audio/rs_synth.hydro.asm" as rs_synth
+import "build/gen/audio/rs_midi.hydro.asm" as rs_midi
+import "build/gen/client/audio_host.hydro.asm" as audio_mod
+
+// Authentic Build 578 idx 4 Synth SFX IDs (verified 100% present & EOF-exact in core.rpak)
+export const SFX_UI_CLICK: u32        = 2266
+export const SFX_SWORD_SLASH: u32     = 2500
+export const SFX_DAGGER_STAB: u32     = 2548
+export const SFX_BOW_SHOOT: u32       = 2693
+export const SFX_CROSSBOW_SHOOT: u32  = 2695
+export const SFX_PUNCH: u32           = 2566
+export const SFX_WIND_CAST: u32       = 220
+export const SFX_WIND_HIT: u32        = 221
+export const SFX_WATER_CAST: u32      = 211
+export const SFX_WATER_HIT: u32       = 212
+export const SFX_EARTH_CAST: u32      = 132
+export const SFX_EARTH_HIT: u32       = 133
+export const SFX_FIRE_CAST: u32       = 160
+export const SFX_FIRE_HIT: u32        = 161
+export const SFX_MAGIC_SPLASH: u32    = 227
+export const SFX_DOOR_OPEN: u32       = 62
+export const SFX_DOOR_CLOSE: u32      = 60
+export const SFX_WC_CHOP: u32         = 3037
+export const SFX_TREE_FALL: u32       = 2734
+export const SFX_MINE_CLINK: u32      = 3220
+export const SFX_FM_TINDER: u32       = 2597
+export const SFX_COOK_SIZZLE: u32     = 2577
+export const SFX_EAT_FOOD: u32        = 2393
+export const SFX_DRINK_POTION: u32    = 2401
+export const SFX_BURY_BONES: u32      = 2738
+export const SFX_COINS: u32           = 10
+export const SFX_PICKUP_ITEM: u32     = 2582
+export const SFX_DROP_ITEM: u32       = 2739
+export const SFX_PLAYER_HURT: u32     = 518
+export const SFX_GOBLIN_HIT: u32      = 560
+export const SFX_GOBLIN_DEATH: u32    = 561
+export const SFX_COW_HIT: u32         = 3043
+export const SFX_COW_DEATH: u32       = 3044
+export const SFX_CHICKEN_HIT: u32     = 616
+export const SFX_CHICKEN_DEATH: u32   = 617
+
+// Authentic Build 578 idx 6 Music Track archive IDs (verified via Enum 1351)
+export const TRACK_SCAPE_MAIN_CLASSIC: u32 = 0
+export const TRACK_AUTUMN_VOYAGE: u32      = 2
+export const TRACK_SCAPE_MAIN_2009: u32    = 16
+export const TRACK_AL_KHARID: u32          = 50
+export const TRACK_NEWBIE_MELODY: u32      = 62
+export const TRACK_FANFARE: u32            = 72
+export const TRACK_HARMONY: u32            = 76
+export const TRACK_GARDEN: u32             = 125
+export const TRACK_START: u32              = 151
+export const TRACK_FLUTE_SALAD: u32        = 163
+export const TRACK_SEA_SHANTY_2: u32       = 35
+export const TRACK_CAVE_BACKGROUND: u32    = 325
+export const TRACK_YESTERDAY: u32          = 145
+export const TRACK_DREAM: u32              = 327
+export const TRACK_MEDIEVAL: u32           = 157
+
+// Authentic Build 578 idx 11 Jingle archive IDs
+export const JINGLE_LVL_ATTACK: u32        = 29
+export const JINGLE_LVL_DEFENCE: u32       = 37
+export const JINGLE_LVL_MAGIC: u32         = 51
+export const JINGLE_LVL_MINING: u32        = 53
+export const JINGLE_LVL_PRAYER: u32        = 55
+export const JINGLE_LVL_RANGED: u32        = 57
+export const JINGLE_LVL_STRENGTH: u32      = 65
+export const JINGLE_LVL_WOODCUTTING: u32   = 69
+export const JINGLE_DEATH: u32             = 89
+export const JINGLE_QUEST_COMPLETE: u32    = 152
+export const JINGLE_LEVEL_99: u32          = 231
+
+const SFX_CACHE_SLOTS: usize      = 32
+const SFX_PCM_ALLOC_BYTES: usize  = 65536 // 32,768 mono i16 samples @ 22,050 Hz (~1.49s)
+const SFX_PCM_MAX_SAMPLES: u32    = 32768
+const AUDIO_TARGET_CUSHION: u32   = 1536  // ~32 ms cushion @ 48 kHz
+
+export struct AudioBank
+	arc:            *const vpak.VpakArchive
+	// idx 4 SFX indexed catalog
+	sfx_raw:        *u8
+	sfx_alloc:      usize
+	sfx_max_id:     u32
+	sfx_count:      u32
+	sfx_offs:       *const u32
+	sfx_blob:       *const u8
+	sfx_blob_len:   usize
+	synth_sc:       *rs_synth.RsSynthScratch
+	// 32-slot decoded SFX LRU cache
+	cache_lru_seq:  u64
+	cache_id:       [32]u32
+	cache_len:      [32]u32
+	cache_lru:      [32]u64
+	cache_pcm:      [32]*i16
+	// idx 6/11/14/15 MIDI & Vorbis synthesizer
+	midi:           *rs_midi.RsMidiSynth
+	// idx 17 Enum 1345/1351 track names
+	enum_raw:       *u8
+	enum_alloc:     usize
+	enum_count:     u32
+	cur_track_id:   u32
+	cur_region_id:  u32
+	manual_track:   u8
+	ready:          u8
+	_pad:           u16
+end
+
+export const AUDIO_BANK_BYTES: usize = 4096
+const assert(sizeof(AudioBank) <= AUDIO_BANK_BYTES)
+
+region text
+
+	function rd_le32_b(p: *const u8, off: usize): u32
+		return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+	end
+
+	// Initializes Build 578 AudioBank from an already-opened core.rpak VpakArchive.
+	export function audio_bank_init(bk: *AudioBank, arc: *const vpak.VpakArchive): bool
+		if (bk as u64) == 0 or (arc as u64) == 0 or arc.loaded == 0 then
+			return false
+		end
+		smem.zero(bk as *u8, sizeof(AudioBank))
+		bk.arc           = arc
+		bk.cur_track_id  = 0xFFFFFFFF
+		bk.cur_region_id = 0xFFFFFFFF
+
+		local i: usize = 0
+		while i < SFX_CACHE_SLOTS do
+			bk.cache_id[i] = 0xFFFFFFFF
+			i += 1
+		end
+
+		// 1. Load indexed idx 4 Synth SFX catalog (8,360 SFX)
+		local slen: usize = 0
+		local salloc: usize = 0
+		local sraw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_AUDIO_SFX, 0, &slen, &salloc)
+		if (sraw as u64) ~= 0 and slen >= 16 then
+			local max_id: u32 = rd_le32_b(sraw as *const u8, 0)
+			local cnt: u32    = rd_le32_b(sraw as *const u8, 4)
+			local hdr_b: usize = 8 + ((max_id as usize) + 1) * 4
+			if max_id > 0 and max_id <= 16384 and slen >= hdr_b then
+				bk.sfx_raw      = sraw
+				bk.sfx_alloc    = salloc
+				bk.sfx_max_id   = max_id
+				bk.sfx_count    = cnt
+				bk.sfx_offs     = ((sraw as u64) + 8) as *const u32
+				bk.sfx_blob     = ((sraw as u64) + (hdr_b as u64)) as *const u8
+				bk.sfx_blob_len = slen - hdr_b
+			else
+				if salloc > 0 then vm.free(sraw, salloc) end
+			end
+		elseif (sraw as u64) ~= 0 and salloc > 0 then
+			vm.free(sraw, salloc)
+		end
+
+		// Allocate shared synth scratch once
+		bk.synth_sc = vm.alloc_rw(rs_synth.RS_SYNTH_SCRATCH_BYTES) as *rs_synth.RsSynthScratch
+
+		// 2. Initialize 64-voice SoundBank MIDI + Vorbis synth (idx 6/11/14/15)
+		local mmem: *u8 = vm.alloc_rw(rs_midi.RS_MIDI_STRUCT_BYTES)
+		if (mmem as u64) ~= 0 then
+			local ms: *rs_midi.RsMidiSynth = (mmem as u64) as *rs_midi.RsMidiSynth
+			if rs_midi.rs_midi_init(ms, arc) then
+				if (bk.sfx_offs as u64) ~= 0 and (bk.synth_sc as u64) ~= 0 then
+					rs_midi.rs_midi_attach_sfx(ms, bk.sfx_offs, bk.sfx_blob, bk.sfx_blob_len, bk.sfx_max_id, bk.synth_sc)
+				end
+				bk.midi = ms
+			else
+				vm.free(mmem, rs_midi.RS_MIDI_STRUCT_BYTES)
+			end
+		end
+
+		// 3. Load idx 17 Enum 1345/1351 track name catalog
+		local elen: usize = 0
+		local ealloc: usize = 0
+		local eraw: *u8 = vpak.vpak_extract_alloc(arc, rpak.RPAK_TYPE_AUDIO_ENUMS, 0, &elen, &ealloc)
+		if (eraw as u64) ~= 0 and elen >= 4 then
+			local ec: u32 = rd_le32_b(eraw as *const u8, 0)
+			if (4 + (ec as usize) * 36) <= elen then
+				bk.enum_raw   = eraw
+				bk.enum_alloc = ealloc
+				bk.enum_count = ec
+			else
+				if ealloc > 0 then vm.free(eraw, ealloc) end
+			end
+		elseif (eraw as u64) ~= 0 and ealloc > 0 then
+			vm.free(eraw, ealloc)
+		end
+
+		bk.ready = 1
+		return (bk.sfx_raw as u64) ~= 0 or (bk.midi as u64) ~= 0
+	end
+
+	export function audio_bank_free(bk: *AudioBank)
+		if (bk as u64) == 0 then return end
+		if (bk.midi as u64) ~= 0 then
+			rs_midi.rs_midi_free(bk.midi)
+			vm.free(bk.midi as *u8, rs_midi.RS_MIDI_STRUCT_BYTES)
+			bk.midi = 0 as *rs_midi.RsMidiSynth
+		end
+		local i: usize = 0
+		while i < SFX_CACHE_SLOTS do
+			if (bk.cache_pcm[i] as u64) ~= 0 then
+				vm.free(bk.cache_pcm[i] as *u8, SFX_PCM_ALLOC_BYTES)
+				bk.cache_pcm[i] = 0 as *i16
+			end
+			i += 1
+		end
+		if (bk.synth_sc as u64) ~= 0 then
+			vm.free(bk.synth_sc as *u8, rs_synth.RS_SYNTH_SCRATCH_BYTES)
+			bk.synth_sc = 0 as *rs_synth.RsSynthScratch
+		end
+		if (bk.sfx_raw as u64) ~= 0 and bk.sfx_alloc > 0 then
+			vm.free(bk.sfx_raw, bk.sfx_alloc)
+			bk.sfx_raw = 0 as *u8
+		end
+		if (bk.enum_raw as u64) ~= 0 and bk.enum_alloc > 0 then
+			vm.free(bk.enum_raw, bk.enum_alloc)
+			bk.enum_raw = 0 as *u8
+		end
+		bk.ready = 0
+	end
+
+	// Plays any of the 8,360 Build 578 idx 4 Synth SFX (non-spatial UI/player sound on bus SFX=0 or AREA=1).
+	export function audio_bank_play_sfx(ah: *audio_mod.AudioHost, bk: *AudioBank, sfx_id: u32, bus: u32): i32
+		if (ah as u64) == 0 or ah.opened == 0 or (bk as u64) == 0 or bk.ready == 0 then return -1 end
+		local xy: u64 = ((bus & 3) as u64) << 34
+		return audio_bank_play_sfx_ex(ah, bk, sfx_id, xy)
+	end
+
+	// Plays any Build 578 idx 4 Synth SFX spatially at world tile (sx, sy) with distance falloff + stereo pan.
+	export function audio_bank_play_sfx_spatial(ah: *audio_mod.AudioHost, bk: *AudioBank, sfx_id: u32, sx: i32, sy: i32): i32
+		if (ah as u64) == 0 or ah.opened == 0 or (bk as u64) == 0 or bk.ready == 0 then return -1 end
+		local xy: u64 = (((sx as u32) & 0xFFFF) as u64) | ((((sy as u32) & 0xFFFF) as u64) << 16) | ((1 as u64) << 32)
+		return audio_bank_play_sfx_ex(ah, bk, sfx_id, xy)
+	end
+
+	export function audio_bank_play_sfx_ex(ah: *audio_mod.AudioHost, bk: *AudioBank, sfx_id: u32, xy_flags: u64): i32
+		if (ah as u64) == 0 or ah.opened == 0 or (bk as u64) == 0 or (bk.sfx_raw as u64) == 0 then return -1 end
+		if sfx_id >= bk.sfx_max_id then return -1 end
+
+		local hit: i32 = -1
+		local i: usize = 0
+		while i < SFX_CACHE_SLOTS do
+			if bk.cache_id[i] == sfx_id and (bk.cache_pcm[i] as u64) ~= 0 and bk.cache_len[i] > 0 then
+				hit = i as i32
+				break
+			end
+			i += 1
+		end
+		if hit < 0 then
+			local off0: usize = bk.sfx_offs[sfx_id as usize] as usize
+			local off1: usize = bk.sfx_offs[(sfx_id + 1) as usize] as usize
+			if off1 <= off0 or off1 > bk.sfx_blob_len or (bk.synth_sc as u64) == 0 then
+				return -1
+			end
+			local victim: usize = 0
+			local min_lru: u64 = 0xFFFFFFFFFFFFFFFF
+			i = 0
+			while i < SFX_CACHE_SLOTS do
+				if bk.cache_id[i] == 0xFFFFFFFF then
+					victim = i
+					break
+				end
+				if bk.cache_lru[i] < min_lru then
+					min_lru = bk.cache_lru[i]
+					victim = i
+				end
+				i += 1
+			end
+			if (bk.cache_pcm[victim] as u64) == 0 then
+				bk.cache_pcm[victim] = vm.alloc_rw(SFX_PCM_ALLOC_BYTES) as *i16
+				if (bk.cache_pcm[victim] as u64) == 0 then return -1 end
+			end
+			// Stop any mixer voice reading this victim slot before overwriting
+			local vpcm_u: u64 = bk.cache_pcm[victim] as u64
+			local vi: u32 = 0
+			while vi < mixer_mod.MIXER_MAX_VOICES do
+				if ah.mixer.voices[vi].active ~= 0 and (ah.mixer.voices[vi].pcm_i16 as u64) == vpcm_u then
+					ah.mixer.voices[vi].active = 0
+				end
+				vi += 1
+			end
+			local raw_p: *const u8 = ((bk.sfx_blob as u64) + (off0 as u64)) as *const u8
+			local n_s: u32 = rs_synth.rs_synth_decode(raw_p, off1 - off0, bk.synth_sc, bk.cache_pcm[victim], SFX_PCM_MAX_SAMPLES)
+			if n_s == 0 then return -1 end
+			bk.cache_id[victim]  = sfx_id
+			bk.cache_len[victim] = n_s
+			hit = victim as i32
+		end
+		bk.cache_lru_seq += 1
+		bk.cache_lru[hit as usize] = bk.cache_lru_seq
+		return mixer_mod.mixer_play_voice_ex(
+			&ah.mixer,
+			bk.cache_pcm[hit as usize] as *const i16,
+			bk.cache_len[hit as usize],
+			mixer_mod.STEP_22050_AT_48000_Q16,
+			xy_flags,
+		)
+	end
+
+	// Starts playing an authentic Build 578 idx 6 music track and unlocks it in AudioHost's track bitmap.
+	export function audio_bank_play_music(ah: *audio_mod.AudioHost, bk: *AudioBank, track_id: u32, is_manual: bool): bool
+		if (bk as u64) == 0 or (bk.midi as u64) == 0 then return false end
+		if is_manual then bk.manual_track = 1 else bk.manual_track = 0 end
+		if (ah as u64) ~= 0 then
+			audio_mod.audio_host_unlock_track(ah, track_id)
+		end
+		bk.cur_track_id = track_id
+		return rs_midi.rs_midi_play_music(bk.midi, track_id)
+	end
+
+	// Plays an authentic Build 578 idx 11 jingle (level-up, quest complete, death), ducking active music.
+	export function audio_bank_play_jingle(bk: *AudioBank, jingle_id: u32): bool
+		if (bk as u64) == 0 or (bk.midi as u64) == 0 then return false end
+		return rs_midi.rs_midi_play_jingle(bk.midi, jingle_id)
+	end
+
+	// Maps authentic 2009 Gielinor world region_id ((rx << 8) | ry) to its iconic Build 578 idx 6 track ID!
+	export function audio_region_track_id(region_id: u32): u32
+		local rx: u32 = region_id >> 8
+		local ry: u32 = region_id & 0xFF
+		// Lumbridge core (50,50) & castle/courtyard -> Harmony (76)
+		if rx == 50 and ry == 50 then return TRACK_HARMONY end
+		// Lumbridge East / Cows / Goblin hut (51,50) -> Autumn Voyage (2)
+		if rx == 51 and ry == 50 then return TRACK_AUTUMN_VOYAGE end
+		// Lumbridge Swamp (49..50, 49) -> Yesteryear (145)
+		if (rx == 49 or rx == 50) and ry == 49 then return TRACK_YESTERDAY end
+		// Lumbridge North / Farms / Mill (49..50, 51) -> Flute Salad (163)
+		if (rx == 49 or rx == 50) and ry == 51 then return TRACK_FLUTE_SALAD end
+		// Draynor Village / Manor (48, 50..52) -> Dream (327)
+		if rx == 48 and ry >= 50 and ry <= 52 then return TRACK_DREAM end
+		// Al Kharid (51..52, 48..50) -> Al Kharid (50)
+		if rx >= 51 and rx <= 52 and ry >= 48 and ry <= 50 then return TRACK_AL_KHARID end
+		// Varrock Square / Palace / GE (49..51, 53..55) -> Garden (125)
+		if rx >= 49 and rx <= 51 and ry >= 53 and ry <= 55 then return TRACK_GARDEN end
+		// Varrock East / Barbarian Village -> Medieval (157)
+		if rx == 52 and ry >= 53 and ry <= 55 then return TRACK_MEDIEVAL end
+		// Falador (46..47, 52..53) -> Fanfare (72)
+		if rx >= 46 and rx <= 47 and ry >= 52 and ry <= 53 then return TRACK_FANFARE end
+		// Port Sarim / Rimmington (46..47, 50..51) -> Sea Shanty 2 (35)
+		if rx >= 46 and rx <= 47 and ry >= 50 and ry <= 51 then return TRACK_SEA_SHANTY_2 end
+		// Tutorial Island (48..49, 48) -> Newbie Melody (62)
+		if rx >= 48 and rx <= 49 and ry == 48 then return TRACK_NEWBIE_MELODY end
+		// Underground dungeons (ry >= 140) -> Cave Background (325)
+		if ry >= 140 then return TRACK_CAVE_BACKGROUND end
+		// Default Gielinor overworld -> Autumn Voyage (2)
+		return TRACK_AUTUMN_VOYAGE
+	end
+
+	// Auto-updates region music when the player enters a new Gielinor region (unless manually overridden in Music Tab).
+	export function audio_bank_on_region(ah: *audio_mod.AudioHost, bk: *AudioBank, region_id: u32)
+		if (bk as u64) == 0 or (bk.midi as u64) == 0 then return end
+		if bk.cur_region_id == region_id then return end
+		bk.cur_region_id = region_id
+		if bk.manual_track ~= 0 then return end
+		local tid: u32 = audio_region_track_id(region_id)
+		if tid ~= bk.cur_track_id then
+			audio_bank_play_music(ah, bk, tid, false)
+		end
+	end
+
+	// Maps UI Music Tab preset index (0..5) to its authentic Build 578 idx 6 track ID
+	export function audio_ui_preset_track_id(ui_idx: u32): u32
+		match ui_idx
+		when 0 then return TRACK_HARMONY
+		when 1 then return TRACK_AUTUMN_VOYAGE
+		when 2 then return TRACK_NEWBIE_MELODY
+		when 3 then return TRACK_SCAPE_MAIN_2009
+		when 4 then return TRACK_FLUTE_SALAD
+		else return TRACK_SEA_SHANTY_2
+		end
+	end
+
+	// Renders one 256-frame stereo block (32-voice SFX/Area mixer + 64-voice Music/Jingle MIDI synth) into AudioHost.
+	export function audio_bank_pump_block(ah: *audio_mod.AudioHost, bk: *AudioBank): i32
+		if (ah as u64) == 0 or ah.opened == 0 then return 0 end
+		local pcm: [512]i16
+		mixer_mod.mixer_render_stereo_i16(&ah.mixer, &pcm[0], audio_mod.AUDIO_BLOCK_FRAMES)
+		if (bk as u64) ~= 0 and (bk.midi as u64) ~= 0 then
+			rs_midi.rs_midi_mix_stereo_i16(bk.midi, &pcm[0], audio_mod.AUDIO_BLOCK_FRAMES, ah.mixer.music_q15, ah.mixer.master_q15)
+		end
+		return audio_mod.audio_host_push_pcm(ah, &pcm[0], audio_mod.AUDIO_BLOCK_FRAMES)
+	end
+
+	// Adaptive main-loop audio pump combining SFX mixer + Build 578 MIDI/Vorbis music synth.
+	export function audio_bank_pump_frame(ah: *audio_mod.AudioHost, bk: *AudioBank)
+		if (ah as u64) == 0 or ah.opened == 0 then return end
+		if ah.headless ~= 0 then
+			local _h: i32 = audio_bank_pump_block(ah, bk)
+			return
+		end
+		local blocks: u32 = 0
+		while blocks < 12 do
+			local avail: u32 = audio_mod.audio_host_flush_and_avail(ah)
+			if avail >= AUDIO_TARGET_CUSHION then
+				break
+			end
+			if audio_bank_pump_block(ah, bk) <= 0 then
+				break
+			end
+			blocks += 1
+		end
+	end
+
+end

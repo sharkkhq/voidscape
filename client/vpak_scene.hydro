@@ -80,7 +80,7 @@ const VPAK_POSE_BUF_BYTES: usize = 36864 // 3 * 3072 * 4 B (pose0, pose1, prev_p
 const VPAK_CSR_BYTES:      usize = 4096  // >= sizeof(SkelMeshCsr) == 3076
 const assert(sizeof(skel.SkelMeshCsr) <= VPAK_CSR_BYTES)
 
-struct SceneryAnimSlot
+export struct SceneryAnimSlot
 	model_idx: u32
 	anim_id:   u16
 	base_id:   u16

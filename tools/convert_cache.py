@@ -48,6 +48,12 @@ RPAK_TYPE_NPC_DEFS = 32
 RPAK_TYPE_ITEM_DEFS = 33
 RPAK_TYPE_IDK = 34
 RPAK_TYPE_REGION_LINKS = 35
+RPAK_TYPE_AUDIO_SFX = 36
+RPAK_TYPE_AUDIO_MUSIC = 37
+RPAK_TYPE_AUDIO_JINGLE = 38
+RPAK_TYPE_AUDIO_PATCH = 39
+RPAK_TYPE_AUDIO_VORBIS = 40
+RPAK_TYPE_AUDIO_ENUMS = 41
 
 LINK_DIR_UP = 1
 LINK_DIR_DOWN = 2
@@ -4368,6 +4374,7 @@ def _pack_regions_and_scenery(
         IDENTIKIT_HEAD_MODEL_IDS.update(idk_heads_c)
         if idk_blob_c:
             pak.put_chunk_replace(RPAK_TYPE_IDK, 0, idk_blob_c, "identikit_catalog")
+        pack_build578_audio(pak, cache_dir, quiet=quiet)
 
         # Pack Build 578 World NPC 3D models & RPAK_TYPE_NPC_DEFS (32) catalog
         ref18_p = os.path.join(cache_dir, "255", "18.dat")
@@ -5002,6 +5009,626 @@ def build_identikit_assets(cache_dir: str) -> Tuple[bytes, Dict[int, tuple], Set
     return header + body, extra_models, extra_vskin, extra_heads
 
 
+def decode_jagex_music_track_flat(data: bytes) -> Optional[bytes]:
+    """Decode Jagex Build 578 split-stream MusicTrack (idx 6 / idx 11) into a flat sorted runtime stream:
+    Header (16B): <HIHII (ppqn, ev_count, tempo_count, init_tempo_us, total_ticks)
+    Events (ev_count * 8B): <IBBBB (delta_ticks, status, d1, d2, d3) where status==0xFF is Tempo (d1<<16|d2<<8|d3)."""
+    n = len(data)
+    if n < 4:
+        return None
+    tracks = data[n - 3]
+    ppqn = (data[n - 2] << 8) | data[n - 1]
+    if tracks == 0 or ppqn == 0:
+        return None
+
+    # Pass 1: scan opcode stream
+    pos = 0
+    end_limit = n - 3
+    c = [0] * 7
+    tempo_cnt = 0
+    eot_seen = 0
+    op_start = 0
+    while eot_seen < tracks:
+        if pos >= end_limit:
+            return None
+        op = data[pos]
+        pos += 1
+        if op == 7:
+            eot_seen += 1
+        elif op == 23:
+            tempo_cnt += 1
+        else:
+            c[op & 7] += 1
+    op_end = pos
+
+    # Skip VLQ delta stream (one VLQ per opcode)
+    vlq_start = pos
+    total_ops = op_end - op_start
+    for _ in range(total_ops):
+        while pos < end_limit:
+            b = data[pos]
+            pos += 1
+            if (b & 0x80) == 0:
+                break
+    vlq_end = pos
+
+    # Scan ctrlNum stream (c[2] bytes) to count per-CC sub-streams
+    ctrl_start = pos
+    ctrl_end = ctrl_start + c[2]
+    if ctrl_end > end_limit:
+        return None
+    cc_counts: Dict[int, int] = {}
+    cc_acc = 0
+    for i in range(ctrl_start, ctrl_end):
+        cc_acc = (cc_acc + data[i]) & 127
+        cc_counts[cc_acc] = cc_counts.get(cc_acc, 0) + 1
+
+    cc0_cnt = cc_counts.get(0, 0)
+    cc1_cnt = cc_counts.get(1, 0)
+    cc7_cnt = cc_counts.get(7, 0)
+    cc10_cnt = cc_counts.get(10, 0)
+    cc32_cnt = cc_counts.get(32, 0)
+    cc64_cnt = cc_counts.get(64, 0)
+    cc65_cnt = cc_counts.get(65, 0)
+    rpn_cnt = sum(cc_counts.get(k, 0) for k in (98, 99, 100, 101))
+    special_ccs = {0, 1, 7, 10, 32, 64, 65, 98, 99, 100, 101}
+    other_cc_cnt = sum(v for k, v in cc_counts.items() if k not in special_ccs)
+
+    p = ctrl_end
+    pw_hi_p = p; p += c[3]
+    ch_pr_p = p; p += c[4]
+    ky_pr_p = p; p += c[5]
+    cc1_p = p; p += cc1_cnt
+    cc7_p = p; p += cc7_cnt
+    cc10_p = p; p += cc10_cnt
+    cc64_p = p; p += cc64_cnt
+    cc65_p = p; p += cc65_cnt
+    note_p = p; p += c[0] + c[1] + c[5]
+    von_p = p; p += c[0]
+    voff_p = p; p += c[1]
+    oth_p = p; p += other_cc_cnt
+    pb_p = p; p += c[6] + cc0_cnt + cc32_cnt
+    pw_lo_p = p; p += c[3]
+    rpn_p = p; p += rpn_cnt
+    tmp_p = p; p += tempo_cnt * 3
+    if p != end_limit:
+        return None
+
+    # Pass 2: walk tracks & merge all events with exact global channel/delta accumulators
+    op_p = op_start
+    vlq_p = vlq_start
+    ctrl_p = ctrl_start
+
+    ch = 0
+    ctrl_acc = 0
+    pw_hi_acc = 0
+    pw_lo_acc = 0
+    ch_pr_acc = 0
+    ky_pr_acc = 0
+    cc0_acc = 0
+    cc1_acc = 0
+    cc7_acc = 0
+    cc10_acc = 0
+    cc32_acc = 0
+    cc64_acc = 0
+    cc65_acc = 0
+    note_acc = 0
+    von_acc = 0
+    voff_acc = 0
+    oth_acc = 0
+
+    merged: List[Tuple[int, int, int, int, int, int]] = []
+    seq_idx = 0
+    max_tick = 0
+    init_tempo = 500000
+    saw_init_tempo = False
+
+    for _tr in range(tracks):
+        abs_tick = 0
+        while True:
+            op = data[op_p]; op_p += 1
+            # Read VLQ delta
+            dt = 0
+            while True:
+                b = data[vlq_p]; vlq_p += 1
+                dt = (dt << 7) | (b & 0x7F)
+                if (b & 0x80) == 0:
+                    break
+            abs_tick += dt
+            if abs_tick > max_tick:
+                max_tick = abs_tick
+            if op == 7:
+                break
+            elif op == 23:
+                t0, t1, t2 = data[tmp_p], data[tmp_p + 1], data[tmp_p + 2]
+                tmp_p += 3
+                us = (t0 << 16) | (t1 << 8) | t2
+                if abs_tick == 0 and not saw_init_tempo:
+                    init_tempo = us
+                    saw_init_tempo = True
+                merged.append((abs_tick, seq_idx, 0xFF, t0, t1, t2))
+                seq_idx += 1
+            else:
+                ch ^= (op >> 4)
+                cmd = op & 7
+                if cmd == 0:  # Note On
+                    note_acc = (note_acc + data[note_p]) & 127; note_p += 1
+                    von_acc = (von_acc + data[von_p]) & 127; von_p += 1
+                    merged.append((abs_tick, seq_idx, 0x90 | ch, note_acc, von_acc, 0))
+                    seq_idx += 1
+                elif cmd == 1:  # Note Off
+                    note_acc = (note_acc + data[note_p]) & 127; note_p += 1
+                    voff_acc = (voff_acc + data[voff_p]) & 127; voff_p += 1
+                    merged.append((abs_tick, seq_idx, 0x80 | ch, note_acc, voff_acc, 0))
+                    seq_idx += 1
+                elif cmd == 2:  # Control Change
+                    ctrl_acc = (ctrl_acc + data[ctrl_p]) & 127; ctrl_p += 1
+                    cc = ctrl_acc
+                    if cc == 0:
+                        cc0_acc = (cc0_acc + data[pb_p]) & 127; pb_p += 1; val = cc0_acc
+                    elif cc == 32:
+                        cc32_acc = (cc32_acc + data[pb_p]) & 127; pb_p += 1; val = cc32_acc
+                    elif cc == 1:
+                        cc1_acc = (cc1_acc + data[cc1_p]) & 127; cc1_p += 1; val = cc1_acc
+                    elif cc == 7:
+                        cc7_acc = (cc7_acc + data[cc7_p]) & 127; cc7_p += 1; val = cc7_acc
+                    elif cc == 10:
+                        cc10_acc = (cc10_acc + data[cc10_p]) & 127; cc10_p += 1; val = cc10_acc
+                    elif cc == 64:
+                        cc64_acc = (cc64_acc + data[cc64_p]) & 127; cc64_p += 1; val = cc64_acc
+                    elif cc == 65:
+                        cc65_acc = (cc65_acc + data[cc65_p]) & 127; cc65_p += 1; val = cc65_acc
+                    elif cc in (98, 99, 100, 101):
+                        val = data[rpn_p]; rpn_p += 1
+                    else:
+                        oth_acc = (oth_acc + data[oth_p]) & 127; oth_p += 1; val = oth_acc
+                    merged.append((abs_tick, seq_idx, 0xB0 | ch, cc, val, 0))
+                    seq_idx += 1
+                elif cmd == 3:  # Pitch Wheel
+                    pw_hi_acc = (pw_hi_acc + data[pw_hi_p]) & 127; pw_hi_p += 1
+                    pw_lo_acc = (pw_lo_acc + data[pw_lo_p]) & 127; pw_lo_p += 1
+                    merged.append((abs_tick, seq_idx, 0xE0 | ch, pw_lo_acc, pw_hi_acc, 0))
+                    seq_idx += 1
+                elif cmd == 4:  # Channel Pressure
+                    ch_pr_acc = (ch_pr_acc + data[ch_pr_p]) & 127; ch_pr_p += 1
+                    merged.append((abs_tick, seq_idx, 0xD0 | ch, ch_pr_acc, 0, 0))
+                    seq_idx += 1
+                elif cmd == 5:  # Key Pressure
+                    note_acc = (note_acc + data[note_p]) & 127; note_p += 1
+                    ky_pr_acc = (ky_pr_acc + data[ky_pr_p]) & 127; ky_pr_p += 1
+                    merged.append((abs_tick, seq_idx, 0xA0 | ch, note_acc, ky_pr_acc, 0))
+                    seq_idx += 1
+                elif cmd == 6:  # Program Change (RAW)
+                    prog = data[pb_p]; pb_p += 1
+                    merged.append((abs_tick, seq_idx, 0xC0 | ch, prog, 0, 0))
+                    seq_idx += 1
+
+    merged.sort(key=lambda e: (e[0], e[1]))
+    out = bytearray(struct.pack("<HIHII", ppqn, len(merged), tempo_cnt, init_tempo, max_tick))
+    prev_tick = 0
+    for atick, _s, st, d1, d2, d3 in merged:
+        out.extend(struct.pack("<IBBBB", atick - prev_tick, st & 0xFF, d1 & 0xFF, d2 & 0xFF, d3 & 0xFF))
+        prev_tick = atick
+    return bytes(out)
+
+
+def decode_jagex_music_patch_flat(data: bytes) -> bytes:
+    """Decode Jagex Build 578 MusicPatch (idx 15) into a flat 128 * 8B = 1024B RsPatchNote table:
+    <HHBBBB per note: (sample_id, root_pitch_q8 | loop_bit15, vol, pan, decay_rel, flags[bit0=is_vorbis, bits1..7=excl+1])."""
+    p = 0
+    n = len(data)
+    def r8():
+        nonlocal p
+        b = data[p]; p += 1; return b
+    def rs8():
+        b = r8()
+        return b - 256 if b >= 128 else b
+    def rvlq():
+        v = 0
+        while True:
+            b = r8()
+            v = (v << 7) | (b & 0x7F)
+            if (b & 0x80) == 0:
+                return v
+
+    # 1. Exclusive class zones
+    l1 = []
+    while True:
+        b = r8()
+        if b == 0: break
+        l1.append(b)
+    v1 = [r8() - 1 for _ in range(len(l1) + 1)]
+
+    # 2. Pan zones
+    l2 = []
+    while True:
+        b = r8()
+        if b == 0: break
+        l2.append(b)
+    v2 = [((rs8() + 16) << 2) & 0xFF for _ in range(len(l2) + 1)]
+
+    # 3. Envelope zones
+    l3 = []
+    while True:
+        b = r8()
+        if b == 0: break
+        l3.append(b)
+    n_zones = len(l3) + 1
+    env_idx = [0] * n_zones
+    if n_zones > 1:
+        env_idx[0] = 0
+        env_idx[1] = 1
+        cur = 1
+        num_envs = 2
+        for i in range(2, n_zones):
+            b = r8()
+            if b == 0:
+                cur = num_envs
+                num_envs += 1
+            else:
+                if b <= cur: b -= 1
+                cur = b
+            env_idx[i] = cur
+    else:
+        num_envs = n_zones
+
+    # 4. Envelope lengths
+    vol_env_lens = [0] * num_envs
+    rel_env_lens = [0] * num_envs
+    for i in range(num_envs):
+        vol_env_lens[i] = r8()
+        rel_env_lens[i] = r8()
+
+    # 5. Global curves
+    gvol_len = r8()
+    gpan_len = r8()
+
+    # 6. Sample zone run lengths (len(sz) + 1 zones covering all 128 notes!)
+    sz = []
+    while True:
+        b = r8()
+        if b == 0: break
+        sz.append(b)
+    sz_full = sz + [max(0, 128 - sum(sz))]
+
+    # 7. Base pitch offsets (i16[128])
+    pitch = [0] * 128
+    acc = 0
+    for i in range(128):
+        acc = (acc + r8()) & 0xFF
+        pitch[i] = acc
+    acc = 0
+    for i in range(128):
+        acc = (acc + r8()) & 0xFF
+        pitch[i] |= (acc << 8)
+
+    # 8. Sample IDs per sample zone
+    sample_raw = [0] * 128
+    note_pos = 0
+    for run in sz_full:
+        sid = rvlq()
+        for _ in range(run):
+            if note_pos < 128:
+                sample_raw[note_pos] = sid
+                if sid > 0:
+                    pitch[note_pos] = (pitch[note_pos] & 0x7FFF) | (((sid - 1) & 2) << 14)
+            note_pos += 1
+
+    # 9. Assign exclusive_class, pan, envelope to active notes
+    excl = [-1] * 128
+    pan = [64] * 128
+    note_env = [0] * 128
+    def apply_zones(runs, vals, dst):
+        z = 0
+        rem = runs[0] if runs else 128
+        for i in range(128):
+            if sample_raw[i] > 0:
+                dst[i] = vals[z]
+            rem -= 1
+            if rem == 0 and z < len(runs):
+                z += 1
+                rem = runs[z] if z < len(runs) else 128
+    apply_zones(l1, v1, excl)
+    apply_zones(l2, v2, pan)
+    apply_zones(l3, env_idx, note_env)
+
+    # 10. Per-zone volumes
+    vols = [0] * 128
+    note_pos = 0
+    for run in sz_full:
+        if note_pos < 128 and sample_raw[note_pos] > 0:
+            v = r8() + 1
+            for k in range(run):
+                if note_pos + k < 128:
+                    vols[note_pos + k] = v
+        note_pos += run
+
+    # 11. Global patch volume
+    global_vol = r8() + 1
+
+    # 12. Envelope amplitudes
+    for i in range(num_envs):
+        for _ in range(vol_env_lens[i]): r8()
+        for _ in range(max(0, rel_env_lens[i] - 1)): r8()
+    gvol_amps = [r8() for _ in range(gvol_len)]
+    gpan_amps = [rs8() for _ in range(gpan_len)]
+
+    # 13. Envelope times
+    for i in range(num_envs):
+        for _ in range(rel_env_lens[i]): r8()
+    for i in range(num_envs):
+        for _ in range(max(0, vol_env_lens[i] - 1)): r8()
+
+    if gvol_len > 0:
+        gt = [r8()]
+        acc = gt[0]
+        for _ in range(gvol_len - 1):
+            acc = (1 + acc + r8()) & 0xFF
+            gt.append(acc)
+        for i in range(128):
+            if vols[i] > 0:
+                # Piecewise linear gvol lookup
+                val = gvol_amps[0]
+                if i >= gt[-1]:
+                    val = gvol_amps[-1]
+                else:
+                    for k in range(len(gt) - 1):
+                        if gt[k] <= i < gt[k + 1]:
+                            span = max(1, gt[k + 1] - gt[k])
+                            val = gvol_amps[k] + ((gvol_amps[k + 1] - gvol_amps[k]) * (i - gt[k])) // span
+                            break
+                vols[i] = max(1, min(255, (val * vols[i] + 32) >> 6))
+
+    if gpan_len > 0:
+        gp = [r8()]
+        acc = gp[0]
+        for _ in range(gpan_len - 1):
+            acc = (1 + acc + r8()) & 0xFF
+            gp.append(acc)
+        for i in range(128):
+            if sample_raw[i] > 0:
+                val = gpan_amps[0]
+                if i >= gp[-1]:
+                    val = gpan_amps[-1]
+                else:
+                    for k in range(len(gp) - 1):
+                        if gp[k] <= i < gp[k + 1]:
+                            span = max(1, gp[k + 1] - gp[k])
+                            val = gpan_amps[k] + ((gpan_amps[k + 1] - gpan_amps[k]) * (i - gp[k])) // span
+                            break
+                pan[i] = max(0, min(128, pan[i] + (val << 1)))
+
+    # 14. Decay / Release / Vibrato
+    decay_rates = [r8() for _ in range(num_envs)]
+    rel_rates = [48] * num_envs
+    for i in range(num_envs):
+        if vol_env_lens[i] > 0: r8()
+        if rel_env_lens[i] > 0: rel_rates[i] = r8()
+        if decay_rates[i] > 0: r8()
+    vib_rates = [r8() for _ in range(num_envs)]
+    vib_depths = [r8() if vib_rates[i] > 0 else 0 for i in range(num_envs)]
+    for i in range(num_envs):
+        if vib_depths[i] > 0: r8()
+
+    # Emit flat 128 * 8B RsPatchNote table
+    out = bytearray()
+    for i in range(128):
+        sid = sample_raw[i]
+        if sid <= 0:
+            out.extend(b"\x00" * 8)
+            continue
+        raw = sid - 1
+        is_vorb = 1 if (raw & 1) else 0
+        smp_id = raw >> 2
+        v_eff = max(1, min(255, (vols[i] * global_vol) >> 3))
+        ei = note_env[i]
+        d_nib = min(15, decay_rates[ei] >> 4)
+        r_nib = min(15, rel_rates[ei] >> 4)
+        ex_bits = (excl[i] + 1) & 0x7F if excl[i] >= 0 else 0
+        fl = is_vorb | (ex_bits << 1)
+        out.extend(struct.pack("<HHBBBB", smp_id & 0xFFFF, pitch[i] & 0xFFFF, v_eff & 0xFF, pan[i] & 0xFF, (d_nib | (r_nib << 4)) & 0xFF, fl & 0xFF))
+    return bytes(out)
+
+
+def pack_build578_audio(pak: RpakBuilder, cache_dir: str, quiet: bool = False) -> Tuple[int, int, int, int, int]:
+    """Packs ALL authentic Build 578 audio into core.rpak:
+    - RPAK_TYPE_AUDIO_SFX    (36, id=0): indexed catalog of all 8,360 idx 4 Synth SFX
+    - RPAK_TYPE_AUDIO_MUSIC  (37, id=gid): all 726 idx 6 flat sorted MIDI music tracks
+    - RPAK_TYPE_AUDIO_JINGLE (38, id=gid): all 409 idx 11 flat sorted MIDI jingles
+    - RPAK_TYPE_AUDIO_PATCH  (39, id=0): flat 280 * 1024B decoded idx 15 SoundBank patch table
+    - RPAK_TYPE_AUDIO_VORBIS (40, id=gid): gid=0 shared setup header + all 553 idx 14 Vorbis samples
+    - RPAK_TYPE_AUDIO_ENUMS  (41, id=0): idx 17 Enum 1345 (names) + Enum 1351 (idx 6 archive IDs)."""
+    n_sfx = n_mus = n_jng = n_pat = n_vrb = 0
+
+    # 1. RPAK_TYPE_AUDIO_SFX (36, id=0): compact indexed catalog (<II + offsets[max_id+2] + raw blobs)
+    d4 = os.path.join(cache_dir, "4")
+    if os.path.isdir(d4):
+        sfx_map: Dict[int, bytes] = {}
+        for fn in os.listdir(d4):
+            if fn.endswith(".dat") and fn[:-4].isdigit():
+                sid = int(fn[:-4])
+                try:
+                    sfx_map[sid] = js5_decompress(open(os.path.join(d4, fn), "rb").read())
+                except Exception:
+                    pass
+        if sfx_map:
+            max_sid = max(sfx_map.keys())
+            offs = [0] * (max_sid + 2)
+            blob = bytearray()
+            for sid in range(max_sid + 1):
+                offs[sid] = len(blob)
+                b = sfx_map.get(sid)
+                if b:
+                    blob.extend(b)
+            offs[max_sid + 1] = len(blob)
+            sfx_chunk = struct.pack("<II", max_sid + 1, len(sfx_map)) + struct.pack(f"<{len(offs)}I", *offs) + bytes(blob)
+            pak.put_chunk_replace(RPAK_TYPE_AUDIO_SFX, 0, sfx_chunk, "audio_sfx_idx4")
+            n_sfx = len(sfx_map)
+
+    # 2. RPAK_TYPE_AUDIO_MUSIC (37, id=gid): all 726 idx 6 MIDI tracks
+    d6 = os.path.join(cache_dir, "6")
+    if os.path.isdir(d6):
+        for fn in sorted(os.listdir(d6)):
+            if fn.endswith(".dat") and fn[:-4].isdigit():
+                gid = int(fn[:-4])
+                try:
+                    raw = js5_decompress(open(os.path.join(d6, fn), "rb").read())
+                    flat = decode_jagex_music_track_flat(raw)
+                    if flat:
+                        pak.put_chunk_replace(RPAK_TYPE_AUDIO_MUSIC, gid, flat, f"music_{gid}")
+                        n_mus += 1
+                except Exception:
+                    pass
+
+    # 3. RPAK_TYPE_AUDIO_JINGLE (38, id=gid): all 409 idx 11 MIDI jingles
+    d11 = os.path.join(cache_dir, "11")
+    if os.path.isdir(d11):
+        for fn in sorted(os.listdir(d11)):
+            if fn.endswith(".dat") and fn[:-4].isdigit():
+                gid = int(fn[:-4])
+                try:
+                    raw = js5_decompress(open(os.path.join(d11, fn), "rb").read())
+                    flat = decode_jagex_music_track_flat(raw)
+                    if flat:
+                        pak.put_chunk_replace(RPAK_TYPE_AUDIO_JINGLE, gid, flat, f"jingle_{gid}")
+                        n_jng += 1
+                except Exception:
+                    pass
+
+    # 4. RPAK_TYPE_AUDIO_PATCH (39, id=0): flat 280 * 1024B SoundBank table (present mask + 280 tables)
+    d15 = os.path.join(cache_dir, "15")
+    if os.path.isdir(d15):
+        max_pid = 280
+        present = bytearray(max_pid)
+        tables = bytearray(max_pid * 1024)
+        for fn in os.listdir(d15):
+            if fn.endswith(".dat") and fn[:-4].isdigit():
+                pid = int(fn[:-4])
+                if 0 <= pid < max_pid:
+                    try:
+                        raw = js5_decompress(open(os.path.join(d15, fn), "rb").read())
+                        ft = decode_jagex_music_patch_flat(raw)
+                        if len(ft) == 1024:
+                            tables[pid * 1024:(pid + 1) * 1024] = ft
+                            present[pid] = 1
+                            n_pat += 1
+                    except Exception:
+                        pass
+        if n_pat > 0:
+            pat_chunk = struct.pack("<II", max_pid, n_pat) + bytes(present) + bytes(tables)
+            pak.put_chunk_replace(RPAK_TYPE_AUDIO_PATCH, 0, pat_chunk, "audio_patch_idx15")
+
+    # 5. RPAK_TYPE_AUDIO_VORBIS (40, id=gid): transcode all 553 idx 14 Vorbis samples to IADP 4-bit IMA-ADPCM via Sapphire std/audio/vorbis.asm
+    d14 = os.path.join(cache_dir, "14")
+    if os.path.isdir(d14):
+        g0_path = os.path.join(d14, "0.dat")
+        adpcm_bin = None
+        for cand in ("build/aapcs64/idx14-adpcm", "build/sysv_x64/idx14-adpcm", "build/darwin_a64/idx14-adpcm"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                adpcm_bin = cand
+                break
+        if adpcm_bin and os.path.exists(g0_path):
+            import subprocess, tempfile
+            g0_raw = js5_decompress(open(g0_path, "rb").read())
+            entries = []
+            for fn in sorted(os.listdir(d14)):
+                if fn.endswith(".dat") and fn[:-4].isdigit():
+                    gid = int(fn[:-4])
+                    if gid == 0:
+                        continue
+                    try:
+                        entries.append((gid, js5_decompress(open(os.path.join(d14, fn), "rb").read())))
+                    except Exception:
+                        pass
+            with tempfile.TemporaryDirectory() as td:
+                in_p = os.path.join(td, "in.bin")
+                out_p = os.path.join(td, "out.bin")
+                with open(in_p, "wb") as f:
+                    f.write(struct.pack("<I", len(g0_raw)))
+                    f.write(g0_raw)
+                    f.write(struct.pack("<I", len(entries)))
+                    for gid, raw in entries:
+                        f.write(struct.pack("<II", gid, len(raw)))
+                        f.write(raw)
+                subprocess.run([adpcm_bin, in_p, out_p], check=True)
+                ob = open(out_p, "rb").read()
+                op = 4
+                ocnt = struct.unpack_from("<I", ob, 0)[0]
+                for _ in range(ocnt):
+                    gid, ilen = struct.unpack_from("<II", ob, op); op += 8
+                    iblob = ob[op:op + ilen]; op += ilen
+                    if ilen >= 24:
+                        pak.put_chunk_replace(RPAK_TYPE_AUDIO_VORBIS, gid, iblob, f"vorbis_iadp_{gid}")
+                        n_vrb += 1
+        else:
+            for fn in sorted(os.listdir(d14)):
+                if fn.endswith(".dat") and fn[:-4].isdigit():
+                    gid = int(fn[:-4])
+                    try:
+                        raw = js5_decompress(open(os.path.join(d14, fn), "rb").read())
+                        pak.put_chunk_replace(RPAK_TYPE_AUDIO_VORBIS, gid, raw, f"vorbis_{gid}")
+                        n_vrb += 1
+                    except Exception:
+                        pass
+
+    # 6. RPAK_TYPE_AUDIO_ENUMS (41, id=0): idx 17 Enums 1345 (track names) + 1351 (idx 6 archive IDs)
+    ref17_p = os.path.join(cache_dir, "255", "17.dat")
+    if os.path.exists(ref17_p):
+        try:
+            _, _, fids17 = parse_ref_table(js5_decompress(open(ref17_p, "rb").read()))
+            def load_enum(eid: int) -> Dict[int, object]:
+                aid, fid = eid >> 8, eid & 0xFF
+                ap = os.path.join(cache_dir, "17", f"{aid}.dat")
+                if not os.path.exists(ap) or aid not in fids17:
+                    return {}
+                files = unpack_js5_archive(js5_decompress(open(ap, "rb").read()), fids17[aid])
+                eb = files.get(fid)
+                if not eb:
+                    return {}
+                ep = 0
+                res: Dict[int, object] = {}
+                while ep < len(eb):
+                    op = eb[ep]; ep += 1
+                    if op == 0: break
+                    elif op in (1, 2): ep += 1
+                    elif op == 3:
+                        while ep < len(eb) and eb[ep] != 0: ep += 1
+                        ep += 1
+                    elif op == 4: ep += 4
+                    elif op == 5:
+                        cnt = (eb[ep] << 8) | eb[ep + 1]; ep += 2
+                        for _ in range(cnt):
+                            k = struct.unpack_from(">i", eb, ep)[0]; ep += 4
+                            s0 = ep
+                            while ep < len(eb) and eb[ep] != 0: ep += 1
+                            res[k] = eb[s0:ep].decode("latin1", errors="ignore")
+                            ep += 1
+                    elif op == 6:
+                        cnt = (eb[ep] << 8) | eb[ep + 1]; ep += 2
+                        for _ in range(cnt):
+                            k, v = struct.unpack_from(">ii", eb, ep); ep += 8
+                            res[k] = v
+                    else:
+                        break
+                return res
+            names_e = load_enum(1345)
+            ids_e = load_enum(1351)
+            recs = []
+            for slot_id in sorted(ids_e.keys()):
+                aid = int(ids_e[slot_id])
+                nm = str(names_e.get(slot_id, f"Track {aid}"))
+                nm_b = nm.encode("latin1", errors="ignore")[:31].ljust(32, b"\x00")
+                recs.append(struct.pack("<HH32s", slot_id & 0xFFFF, aid & 0xFFFF, nm_b))
+            if recs:
+                pak.put_chunk_replace(RPAK_TYPE_AUDIO_ENUMS, 0, struct.pack("<I", len(recs)) + b"".join(recs), "audio_music_enums")
+        except Exception:
+            pass
+
+    if not quiet:
+        print(f"[ok] packed Build 578 audio: sfx={n_sfx}, music={n_mus}, jingles={n_jng}, patches={n_pat}, vorbis={n_vrb}")
+    return n_sfx, n_mus, n_jng, n_pat, n_vrb
+
+
 def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
     """Preserves all existing decrypted regions/models/sprites from base_rpak_path and merges in
     all 350 Build 578 IdentiKit models + VSKINs + RPAK_TYPE_IDK(34) + all Interface 744 Login Screen sprites."""
@@ -5256,12 +5883,16 @@ def augment_rpak(base_rpak_path: str, cache_dir: str, out_path: str) -> None:
             pak.put_chunk_replace(RPAK_TYPE_SPRITE, (sid << 8) | frame_idx, sblob, f"sprite_{sid}_{frame_idx}")
             packed_login_sprites += 1
 
+    # 3. Pack ALL authentic Build 578 Audio (idx 4 SFX, idx 6 Music, idx 11 Jingles, idx 14 Vorbis, idx 15 Patches, idx 17 Enums)
+    a_sfx, a_mus, a_jng, a_pat, a_vrb = pack_build578_audio(pak, cache_dir, quiet=False)
+
     archive = pak.build()
     _atomic_write_bytes(out_path, archive)
     elapsed = time.monotonic() - t0
     print(
         f"[ok] augmented {out_path} ({len(archive):,} bytes) from {base_rpak_path} in {elapsed:.2f}s | "
-        f"idk_models={packed_idk_models}, items={packed_items}, login744_sprites={packed_login_sprites}"
+        f"idk_models={packed_idk_models}, items={packed_items}, login744_sprites={packed_login_sprites}, "
+        f"audio=(sfx={a_sfx}, music={a_mus}, jingles={a_jng}, patches={a_pat}, vorbis={a_vrb})"
     )
 
 

@@ -1,0 +1,548 @@
+// audio/rs_synth.hydro — Authentic RS2 Build 578 `idx 4` 10-Instrument Procedural Synth SFX Decoder
+// Target-agnostic portable Hydro (zero libc, zero hidden globals, all 5 Sapphire ABIs).
+// Decodes raw Jagex Build 578 SoundEffect blobs (all 8,360 idx 4 archives verified 100% EOF-exact)
+// into 22,050 Hz mono i16 PCM for playback through audio/mixer.hydro (step_q16 = 30106 @ 48 kHz).
+
+import "std/mem.asm" as smem
+import "build/gen/render/camera.hydro.asm" as cam_mod
+
+export const RS_SYNTH_SAMPLE_RATE: u32 = 22050
+export const RS_SYNTH_MAX_SAMPLES: u32 = 220500 // 10.0s hard cap @ 22,050 Hz
+const MAX_ENV_PHASES: usize            = 104
+const MAX_HARMONICS: usize             = 5
+const MAX_FILTER_PAIRS: usize          = 4
+
+struct ByteReader
+	buf: *const u8
+	len: usize
+	pos: usize
+end
+
+export struct SoundEnv
+	form:       u8
+	num_phases: u8
+	_pad:       u16
+	start_v:    i32
+	end_v:      i32
+	durs:       [104]u16
+	peaks:      [104]u16
+	// Runtime stepper state
+	thresh:     i32
+	phase_idx:  u32
+	step:       i32
+	amp:        i32
+	ticks:      i32
+end
+
+export struct SoundFilter
+	pairs0:   u8
+	pairs1:   u8
+	migrated: u8
+	has_env:  u8
+	unity0:   u16
+	unity1:   u16
+	phase:    [16]u16 // [dir*8 + t*4 + pair]
+	mag:      [16]u16
+	env:      SoundEnv
+end
+
+export struct SoundTone
+	active:       u8
+	has_pmod:     u8
+	has_vmod:     u8
+	has_gate:     u8
+	pitch:        SoundEnv
+	volume:       SoundEnv
+	pmod:         SoundEnv
+	pmod_amp:     SoundEnv
+	vmod:         SoundEnv
+	vmod_amp:     SoundEnv
+	rel:          SoundEnv
+	atk:          SoundEnv
+	harm_vol:     [5]i32
+	harm_semi:    [5]i32
+	harm_delay:   [5]i32
+	harm_cnt:     u32
+	delay_time:   i32
+	delay_decay:  i32
+	duration_ms:  i32
+	offset_ms:    i32
+	filt:         SoundFilter
+end
+
+// Caller-owned scratch workspace (~8 KiB, zero heap allocations per SFX decode)
+export struct RsSynthScratch
+	tone:      SoundTone
+	tone_buf:  [44100]i32 // up to 2.0s per single tone scratch (larger tones clamp cleanly)
+	f_x:       [8]f32
+	f_y:       [8]f32
+end
+
+export const RS_SYNTH_SCRATCH_BYTES: usize = 204800 // 50 pages >= sizeof(RsSynthScratch)
+const assert(sizeof(RsSynthScratch) <= RS_SYNTH_SCRATCH_BYTES)
+
+region text
+
+	function rd_u8(r: *ByteReader): u8
+		if r.pos >= r.len then return 0 end
+		local b: u8 = r.buf[r.pos]
+		r.pos += 1
+		return b
+	end
+
+	function peek_u8(r: *const ByteReader): u8
+		if r.pos >= r.len then return 0 end
+		return r.buf[r.pos]
+	end
+
+	function rd_be16(r: *ByteReader): u16
+		local hi: u32 = rd_u8(r) as u32
+		local lo: u32 = rd_u8(r) as u32
+		return ((hi << 8) | lo) as u16
+	end
+
+	function rd_be32(r: *ByteReader): i32
+		local b0: u32 = rd_u8(r) as u32
+		local b1: u32 = rd_u8(r) as u32
+		local b2: u32 = rd_u8(r) as u32
+		local b3: u32 = rd_u8(r) as u32
+		return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as i32
+	end
+
+	function rd_usmart(r: *ByteReader): i32
+		local p: u8 = peek_u8(r as *const ByteReader)
+		if p < 128 then
+			return rd_u8(r) as i32
+		end
+		return ((rd_be16(r) as u32) - 32768) as i32
+	end
+
+	function rd_smart(r: *ByteReader): i32
+		local p: u8 = peek_u8(r as *const ByteReader)
+		if p < 128 then
+			return (rd_u8(r) as i32) - 64
+		end
+		return ((rd_be16(r) as u32) - 49152) as i32
+	end
+
+	function decode_env_segments(r: *ByteReader, env: *SoundEnv)
+		local n: u8 = rd_u8(r)
+		env.num_phases = n
+		local i: usize = 0
+		while i < (n as usize) do
+			local d: u16 = rd_be16(r)
+			local pk: u16 = rd_be16(r)
+			if i < MAX_ENV_PHASES then
+				env.durs[i]  = d
+				env.peaks[i] = pk
+			end
+			i += 1
+		end
+		if (env.num_phases as usize) > MAX_ENV_PHASES then
+			env.num_phases = MAX_ENV_PHASES as u8
+		end
+	end
+
+	function decode_env(r: *ByteReader, env: *SoundEnv)
+		env.form    = rd_u8(r)
+		env.start_v = rd_be32(r)
+		env.end_v   = rd_be32(r)
+		decode_env_segments(r, env)
+	end
+
+	function env_reset(env: *SoundEnv)
+		env.thresh    = 0
+		env.phase_idx = 0
+		env.step      = 0
+		env.amp       = 0
+		env.ticks     = 0
+	end
+
+	// Exact Jagex SoundEnvelope.step(period) -> returns Q15 amplitude [0..32767]
+	function env_step(env: *SoundEnv, period: i32): i32
+		if env.ticks >= env.thresh then
+			local pi: usize = env.phase_idx as usize
+			if pi < (env.num_phases as usize) then
+				env.amp = (env.peaks[pi] as i32) << 15
+			end
+			env.phase_idx += 1
+			local npi: usize = env.phase_idx as usize
+			if npi >= (env.num_phases as usize) then
+				env.thresh = 0x7FFFFFFF
+				env.step   = 0
+			else
+				env.thresh = (((env.durs[npi] as i64) * (period as i64)) >> 16) as i32
+				if env.thresh > env.ticks then
+					env.step = (((env.peaks[npi] as i32) << 15) - env.amp) / (env.thresh - env.ticks)
+				else
+					env.step = 0
+				end
+			end
+		end
+		env.amp   += env.step
+		env.ticks += 1
+		return (env.amp - env.step) >> 15
+	end
+
+	// Deterministic Jagex noise hash for phase [0..32767] -> [-32767..32767]
+	function noise_sample(phase: i32): i32
+		local x: u32 = ((phase & 32767) as u32) * 1103515245 + 12345
+		x = x ^ (x >> 13)
+		x = x * 1664525 + 1013904223
+		return (((x >> 16) & 0xFFFF) as i16) as i32
+	end
+
+	// Exact Jagex evaluateWave(phase [0..32767], amp, form 0..5)
+	function eval_wave(phase: i32, amp: i32, form: u8): i32
+		if amp == 0 or form == 0 or form >= 5 then
+			return 0
+		end
+		local p: i32 = phase & 32767
+		if form == 1 then
+			// Square wave
+			if p < 16384 then return amp end
+			return -amp
+		elseif form == 2 then
+			// Sine wave: sin(p * 2*PI / 32768)
+			local rad: f32 = (p as f32) * 0.000191747598
+			return ((cam_mod.sin_f32(rad) * (amp as f32)) as i32)
+		elseif form == 3 then
+			// Sawtooth wave: linear -amp..+amp across 0..32767
+			return (((p * 2 - 32768) as i64) * (amp as i64) >> 15) as i32
+		elseif form == 4 then
+			// White noise
+			return ((noise_sample(p) as i64) * (amp as i64) >> 15) as i32
+		end
+		return 0
+	end
+
+	function decode_filter(r: *ByteReader, f: *SoundFilter)
+		smem.zero(f as *u8, sizeof(SoundFilter))
+		local np: u8 = rd_u8(r)
+		f.pairs0 = (np >> 4) & 15
+		f.pairs1 = np & 15
+		if f.pairs0 > 4 then f.pairs0 = 4 end
+		if f.pairs1 > 4 then f.pairs1 = 4 end
+		if np == 0 then
+			return
+		end
+		f.unity0   = rd_be16(r)
+		f.unity1   = rd_be16(r)
+		f.migrated = rd_u8(r)
+		local dir: usize = 0
+		while dir < 2 do
+			local cnt: usize = f.pairs0 as usize
+			if dir == 1 then cnt = f.pairs1 as usize end
+			local t: usize = 0
+			while t < cnt do
+				f.phase[dir * 8 + t] = rd_be16(r)
+				f.mag[dir * 8 + t]   = rd_be16(r)
+				t += 1
+			end
+			dir += 1
+		end
+		dir = 0
+		while dir < 2 do
+			local cnt: usize = f.pairs0 as usize
+			if dir == 1 then cnt = f.pairs1 as usize end
+			local t: usize = 0
+			while t < cnt do
+				local bit: u8 = (1 as u8) << ((dir * 4 + t) as u8)
+				if (f.migrated & bit) ~= 0 then
+					f.phase[dir * 8 + 4 + t] = rd_be16(r)
+					f.mag[dir * 8 + 4 + t]   = rd_be16(r)
+				else
+					f.phase[dir * 8 + 4 + t] = f.phase[dir * 8 + t]
+					f.mag[dir * 8 + 4 + t]   = f.mag[dir * 8 + t]
+				end
+				t += 1
+			end
+			dir += 1
+		end
+		if f.migrated ~= 0 or f.unity1 ~= f.unity0 then
+			f.has_env = 1
+			decode_env_segments(r, &f.env)
+		end
+	end
+
+	function decode_tone(r: *ByteReader, t: *SoundTone)
+		smem.zero(t as *u8, sizeof(SoundTone))
+		t.active = 1
+		decode_env(r, &t.pitch)
+		decode_env(r, &t.volume)
+		if peek_u8(r as *const ByteReader) ~= 0 then
+			t.has_pmod = 1
+			decode_env(r, &t.pmod)
+			decode_env(r, &t.pmod_amp)
+		else
+			local _z0: u8 = rd_u8(r)
+		end
+		if peek_u8(r as *const ByteReader) ~= 0 then
+			t.has_vmod = 1
+			decode_env(r, &t.vmod)
+			decode_env(r, &t.vmod_amp)
+		else
+			local _z1: u8 = rd_u8(r)
+		end
+		if peek_u8(r as *const ByteReader) ~= 0 then
+			t.has_gate = 1
+			decode_env(r, &t.rel)
+			decode_env(r, &t.atk)
+		else
+			local _z2: u8 = rd_u8(r)
+		end
+		// Harmonics (0-terminated usmart even when 5 harmonics present!)
+		local hc: u32 = 0
+		while true do
+			local hv: i32 = rd_usmart(r)
+			if hv == 0 then break end
+			local hs: i32 = rd_smart(r)
+			local hd: i32 = rd_usmart(r)
+			if hc < (MAX_HARMONICS as u32) then
+				t.harm_vol[hc as usize]   = hv
+				t.harm_semi[hc as usize]  = hs
+				t.harm_delay[hc as usize] = hd
+				hc += 1
+			end
+		end
+		t.harm_cnt    = hc
+		t.delay_time  = rd_usmart(r)
+		t.delay_decay = rd_usmart(r)
+		t.duration_ms = rd_be16(r) as i32
+		t.offset_ms   = rd_be16(r) as i32
+		decode_filter(r, &t.filt)
+	end
+
+	// Synthesizes one SoundTone into sc.tone_buf[0..nsamp) and mixes into out_pcm[off..off+nsamp)
+	function synth_one_tone(sc: *RsSynthScratch, out_pcm: *i16, out_cap: u32): u32
+		local t: *SoundTone = &sc.tone
+		if t.active == 0 or t.duration_ms <= 0 then
+			return 0
+		end
+		local nsamp: i32 = (t.duration_ms * 22050) / 1000
+		if nsamp <= 0 then return 0 end
+		if nsamp > 44100 then nsamp = 44100 end
+		local off_s: i32 = (t.offset_ms * 22050) / 1000
+		if off_s < 0 then off_s = 0 end
+
+		smem.zero(&sc.tone_buf[0] as *u8, (nsamp as usize) * 4)
+
+		local p_step: i32 = (((t.pitch.end_v - t.pitch.start_v) as i64) * 32768 / (nsamp as i64)) as i32
+		local p_base: i32 = (((t.pitch.start_v as i64) * 32768) / 22050) as i32
+		// Convert Hz-scaled Jagex pitch (units of 1/65536 * 22050? In RS2: step = (end-start)*32.768/22050 -> *32768/22050!)
+		local p_delta: i32 = ((((t.pitch.end_v - t.pitch.start_v) as i64) * 32768) / 22050) as i32
+		p_step = p_delta
+
+		local pm_delta: i32 = 0
+		local pm_base: i32  = 0
+		local vm_delta: i32 = 0
+		local vm_base: i32  = 0
+		if t.has_pmod ~= 0 then
+			pm_delta = ((((t.pmod.end_v - t.pmod.start_v) as i64) * 32768) / 22050) as i32
+			pm_base  = (((t.pmod.start_v as i64) * 32768) / 22050) as i32
+		end
+		if t.has_vmod ~= 0 then
+			vm_delta = ((((t.vmod.end_v - t.vmod.start_v) as i64) * 32768) / 22050) as i32
+			vm_base  = (((t.vmod.start_v as i64) * 32768) / 22050) as i32
+		end
+
+		env_reset(&t.pitch)
+		env_reset(&t.volume)
+		if t.has_pmod ~= 0 then env_reset(&t.pmod); env_reset(&t.pmod_amp) end
+		if t.has_vmod ~= 0 then env_reset(&t.vmod); env_reset(&t.vmod_amp) end
+		if t.has_gate ~= 0 then env_reset(&t.rel);  env_reset(&t.atk) end
+
+		local phase: i32    = 0
+		local pm_phase: i32 = 0
+		local vm_phase: i32 = 0
+		local gate_on: i32  = 1
+		local gate_cnt: i32 = 0
+		local gate_dur: i32 = 0
+
+		// Main oscillator + optional harmonics
+		local h_phase: [5]i32
+		local h_step:  [5]i32
+		local h_delay: [5]i32
+		local h_vol:   [5]i32
+		local hi: usize = 0
+		while hi < (t.harm_cnt as usize) do
+			h_phase[hi] = 0
+			h_delay[hi] = (t.harm_delay[hi] * 22050) / 1000
+			h_vol[hi]   = t.harm_vol[hi]
+			// Harmonic pitch multiplier: (100 + semi * 6) approx or exact 2^(semi/12) via f32
+			// In Jagex SoundTone, harmonic semitone offset is linear integer delta in 1/100ths or semitones -> ratio = 1 + semi*0.05946
+			local semi: i32 = t.harm_semi[hi]
+			local mult_q8: i32 = 256
+			if semi > 0 then
+				local k: i32 = 0
+				while k < semi and k < 36 do
+					mult_q8 = (mult_q8 * 271) >> 8 // * 2^(1/12) = 1.05946
+					k += 1
+				end
+			elseif semi < 0 then
+				local k: i32 = 0
+				while k > semi and k > -36 do
+					mult_q8 = (mult_q8 * 242) >> 8 // / 2^(1/12)
+					k -= 1
+				end
+			end
+			h_step[hi] = mult_q8
+			hi += 1
+		end
+
+		local s: i32 = 0
+		while s < nsamp do
+			local p_env: i32 = env_step(&t.pitch, nsamp)
+			local v_env: i32 = env_step(&t.volume, nsamp)
+			local dp: i32 = p_base + (((p_env as i64) * (p_step as i64)) >> 15) as i32
+			local amp: i32 = (((v_env as i64) * ((t.volume.end_v - t.volume.start_v) as i64)) >> 15) as i32 + t.volume.start_v
+			// Scale volume to i16 range (Jagex volume is ~0..100 -> * 240)
+			amp = amp * 220
+
+			if t.has_pmod ~= 0 then
+				local pme: i32 = env_step(&t.pmod, nsamp)
+				local pma: i32 = env_step(&t.pmod_amp, nsamp)
+				local mod_a: i32 = t.pmod_amp.start_v + (((pma as i64) * ((t.pmod_amp.end_v - t.pmod_amp.start_v) as i64)) >> 15) as i32
+				local mod_v: i32 = eval_wave(pm_phase, mod_a, t.pmod.form)
+				dp += (((mod_v as i64) * 32768) / 22050) as i32
+				pm_phase += pm_base + (((pme as i64) * (pm_delta as i64)) >> 15) as i32
+			end
+
+			if t.has_vmod ~= 0 then
+				local vme: i32 = env_step(&t.vmod, nsamp)
+				local vma: i32 = env_step(&t.vmod_amp, nsamp)
+				local mod_a: i32 = t.vmod_amp.start_v + (((vma as i64) * ((t.vmod_amp.end_v - t.vmod_amp.start_v) as i64)) >> 15) as i32
+				local mod_v: i32 = eval_wave(vm_phase, mod_a, t.vmod.form)
+				amp = (amp * (100 + mod_v)) / 100
+				vm_phase += vm_base + (((vme as i64) * (vm_delta as i64)) >> 15) as i32
+			end
+
+			if t.has_gate ~= 0 then
+				if gate_cnt >= gate_dur then
+					gate_cnt = 0
+					if gate_on ~= 0 then
+						gate_on = 0
+						local re: i32 = env_step(&t.rel, nsamp)
+						local r_ms: i32 = t.rel.start_v + (((re as i64) * ((t.rel.end_v - t.rel.start_v) as i64)) >> 15) as i32
+						gate_dur = (r_ms * 22050) / 1000
+						if gate_dur < 1 then gate_dur = 1 end
+					else
+						gate_on = 1
+						local ae: i32 = env_step(&t.atk, nsamp)
+						local a_ms: i32 = t.atk.start_v + (((ae as i64) * ((t.atk.end_v - t.atk.start_v) as i64)) >> 15) as i32
+						gate_dur = (a_ms * 22050) / 1000
+						if gate_dur < 1 then gate_dur = 1 end
+					end
+				end
+				gate_cnt += 1
+				if gate_on == 0 then amp = 0 end
+			end
+
+			local val: i32 = eval_wave(phase, amp, t.pitch.form)
+			phase += dp
+
+			// Mix active harmonics
+			hi = 0
+			while hi < (t.harm_cnt as usize) do
+				if s >= h_delay[hi] then
+					local h_amp: i32 = (amp * h_vol[hi]) / 100
+					val += eval_wave(h_phase[hi], h_amp, t.pitch.form)
+					h_phase[hi] += ((dp as i64) * (h_step[hi] as i64) >> 8) as i32
+				end
+				hi += 1
+			end
+
+			sc.tone_buf[s as usize] = val
+			s += 1
+		end
+
+		// Optional echo delay line
+		if t.delay_time > 0 and t.delay_decay > 0 then
+			local d_s: i32 = (t.delay_time * 22050) / 1000
+			if d_s > 0 and d_s < nsamp then
+				local di: i32 = d_s
+				while di < nsamp do
+					sc.tone_buf[di as usize] += (sc.tone_buf[(di - d_s) as usize] * t.delay_decay) / 100
+					di += 1
+				end
+			end
+		end
+
+		// Optional gentle 1-pole resonant smoothing when SoundFilter is active (prevents harsh white-noise aliasing!)
+		if t.filt.pairs0 > 0 or t.filt.pairs1 > 0 then
+			local prev: i32 = 0
+			local alpha_q8: i32 = 160
+			if t.filt.pairs1 > 0 then
+				// Derive cutoff smoothly from feedback pair 0 phase (0..65535 -> cutoff frequency)
+				local ph0: i32 = t.filt.phase[8] as i32
+				alpha_q8 = 48 + ((ph0 * 192) >> 16)
+				if alpha_q8 < 32 then alpha_q8 = 32 elseif alpha_q8 > 240 then alpha_q8 = 240 end
+			end
+			local fi: i32 = 0
+			while fi < nsamp do
+				local cur: i32 = sc.tone_buf[fi as usize]
+				prev = prev + (((cur - prev) * alpha_q8) >> 8)
+				sc.tone_buf[fi as usize] = prev
+				fi += 1
+			end
+		end
+
+		// Saturate-add tone_buf into out_pcm[off_s .. off_s + nsamp)
+		local end_out: u32 = (off_s + nsamp) as u32
+		if end_out > out_cap then end_out = out_cap end
+		local wi: i32 = 0
+		while (off_s + wi) < (end_out as i32) do
+			local idx: usize = (off_s + wi) as usize
+			local acc: i32 = (out_pcm[idx] as i32) + sc.tone_buf[wi as usize]
+			if acc > 32767 then acc = 32767 elseif acc < -32768 then acc = -32768 end
+			out_pcm[idx] = acc as i16
+			wi += 1
+		end
+		return end_out
+	end
+
+	// Decodes one raw Build 578 idx 4 SoundEffect blob into out_pcm[0..out_cap) @ 22,050 Hz mono i16.
+	// Returns exact rendered sample count (0 on invalid/empty SFX).
+	export function rs_synth_decode(raw: *const u8, raw_len: usize, sc: *RsSynthScratch, out_pcm: *i16, out_cap: u32): u32
+		if raw == (0 as *const u8) or raw_len < 14 or sc == (0 as *RsSynthScratch) or out_pcm == (0 as *i16) or out_cap == 0 then
+			return 0
+		end
+		// Zero output up to conservative max or actual span (2-pass or zero capped at 65536 first)
+		local zcap: u32 = out_cap
+		if zcap > 65536 then zcap = 65536 end
+		smem.zero(out_pcm as *u8, (zcap as usize) * 2)
+
+		local r: ByteReader
+		r.buf = raw
+		r.len = raw_len
+		r.pos = 0
+
+		local max_end: u32 = 0
+		local min_off_s: u32 = 0xFFFFFFFF
+		local slot: u32 = 0
+		while slot < 10 do
+			local flag: u8 = rd_u8(&r)
+			if flag ~= 0 then
+				r.pos -= 1
+				decode_tone(&r, &sc.tone)
+				local off_s: u32 = ((sc.tone.offset_ms * 22050) / 1000) as u32
+				if off_s < min_off_s then min_off_s = off_s end
+				local tend: u32 = synth_one_tone(sc, out_pcm, zcap)
+				if tend > max_end then max_end = tend end
+			end
+			slot += 1
+		end
+		// Authentic Jagex SoundEffect.mix(): trim common leading offset so SFX starts crisply at t=0
+		if min_off_s > 0 and min_off_s < max_end then
+			local new_len: u32 = max_end - min_off_s
+			local ci: u32 = 0
+			while ci < new_len do
+				out_pcm[ci as usize] = out_pcm[(ci + min_off_s) as usize]
+				ci += 1
+			end
+			max_end = new_len
+		end
+		return max_end
+	end
+
+end

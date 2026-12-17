@@ -36,6 +36,8 @@ import "std/bifrost/auto.asm" as bfa
 import "render/bf_shaders.asm" as bfsh
 import "render/rhi.asm" as rhi
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/audio/rs_synth.hydro.asm" as rs_synth
+import "build/gen/audio/rs_midi.hydro.asm" as rs_midi
 import "build/gen/render/sw_fb.hydro.asm" as fb
 import "build/gen/render/camera.hydro.asm" as cam_mod
 import "build/gen/render/terrain.hydro.asm" as terr_mod
@@ -54,6 +56,7 @@ import "build/gen/render/bf_mesh.hydro.asm" as bfmesh
 import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/audio_bank.hydro.asm" as abank
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/engine/sim/era2009.hydro.asm" as era_mod
 import "build/gen/engine/sim/skilling.hydro.asm" as skilling_mod
@@ -81,6 +84,8 @@ mach_hdr:
 	emit mo_exe.start_main(entry_fn=_client_entry)
 
 	emit mixer_mod.text
+	emit rs_synth.text
+	emit rs_midi.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
@@ -97,7 +102,6 @@ mach_hdr:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
-	emit vpak_scene.rodata
 	emit bfa.core
 	emit bf.swapchain
 	emit bfsh.text
@@ -106,6 +110,7 @@ mach_hdr:
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
+	emit abank.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
@@ -235,6 +240,8 @@ _start:
 	end
 
 	emit mixer_mod.text
+	emit rs_synth.text
+	emit rs_midi.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
@@ -251,7 +258,6 @@ _start:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
-	emit vpak_scene.rodata
 	emit bfa.core
 	emit bf.swapchain
 	emit bfsh.text
@@ -260,6 +266,7 @@ _start:
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
+	emit abank.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
@@ -354,6 +361,8 @@ _start:
 	end
 
 	emit mixer_mod.text
+	emit rs_synth.text
+	emit rs_midi.text
 	emit fb.text
 	emit cam_mod.text
 	emit terr_mod.text
@@ -367,7 +376,6 @@ _start:
 	emit rast.text
 	emit assets.text
 	emit vpak_scene.text
-	emit vpak_scene.rodata
 	emit bfa.core
 	emit bf.swapchain
 	emit bfsh.text
@@ -376,6 +384,7 @@ _start:
 	emit kit_mod.text
 	emit inp.text
 	emit audio_mod.text
+	emit abank.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text

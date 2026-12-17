@@ -42,6 +42,12 @@ export const RPAK_TYPE_NPC_DEFS: u16      = 32
 export const RPAK_TYPE_ITEM_DEFS: u16     = 33
 export const RPAK_TYPE_IDK: u16           = 34
 export const RPAK_TYPE_REGION_LINKS: u16  = 35
+export const RPAK_TYPE_AUDIO_SFX: u16     = 36
+export const RPAK_TYPE_AUDIO_MUSIC: u16   = 37
+export const RPAK_TYPE_AUDIO_JINGLE: u16  = 38
+export const RPAK_TYPE_AUDIO_PATCH: u16   = 39
+export const RPAK_TYPE_AUDIO_VORBIS: u16  = 40
+export const RPAK_TYPE_AUDIO_ENUMS: u16   = 41
 
 export struct RpakHeader
 	magic: u32
