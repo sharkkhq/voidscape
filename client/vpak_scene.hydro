@@ -2036,37 +2036,39 @@ region text
 			vm.free(ul_pad_mem, 8192)
 		end
 
-		// 1b. Load all 4 collision planes (RPAK_TYPE_REGION_COLL = 22) for client LOS & synced door state
-		local coll_sz: usize = page_round_up(sizeof(col.CollisionPlane) * 4)
-		local coll_mem: *u8 = vm.alloc_rw(coll_sz)
-		if coll_mem ~= (0 as *u8) then
-			local cplanes: *col.CollisionPlane = (coll_mem as u64) as *col.CollisionPlane
-			if vpak.vpak_load_collision_planes(&sc.arc, region_id, cplanes) then
-				sc.coll_planes = cplanes
-				sc.coll_alloc = coll_sz
-				sc.has_coll = 1
-			else
-				vm.free(coll_mem, coll_sz)
+		// 1b. Load all 4 collision planes (RPAK_TYPE_REGION_COLL = 22) — skipped for borrowed neighbor renders (`sc._pad3[0] == 1`)!
+		if sc._pad3[0] == 0 then
+			local coll_sz: usize = page_round_up(sizeof(col.CollisionPlane) * 4)
+			local coll_mem: *u8 = vm.alloc_rw(coll_sz)
+			if coll_mem ~= (0 as *u8) then
+				local cplanes: *col.CollisionPlane = (coll_mem as u64) as *col.CollisionPlane
+				if vpak.vpak_load_collision_planes(&sc.arc, region_id, cplanes) then
+					sc.coll_planes = cplanes
+					sc.coll_alloc = coll_sz
+					sc.has_coll = 1
+				else
+					vm.free(coll_mem, coll_sz)
+				end
 			end
-		end
 
-		// 1c. Optionally load per-region ladder/stair/underground transition links (RPAK_TYPE_REGION_LINKS = 35)
-		local lks_len: usize = 0
-		local lks_alloc: usize = 0
-		local lks_raw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_REGION_LINKS, region_id, &lks_len, &lks_alloc)
-		if lks_raw ~= (0 as *u8) then
-			if lks_len >= 4 then
-				local lks_cnt: usize = rd_le32(lks_raw as *const u8, 0) as usize
-				if lks_cnt > 0 and lks_cnt <= ((lks_len - 4) / sizeof(vpak.VpakRegionLink)) then
-					sc.links_raw = lks_raw
-					sc.links_alloc = lks_alloc
-					sc.links = ((lks_raw as u64) + 4) as *vpak.VpakRegionLink
-					sc.link_count = lks_cnt
+			// 1c. Optionally load per-region ladder/stair/underground transition links (RPAK_TYPE_REGION_LINKS = 35)
+			local lks_len: usize = 0
+			local lks_alloc: usize = 0
+			local lks_raw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_REGION_LINKS, region_id, &lks_len, &lks_alloc)
+			if lks_raw ~= (0 as *u8) then
+				if lks_len >= 4 then
+					local lks_cnt: usize = rd_le32(lks_raw as *const u8, 0) as usize
+					if lks_cnt > 0 and lks_cnt <= ((lks_len - 4) / sizeof(vpak.VpakRegionLink)) then
+						sc.links_raw = lks_raw
+						sc.links_alloc = lks_alloc
+						sc.links = ((lks_raw as u64) + 4) as *vpak.VpakRegionLink
+						sc.link_count = lks_cnt
+					else
+						if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
+					end
 				else
 					if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
 				end
-			else
-				if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
 			end
 		end
 
@@ -2548,6 +2550,7 @@ region text
 		smem.zero(tmp as *u8, sizeof(VpakScene))
 		smem.copy(&tmp.arc as *u8, &parent.arc as *const u8, sizeof(vpak.VpakArchive))
 		tmp.loaded = 1
+		tmp._pad3[0] = 1 // skip REGION_COLL(22) & REGION_LINKS(35) for neighbor render-only chunks!
 		// Borrow parent's LocDefs/LocAnims if target region is in the same 8x8 shard (saves 336 KiB extract!)
 		local tzx: u16 = (((region_id >> 8) & 0xFF) >> 3) as u16
 		local tzy: u16 = ((region_id & 0xFF) >> 3) as u16

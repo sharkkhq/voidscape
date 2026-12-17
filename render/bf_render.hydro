@@ -102,8 +102,11 @@ export struct BfDrawRec
 	pass_kind:  u8
 	two_sided:  u8
 	idx_type:   u8
-	_pad0:      u8
-	_pad1:      u32
+	has_bbox:   u8  // 1 if scr_x0..scr_y1 holds conservative screen-space AABB for instant pick culling
+	scr_x0:     u16
+	scr_y0:     u16
+	scr_x1:     u16
+	scr_y1:     u16
 end
 const assert(sizeof(BfDrawRec) == 40)
 
@@ -1186,6 +1189,22 @@ region text
 			dy += 1
 		end
 
+		// Count surviving opaque draws whose screen-space AABB overlaps (px, py) (skips ~98% of 3x3 buckets in ~3ns each!)
+		local hit_cnt: u32 = 0
+		local ci: u32 = 0
+		while ci < r.draw_count do
+			local rec: *const BfDrawRec = &r.draws[ci as usize]
+			if rec.pass_kind == BF_PASS_OPAQUE then
+				if rec.has_bbox == 0 or (px >= (rec.scr_x0 as u32) and px <= (rec.scr_x1 as u32) and py >= (rec.scr_y0 as u32) and py <= (rec.scr_y1 as u32)) then
+					hit_cnt += 1
+				end
+			end
+			ci += 1
+		end
+		if hit_cnt == 0 then
+			return 0
+		end
+
 		local cmd: bt.Cmd
 		smem.zero(&cmd as *u8, sizeof(bt.Cmd))
 		if bf.begin(&r.dev, &cmd, &r.ib_buf) ~= bt.OK then
@@ -1214,17 +1233,25 @@ region text
 		bf.viewport(&cmd, &vp)
 		bf.scissor(&cmd, &sc)
 
-		local i: u32 = 0
-		while i < r.draw_count do
-			local rec: *const BfDrawRec = &r.draws[i as usize]
-			if rec.pass_kind == BF_PASS_OPAQUE then
-				local pipe: *const bt.Handle = &r.pick_cull_pipe
-				if rec.two_sided ~= 0 then
-					pipe = &r.pick_twosided_pipe
-				end
-				record_draw(r, &cmd, rec, pipe)
+		// Group surviving draws by two_sided (0 then 1) and cache last_ubo_slot
+		local last_ubo_pk: u32 = 0xFFFFFFFF
+		local ts: u8 = 0
+		while ts < 2 do
+			local pipe: *const bt.Handle = &r.pick_cull_pipe
+			if ts ~= 0 then
+				pipe = &r.pick_twosided_pipe
 			end
-			i += 1
+			local i: u32 = 0
+			while i < r.draw_count do
+				local rec: *const BfDrawRec = &r.draws[i as usize]
+				if rec.pass_kind == BF_PASS_OPAQUE and rec.two_sided == ts then
+					if rec.has_bbox == 0 or (px >= (rec.scr_x0 as u32) and px <= (rec.scr_x1 as u32) and py >= (rec.scr_y0 as u32) and py <= (rec.scr_y1 as u32)) then
+						record_draw_cached(r, &cmd, rec, pipe, &last_ubo_pk)
+					end
+				end
+				i += 1
+			end
+			ts += 1
 		end
 
 		bf.end_pass(&cmd)

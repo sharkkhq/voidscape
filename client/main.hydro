@@ -409,6 +409,10 @@ region text
 
     function bf_ctx_pick_sample(ctx: *BfClientCtx, rt: *const rast.RenderTarget3D, px: u32, py: u32): u32
         if (ctx as u64) ~= 0 and ctx.active ~= 0 and (ctx.r as u64) ~= 0 then
+            // Defer background neighbor chunk baking on click frames so input-to-present latency stays minimal!
+            if (ctx.pool as u64) ~= 0 then
+                bfmesh.bf_chunk_pool_defer_bake(ctx.pool)
+            end
             return bfr.bf_pick_sample(ctx.r, px, py)
         end
         return rast.pick_sample(rt, px, py)
@@ -6155,7 +6159,7 @@ region text
         end
         local dst_pk: u32 = ((tx as u32) & 63) | (((tz as u32) & 63) << 8) | ((rm as u32) << 16) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_tile(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, dst_pk)
-        wpred.walk_pred_set_start_ns(pred, now_ns)
+        wpred.walk_pred_set_start_ns(pred, ostime.clock_monotonic_ns())
         turn_toward_pred(pred as *const wpred.WalkPredState, pm, (tx as f32) + 0.5, (tz as f32) + 0.5)
     end
 
@@ -6186,7 +6190,7 @@ region text
             local nsz_pk: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc, npc_id as u32)
             local npc_pk: u32 = (nx & 63) | ((nz & 63) << 8) | ((nsz_pk & 15) << 16) | ((rm as u32) << 20) | rng_bits | ((nc.last_walk_seq as u32) << 24)
             local _ok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, npc_pk)
-            wpred.walk_pred_set_start_ns(pred, now_ns)
+            wpred.walk_pred_set_start_ns(pred, ostime.clock_monotonic_ns())
             turn_toward_pred(pred as *const wpred.WalkPredState, pm, (nx as f32) + 0.5, (nz as f32) + 0.5)
         end
     end
@@ -6222,7 +6226,7 @@ region text
             local cnsz: u32 = resolve_online_npc_size(nc as *const netc.NetClient, vsc, npc_id)
             local cnpc_pk: u32 = (cnx & 63) | ((cnz & 63) << 8) | ((cnsz & 15) << 16) | (rm << 20) | (crng << 21) | ((nc.last_walk_seq as u32) << 24)
             local _cok: bool = wpred.walk_pred_begin_npc(pred, nc as *const netc.NetClient, ccg, pm.x, pm.z, cnpc_pk)
-            wpred.walk_pred_set_start_ns(pred, now_ns)
+            wpred.walk_pred_set_start_ns(pred, ostime.clock_monotonic_ns())
             turn_toward_pred(pred as *const wpred.WalkPredState, pm, (cnx as f32) + 0.5, (cnz as f32) + 0.5)
         end
     end
