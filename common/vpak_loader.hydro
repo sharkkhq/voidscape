@@ -552,19 +552,7 @@ region text
 
 	// Looks up (chunk_type, chunk_id) in an open VpakArchive and extracts it into dst[0..dst_cap).
 	// Decompresses via LZ4 if RPAK_FLAG_LZ4 is set, otherwise copies raw bytes.
-	// Returns exact raw byte count (>= 0) on success, or < 0 on error.
-	export function vpak_extract_chunk(v: *const VpakArchive, chunk_type: u16, chunk_id: u32, dst: *u8, dst_cap: usize): isize
-		if v == (0 as *const VpakArchive) or v.loaded == 0 or v.buf == (0 as *u8) then
-			return -1
-		end
-
-		local entry: rpak.RpakTocEntry
-		local src_base: *const u8 = 0 as *const u8
-		local src_total: usize = 0
-		if not resolve_chunk_source(v, chunk_type, chunk_id, &entry, &src_base, &src_total) then
-			return -2
-		end
-
+	function extract_resolved_entry(entry: *const rpak.RpakTocEntry, src_base: *const u8, src_total: usize, dst: *u8, dst_cap: usize): isize
 		local raw_sz: usize = entry.raw_size as usize
 		if raw_sz > dst_cap then
 			return -3
@@ -609,6 +597,22 @@ region text
 			local _ = smem.copy(dst, src_ptr, raw_sz)
 		end
 		return raw_sz as isize
+	end
+
+	// Returns exact raw byte count (>= 0) on success, or < 0 on error.
+	export function vpak_extract_chunk(v: *const VpakArchive, chunk_type: u16, chunk_id: u32, dst: *u8, dst_cap: usize): isize
+		if v == (0 as *const VpakArchive) or v.loaded == 0 or v.buf == (0 as *u8) then
+			return -1
+		end
+
+		local entry: rpak.RpakTocEntry
+		local src_base: *const u8 = 0 as *const u8
+		local src_total: usize = 0
+		if not resolve_chunk_source(v, chunk_type, chunk_id, &entry, &src_base, &src_total) then
+			return -2
+		end
+
+		return extract_resolved_entry(&entry, src_base, src_total, dst, dst_cap)
 	end
 
 	// Allocates a page-rounded vm.alloc_rw buffer for (chunk_type, chunk_id) and extracts it.
@@ -657,7 +661,7 @@ region text
 			return 0 as *u8
 		end
 
-		local got: isize = vpak_extract_chunk(v, chunk_type, chunk_id, buf, raw_sz)
+		local got: isize = extract_resolved_entry(&entry, src_base, src_total, buf, raw_sz)
 		if got < 0 or (got as usize) ~= raw_sz then
 			local _ = vm.free(buf, alloc_sz)
 			return 0 as *u8

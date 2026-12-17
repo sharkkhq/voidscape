@@ -14,6 +14,7 @@ export const MIDI_MAX_VOICES: usize     = 64
 export const MIDI_SAMPLE_CACHE: usize   = 96
 const MIDI_PATCH_MAX: usize             = 280
 const MIDI_OUT_RATE: u64                = 48000
+const MIDI_SAMPLE_SCRATCH_BYTES: usize  = 262144 // 256 KiB reusable IADP extract buffer (0 mmap/munmap per sample!)
 
 // Decoded mono i16 sample cached in RAM (either idx 14 Vorbis or idx 4 Synth)
 export struct CachedSample
@@ -93,7 +94,7 @@ export struct RsMidiSynth
 	synth_sc:        *rs_synth.RsSynthScratch
 	// Shared Vorbis decoder (initialized once from idx 14 gid=0; VorbisDecoder.SIZE == 64)
 	vdec_mem:        [8]u64
-	vscratch:        *u8
+	sample_scratch:  *u8 // 256 KiB reusable buffer for vpak_extract_chunk (zero per-sample mmap!)
 	vready:          u8
 	vfailed:         u8
 	fade_state:      u8 // 0=normal, 1=fading out to pending_track_id, 2=fading in
@@ -353,33 +354,27 @@ region text
 		end
 
 		if is_vorbis ~= 0 then
-			local rlen: usize = 0
-			local ralloc: usize = 0
-			local raw: *u8 = vpak.vpak_extract_alloc(ms.arc, rpak.RPAK_TYPE_AUDIO_VORBIS, smp_id, &rlen, &ralloc)
-			if (raw as u64) == 0 or rlen < 24 then
-				if (raw as u64) ~= 0 and ralloc > 0 then vm.free(raw, ralloc) end
+			if (ms.sample_scratch as u64) == 0 then return -1 end
+			local got: isize = vpak.vpak_extract_chunk(ms.arc, rpak.RPAK_TYPE_AUDIO_VORBIS, smp_id, ms.sample_scratch, MIDI_SAMPLE_SCRATCH_BYTES)
+			if got < 24 then return -1 end
+			local raw: *const u8 = ms.sample_scratch as *const u8
+			local rlen: usize = got as usize
+			if rd_le32(raw, 0) ~= 0x50444149 then
 				return -1
 			end
-			if rd_le32(raw as *const u8, 0) ~= 0x50444149 then
-				if ralloc > 0 then vm.free(raw, ralloc) end
-				return -1
-			end
-			local sr: u32     = rd_le32(raw as *const u8, 4)
-			local sc: u32     = rd_le32(raw as *const u8, 8)
-			local lstart: u32 = rd_le32(raw as *const u8, 12)
-			local lend: u32   = rd_le32(raw as *const u8, 16)
+			local sr: u32     = rd_le32(raw, 4)
+			local sc: u32     = rd_le32(raw, 8)
+			local lstart: u32 = rd_le32(raw, 12)
+			local lend: u32   = rd_le32(raw, 16)
 			if sc == 0 or sc > 262144 then
-				if ralloc > 0 then vm.free(raw, ralloc) end
 				return -1
 			end
 			local alloc_b: usize = (((sc as usize) * 2) + 4095) & (~4095 as usize)
 			local pcm: *i16 = vm.alloc_rw(alloc_b) as *i16
 			if (pcm as u64) == 0 then
-				if ralloc > 0 then vm.free(raw, ralloc) end
 				return -1
 			end
-			decode_iadp_sample(raw as *const u8, rlen, pcm, sc)
-			if ralloc > 0 then vm.free(raw, ralloc) end
+			decode_iadp_sample(raw, rlen, pcm, sc)
 			ms.vready = 1
 
 			if lend > sc then lend = sc end
@@ -599,6 +594,57 @@ region text
 		end
 	end
 
+	// Pre-warms initial track instrument samples at load time (called at fade_gain_q15 == 0 after stop_all_voices
+	// so active fade-out voices are NEVER evicted!). Uses local channel shadow state without mutating ms.ch.
+	function prewarm_track_samples(ms: *RsMidiSynth, sq: *const SeqState)
+		if (ms.patch_tables as u64) == 0 or (sq.raw as u64) == 0 or sq.ev_count == 0 then return end
+		local p_msb:  [16]u8
+		local p_lsb:  [16]u8
+		local p_prog: [16]u8
+		local ci: usize = 0
+		while ci < 16 do
+			p_msb[ci] = 0; p_lsb[ci] = 0; p_prog[ci] = 0
+			if ci == 9 then p_lsb[ci] = 1 end
+			ci += 1
+		end
+		local limit: u32 = sq.ev_count
+		if limit > 512 then limit = 512 end
+		local decoded: u32 = 0
+		local ei: u32 = 0
+		while ei < limit and decoded < 32 do
+			local eoff: usize = 16 + (ei as usize) * 8
+			local st: u8 = sq.raw[eoff + 4]
+			local d1: u8 = sq.raw[eoff + 5]
+			local d2: u8 = sq.raw[eoff + 6]
+			if st ~= 0xFF then
+				local cmd: u8 = st & 0xF0
+				local ch: usize = (st & 0x0F) as usize
+				if cmd == 0xB0 then
+					if d1 == 0 then p_msb[ch] = d2
+					elseif d1 == 32 then p_lsb[ch] = d2
+					end
+				elseif cmd == 0xC0 then
+					p_prog[ch] = d1
+				elseif cmd == 0x90 and d2 > 0 and d1 < 128 then
+					local pid: u32 = ((p_msb[ch] as u32) << 14) | ((p_lsb[ch] as u32) << 7) | (p_prog[ch] as u32)
+					if pid >= (MIDI_PATCH_MAX as u32) or ms.patch_present[pid as usize] == 0 then
+						if ch == 9 then pid = 128 else pid = (p_prog[ch] & 127) as u32 end
+					end
+					if pid < (MIDI_PATCH_MAX as u32) and ms.patch_present[pid as usize] ~= 0 then
+						local n_off: usize = (pid as usize) * 1024 + (d1 as usize) * 8
+						local smp_id: u16 = rd_le16(ms.patch_tables, n_off)
+						if smp_id ~= 0 then
+							local is_vorb: u8 = ms.patch_tables[n_off + 7] & 1
+							local _s: i32 = get_or_decode_sample(ms, smp_id as u32, is_vorb)
+							decoded += 1
+						end
+					end
+				end
+			end
+			ei += 1
+		end
+	end
+
 	function load_seq_chunk(ms: *RsMidiSynth, sq: *SeqState, chunk_type: u16, track_id: u32, looping: u8): bool
 		seq_free(sq)
 		if (ms.arc as u64) == 0 then return false end
@@ -628,6 +674,7 @@ region text
 		seq_update_tempo(sq, init_tempo)
 		local dt0: u32 = rd_le32(raw as *const u8, 16)
 		sq.wait_q16    = (dt0 as u64) * sq.samples_per_tk
+		prewarm_track_samples(ms, sq as *const SeqState)
 		return true
 	end
 
@@ -701,11 +748,12 @@ region text
 			if (praw as u64) ~= 0 and palloc > 0 then vm.free(praw, palloc) end
 			return false
 		end
-		ms.patch_raw     = praw
-		ms.patch_alloc   = palloc
-		ms.patch_present = ((praw as u64) + 8) as *const u8
-		ms.patch_tables  = ((praw as u64) + 8 + (MIDI_PATCH_MAX as u64)) as *const u8
-		return true
+		ms.patch_raw      = praw
+		ms.patch_alloc    = palloc
+		ms.patch_present  = ((praw as u64) + 8) as *const u8
+		ms.patch_tables   = ((praw as u64) + 8 + (MIDI_PATCH_MAX as u64)) as *const u8
+		ms.sample_scratch = vm.alloc_rw(MIDI_SAMPLE_SCRATCH_BYTES)
+		return (ms.sample_scratch as u64) ~= 0
 	end
 
 	// Public API: Attaches the borrowed idx 4 SFX catalog & scratch for the 3 synth-backed patch instruments.
@@ -730,6 +778,10 @@ region text
 				ms.samples[i].pcm = 0 as *i16
 			end
 			i += 1
+		end
+		if (ms.sample_scratch as u64) ~= 0 then
+			vm.free(ms.sample_scratch, MIDI_SAMPLE_SCRATCH_BYTES)
+			ms.sample_scratch = 0 as *u8
 		end
 		if (ms.patch_raw as u64) ~= 0 and ms.patch_alloc > 0 then
 			vm.free(ms.patch_raw, ms.patch_alloc)

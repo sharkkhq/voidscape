@@ -141,8 +141,11 @@ struct FrameBuffers
 end
 
 struct PresentBuf
-    pixels: *u8
-    cap:    usize
+    pixels:  *u8
+    cap:     usize
+    csd_w:   u32
+    csd_max: u8
+    _pad:    [3]u8
 end
 
 const RENDERER_LEGACY:      u32 = 0
@@ -645,8 +648,10 @@ region text
         if (pb.pixels as u64) ~= 0 and pb.cap > 0 then
             vm.free(pb.pixels, pb.cap)
         end
-        pb.pixels = nmem
-        pb.cap    = new_cap
+        pb.pixels  = nmem
+        pb.cap     = new_cap
+        pb.csd_w   = 0
+        pb.csd_max = 0
         return true
     end
 
@@ -896,7 +901,14 @@ region text
         end
 
         if ch > 0 then
-            render_csd_titlebar(pbuf, ww, bank, (window.state & wabi.WIN_STATE_MAXIMIZED) ~= 0)
+            local is_max: bool = (window.state & wabi.WIN_STATE_MAXIMIZED) ~= 0
+            local max_u8: u8 = 0
+            if is_max then max_u8 = 1 end
+            if pbuf.csd_w ~= ww or pbuf.csd_max ~= max_u8 then
+                render_csd_titlebar(pbuf, ww, bank, is_max)
+                pbuf.csd_w   = ww
+                pbuf.csd_max = max_u8
+            end
         end
 
         local dst_px: *u32 = pbuf.pixels as *u32
@@ -7932,6 +7944,8 @@ region text
             if (ws.bf_r as u64) ~= 0 then
                 ws.bf_r.draw_count = 0
                 ws.bf_r.pick_ready = 0
+                // Silently pre-bake 1 chunk/frame of the 3x3 Lumbridge pool while on the Login screen!
+                local _pb: bool = bfmesh.bf_chunk_pool_prebake_step(ws.bf_pool, ws.bf_r, ws.vsc as *vpak_scene.VpakScene, chunk, ws.assets)
             end
             local lfb: fb.SwFb
             rt_to_swfb(rt, &lfb)
@@ -8195,8 +8209,10 @@ region text
             cur_wh_pk = (cur_w as u64) | ((cur_h as u64) << 32)
         end
         local pbuf: PresentBuf
-        pbuf.pixels = nil
-        pbuf.cap    = 0
+        pbuf.pixels  = nil
+        pbuf.cap     = 0
+        pbuf.csd_w   = 0
+        pbuf.csd_max = 0
 
         local player_x: f32 = 32.5
         local player_z: f32 = 32.5
@@ -8389,9 +8405,13 @@ region text
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
-                        local p_plane: u8 = nc.local_player.plane & 3
-                        terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
-                        chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
+                        local target_rid: u32 = ((nc.region_x as u32) << 8) | (nc.region_y as u32)
+                        local already_loaded: bool = (chunk_is_rs578 ~= 0 and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.region_id == target_rid)
+                        if not already_loaded then
+                            local p_plane: u8 = nc.local_player.plane & 3
+                            terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
+                            chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
+                        end
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
                         local snap_xy: [2]f32

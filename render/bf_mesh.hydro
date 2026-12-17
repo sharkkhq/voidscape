@@ -2685,9 +2685,14 @@ region text
 		if under_roof then params.under_roof = 1 end
 		params._pad[0] = 0; params._pad[1] = 0
 
+		local center_rebuilt: bool = false
 		if csi >= 0 then
 			local csl: *BfChunkPoolSlot = &pool.slots[csi as usize]
 			local need_meta: bool = (csl.in_use == 0 or csl.region_id ~= active_rid or (csl.chunk as u64) == 0)
+			local prev_built: u8  = csl.rc.built
+			local prev_pad0: u8   = csl.rc._pad[0]
+			local prev_rid: u32   = csl.rc.built_region_id
+			local prev_hash: u64  = csl.rc.scenery_hash
 			csl.in_use          = 1
 			csl.region_id       = active_rid
 			csl.rx              = cur_rx as u16
@@ -2697,6 +2702,9 @@ region text
 				pool_slot_copy_meta(csl, sc as *const vpak_scene.VpakScene, chunk)
 			end
 			bf_region_cache_render_ex(&csl.rc, r, cam, desc, &params)
+			if prev_built == 0 or prev_pad0 ~= 0 or prev_rid ~= active_rid or csl.rc.scenery_hash ~= prev_hash then
+				center_rebuilt = true
+			end
 		end
 
 		// 2. Pass A: Render all already-cached neighbors in the 3x3 window (0 ms!)
@@ -2736,10 +2744,10 @@ region text
 			ni += 1
 		end
 
-		// 3. Pass B: Frame-budgeted baking of missing neighbors (deferred on click/input frames for 0ms responsiveness!)
+		// 3. Pass B: Frame-budgeted baking of missing neighbors (deferred on click/input OR center-rebuild frames!)
 		local budget: u32 = pool.bakes_per_frame
 		if budget == 0 then budget = 1 end
-		if pool._pad0 ~= 0 then
+		if pool._pad0 ~= 0 or center_rebuilt then
 			pool._pad0 = 0
 			budget = 0
 		end
@@ -2821,6 +2829,98 @@ region text
 			vpak_scene.vpak_scene_unload_borrowed(sc as *const vpak_scene.VpakScene, pool.tmp_vsc)
 			baked += 1
 		end
+	end
+
+	// Pre-bakes 1 chunk of the 3x3 world pool per call (zero draws!) while on the Login screen so
+	// entering Lumbridge has 0 synchronous chunk-bake stalls! Center chunk is baked with bake_dyn_static=false
+	// so Frame 1 NEVER throws it away and rebakes. Returns true if 1 chunk was baked, false when all 9 are warm.
+	export function bf_chunk_pool_prebake_step(pool: *BfChunkPool, r: *bfr.BfRenderer, sc: *vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank): bool
+		if (pool as u64) == 0 or (r as u64) == 0 or (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (bank as u64) == 0 then
+			return false
+		end
+		local pal: *const rs578.Rs578Palette = &bank.palette
+		if pal.loaded == 0 then return false end
+
+		pool.frame_seq += 1
+		local cur_seq: u64 = pool.frame_seq
+		local active_rid: u32 = sc.region_id
+		local cur_rx: i32 = (active_rid >> 8) as i32
+		local cur_ry: i32 = (active_rid & 0xFF) as i32
+		local is_ug: bool = (cur_ry >= 65)
+
+		// Step 1: Center chunk baked with bake_dyn_static = false (_pad[0] = 0 -> reused immediately on Frame 1!)
+		local csi: i32 = pool_find_slot(pool as *const BfChunkPool, active_rid)
+		if csi < 0 then
+			csi = pool_alloc_slot(pool, cur_seq)
+		end
+		if csi >= 0 then
+			local csl: *BfChunkPoolSlot = &pool.slots[csi as usize]
+			if csl.rc.built == 0 or csl.rc._pad[0] ~= 0 or csl.rc.built_region_id ~= active_rid then
+				csl.in_use          = 1
+				csl.region_id       = active_rid
+				csl.rx              = cur_rx as u16
+				csl.ry              = cur_ry as u16
+				csl.last_used_frame = cur_seq
+				pool_slot_copy_meta(csl, sc as *const vpak_scene.VpakScene, chunk)
+				local _ok: bool = build_region_cache(&csl.rc, r, sc, chunk, pal, false)
+				return true
+			end
+			csl.last_used_frame = cur_seq
+		end
+
+		// Step 2: Bake 1 missing neighbor chunk per login frame
+		local n_dx: [8]i32
+		local n_dz: [8]i32
+		n_dx[0] =  0; n_dz[0] =  1; n_dx[1] =  1; n_dz[1] =  0
+		n_dx[2] =  0; n_dz[2] = -1; n_dx[3] = -1; n_dz[3] =  0
+		n_dx[4] =  1; n_dz[4] =  1; n_dx[5] =  1; n_dz[5] = -1
+		n_dx[6] = -1; n_dz[6] =  1; n_dx[7] = -1; n_dz[7] = -1
+
+		local ni: usize = 0
+		while ni < 8 do
+			local brx: i32 = cur_rx + n_dx[ni]
+			local bry: i32 = cur_ry + n_dz[ni]
+			if brx >= 0 and brx < 256 and bry >= 0 and bry < 256 and (bry >= 65) == is_ug then
+				local brid: u32 = ((brx as u32) << 8) | (bry as u32)
+				if pool_find_slot(pool as *const BfChunkPool, brid) < 0 and not pool_is_missing(pool as *const BfChunkPool, brid) then
+					if not vpak_scene.vpak_scene_region_exists(sc, brid) then
+						pool_mark_missing(pool, brid)
+						ni += 1
+						continue
+					end
+					if (pool.tmp_vsc as u64) == 0 then
+						pool.tmp_vsc = vm.alloc_rw(POOL_VSC_ALLOC) as *vpak_scene.VpakScene
+					end
+					if (pool.tmp_chunk as u64) == 0 then
+						pool.tmp_chunk = vm.alloc_rw(POOL_CHUNK_ALLOC) as *terr_mod.TerrainChunk
+					end
+					if (pool.tmp_vsc as u64) == 0 or (pool.tmp_chunk as u64) == 0 then
+						return false
+					end
+					if not vpak_scene.vpak_scene_load_region_borrowed(sc, pool.tmp_vsc, brid, pool.tmp_chunk, bank) then
+						pool_mark_missing(pool, brid)
+						ni += 1
+						continue
+					end
+					local nsi: i32 = pool_alloc_slot(pool, cur_seq)
+					if nsi >= 0 then
+						local nsl: *BfChunkPoolSlot = &pool.slots[nsi as usize]
+						if bf_region_cache_bake(&nsl.rc, r, pool.tmp_vsc, pool.tmp_chunk as *const terr_mod.TerrainChunk, pal) then
+							nsl.in_use          = 1
+							nsl.region_id       = brid
+							nsl.rx              = brx as u16
+							nsl.ry              = bry as u16
+							nsl.last_used_frame = cur_seq
+							pool_slot_copy_meta(nsl, pool.tmp_vsc as *const vpak_scene.VpakScene, pool.tmp_chunk as *const terr_mod.TerrainChunk)
+						end
+					end
+					vpak_scene.vpak_scene_unload_borrowed(sc as *const vpak_scene.VpakScene, pool.tmp_vsc)
+					return true
+				end
+			end
+			ni += 1
+		end
+		return false
 	end
 
 end
