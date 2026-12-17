@@ -10,6 +10,7 @@
 //   --token <hex176>       authenticates with an 88-byte Ed25519 SessionToken on --connect
 //   --cache <dir>          loads real Dec 21, 2009 RS2 Build 578 terrain, 3D models & item icons
 //   --assets <path.rpak>   loads native .rpak asset bank + full 3D region landscape placements
+//   --renderer <mode>      selects renderer backend: auto (default), bifrost-gpu, bifrost-cpu, legacy
 //   (default)              opens a resizable OS desktop window (1280x720) with 2009 RS2 controls
 
 import "std/abi/window.asm" as wabi
@@ -58,7 +59,6 @@ const CHAT_LOG_ALLOC_BYTES:   usize = 4096    // 4 KiB (>= sizeof(ChatLog) == 16
 const VFX_STATE_ALLOC_BYTES:  usize = 4096    // 4 KiB (>= sizeof(VfxState) == 1128)
 const VPAK_SCENE_ALLOC_BYTES: usize = 4096    // 4 KiB (>= sizeof(VpakScene) == 160)
 const MESH_CACHE_ALLOC_BYTES: usize = 16384   // 16 KiB (>= sizeof(PlayerMeshCache) == 8224)
-const RHI_RING_ALLOC_BYTES:   usize = 16384   // 16 KiB (>= RHI_CMD_RING_SIZE == 8224)
 
 // Standard Linux evdev keycodes (portable across macOS/Linux/Win32 std/os/window.asm)
 const EVDEV_KEY_ESC:      i32 = 1
@@ -100,18 +100,6 @@ const TREE_TRUNK_COL:          u32 = 0xFF6B4423
 const TREE_CANOPY_COL:         u32 = 0xFF2D6E2E
 const WILLOW_TRUNK_COL:        u32 = 0xFF4A331C
 const WILLOW_CANOPY_COL:       u32 = 0xFF1F4D26
-
-struct RhiDrawCmd
-    mesh_slot:   u32
-    vert_count:  u32
-    entity_pick: u32
-    color_rgba:  u32
-    pos_x_q8:    i32
-    pos_y_q8:    i32
-    pos_z_q8:    i32
-    flags:       u32
-end
-const assert(sizeof(RhiDrawCmd) == 32)
 
 struct BoneBoxDesc
     wx:      f32
@@ -222,7 +210,6 @@ struct WorldState
     hud_state:         *const hud_mod.HudState
     ui_state:          *const uiviews.UiState
     vfx_state:         *vfx.VfxState
-    rhi_ring:          *u8
     player_mesh_slot:  u32
     player_vert_count: u32
     region_stream:     *const terr_mod.RegionStreamState
@@ -690,7 +677,7 @@ region text
 
     // Draws a 28px dark-stone Voidscape CSD titlebar at y=0..27 of PresentBuf (active when WIN_STATE_CSD && !FULLSCREEN, e.g. WSLg Wayland).
     function render_csd_titlebar(pbuf: *PresentBuf, ww: u32, bank: *const assets.Rs578AssetBank, is_max: bool)
-        if ww < 120 or (pbuf.pixels as u64) == 0 then
+        if ww == 0 or (pbuf.pixels as u64) == 0 then
             return
         end
         local sfb: fb.SwFb
@@ -706,6 +693,9 @@ region text
         fb.draw_rect_filled(&sfb, 0, 0, iw, 1, 0xFF4A4032)
         fb.draw_rect_filled(&sfb, 0, ih - 2, iw, 1, 0xFF4A4032)
         fb.draw_rect_filled(&sfb, 0, ih - 1, iw, 1, 0xFF14110E)
+        if ww < 120 then
+            return
+        end
 
         if bank ~= (0 as *const assets.Rs578AssetBank) and bank.loaded ~= 0 and bank.has_fonts ~= 0 then
             local fy: i32 = assets.assets_center_y(&bank.font_b12, 0, ih - 2)
@@ -810,7 +800,7 @@ region text
                 return 1
             end
         end
-        if ry < (ch as i32) then
+        if ry < (ch as i32) and ev.kind == wabi.EV_POINTER_BUTTON and ((ev.flags & wabi.EVF_PRESS) ~= 0) then
             return 1
         end
         return 0
@@ -844,6 +834,9 @@ region text
 
     // Presents rt.color (rt.width x rt.height, row stride rt.stride_px) to window (client_w x client_h) with optional 28px CSD titlebar and full-bleed adaptive scaling.
     function present_client_frame(window: *wabi.Window, rt: *const rast.RenderTarget3D, pbuf: *PresentBuf, bank: *const assets.Rs578AssetBank)
+        if (rt.color as u64) == 0 or rt.width == 0 or rt.height == 0 then
+            return
+        end
         local rw: u32 = rt.width
         local rh: u32 = rt.height
         local rstride: u32 = rt.stride_px
@@ -1014,7 +1007,9 @@ region text
         local rh: u32 = vp_h
         resolve_adaptive_dims(ww, vp_h, sq, &rw, &rh)
         cur_wh[0] = (rw as u64) | ((rh as u64) << 32)
-        fb_ensure(fbs, rw, rh)
+        if (fbs.color as u64) ~= 0 then
+            fb_ensure(fbs, rw, rh)
+        end
         if (window.state & wabi.WIN_STATE_FULLSCREEN) ~= 0 then
             ui_st.fullscreen = 1
         else
@@ -1232,7 +1227,7 @@ region text
     end
 
     function fill_rect_rt(rt: *rast.RenderTarget3D, rx: i32, ry: i32, rw: i32, rh: i32, col: u32)
-        if rw <= 0 or rh <= 0 then
+        if (rt.color as u64) == 0 or rw <= 0 or rh <= 0 then
             return
         end
         local iw64: i64 = rt.width as i64
@@ -3594,22 +3589,6 @@ region text
         end
     end
 
-    function rhi_push_actor(ring: *u8, ad: *const ActorDesc, mesh_slot: u32, vert_count: u32, flags: u32)
-        if (ring as u64) == 0 then
-            return
-        end
-        local cmd: RhiDrawCmd
-        cmd.mesh_slot   = mesh_slot
-        cmd.vert_count  = vert_count
-        cmd.entity_pick = ad.pick_id
-        cmd.color_rgba  = ad.tunic_col
-        cmd.pos_x_q8    = (ad.wx * 256.0) as i32
-        cmd.pos_y_q8    = (ad.wy * 256.0) as i32
-        cmd.pos_z_q8    = (ad.wz * 256.0) as i32
-        cmd.flags       = flags
-        rhi.rhi_cmd_push(ring, &cmd as *const u8)
-    end
-
     // Fast continuous atan2(dx, dz) matching RS2 player yaw convention (+Z = 0, +X = +pi/2, -Z = pi, -X = -pi/2)
     function atan_unit_f32(u: f32): f32
         local u2: f32 = u * u
@@ -4168,9 +4147,13 @@ region text
                         xf.wx = wx; xf.wy = wy; xf.wz = wz; xf.scale = 0.80; xf.tint_rgb = 0
                         bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_fire_surge, &xf, bfmesh.BF_MODEL_FLAG_VFX)
                     else
-                        local b6: [6]f32
-                        b6[0] = wx; b6[1] = wy - 0.12; b6[2] = wz; b6[3] = 0.24; b6[4] = 0.24; b6[5] = 0.24
-                        bfmesh.bf_emit_box_entity(bf_r, cam, &b6[0], 0xFFFFB030, 0)
+                        local bdesc: bfmesh.BfBoxDesc
+                        bdesc.cx = wx; bdesc.by = wy - 0.12; bdesc.cz = wz
+                        bdesc.sx = 0.24; bdesc.sy = 0.24; bdesc.sz = 0.24
+                        bdesc.argb = 0xFFFFB030; bdesc.pick_id = 0
+                        bdesc.pass_kind = bfr.BF_PASS_VFX_OPAQUE; bdesc.no_fog = 0
+                        bdesc._pad[0] = 0; bdesc._pad[1] = 0
+                        bfmesh.bf_emit_box_ex(bf_r, cam, &bdesc)
                     end
                     active_projs += 1
                 end
@@ -4231,7 +4214,9 @@ region text
 
         // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
         if use_bf then
-            local _ = bfr.bf_begin_frame(bf_r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB)
+            if bfr.bf_begin_frame(bf_r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB) ~= bt.OK then
+                return
+            end
         else
             rast.rt3d_clear(rt, SKY_RGBA)
         end
@@ -4265,11 +4250,6 @@ region text
             end
         else
             rast.render_terrain_visible(rt, cam, chunk, ws.tick)
-        end
-
-        // 2b. Reset per-frame RHI command ring before submitting actor draws
-        if (ws.rhi_ring as u64) ~= 0 then
-            rhi.rhi_cmd_reset(ws.rhi_ring, rt.width, rt.height, ws.tick)
         end
 
         // 3. Render Local Player skeletal avatar (PICK_PLAYER) — online mode waits until S2C_LOGIN_OK
@@ -4307,7 +4287,6 @@ region text
             ad.wx = ws.player_x; ad.wy = hp; ad.wz = ws.player_z; ad.yaw_rad = ws.player_yaw
             ad.tunic_col = PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
             ad.weapon_id = wep_id; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = player_pid
-            rhi_push_actor(ws.rhi_ring, &ad, p_slot, p_verts, 1)
             if online_ready and nc.local_player.anim_kind == 2 and ws.now_ns < nc.local_player.anim_start_ns + 2_000_000_000 and ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.loaded ~= 0 then
                 local d_ms: u32 = 0
                 if ws.now_ns > nc.local_player.anim_start_ns then
@@ -4386,7 +4365,6 @@ region text
                     ad.wx = rx; ad.wy = rh; ad.wz = rz; ad.yaw_rad = ryaw
                     ad.tunic_col = REMOTE_PLAYER_BODY_RGBA; ad.pants_col = PLAYER_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                     ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 0; ad.pick_id = rpid
-                    rhi_push_actor(ws.rhi_ring, &ad, 128 + ri, 240, 1)
                     if has_assets and ws.assets.has_player ~= 0 then
                         local r_slot: u32 = vpak_scene.VPAK_ANIM_PLAYER_STAND
                         if r_moving then
@@ -4433,11 +4411,9 @@ region text
                     if ntype == NPC_TYPE_COOK then
                         ad.tunic_col = COOK_BODY_RGBA; ad.pants_col = COOK_PANTS_RGBA; ad.skin_col = PLAYER_HEAD_RGBA
                         ad.is_cook = 1; ad.is_goblin = 0
-                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 280, 2)
                     else
                         ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
                         ad.is_cook = 0; ad.is_goblin = 1
-                        rhi_push_actor(ws.rhi_ring, &ad, 160 + ni, 220, 2)
                     end
 
                     if ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.loaded ~= 0 and vpak_scene.vpak_scene_npc_model(ws.vsc, ntype) ~= (0 as *const rs578.Rs578Model) then
@@ -4532,7 +4508,6 @@ region text
             ad.wx = 35.5; ad.wy = hg; ad.wz = 30.5; ad.yaw_rad = 0.0
             ad.tunic_col = GOBLIN_TUNIC_RGBA; ad.pants_col = GOBLIN_PANTS_RGBA; ad.skin_col = GOBLIN_RGBA
             ad.weapon_id = 0; ad.is_cook = 0; ad.is_goblin = 1; ad.pick_id = goblin_pid
-            rhi_push_actor(ws.rhi_ring, &ad, 160, 220, 2)
             if has_assets and ws.assets.has_goblin ~= 0 then
                 local gxf: rast.RsModelXform
                 gxf.wx        = 35.5
@@ -4677,7 +4652,9 @@ region text
 
         // Submit & synchronize Bifrost 3D passes so 2D HUD / overheads composite directly onto color_tex.cpu_va!
         if use_bf then
-            local _ = bfr.bf_end_frame(bf_r)
+            if bfr.bf_end_frame(bf_r) ~= bt.OK then
+                return
+            end
             rt.color     = bfr.bf_color_pixels(bf_r)
             rt.stride_px = bfr.bf_color_stride_px(bf_r)
             rt.depth     = 0 as *f32
@@ -4871,7 +4848,6 @@ region text
         ws.hud_state         = 0 as *const hud_mod.HudState
         ws.ui_state          = 0 as *const uiviews.UiState
         ws.vfx_state         = nil
-        ws.rhi_ring          = nil
         ws.player_mesh_slot  = 0
         ws.player_vert_count = 240
         ws.region_stream     = &rstream
@@ -4932,15 +4908,28 @@ region text
             return false
         end
 
-        // Non-zero deterministic CRC32C check
-        local need: usize = (rt.stride_px as usize) * (h as usize) * 4
-        local crc1: u32 = crc32c.hash(rt.color as *const u8, need)
+        // Non-zero deterministic CRC32C check (hash only visible [0..w) columns per row, excluding alignment padding)
+        local row_bytes: usize = (w as usize) * 4
+        local stride_b: usize = (rt.stride_px as usize) * 4
+        local crc1: u32 = 0
+        local ry: u32 = 0
+        while ry < h do
+            local rptr: *const u8 = ((rt.color as u64) + ((ry as u64) * (stride_b as u64))) as *const u8
+            crc1 = crc1 ^ crc32c.hash(rptr, row_bytes)
+            ry += 1
+        end
         if crc1 == 0 then
             return false
         end
 
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
-        local crc2: u32 = crc32c.hash(rt.color as *const u8, need)
+        local crc2: u32 = 0
+        ry = 0
+        while ry < h do
+            local rptr: *const u8 = ((rt.color as u64) + ((ry as u64) * (stride_b as u64))) as *const u8
+            crc2 = crc2 ^ crc32c.hash(rptr, row_bytes)
+            ry += 1
+        end
         if crc1 ~= crc2 then
             return false
         end
@@ -5143,7 +5132,6 @@ region text
         ws.hud_state         = 0 as *const hud_mod.HudState
         ws.ui_state          = 0 as *const uiviews.UiState
         ws.vfx_state         = nil
-        ws.rhi_ring          = nil
         ws.player_mesh_slot  = 0
         ws.player_vert_count = 240
         ws.region_stream     = &rstream
@@ -7163,6 +7151,10 @@ region text
 
     function render_login_or_world(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, router: *const inp.InputRouter, nc: *const netc.NetClient): bool
         if ws.login_backdrop ~= 0 and ws.login_st ~= (0 as *const login_mod.LoginState) and login_mod.login_has_bg(ws.login_st) then
+            if (ws.bf_r as u64) ~= 0 then
+                ws.bf_r.draw_count = 0
+                ws.bf_r.pick_ready = 0
+            end
             local lfb: fb.SwFb
             rt_to_swfb(rt, &lfb)
             local muted: u8 = 0
@@ -7249,6 +7241,7 @@ region text
                 netc.net_client_disconnect(nc)
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
+            vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
             return 1
         end
 
@@ -7273,6 +7266,7 @@ region text
                 netc.net_client_disconnect(nc)
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
+            vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
             return 1
         end
         local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
@@ -7311,6 +7305,7 @@ region text
                 netc.net_client_disconnect(nc)
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
+            vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
             return 1
         end
         local evq: *wabi.WinEventQueue = evq_mem as *wabi.WinEventQueue
@@ -7325,6 +7320,7 @@ region text
                 netc.net_client_disconnect(nc)
                 vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
             end
+            vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
             return 1
         end
 
@@ -7549,7 +7545,6 @@ region text
             end
         end
 
-        local rhi_ring: *u8 = vm.alloc_rw(RHI_RING_ALLOC_BYTES)
         local last_net_rx: u16 = 0
         local last_net_ry: u16 = 0
         if vpak_active then
@@ -8488,7 +8483,6 @@ region text
                 ws.hud_state         = hud_state as *const hud_mod.HudState
                 ws.ui_state          = &ui_st as *const uiviews.UiState
                 ws.vfx_state         = vfx_st
-                ws.rhi_ring          = rhi_ring
                 ws.player_mesh_slot  = local_mesh_slot
                 ws.player_vert_count = 240
                 if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) and local_mesh_slot < kit_mod.MESH_CACHE_SLOTS then
@@ -8565,9 +8559,6 @@ region text
         if (bank_mem as u64) ~= 0 then
             vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
         end
-        if (rhi_ring as u64) ~= 0 then
-            vm.free(rhi_ring, RHI_RING_ALLOC_BYTES)
-        end
         if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
             if local_mesh_slot ~= kit_mod.CACHE_INVALID then
                 kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
@@ -8610,8 +8601,8 @@ region text
             write_stdout("voidscape-client 1.0.0 (Build 1)\n")
             return 0
         end
-        local renderer_mode: u32 = RENDERER_LEGACY
-        if not parse_renderer_flag(argc, argv, RENDERER_LEGACY, &renderer_mode) then
+        local renderer_mode: u32 = RENDERER_AUTO
+        if not parse_renderer_flag(argc, argv, RENDERER_AUTO, &renderer_mode) then
             return 1
         end
         if cli.has_flag(argc, argv, "--headless-smoke") ~= 0 then

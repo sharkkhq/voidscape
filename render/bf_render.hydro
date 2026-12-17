@@ -35,7 +35,7 @@ export const BF_SKY_TOP_ARGB:    u32 = 0xFF6FA8DC
 export const BF_SKY_BOT_ARGB:    u32 = 0xFFB8CFE0
 
 const DEV_ARENA_BYTES:    usize = 262144  // 256 KiB device arena for Bifrost DriverOps + ResTable
-const CMD_IB_BYTES:       u64   = 2097152 // 2 MiB command IB
+const CMD_IB_BYTES:       u64   = 1048576 // 1 MiB command IB (matches AMDGPU_IB_MAX_SIZE)
 const SKY_SLAB_BYTES:     u64   = 4096    // 3 sky verts (144 B) + 256 B sky UBO
 const INIT_UBO_SLOTS:     u32   = 1024    // 256 KiB initial uniform ring (grows 2x on demand)
 const INIT_DYN_VERTS:     u32   = 65536   // 3 MiB initial dynamic VB (grows 2x on demand)
@@ -424,7 +424,7 @@ region text
 		smem.zero(r as *u8, sizeof(BfRenderer))
 	end
 
-	export function bf_init(r: *BfRenderer, mode: u32, vp_w: u32, vp_h: u32, dev_flags: u32): i32
+	function bf_init_once(r: *BfRenderer, mode: u32, vp_w: u32, vp_h: u32, dev_flags: u32): i32
 		if (r as u64) == 0 or vp_w == 0 or vp_h == 0 or vp_w > 16384 or vp_h > 16384 then
 			return bt.ERR_INVALID
 		end
@@ -473,16 +473,10 @@ region text
 				end
 			end
 		else
-			// BF_MODE_AUTO: try highest-scoring GPU with GFX+MRT, fall back cleanly to multi-core CPU
+			// BF_MODE_AUTO: try highest-scoring GPU with GFX+MRT (bfa.open falls back to CPU if no GPU)
 			ddesc.kind  = bt.BACKEND_AUTO
 			ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX | bt.DEV_FLAG_REQUIRE_MRT
 			rc = bfa.open(&r.dev, &ddesc)
-			if rc ~= bt.OK then
-				smem.zero(r.dev_arena, DEV_ARENA_BYTES)
-				ddesc.kind  = bt.BACKEND_CPU
-				ddesc.flags = dev_flags | bt.DEV_FLAG_REQUIRE_GFX
-				rc = bfa.open(&r.dev, &ddesc)
-			end
 		end
 		if rc ~= bt.OK then
 			bf_destroy(r)
@@ -567,6 +561,15 @@ region text
 		end
 
 		return bt.OK
+	end
+
+	export function bf_init(r: *BfRenderer, mode: u32, vp_w: u32, vp_h: u32, dev_flags: u32): i32
+		local rc: i32 = bf_init_once(r, mode, vp_w, vp_h, dev_flags)
+		if rc ~= bt.OK and mode == BF_MODE_AUTO then
+			// If a probed GPU failed pipeline/target creation (e.g. unbundled ISA), cleanly fall back to CPU SIMD!
+			rc = bf_init_once(r, BF_MODE_CPU, vp_w, vp_h, dev_flags)
+		end
+		return rc
 	end
 
 	export function bf_resize(r: *BfRenderer, vp_w: u32, vp_h: u32): i32
@@ -944,14 +947,18 @@ region text
 			rc = bf.end_pass(&cmd)
 			if rc ~= bt.OK then return rc end
 		elseif r.use_mrt_pick ~= 0 then
-			// AMD 0-draw pass skips LOAD_CLEAR: explicitly zero pick_tex via CP-DMA COPY_FILL_U32!
-			local cpy: bt.Copy
-			smem.zero(&cpy as *u8, sizeof(bt.Copy))
-			cpy.src_va = 0
-			cpy.dst_va = r.pick_tex.gpu_va
-			cpy.bytes  = (r.pick_tex.pitch as u64) * (r.pick_tex.height as u64)
-			cpy.kind   = bt.COPY_FILL_U32
-			bf.copy(&cmd, &cpy)
+			// AMD 0-draw pass skips LOAD_CLEAR: explicitly zero pick_tex via CP-DMA COPY_FILL_U32 (or CPU fallback if gpu_va==0)!
+			if r.pick_tex.gpu_va ~= 0 then
+				local cpy: bt.Copy
+				smem.zero(&cpy as *u8, sizeof(bt.Copy))
+				cpy.src_va = 0
+				cpy.dst_va = r.pick_tex.gpu_va
+				cpy.bytes  = (r.pick_tex.pitch as u64) * (r.pick_tex.height as u64)
+				cpy.kind   = bt.COPY_FILL_U32
+				bf.copy(&cmd, &cpy)
+			elseif r.pick_tex.cpu_va ~= 0 then
+				smem.zero(r.pick_tex.cpu_va as *u8, ((r.pick_tex.pitch as u64) * (r.pick_tex.height as u64)) as usize)
+			end
 		end
 
 		// ---- Pass 3: Translucent + Opaque 3D VFX (1-MRT, never touches pick_tex!) ----
@@ -1096,11 +1103,16 @@ region text
 		end
 
 		bf.end_pass(&cmd)
+		bf.barrier(&cmd, bt.BARRIER_TO_HOST)
 		bf.finish(&cmd)
 		local fen: bt.Fence
 		smem.zero(&fen as *u8, sizeof(bt.Fence))
-		bf.submit(&r.dev, bt.QUEUE_GFX, &cmd, &fen)
-		bf.wait(&r.dev, &fen, 0xFFFFFFFFFFFFFFFF)
+		if bf.submit(&r.dev, bt.QUEUE_GFX, &cmd, &fen) ~= bt.OK then
+			return 0
+		end
+		if bf.wait(&r.dev, &fen, 0xFFFFFFFFFFFFFFFF) ~= bt.OK then
+			return 0
+		end
 
 		local out_row: *const u32 = (r.pick_tex.cpu_va + ((py as u64) * ppitch)) as *const u32
 		return out_row[px as usize]

@@ -50,23 +50,27 @@ const assert(sizeof(BfBoxDesc) == 36)
 
 // One baked contiguous vertex range inside BfRegionCache.static_slab
 struct BfStaticBucket
-	first_vert: u32
-	vert_count: u32
-	pick_base:  u32
-	cx:         f32
-	cy:         f32
-	cz:         f32
-	radius:     f32
-	eff_plane:  u8  // 0..3; 0xFF = always visible (Plane-0 dry terrain)
-	is_roof:    u8  // 1 if ltype 12..21 (hidden when under_roof)
-	force_p0:   u8  // 1 if flags_raw & 8 (visible even when under_roof)
-	two_sided:  u8
-	pass_kind:  u8  // BF_PASS_OPAQUE / BF_PASS_TRANS
-	prelit:     u8  // 1 if vertex color already shaded
-	is_upper:   u8  // 1 if upper-floor slab (pick_base = PICK_TILE only when eff_plane == active_plane)
-	is_wind:    u8  // 1 if canopy wind-sway matrix applied in GameUniforms.mvp (zero per-frame CPU vertex work!)
+	first_vert:   u32
+	vert_count:   u32
+	coarse_verts: u32 // prefix [0..coarse_verts) with world area >= 0.003 tile^2 (1-draw distance LOD!)
+	pick_base:    u32
+	cx:           f32
+	cy:           f32
+	cz:           f32
+	radius:       f32
+	min_y:        f32
+	eff_plane:    u8  // 0..3; 0xFF = always visible (Plane-0 dry terrain)
+	is_roof:      u8  // 1 if ltype 12..21 (hidden when under_roof)
+	force_p0:     u8  // 1 if flags_raw & 8 (visible even when under_roof)
+	two_sided:    u8
+	pass_kind:    u8  // BF_PASS_OPAQUE / BF_PASS_TRANS
+	prelit:       u8  // 1 if vertex color already shaded
+	is_upper:     u8  // 1 if upper-floor slab (pick_base = PICK_TILE only when eff_plane == active_plane)
+	is_wind:      u8  // 1 if canopy wind-sway matrix applied in GameUniforms.mvp (zero per-frame CPU vertex work!)
+	is_gdecor:    u8  // 1 if pl==0 && ltype==22 ground decor (culled at 36 tiles matching vpak_scene)
+	_pad:         [3]u8
 end
-const assert(sizeof(BfStaticBucket) == 36)
+const assert(sizeof(BfStaticBucket) == 48)
 
 export struct BfRegionCache
 	dev:             *bt.Device
@@ -113,7 +117,8 @@ struct ModelBakeCtx
 	pick_off:   u32
 	two_sided:  u8
 	want_trans: u8
-	_pad:       [2]u8
+	area_mode:  u8 // 0=all, 1=coarse (local |e1xe2|^2 >= 9664), 2=micro-detail (1 <= sq < 9664)
+	_pad:       u8
 end
 
 struct QuadCorner4
@@ -615,7 +620,12 @@ region text
 		out.pick_off   = pick_off
 		out.two_sided  = xf.two_sided
 		out.want_trans = want_trans
+		out.area_mode  = 0
+		out._pad       = 0
 	end
+
+	const LOCAL_AREA_DEGEN_SQ:  f32 = 1.0
+	const LOCAL_AREA_COARSE_SQ: f32 = 9664.0 // 0.003 tile^2 => (2*0.003)^2 * 128^4 = 9663.68
 
 	function sink_rs578_model_faces(sink: *VertSink, model: *const rs578.Rs578Model, mc: *const ModelBakeCtx)
 		local vc: u32 = model.vert_count as u32
@@ -625,7 +635,6 @@ region text
 		end
 
 		local s: f32 = mc.scale_s
-		local neg_s: f32 = -s
 		local cos_y: f32 = mc.cos_y
 		local sin_y: f32 = mc.sin_y
 		local wx: f32 = mc.wx
@@ -637,6 +646,7 @@ region text
 		local wz_sh: f32 = mc.wz_sh
 		local want_tr: bool = (mc.want_trans ~= 0)
 		local two_s: bool = (mc.two_sided ~= 0)
+		local amode: u8 = mc.area_mode
 
 		local fi: u32 = 0
 		while fi < fc do
@@ -649,71 +659,83 @@ region text
 					local ib: u32 = model.fb[fi as usize] as u32
 					local ic: u32 = model.fc[fi as usize] as u32
 					if ia < vc and ib < vc and ic < vc then
-						if sink.count_only ~= 0 then
-							sink.cursor += 3
-						else
-							// Transform vertices (ia, ib, ic) -> world space.
-							// Note: raster3d used (A, C, B) for CW screen space; native (A, B, C) is CCW for Bifrost!
-							local vax: f32 = model.vx[ia as usize] as f32
-							local vay: f32 = model.vy[ia as usize] as f32
-							local vaz: f32 = model.vz[ia as usize] as f32
-							local ax: f32 = (cos_y * vax + sin_y * vaz - wx_sh * vay) * s + wx
-							local ay: f32 = (sh_vx * vax + sh_vz * vaz - vay) * s + wy
-							local az: f32 = (-sin_y * vax + cos_y * vaz - wz_sh * vay) * s + wz
+						local vax: f32 = model.vx[ia as usize] as f32
+						local vay: f32 = model.vy[ia as usize] as f32
+						local vaz: f32 = model.vz[ia as usize] as f32
+						local vbx: f32 = model.vx[ib as usize] as f32
+						local vby: f32 = model.vy[ib as usize] as f32
+						local vbz: f32 = model.vz[ib as usize] as f32
+						local vcx: f32 = model.vx[ic as usize] as f32
+						local vcy: f32 = model.vy[ic as usize] as f32
+						local vcz: f32 = model.vz[ic as usize] as f32
 
-							local vbx: f32 = model.vx[ib as usize] as f32
-							local vby: f32 = model.vy[ib as usize] as f32
-							local vbz: f32 = model.vz[ib as usize] as f32
-							local bx: f32 = (cos_y * vbx + sin_y * vbz - wx_sh * vby) * s + wx
-							local by: f32 = (sh_vx * vbx + sh_vz * vbz - vby) * s + wy
-							local bz: f32 = (-sin_y * vbx + cos_y * vbz - wz_sh * vby) * s + wz
+						local pass_area: bool = true
+						if amode ~= 0 then
+							local l1x: f32 = vcx - vax; local l1y: f32 = vcy - vay; local l1z: f32 = vcz - vaz
+							local l2x: f32 = vbx - vax; local l2y: f32 = vby - vay; local l2z: f32 = vbz - vaz
+							local lnx: f32 = l1y * l2z - l1z * l2y
+							local lny: f32 = l1z * l2x - l1x * l2z
+							local lnz: f32 = l1x * l2y - l1y * l2x
+							local lsq: f32 = lnx * lnx + lny * lny + lnz * lnz
+							if amode == 1 then
+								pass_area = (lsq >= LOCAL_AREA_COARSE_SQ)
+							else
+								pass_area = (lsq >= LOCAL_AREA_DEGEN_SQ and lsq < LOCAL_AREA_COARSE_SQ)
+							end
+						end
 
-							local vcx: f32 = model.vx[ic as usize] as f32
-							local vcy: f32 = model.vy[ic as usize] as f32
-							local vcz: f32 = model.vz[ic as usize] as f32
-							local cx: f32 = (cos_y * vcx + sin_y * vcz - wx_sh * vcy) * s + wx
-							local cy: f32 = (sh_vx * vcx + sh_vz * vcz - vcy) * s + wy
-							local cz: f32 = (-sin_y * vcx + cos_y * vcz - wz_sh * vcy) * s + wz
+						if pass_area then
+							if sink.count_only ~= 0 then
+								sink.cursor += 3
+							else
+								// Transform vertices (ia, ib, ic) -> world space.
+								// Note: raster3d used (A, C, B) for CW screen space; native (A, B, C) is CCW for Bifrost!
+								local ax: f32 = (cos_y * vax + sin_y * vaz - wx_sh * vay) * s + wx
+								local ay: f32 = (sh_vx * vax + sh_vz * vaz - vay) * s + wy
+								local az: f32 = (-sin_y * vax + cos_y * vaz - wz_sh * vay) * s + wz
 
-							// World-space face normal for front face (A, C, B) in LH Y-up: e1 = C - A, e2 = B - A, N = e2 x e1
-							// Wait: verify sign against raster3d: in local space e1=C-A, e2=B-A, N_local=e1 x e2, N_world = -M * N_local!
-							// Since det(M) = -1 (due to -vy reflection), (M*e1) x (M*e2) = det(M) * M * (e1 x e2) = -M * N_local = N_world!
-							// So N_world = (C_w - A_w) x (B_w - A_w) directly!
-							local e1x: f32 = cx - ax; local e1y: f32 = cy - ay; local e1z: f32 = cz - az
-							local e2x: f32 = bx - ax; local e2y: f32 = by - ay; local e2z: f32 = bz - az
-							local nx: f32 = e1y * e2z - e1z * e2y
-							local ny: f32 = e1z * e2x - e1x * e2z
-							local nz: f32 = e1x * e2y - e1y * e2x
+								local bx: f32 = (cos_y * vbx + sin_y * vbz - wx_sh * vby) * s + wx
+								local by: f32 = (sh_vx * vbx + sh_vz * vbz - vby) * s + wy
+								local bz: f32 = (-sin_y * vbx + cos_y * vbz - wz_sh * vby) * s + wz
 
-							// Handle degenerate normal safely
-							if (nx * nx + ny * ny + nz * nz) < 0.0000000001 then
-								nx = 0.0; ny = 1.0; nz = 0.0
-							elseif two_s then
-								// Exact two-sided |dot(N, sun)| parity with raster3d.sun_light_twosided_q8!
-								if (nx * 0.45 + ny * 0.80 + nz * 0.395) < 0.0 then
-									nx = -nx; ny = -ny; nz = -nz
+								local cx: f32 = (cos_y * vcx + sin_y * vcz - wx_sh * vcy) * s + wx
+								local cy: f32 = (sh_vx * vcx + sh_vz * vcz - vcy) * s + wy
+								local cz: f32 = (-sin_y * vcx + cos_y * vcz - wz_sh * vcy) * s + wz
+
+								local e1x: f32 = cx - ax; local e1y: f32 = cy - ay; local e1z: f32 = cz - az
+								local e2x: f32 = bx - ax; local e2y: f32 = by - ay; local e2z: f32 = bz - az
+								local nx: f32 = e1y * e2z - e1z * e2y
+								local ny: f32 = e1z * e2x - e1x * e2z
+								local nz: f32 = e1x * e2y - e1y * e2x
+
+								if (nx * nx + ny * ny + nz * nz) < 0.0000000001 then
+									nx = 0.0; ny = 1.0; nz = 0.0
+								elseif two_s then
+									if (nx * 0.45 + ny * 0.80 + nz * 0.395) < 0.0 then
+										nx = -nx; ny = -ny; nz = -nz
+									end
 								end
+
+								local fcol: u32 = col
+								if (mc.tint_rgb & 0x00FFFFFF) ~= 0 then
+									fcol = apply_tint_argb(fcol, mc.tint_rgb)
+								end
+
+								local idx: usize = sink.cursor as usize
+								sink.cursor += 3
+								local dst: *bfr.BfVertex = &sink.base[idx]
+								dst[0].px = ax; dst[0].py = ay; dst[0].pz = az; dst[0].pw = 1.0
+								dst[0].nx = nx; dst[0].ny = ny; dst[0].nz = nz; dst[0].u  = 0.0; dst[0].v = 0.0
+								bfr.bf_vertex_set_color(&dst[0], fcol, mc.pick_off)
+
+								dst[1].px = bx; dst[1].py = by; dst[1].pz = bz; dst[1].pw = 1.0
+								dst[1].nx = nx; dst[1].ny = ny; dst[1].nz = nz; dst[1].u  = 0.0; dst[1].v = 0.0
+								bfr.bf_vertex_set_color(&dst[1], fcol, mc.pick_off)
+
+								dst[2].px = cx; dst[2].py = cy; dst[2].pz = cz; dst[2].pw = 1.0
+								dst[2].nx = nx; dst[2].ny = ny; dst[2].nz = nz; dst[2].u  = 0.0; dst[2].v = 0.0
+								bfr.bf_vertex_set_color(&dst[2], fcol, mc.pick_off)
 							end
-
-							local fcol: u32 = col
-							if (mc.tint_rgb & 0x00FFFFFF) ~= 0 then
-								fcol = apply_tint_argb(fcol, mc.tint_rgb)
-							end
-
-							local idx: usize = sink.cursor as usize
-							sink.cursor += 3
-							local dst: *bfr.BfVertex = &sink.base[idx]
-							dst[0].px = ax; dst[0].py = ay; dst[0].pz = az; dst[0].pw = 1.0
-							dst[0].nx = nx; dst[0].ny = ny; dst[0].nz = nz; dst[0].u  = 0.0; dst[0].v = 0.0
-							bfr.bf_vertex_set_color(&dst[0], fcol, mc.pick_off)
-
-							dst[1].px = bx; dst[1].py = by; dst[1].pz = bz; dst[1].pw = 1.0
-							dst[1].nx = nx; dst[1].ny = ny; dst[1].nz = nz; dst[1].u  = 0.0; dst[1].v = 0.0
-							bfr.bf_vertex_set_color(&dst[1], fcol, mc.pick_off)
-
-							dst[2].px = cx; dst[2].py = cy; dst[2].pz = cz; dst[2].pw = 1.0
-							dst[2].nx = nx; dst[2].ny = ny; dst[2].nz = nz; dst[2].u  = 0.0; dst[2].v = 0.0
-							bfr.bf_vertex_set_color(&dst[2], fcol, mc.pick_off)
 						end
 					end
 				end
@@ -722,23 +744,40 @@ region text
 		end
 	end
 
-	// Exact Cauchy-Schwarz L2 clip-space bounding-sphere frustum test (matches raster3d.model_outside_frustum)
+	// Exact Gribb-Hartmann 5-plane clip-space bounding-sphere frustum test (tight zero-false-negative!)
 	function sphere_outside_frustum(cam: *const cam_mod.OrbitCamera, wx: f32, wy: f32, wz: f32, r_world: f32): bool
-		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * wy + cam.view_proj[8] * wz + cam.view_proj[12]
-		local mcy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * wy + cam.view_proj[9] * wz + cam.view_proj[13]
-		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * wy + cam.view_proj[10] * wz + cam.view_proj[14]
-		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * wy + cam.view_proj[11] * wz + cam.view_proj[15]
+		local m00: f32 = cam.view_proj[0]; local m01: f32 = cam.view_proj[4]; local m02: f32 = cam.view_proj[8]
+		local m10: f32 = cam.view_proj[1]; local m11: f32 = cam.view_proj[5]; local m12: f32 = cam.view_proj[9]
+		local m20: f32 = cam.view_proj[2]; local m21: f32 = cam.view_proj[6]; local m22: f32 = cam.view_proj[10]
+		local m30: f32 = cam.view_proj[3]; local m31: f32 = cam.view_proj[7]; local m32: f32 = cam.view_proj[11]
+
+		local mcx: f32 = m00 * wx + m01 * wy + m02 * wz + cam.view_proj[12]
+		local mcy: f32 = m10 * wx + m11 * wy + m12 * wz + cam.view_proj[13]
+		local mcz: f32 = m20 * wx + m21 * wy + m22 * wz + cam.view_proj[14]
+		local mcw: f32 = m30 * wx + m31 * wy + m32 * wz + cam.view_proj[15]
 		local r: f32 = r_world
-		if r < 1.5 then r = 1.5 end
-		r = r + 1.0
-		local sx: f32 = cam_mod.sqrt_f32(cam.view_proj[0] * cam.view_proj[0] + cam.view_proj[4] * cam.view_proj[4] + cam.view_proj[8] * cam.view_proj[8])
-		local sy: f32 = cam_mod.sqrt_f32(cam.view_proj[1] * cam.view_proj[1] + cam.view_proj[5] * cam.view_proj[5] + cam.view_proj[9] * cam.view_proj[9])
-		local sz: f32 = cam_mod.sqrt_f32(cam.view_proj[2] * cam.view_proj[2] + cam.view_proj[6] * cam.view_proj[6] + cam.view_proj[10] * cam.view_proj[10])
-		if mcw < -r or mcz < -(r * sz) then return true end
-		local rx: f32 = r * (sx + 1.0)
-		local ry: f32 = r * (sy + 1.0)
-		if mcx < -(mcw + rx) or mcx > (mcw + rx) then return true end
-		if mcy < -(mcw + ry) or mcy > (mcw + ry) then return true end
+		if r < 0.5 then r = 0.5 end
+
+		// Near plane: mcz >= 0 => mcz < -r * ||row2||
+		local nz: f32 = cam_mod.sqrt_f32(m20 * m20 + m21 * m21 + m22 * m22)
+		if mcz < -(r * nz) then return true end
+
+		// Left plane: mcw + mcx >= 0
+		local lx: f32 = m30 + m00; local ly: f32 = m31 + m01; local lz: f32 = m32 + m02
+		if (mcw + mcx) < -(r * cam_mod.sqrt_f32(lx * lx + ly * ly + lz * lz)) then return true end
+
+		// Right plane: mcw - mcx >= 0
+		local rx: f32 = m30 - m00; local ry: f32 = m31 - m01; local rz: f32 = m32 - m02
+		if (mcw - mcx) < -(r * cam_mod.sqrt_f32(rx * rx + ry * ry + rz * rz)) then return true end
+
+		// Bottom plane: mcw + mcy >= 0
+		local bx: f32 = m30 + m10; local by: f32 = m31 + m11; local bz: f32 = m32 + m12
+		if (mcw + mcy) < -(r * cam_mod.sqrt_f32(bx * bx + by * by + bz * bz)) then return true end
+
+		// Top plane: mcw - mcy >= 0
+		local tx: f32 = m30 - m10; local ty: f32 = m31 - m11; local tz: f32 = m32 - m12
+		if (mcw - mcy) < -(r * cam_mod.sqrt_f32(tx * tx + ty * ty + tz * tz)) then return true end
+
 		return false
 	end
 
@@ -1258,36 +1297,40 @@ region text
 			out_xf.pick_id = rast.pick_pack(terr_mod.PICK_LOC, loc.obj_id, 0)
 		end
 
-		// Pack metadata: [0..1]=eff_pl, [2]=is_roof, [3]=force_p0, [4]=is_dynamic (skeletal anim only!), [5]=is_wind
+		// Pack metadata: [0..1]=eff_pl, [2]=is_roof, [3]=force_p0, [4]=is_dynamic, [5]=is_wind, [6]=is_gdecor
 		local is_dyn: u32 = 0
 		local is_wind: u32 = 0
+		local is_gdecor: u32 = 0
+		if pl == 0 and ltype == 22 then is_gdecor = 1 end
 		local anim_slot: u32 = (aux >> 20) & 0xFFF
 		if anim_slot > 0 then
 			is_dyn = 1
 		elseif ((aux >> 16) & 1) ~= 0 then
 			is_wind = 1
 		end
-		out_meta[0] = (eff_pl & 3) | (is_roof << 2) | (force_p0 << 3) | (is_dyn << 4) | (is_wind << 5)
+		out_meta[0] = (eff_pl & 3) | (is_roof << 2) | (force_p0 << 3) | (is_dyn << 4) | (is_wind << 5) | (is_gdecor << 6)
 		return true
 	end
 
+	// 4x4-tile spatial cell (16x16 = 256 tight cells across the 64x64 region)
 	function cell_id_from_xz(wx: f32, wz: f32): u32
-		local cx: i32 = (wx as i32) >> 3
-		local cz: i32 = (wz as i32) >> 3
-		if cx < 0 then cx = 0 elseif cx > 7 then cx = 7 end
-		if cz < 0 then cz = 0 elseif cz > 7 then cz = 7 end
-		return ((cz as u32) << 3) | (cx as u32)
+		local cx: i32 = (wx as i32) >> 2
+		local cz: i32 = (wz as i32) >> 2
+		if cx < 0 then cx = 0 elseif cx > 15 then cx = 15 end
+		if cz < 0 then cz = 0 elseif cz > 15 then cz = 15 end
+		return ((cz as u32) << 4) | (cx as u32)
 	end
 
-	// Counts opaque & translucent vertices for a single RS578 model in O(fc)
-	function count_model_op_tr(model: *const rs578.Rs578Model, out_op: *u32, out_tr: *u32)
+	// Counts coarse opaque, micro-detail opaque, and translucent vertices for an RS578 model in O(fc)
+	function count_model_bands(model: *const rs578.Rs578Model, out_op_c: *u32, out_op_d: *u32, out_tr: *u32)
 		local vc: u32 = model.vert_count as u32
 		local fc: u32 = model.face_count as u32
 		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
-			out_op[0] = 0; out_tr[0] = 0
+			out_op_c[0] = 0; out_op_d[0] = 0; out_tr[0] = 0
 			return
 		end
-		local op: u32 = 0
+		local op_c: u32 = 0
+		local op_d: u32 = 0
 		local tr: u32 = 0
 		local fi: u32 = 0
 		while fi < fc do
@@ -1297,13 +1340,35 @@ region text
 				local ib: u32 = model.fb[fi as usize] as u32
 				local ic: u32 = model.fc[fi as usize] as u32
 				if ia < vc and ib < vc and ic < vc then
-					if a8 < 255 then tr += 3 else op += 3 end
+					if a8 < 255 then
+						tr += 3
+					else
+						local vax: f32 = model.vx[ia as usize] as f32
+						local vay: f32 = model.vy[ia as usize] as f32
+						local vaz: f32 = model.vz[ia as usize] as f32
+						local l1x: f32 = (model.vx[ic as usize] as f32) - vax
+						local l1y: f32 = (model.vy[ic as usize] as f32) - vay
+						local l1z: f32 = (model.vz[ic as usize] as f32) - vaz
+						local l2x: f32 = (model.vx[ib as usize] as f32) - vax
+						local l2y: f32 = (model.vy[ib as usize] as f32) - vay
+						local l2z: f32 = (model.vz[ib as usize] as f32) - vaz
+						local lnx: f32 = l1y * l2z - l1z * l2y
+						local lny: f32 = l1z * l2x - l1x * l2z
+						local lnz: f32 = l1x * l2y - l1y * l2x
+						local lsq: f32 = lnx * lnx + lny * lny + lnz * lnz
+						if lsq >= LOCAL_AREA_COARSE_SQ then
+							op_c += 3
+						elseif lsq >= LOCAL_AREA_DEGEN_SQ then
+							op_d += 3
+						end
+					end
 				end
 			end
 			fi += 1
 		end
-		out_op[0] = op
-		out_tr[0] = tr
+		out_op_c[0] = op_c
+		out_op_d[0] = op_d
+		out_tr[0]   = tr
 	end
 
 	// Computes exact tight bounding sphere (cx, cy, cz, radius) from a baked vertex range
@@ -1324,13 +1389,14 @@ region text
 		b.cx = (minx + maxx) * 0.5
 		b.cy = (miny + maxy) * 0.5
 		b.cz = (minz + maxz) * 0.5
+		b.min_y = miny
 		local dx: f32 = (maxx - minx) * 0.5
 		local dy: f32 = (maxy - miny) * 0.5
 		local dz: f32 = (maxz - minz) * 0.5
-		b.radius = cam_mod.sqrt_f32(dx * dx + dy * dy + dz * dz) + 0.5
+		b.radius = cam_mod.sqrt_f32(dx * dx + dy * dy + dz * dz) + 0.25
 	end
 
-	// O(N) single-pass 8x8 spatial-cell region baker + tight AABB bounds + CPU RAM staging burst upload!
+	// O(N) single-pass 4x4 spatial-cell + 2-band contiguous LOD region baker + CPU staging burst upload!
 	function build_region_cache(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette): bool
 		bf_region_cache_destroy(rc)
 		rc.dev = &r.dev
@@ -1369,54 +1435,66 @@ region text
 			ep += 1
 		end
 
-		// Step 1C: O(N) single-pass static+wind scenery bucket counting + skeletal-anim dynamic loc collection
-		// Bucket table per 4095-loc chunk: 64 cells x 128 state keys (bit6 = is_wind) = 8192 slots (32 KiB)
+		// Step 1C: O(N) single-pass static+wind scenery bucket counting (256 4x4 cells x 256 state keys = 65536 slots/chunk)
 		local num_chunks: u32 = 0
 		if sc.loc_count > 0 then
 			num_chunks = (((sc.loc_count - 1) / (LOC_PICK_CHUNK_SIZE as usize)) + 1) as u32
 		end
-		local total_slots: usize = (num_chunks as usize) * 8192
-		local slot_counts_b: usize = 0
-		local slot_counts: *u32 = 0 as *u32
-		local slot_offsets: *u32 = 0 as *u32
+		local total_slots: usize = (num_chunks as usize) * 65536
+		local slot_b: usize = 0
+		local sc_coarse: *u32 = 0 as *u32
+		local sc_detail: *u32 = 0 as *u32
+		local so_coarse: *u32 = 0 as *u32
+		local so_detail: *u32 = 0 as *u32
 		if total_slots > 0 then
-			slot_counts_b = page_align(total_slots * 4)
-			slot_counts   = vm.alloc_rw(slot_counts_b) as *u32
-			slot_offsets  = vm.alloc_rw(slot_counts_b) as *u32
-			if (slot_counts as u64) == 0 or (slot_offsets as u64) == 0 then
-				if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
-				if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+			slot_b    = page_align(total_slots * 4)
+			sc_coarse = vm.alloc_rw(slot_b) as *u32
+			sc_detail = vm.alloc_rw(slot_b) as *u32
+			so_coarse = vm.alloc_rw(slot_b) as *u32
+			so_detail = vm.alloc_rw(slot_b) as *u32
+			if (sc_coarse as u64) == 0 or (sc_detail as u64) == 0 or (so_coarse as u64) == 0 or (so_detail as u64) == 0 then
+				if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
+				if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
+				if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
+				if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
 				bf_region_cache_destroy(rc)
 				return false
 			end
-			smem.zero(slot_counts as *u8, slot_counts_b)
-			smem.zero(slot_offsets as *u8, slot_counts_b)
+			smem.zero(sc_coarse as *u8, slot_b)
+			smem.zero(sc_detail as *u8, slot_b)
+			smem.zero(so_coarse as *u8, slot_b)
+			smem.zero(so_detail as *u8, slot_b)
 		end
 
-		// Precompute per-model (op_verts, tr_verts) once in O(model_count)
+		// Precompute per-model (coarse_op, detail_op, tr) once in O(model_count)
 		local mop_b: usize = 0
-		local mop: *u32 = 0 as *u32
-		local mtr: *u32 = 0 as *u32
+		local mop_c: *u32 = 0 as *u32
+		local mop_d: *u32 = 0 as *u32
+		local mtr:   *u32 = 0 as *u32
 		if sc.model_count > 0 then
 			mop_b = page_align(sc.model_count * 4)
-			mop = vm.alloc_rw(mop_b) as *u32
-			mtr = vm.alloc_rw(mop_b) as *u32
-			if (mop as u64) == 0 or (mtr as u64) == 0 then
-				if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+			mop_c = vm.alloc_rw(mop_b) as *u32
+			mop_d = vm.alloc_rw(mop_b) as *u32
+			mtr   = vm.alloc_rw(mop_b) as *u32
+			if (mop_c as u64) == 0 or (mop_d as u64) == 0 or (mtr as u64) == 0 then
+				if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
+				if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
 				if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-				if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
-				if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+				if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
+				if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
+				if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
+				if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
 				bf_region_cache_destroy(rc)
 				return false
 			end
 			local mi: usize = 0
 			while mi < sc.model_count do
-				count_model_op_tr(&sc.models[mi], &mop[mi], &mtr[mi])
+				count_model_bands(&sc.models[mi], &mop_c[mi], &mop_d[mi], &mtr[mi])
 				mi += 1
 			end
 		end
 
-		// Single O(N) scan over all placements! (Wind trees stay static in GPU/CPU slab with shader-matrix sway!)
+		// Single O(N) scan over all placements!
 		local dyn_cnt: u32 = 0
 		local xf: rast.RsModelXform
 		local meta: u32 = 0
@@ -1430,15 +1508,20 @@ region text
 					local ch_i: usize = li / (LOC_PICK_CHUNK_SIZE as usize)
 					local cell_i: u32 = cell_id_from_xz(xf.wx, xf.wz)
 					local wind_b: u32 = ((meta >> 5) & 1) << 6
-					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b
-					local slot_base: usize = (ch_i * 8192) + ((cell_i as usize) * 128)
-					local op_v: u32 = mop[mi]
-					local tr_v: u32 = mtr[mi]
-					if op_v > 0 then
-						slot_counts[slot_base + (base_key as usize)] += op_v
+					local gdec_b: u32 = ((meta >> 6) & 1) << 7
+					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b | gdec_b
+					local slot_base: usize = (ch_i * 65536) + ((cell_i as usize) * 256)
+					local opc: u32 = mop_c[mi]
+					local opd: u32 = mop_d[mi]
+					local trv: u32 = mtr[mi]
+					if opc > 0 then
+						sc_coarse[slot_base + (base_key as usize)] += opc
 					end
-					if tr_v > 0 then
-						slot_counts[slot_base + ((base_key | 32) as usize)] += tr_v
+					if opd > 0 then
+						sc_detail[slot_base + (base_key as usize)] += opd
+					end
+					if trv > 0 then
+						sc_coarse[slot_base + ((base_key | 32) as usize)] += trv
 					end
 				end
 			end
@@ -1465,26 +1548,36 @@ region text
 			end
 		end
 
-		// Compute exact prefix sums for all non-empty static scenery buckets
+		// Compute exact contiguous [coarse | detail] prefix sums for all non-empty static scenery buckets
 		local scenery_base: u32 = sink.cursor
 		local cur_v: u32 = scenery_base
 		local si: usize = 0
 		while si < total_slots do
-			local cnt: u32 = slot_counts[si]
+			local c_cnt: u32 = sc_coarse[si]
+			local d_cnt: u32 = sc_detail[si]
+			local cnt: u32 = c_cnt + d_cnt
 			if cnt > 0 then
-				slot_offsets[si] = cur_v
-				local ch_i: u32 = (si / 8192) as u32
-				local rem: u32  = (si % 8192) as u32
-				local cell_i: u32 = rem >> 7
-				local key: u32 = rem & 127
+				so_coarse[si] = cur_v
+				so_detail[si] = cur_v + c_cnt
+				local ch_i: u32 = (si / 65536) as u32
+				local rem: u32  = (si % 65536) as u32
+				local cell_i: u32 = rem >> 8
+				local key: u32 = rem & 255
 				local b: BfStaticBucket
-				b.first_vert = cur_v
-				b.vert_count = cnt
-				b.pick_base  = (terr_mod.PICK_LOC << 29) | ((ch_i * LOC_PICK_CHUNK_SIZE) << 12)
-				b.cx         = (((cell_i & 7) << 3) as f32) + 4.0
+				smem.zero(&b as *u8, sizeof(BfStaticBucket))
+				b.first_vert   = cur_v
+				b.vert_count   = cnt
+				b.coarse_verts = c_cnt
+				local ch_start_u: u32 = ch_i * LOC_PICK_CHUNK_SIZE
+				if ch_start_u + LOC_PICK_CHUNK_SIZE <= 0x1FFFF then
+					b.pick_base = (terr_mod.PICK_LOC << 29) | (ch_start_u << 12)
+				else
+					b.pick_base = terr_mod.PICK_LOC << 29
+				end
+				b.cx         = (((cell_i & 15) << 2) as f32) + 2.0
 				b.cy         = ((key & 3) as f32) * 2.0 + 1.5
-				b.cz         = ((((cell_i >> 3) & 7) << 3) as f32) + 4.0
-				b.radius     = 8.0
+				b.cz         = ((((cell_i >> 4) & 15) << 2) as f32) + 2.0
+				b.radius     = 4.0
 				b.eff_plane  = (key & 3) as u8
 				b.is_roof    = ((key >> 2) & 1) as u8
 				b.force_p0   = ((key >> 3) & 1) as u8
@@ -1494,9 +1587,10 @@ region text
 					b.pass_kind = bfr.BF_PASS_TRANS
 					b.pick_base = 0
 				end
-				b.prelit   = 0
-				b.is_upper = 0
-				b.is_wind  = ((key >> 6) & 1) as u8
+				b.prelit    = 0
+				b.is_upper  = 0
+				b.is_wind   = ((key >> 6) & 1) as u8
+				b.is_gdecor = ((key >> 7) & 1) as u8
 				push_bucket(rc, &b)
 				cur_v += cnt
 			end
@@ -1510,10 +1604,13 @@ region text
 		local stage_bytes: usize = page_align(slab_bytes as usize)
 		local stage_mem: *u8 = vm.alloc_rw(stage_bytes)
 		if (stage_mem as u64) == 0 then
-			if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+			if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
+			if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
 			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-			if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
-			if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+			if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
+			if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
+			if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
+			if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
 			bf_region_cache_destroy(rc)
 			return false
 		end
@@ -1521,10 +1618,13 @@ region text
 		// Allocate GPU static slab
 		if bf.alloc_slab(&r.dev, slab_bytes, bt.MEM_GPU | bt.MEM_UPLOAD, &rc.static_slab) ~= bt.OK then
 			vm.free(stage_mem, stage_bytes)
-			if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+			if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
+			if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
 			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-			if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
-			if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+			if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
+			if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
+			if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
+			if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
 			bf_region_cache_destroy(rc)
 			return false
 		end
@@ -1543,17 +1643,14 @@ region text
 			bake_dry_terrain_cell(&sink, chunk, pal, blended, cid, rc)
 			if cell_dry_v[cid as usize] > 0 then
 				local b: BfStaticBucket
-				b.first_vert = c_first
-				b.vert_count = cell_dry_v[cid as usize]
-				b.pick_base  = terr_mod.PICK_TILE << 29
-				b.eff_plane  = 0xFF
-				b.is_roof    = 0
-				b.force_p0   = 1
-				b.two_sided  = 0
-				b.pass_kind  = bfr.BF_PASS_OPAQUE
-				b.prelit     = 0
-				b.is_upper   = 0
-				b.is_wind    = 0
+				smem.zero(&b as *u8, sizeof(BfStaticBucket))
+				b.first_vert   = c_first
+				b.vert_count   = cell_dry_v[cid as usize]
+				b.coarse_verts = b.vert_count
+				b.pick_base    = terr_mod.PICK_TILE << 29
+				b.eff_plane    = 0xFF
+				b.force_p0     = 1
+				b.pass_kind    = bfr.BF_PASS_OPAQUE
 				compute_bucket_bounds(stage_v, c_first, b.vert_count, &b)
 				push_bucket(rc, &b)
 			end
@@ -1567,24 +1664,22 @@ region text
 			bake_upper_floors_plane(&sink, sc, pal, ep)
 			if uf_verts[ep as usize] > 0 then
 				local b: BfStaticBucket
-				b.first_vert = uf_first
-				b.vert_count = uf_verts[ep as usize]
-				b.pick_base  = terr_mod.PICK_TILE << 29
-				b.eff_plane  = ep as u8
-				b.is_roof    = 0
-				b.force_p0   = 0
-				b.two_sided  = 1
-				b.pass_kind  = bfr.BF_PASS_OPAQUE
-				b.prelit     = 0
-				b.is_upper   = 1
-				b.is_wind    = 0
+				smem.zero(&b as *u8, sizeof(BfStaticBucket))
+				b.first_vert   = uf_first
+				b.vert_count   = uf_verts[ep as usize]
+				b.coarse_verts = b.vert_count
+				b.pick_base    = terr_mod.PICK_TILE << 29
+				b.eff_plane    = ep as u8
+				b.two_sided    = 1
+				b.pass_kind    = bfr.BF_PASS_OPAQUE
+				b.is_upper     = 1
 				compute_bucket_bounds(stage_v, uf_first, b.vert_count, &b)
 				push_bucket(rc, &b)
 			end
 			ep += 1
 		end
 
-		// 2C. Single O(N) scatter of all static+wind scenery placements into their bucket slices!
+		// 2C. Single O(N) scatter of all static+wind scenery placements into [coarse | detail] slices!
 		local mc: ModelBakeCtx
 		li = 0
 		while li < sc.loc_count do
@@ -1595,22 +1690,39 @@ region text
 					local ch_start: usize = ch_i * (LOC_PICK_CHUNK_SIZE as usize)
 					local cell_i: u32 = cell_id_from_xz(xf.wx, xf.wz)
 					local wind_b: u32 = ((meta >> 5) & 1) << 6
-					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b
-					local slot_base: usize = (ch_i * 8192) + ((cell_i as usize) * 128)
-					if mop[mi] > 0 then
+					local gdec_b: u32 = ((meta >> 6) & 1) << 7
+					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b | gdec_b
+					local slot_base: usize = (ch_i * 65536) + ((cell_i as usize) * 256)
+					local opc: u32 = mop_c[mi]
+					local opd: u32 = mop_d[mi]
+					if opc > 0 or opd > 0 then
 						local slot_i: usize = slot_base + (base_key as usize)
-						local poff: u32 = ((((li - ch_start) + 1) as u32) << 12) | 1
-						sink.cursor = slot_offsets[slot_i]
+						local poff: u32 = 0
+						if li < 0x1FFFF then
+							poff = ((((li - ch_start) + 1) as u32) << 12) | 1
+						elseif sc.locs ~= (0 as *vpak.VpakLocPlacement) then
+							poff = (((sc.locs[li].obj_id as u32) & 0x1FFFF) << 12)
+						end
 						setup_model_bake_ctx(&xf, 0, poff, 0, &mc)
-						sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
-						slot_offsets[slot_i] = sink.cursor
+						if opc > 0 then
+							mc.area_mode = 1
+							sink.cursor = so_coarse[slot_i]
+							sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
+							so_coarse[slot_i] = sink.cursor
+						end
+						if opd > 0 then
+							mc.area_mode = 2
+							sink.cursor = so_detail[slot_i]
+							sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
+							so_detail[slot_i] = sink.cursor
+						end
 					end
 					if mtr[mi] > 0 then
 						local slot_i: usize = slot_base + ((base_key | 32) as usize)
-						sink.cursor = slot_offsets[slot_i]
+						sink.cursor = so_coarse[slot_i]
 						setup_model_bake_ctx(&xf, 0, 0, 1, &mc)
 						sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
-						slot_offsets[slot_i] = sink.cursor
+						so_coarse[slot_i] = sink.cursor
 					end
 				end
 			end
@@ -1629,10 +1741,13 @@ region text
 		smem.copy(rc.static_slab.cpu_va as *u8, stage_mem as *const u8, slab_bytes as usize)
 
 		vm.free(stage_mem, stage_bytes)
-		if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+		if (mop_c as u64) ~= 0 then vm.free(mop_c as *u8, mop_b) end
+		if (mop_d as u64) ~= 0 then vm.free(mop_d as *u8, mop_b) end
 		if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
-		if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
-		if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+		if (sc_coarse as u64) ~= 0 then vm.free(sc_coarse as *u8, slot_b) end
+		if (sc_detail as u64) ~= 0 then vm.free(sc_detail as *u8, slot_b) end
+		if (so_coarse as u64) ~= 0 then vm.free(so_coarse as *u8, slot_b) end
+		if (so_detail as u64) ~= 0 then vm.free(so_detail as *u8, slot_b) end
 
 		rc.built_region_id = sc.region_id
 		rc.scenery_hash    = compute_scenery_hash(sc)
@@ -1640,6 +1755,7 @@ region text
 		return true
 	end
 
+	// Roof detection matching vpak_scene.scene_is_under_roof (player tile + eye + 0.5/0.25 ray samples)
 	function check_under_roof(sc: *const vpak_scene.VpakScene, cam: *const cam_mod.OrbitCamera, cx: f32, cz: f32, active_plane: u32): bool
 		if sc.flags_raw == (0 as *u8) then return false end
 		local p_pl: usize = (active_plane & 3) as usize
@@ -1653,8 +1769,14 @@ region text
 			local ez: i32 = cam.eye_z as i32; if ez < 0 then ez = 0 elseif ez > 63 then ez = 63 end
 			local eidx: usize = ((ez as usize) << 6) | (ex as usize)
 			local eg_y: f32 = (sc.heights_raw[(p_pl << 12) | eidx] as f32) * 0.00390625
-			if (cam.eye_y - eg_y) < 6.25 and (sc.flags_raw[(p_pl << 12) | eidx] & 4) ~= 0 then
-				return true
+			if (cam.eye_y - eg_y) < 6.25 then
+				if (sc.flags_raw[(p_pl << 12) | eidx] & 4) ~= 0 then return true end
+				local mx5: i32 = ((cx + cam.eye_x) * 0.5) as i32; if mx5 < 0 then mx5 = 0 elseif mx5 > 63 then mx5 = 63 end
+				local mz5: i32 = ((cz + cam.eye_z) * 0.5) as i32; if mz5 < 0 then mz5 = 0 elseif mz5 > 63 then mz5 = 63 end
+				if (sc.flags_raw[(p_pl << 12) | ((mz5 as usize) << 6) | (mx5 as usize)] & 4) ~= 0 then return true end
+				local mx2: i32 = (cx * 0.75 + cam.eye_x * 0.25) as i32; if mx2 < 0 then mx2 = 0 elseif mx2 > 63 then mx2 = 63 end
+				local mz2: i32 = (cz * 0.75 + cam.eye_z * 0.25) as i32; if mz2 < 0 then mz2 = 0 elseif mz2 > 63 then mz2 = 63 end
+				if (sc.flags_raw[(p_pl << 12) | ((mz2 as usize) << 6) | (mx2 as usize)] & 4) ~= 0 then return true end
 			end
 		end
 		return false
@@ -1789,42 +1911,55 @@ region text
 			if vis and b.vert_count > 0 then
 				local bdx: f32 = b.cx - cx
 				local bdz: f32 = b.cz - cz
-				local max_r: f32 = 60.0 + b.radius
+				local max_r: f32 = 56.0 + b.radius
+				if b.is_gdecor ~= 0 then max_r = 36.0 + b.radius end
 				if (bdx * bdx + bdz * bdz) <= (max_r * max_r) and not sphere_outside_frustum(cam, b.cx, b.cy, b.cz, b.radius) then
-					local pbase: u32 = b.pick_base
-					if b.is_upper ~= 0 and (b.eff_plane as u32) ~= active_plane then
-						pbase = 0
-					end
-					local ubo_slot: u32 = 0
-					local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
-					if (u as u64) ~= 0 then
-						local uflags: u32 = bfr.BF_UBO_FLAG_FOG
-						if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
-						bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
-						if b.is_wind ~= 0 then
-							// Zero-CPU-vertex canopy wind sway: apply ShearY(wx_sh, wz_sh) directly in MVP!
-							local wx_sh: f32 = cam_mod.sin_f32(wphase + b.cx * 0.37 + b.cz * 0.53) * 0.028
-							local wz_sh: f32 = cam_mod.cos_f32(wphase * 2.0 + b.cx * 0.51 - b.cz * 0.33) * 0.020
-							local y0: f32 = b.cy - 1.5
-							local r_i: usize = 0
-							while r_i < 4 do
-								local m0: f32 = u.mvp[r_i * 4 + 0]
-								local m2: f32 = u.mvp[r_i * 4 + 2]
-								local sh: f32 = m0 * wx_sh + m2 * wz_sh
-								u.mvp[r_i * 4 + 1] += sh
-								u.mvp[r_i * 4 + 3] -= sh * y0
-								r_i += 1
-							end
+					local draw_cnt: u32 = b.vert_count
+					if b.coarse_verts < b.vert_count then
+						local edx: f32 = b.cx - cam.eye_x
+						local edy: f32 = b.cy - cam.eye_y
+						local edz: f32 = b.cz - cam.eye_z
+						local lod_r: f32 = 22.0 + b.radius
+						if (edx * edx + edy * edy + edz * edz) > (lod_r * lod_r) then
+							draw_cnt = b.coarse_verts
 						end
-						local rec: bfr.BfDrawRec
-						smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
-						rec.vb_va      = static_va
-						rec.ubo_slot   = ubo_slot
-						rec.first_vert = b.first_vert
-						rec.count      = b.vert_count
-						rec.pass_kind  = b.pass_kind
-						rec.two_sided  = b.two_sided
-						bfr.bf_push_draw(r, &rec)
+					end
+					if draw_cnt > 0 then
+						local pbase: u32 = b.pick_base
+						if b.is_upper ~= 0 and (b.eff_plane as u32) ~= active_plane then
+							pbase = 0
+						end
+						local ubo_slot: u32 = 0
+						local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+						if (u as u64) ~= 0 then
+							local uflags: u32 = bfr.BF_UBO_FLAG_FOG
+							if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
+							bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
+							if b.is_wind ~= 0 then
+								// Zero-CPU-vertex canopy wind sway: apply ShearY(wx_sh, wz_sh) directly in MVP!
+								local wx_sh: f32 = cam_mod.sin_f32(wphase + b.cx * 0.37 + b.cz * 0.53) * 0.028
+								local wz_sh: f32 = cam_mod.cos_f32(wphase * 2.0 + b.cx * 0.51 - b.cz * 0.33) * 0.020
+								local y0: f32 = b.min_y
+								local r_i: usize = 0
+								while r_i < 4 do
+									local m0: f32 = u.mvp[r_i * 4 + 0]
+									local m2: f32 = u.mvp[r_i * 4 + 2]
+									local sh: f32 = m0 * wx_sh + m2 * wz_sh
+									u.mvp[r_i * 4 + 1] += sh
+									u.mvp[r_i * 4 + 3] -= sh * y0
+									r_i += 1
+								end
+							end
+							local rec: bfr.BfDrawRec
+							smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+							rec.vb_va      = static_va
+							rec.ubo_slot   = ubo_slot
+							rec.first_vert = b.first_vert
+							rec.count      = draw_cnt
+							rec.pass_kind  = b.pass_kind
+							rec.two_sided  = b.two_sided
+							bfr.bf_push_draw(r, &rec)
+						end
 					end
 				end
 			end

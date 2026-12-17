@@ -118,7 +118,7 @@ bf_fill_shaders: // advise:ignore prefix-stutter
 	do
 		let a0 @ abi.arg0, a1 @ abi.arg1
 		let out @ abi.s0, ent @ abi.s1, r0 @ abi.ret0
-		frame save abi.lr, abi.s0, abi.s1, align 16
+		frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 			if a0 == 0 then
 				r0 = 0
 				goto .done
@@ -153,7 +153,7 @@ if_abi sysv_x64
 		do
 			let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 			let out @ abi.s0, ent @ abi.s1, t0 @ abi.t0
-			frame save abi.lr, abi.s0, abi.s1, align 16
+			frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 				out := a0
 				ent := a1
 
@@ -397,7 +397,7 @@ elseif_abi darwin_x64
 		do
 			let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 			let out @ abi.s0, ent @ abi.s1
-			frame save abi.lr, abi.s0, abi.s1, align 16
+			frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 				out := a0
 				ent := a1
 
@@ -551,7 +551,7 @@ elseif_abi win64_x64
 		do
 			let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 			let out @ abi.s0, ent @ abi.s1
-			frame save abi.lr, abi.s0, abi.s1, align 16
+			frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 				out := a0
 				ent := a1
 
@@ -669,7 +669,7 @@ elseif_abi darwin_a64
 		do
 			let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 			let out @ abi.s0, ent @ abi.s1
-			frame save abi.lr, abi.s0, abi.s1, align 16
+			frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 				out := a0
 				ent := a1
 
@@ -787,7 +787,7 @@ elseif_arch aarch64
 		do
 			let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3
 			let out @ abi.s0, ent @ abi.s1, t0 @ abi.t0
-			frame save abi.lr, abi.s0, abi.s1, align 16
+			frame save abi.lr, abi.s0, abi.s1, outargs 32, align 16
 				out := a0
 				ent := a1
 
