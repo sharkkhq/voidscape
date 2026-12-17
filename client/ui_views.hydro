@@ -3603,7 +3603,6 @@ region text
 		local ntype: u16 = resolve_dialogue_npc_type(nc, d_nid)
 
 		// Crisp shadowless RS2 parchment typography, centered cleanly in the dialogue text column
-		local body_y: i32 = cy + (ch / 2) - 10
 		local speaker: *const u8 = "Lumbridge Cook"
 		local line: *const u8 = "Help me bake the Duke's cake!"
 		local reply: *const u8 = "I'll help you!"
@@ -3721,12 +3720,15 @@ region text
 			end
 		end
 
+		local body_y: i32 = cy + 36
+		local body_h: i32 = ch - 68
+		if body_h < 22 then body_h = 22 end
 		if dstep == 1 then
 			assets.assets_draw_text_plain_centered(fb, fb_f, assets.assets_pack_xy(tx0, cy + 14), assets.assets_pack_wh(tw, 22), "You", 0xFF103080)
-			assets.assets_draw_text_plain_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, 22), reply, COL_PARCH_INK)
+			assets.assets_draw_text_plain_wrapped_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, body_h), reply, COL_PARCH_INK)
 		else
 			assets.assets_draw_text_plain_centered(fb, fb_f, assets.assets_pack_xy(tx0, cy + 14), assets.assets_pack_wh(tw, 22), speaker, 0xFF880000)
-			assets.assets_draw_text_plain_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, 22), line, COL_PARCH_INK)
+			assets.assets_draw_text_plain_wrapped_centered(fb, fp, assets.assets_pack_xy(tx0, body_y), assets.assets_pack_wh(tw, body_h), line, COL_PARCH_INK)
 		end
 
 		assets.assets_draw_text_plain_centered(fb, fb_f, assets.assets_pack_xy(tx0, cy + ch - 30), assets.assets_pack_wh(tw, 22), "Click here to continue", COL_TEXT_BLUE)

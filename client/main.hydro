@@ -1866,30 +1866,56 @@ region text
             active_ctab = ws.chat_input.active_tab
         end
         if clog ~= (0 as *const examine_mod.ChatLog) and clog.count > 0 then
-            local max_rows: u32 = ((bg_h - 32) / 15) as u32
-            if max_rows > 5 then
-                max_rows = 5
+            local line_h: i32 = 14
+            local avail_h: i32 = bg_h - 27
+            local max_rows: u32 = 1
+            if avail_h > line_h then
+                max_rows = (avail_h / line_h) as u32
             end
-            if max_rows < 1 then
-                max_rows = 1
+            if max_rows > 8 then
+                max_rows = 8
             end
-            // Gather up to max_rows most recent matching entries in chronological order
-            local matched: [5]*const examine_mod.ChatLogEntry
-            local mcnt: u32 = 0
+            local max_w: i32 = chat_max_x - tx
+            if max_w < 40 then max_w = 40 end
+
+            // Word-wrap recent matching chat entries from newest to oldest, filling up to max_rows visual lines
+            local v_ent: [8]*const examine_mod.ChatLogEntry
+            local v_slc: [8]u64
+            local vcnt: u32 = 0
             local age: u32 = 0
-            while age < clog.count and mcnt < max_rows do
+            while age < clog.count and vcnt < max_rows do
                 local ent: *const examine_mod.ChatLogEntry = examine_mod.chat_log_get_recent(clog, age)
                 if ent ~= (0 as *const examine_mod.ChatLogEntry) and ent.len > 0 and chat_entry_matches_tab(ent, active_ctab) then
-                    matched[mcnt as usize] = ent
-                    mcnt += 1
+                    local t_slc: [8]u64
+                    local tcnt: u32 = 0
+                    local pos: u32 = 0
+                    local txt: *const u8 = &ent.text[0] as *const u8
+                    while txt[pos as usize] ~= 0 and tcnt < 8 do
+                        local pk: u64 = assets.assets_wrap_next_line(f_p12, txt, pos, max_w)
+                        local lend: u32 = (pk & 0xFFFFFFFF) as u32
+                        local npos: u32 = ((pk >> 32) & 0xFFFFFFFF) as u32
+                        t_slc[tcnt as usize] = (pos as u64) | ((lend as u64) << 32)
+                        tcnt += 1
+                        if npos <= pos then break end
+                        pos = npos
+                    end
+                    // Push wrapped lines bottom-up so newest lines sit at the bottom of the chatbox
+                    local ti: u32 = tcnt
+                    while ti > 0 and vcnt < max_rows do
+                        ti -= 1
+                        v_ent[vcnt as usize] = ent
+                        v_slc[vcnt as usize] = t_slc[ti as usize]
+                        vcnt += 1
+                    end
                 end
                 age += 1
             end
             local row: u32 = 0
-            while row < mcnt do
-                local ent2: *const examine_mod.ChatLogEntry = matched[(mcnt - 1 - row) as usize]
-                assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 8 + ((row as i32) * 15)), chat_max_x, &ent2.text[0] as *const u8, ent2.color)
-                row = row + 1
+            while row < vcnt do
+                local idx_r: usize = (vcnt - 1 - row) as usize
+                local ent2: *const examine_mod.ChatLogEntry = v_ent[idx_r]
+                assets.assets_draw_text_plain_slice(sfb, f_p12, assets.assets_pack_xy(tx, cy + 7 + ((row as i32) * line_h)), &ent2.text[0] as *const u8, v_slc[idx_r], ent2.color)
+                row += 1
             end
         else
             assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(tx, cy + 10), chat_max_x, "Welcome to Voidscape.", 0xFF000000)
@@ -1946,8 +1972,19 @@ region text
             local pw_pr: i32 = assets.assets_measure_text(f_p12, &plbl[0] as *const u8)
             local cur_x: i32 = tx + pw_pr
             if ws ~= (0 as *const WorldState) and ws.chat_input ~= (0 as *const ChatInputState) and ws.chat_input.len > 0 then
-                assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(cur_x, prompt_y), chat_max_x - 8, &ws.chat_input.buf[0] as *const u8, 0xFF0000FF)
-                cur_x += assets.assets_measure_text(f_p12, &ws.chat_input.buf[0] as *const u8)
+                // Auto-scroll typed input tail horizontally so the blinking/blue cursor '*' stays visible on long messages
+                local ibuf: *const u8 = &ws.chat_input.buf[0] as *const u8
+                local ilen: u32 = ws.chat_input.len as u32
+                local avail_inp: i32 = (chat_max_x - 10) - cur_x
+                local istart: u32 = 0
+                if avail_inp > 12 then
+                    while istart < ilen and assets.assets_measure_text_slice(f_p12, ibuf, istart, ilen) > avail_inp do
+                        istart += 1
+                    end
+                end
+                local islc: u64 = (istart as u64) | ((ilen as u64) << 32)
+                assets.assets_draw_text_plain_slice(sfb, f_p12, assets.assets_pack_xy(cur_x, prompt_y), ibuf, islc, 0xFF0000FF)
+                cur_x += assets.assets_measure_text_slice(f_p12, ibuf, istart, ilen)
             end
             if cur_x < chat_max_x - 4 then
                 assets.assets_draw_text_plain_clipped(sfb, f_p12, assets.assets_pack_xy(cur_x, prompt_y), chat_max_x, "*", 0xFF0000FF)
@@ -3583,7 +3620,7 @@ region text
         end
     end
 
-    // Renders RuneScape's iconic bold yellow overhead text (#FFFF00 + 1px black shadow) above speaking players & NPCs!
+    // Renders RuneScape's iconic bold yellow overhead text (#FFFF00 + 1px black shadow) with clean word-wrapping above speaking players & NPCs!
     function draw_overhead_line(sfb: *fb.SwFb, cam: *const cam_mod.OrbitCamera, bank: *const assets.Rs578AssetBank, pos3: *const f32, text: *const u8)
         if sfb == (0 as *fb.SwFb) or cam == (0 as *const cam_mod.OrbitCamera) or pos3 == (0 as *const f32) or text == (0 as *const u8) or text[0] == 0 then
             return
@@ -3598,14 +3635,41 @@ region text
         local sx: f32 = (ndc[0] * 0.5 + 0.5) * (sfb.w as f32)
         local sy: f32 = (0.5 - ndc[1] * 0.5) * (sfb.h as f32)
         local fp: *const rs578.Rs578Font = hud_font_b12(bank)
-        local tw: i32 = assets.assets_measure_text(fp, text)
-        local bx: i32 = (sx as i32) - tw / 2
-        local by: i32 = (sy as i32) - 16
-        if bx < 6 then bx = 6 end
-        if bx + tw > (sfb.w as i32) - 6 then bx = (sfb.w as i32) - tw - 6 end
-        if by < 6 or by > (sfb.h as i32) - 24 then return end
-        assets.assets_draw_text_plain_clipped(sfb, fp, assets.assets_pack_xy(bx + 1, by + 1), (sfb.w as i32) - 4, text, 0xFF000000)
-        assets.assets_draw_text_plain_clipped(sfb, fp, assets.assets_pack_xy(bx, by), (sfb.w as i32) - 4, text, 0xFFFFFF00)
+        local max_w: i32 = 240
+        if (sfb.w as i32) - 24 < max_w then max_w = (sfb.w as i32) - 24 end
+        if max_w < 80 then max_w = 80 end
+
+        local slc: [4]u64
+        local lcnt: u32 = 0
+        local pos: u32 = 0
+        while text[pos as usize] ~= 0 and lcnt < 4 do
+            local pk: u64 = assets.assets_wrap_next_line(fp, text, pos, max_w)
+            local lend: u32 = (pk & 0xFFFFFFFF) as u32
+            local npos: u32 = ((pk >> 32) & 0xFFFFFFFF) as u32
+            slc[lcnt as usize] = (pos as u64) | ((lend as u64) << 32)
+            lcnt += 1
+            if npos <= pos then break end
+            pos = npos
+        end
+        if lcnt == 0 then return end
+
+        local lh: i32 = 14
+        local base_y: i32 = (sy as i32) - 16
+        local li: u32 = 0
+        while li < lcnt do
+            local st: u32 = (slc[li as usize] & 0xFFFFFFFF) as u32
+            local en: u32 = ((slc[li as usize] >> 32) & 0xFFFFFFFF) as u32
+            local tw: i32 = assets.assets_measure_text_slice(fp, text, st, en)
+            local bx: i32 = (sx as i32) - tw / 2
+            local ly: i32 = base_y - (((lcnt - 1 - li) as i32) * lh)
+            if bx + tw > (sfb.w as i32) - 6 then bx = (sfb.w as i32) - tw - 6 end
+            if bx < 6 then bx = 6 end
+            if ly >= 6 and ly <= (sfb.h as i32) - 18 then
+                assets.assets_draw_text_plain_slice(sfb, fp, assets.assets_pack_xy(bx + 1, ly + 1), text, slc[li as usize], 0xFF000000)
+                assets.assets_draw_text_plain_slice(sfb, fp, assets.assets_pack_xy(bx, ly), text, slc[li as usize], 0xFFFFFF00)
+            end
+            li += 1
+        end
     end
 
     function draw_overhead_chats(rt: *rast.RenderTarget3D, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, ws: *const WorldState, nc: *const netc.NetClient)

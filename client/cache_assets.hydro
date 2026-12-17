@@ -1349,6 +1349,136 @@ region text
 		assets_draw_text_plain_clipped(fb, font, assets_pack_xy(tx, ty), rx + rw - 1, s, rgba)
 	end
 
+	export function assets_char_width(font: *const rs578.Rs578Font, ch: u8): i32
+		if ch < 32 or ch > 127 then
+			return 0
+		end
+		if font == nil or font.loaded == 0 then
+			return 6
+		end
+		local g: usize = (ch - 32) as usize
+		local step: i32 = font.adv[g] as i32
+		if step == 0 then
+			step = (font.gw[g] as i32) + 1
+			if step < 3 then step = 3 end
+		end
+		return step
+	end
+
+	export function assets_measure_text_slice(font: *const rs578.Rs578Font, s: *const u8, start: u32, end_idx: u32): i32
+		if s == nil or end_idx <= start then
+			return 0
+		end
+		local w: i32 = 0
+		local i: u32 = start
+		while i < end_idx and s[i as usize] ~= 0 do
+			w += assets_char_width(font, s[i as usize])
+			i += 1
+		end
+		if (font == nil or font.loaded == 0) and w > 0 then
+			w -= 1
+		end
+		return w
+	end
+
+	// Computes one word-wrapped visual line starting at `s[start..]` fitting within `max_w` pixels.
+	// Returns packed `(line_end as u64) | ((next_start as u64) << 32)`.
+	export function assets_wrap_next_line(font: *const rs578.Rs578Font, s: *const u8, start: u32, max_w: i32): u64
+		if s == nil or s[start as usize] == 0 then
+			return (start as u64) | ((start as u64) << 32)
+		end
+		local lim: i32 = max_w
+		if lim < 16 then lim = 16 end
+		local i: u32 = start
+		local w: i32 = 0
+		local last_space: u32 = 0xFFFFFFFF
+		while s[i as usize] ~= 0 do
+			local ch: u8 = s[i as usize]
+			if ch == 10 then
+				local ns: u32 = i + 1
+				return (i as u64) | ((ns as u64) << 32)
+			end
+			local cw: i32 = assets_char_width(font, ch)
+			if i > start and w + cw > lim then
+				if last_space ~= 0xFFFFFFFF and last_space > start then
+					local ns: u32 = last_space + 1
+					while s[ns as usize] == 32 do
+						ns += 1
+					end
+					return (last_space as u64) | ((ns as u64) << 32)
+				end
+				return (i as u64) | ((i as u64) << 32)
+			end
+			if ch == 32 then
+				last_space = i
+			end
+			w += cw
+			i += 1
+		end
+		return (i as u64) | ((i as u64) << 32)
+	end
+
+	// Draws substring `s[start..end_idx)` (packed in `slice_pk = start | (end_idx << 32)`) cleanly with bounds checks.
+	export function assets_draw_text_plain_slice(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, s: *const u8, slice_pk: u64, rgba: u32)
+		if fb == nil or s == nil or (fb.pixels as u64) == 0 then
+			return
+		end
+		local start: u32 = (slice_pk & 0xFFFFFFFF) as u32
+		local end_idx: u32 = ((slice_pk >> 32) & 0xFFFFFFFF) as u32
+		if end_idx <= start then
+			return
+		end
+		local buf: [160]u8
+		local n: usize = 0
+		local i: u32 = start
+		while i < end_idx and n < 159 and s[i as usize] ~= 0 do
+			buf[n] = s[i as usize]
+			n += 1
+			i += 1
+		end
+		buf[n] = 0
+		assets_draw_text_plain_clipped(fb, font, xy, fb.w as i32, &buf[0] as *const u8, rgba)
+	end
+
+	// Draws word-wrapped plain text centered horizontally & vertically within rect (xy, wh), up to 3 lines.
+	export function assets_draw_text_plain_wrapped_centered(fb: *swfb.SwFb, font: *const rs578.Rs578Font, xy: u64, wh: u64, s: *const u8, rgba: u32)
+		if fb == nil or s == nil or s[0] == 0 then
+			return
+		end
+		local rx: i32 = (xy & 0xFFFFFFFF) as i32
+		local ry: i32 = ((xy >> 32) & 0xFFFFFFFF) as i32
+		local rw: i32 = (wh & 0xFFFFFFFF) as i32
+		local rh: i32 = ((wh >> 32) & 0xFFFFFFFF) as i32
+		local max_w: i32 = rw - 8
+		if max_w < 32 then max_w = 32 end
+		local slc: [3]u64
+		local lcnt: u32 = 0
+		local pos: u32 = 0
+		while s[pos as usize] ~= 0 and lcnt < 3 do
+			local pk: u64 = assets_wrap_next_line(font, s, pos, max_w)
+			local lend: u32 = (pk & 0xFFFFFFFF) as u32
+			local npos: u32 = ((pk >> 32) & 0xFFFFFFFF) as u32
+			slc[lcnt as usize] = (pos as u64) | ((lend as u64) << 32)
+			lcnt += 1
+			if npos <= pos then break end
+			pos = npos
+		end
+		local lh: i32 = 15
+		local total_h: i32 = (lcnt as i32) * lh
+		local y0: i32 = ry + (rh - total_h) / 2
+		local li: u32 = 0
+		while li < lcnt do
+			local st: u32 = (slc[li as usize] & 0xFFFFFFFF) as u32
+			local en: u32 = ((slc[li as usize] >> 32) & 0xFFFFFFFF) as u32
+			local tw: i32 = assets_measure_text_slice(font, s, st, en)
+			local tx: i32 = rx + (rw - tw) / 2
+			if tx < rx + 2 then tx = rx + 2 end
+			local ty: i32 = assets_center_y(font, y0 + (li as i32) * lh, lh)
+			assets_draw_text_plain_slice(fb, font, assets_pack_xy(tx, ty), s, slc[li as usize], rgba)
+			li += 1
+		end
+	end
+
 	function format_u32_decimal(val: u32, buf: *u8)
 		local rev: [16]u8
 		local n: usize = 0
