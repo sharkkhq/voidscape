@@ -14,6 +14,27 @@ const VPAK_PAGE_MASK: usize       = 0xFFFFFFFFFFFFF000
 const VPAK_MAX_FILE_BYTES: u64    = 0x7FFFFFFFFFFFF000
 const VPAK_COLL_CHUNK_BYTES: usize = 65536
 const VPAK_COLL_PLANE_BYTES: usize = 16384
+const VPAK_SHARD_CACHE_SLOTS: usize = 4
+const VPAK_SHARD_TABLE_OFF: usize   = 512
+
+// Stored inside the existing 4 KiB dir_path page at offset 512 so sizeof(VpakArchive) stays 64 B!
+struct VpakShardSlot
+	buf:         *u8
+	len:         usize
+	alloc_bytes: usize
+	lru_seq:     u64
+	zx:          u16
+	zy:          u16
+	loaded:      u8
+	_pad:        [3]u8
+end
+const assert(sizeof(VpakShardSlot) == 40)
+
+struct VpakShardTable
+	lru_seq: u64
+	slots:   [4]VpakShardSlot
+end
+const assert(sizeof(VpakShardTable) == 168)
 
 // ---- Public Structs ----
 
@@ -375,8 +396,8 @@ region text
 		return 0
 	end
 
-	// Ensures the 8x8 super-sector shard zone_<rx>>3>_<ry>>3>.rpak for region_id is resident.
-	// No-op returning true for single-file archives or when the shard is already active.
+	// Ensures the 8x8 super-sector shard zone_<rx>>3>_<ry>>3>.rpak for region_id is resident
+	// using a 4-slot LRU shard cache (zero disk/BLAKE3 thrashing when straddling super-sector corners).
 	export function vpak_ensure_region(v: *VpakArchive, region_id: u32): bool
 		if v == (0 as *VpakArchive) or v.loaded == 0 then
 			return false
@@ -386,12 +407,41 @@ region text
 		end
 		local zx: u16 = (((region_id >> 8) & 0xFF) >> 3) as u16
 		local zy: u16 = ((region_id & 0xFF) >> 3) as u16
-		if v.zone_loaded ~= 0 and v.cur_zx == zx and v.cur_zy == zy then
-			return true
-		end
 		if v.dir_path == (0 as *u8) then
 			return false
 		end
+		local tbl: *VpakShardTable = ((v.dir_path as u64) + (VPAK_SHARD_TABLE_OFF as u64)) as *VpakShardTable
+		if v.zone_loaded ~= 0 and v.cur_zx == zx and v.cur_zy == zy then
+			// Touch active slot LRU stamp
+			local ti: usize = 0
+			while ti < VPAK_SHARD_CACHE_SLOTS do
+				if tbl.slots[ti].loaded ~= 0 and tbl.slots[ti].zx == zx and tbl.slots[ti].zy == zy then
+					tbl.lru_seq += 1
+					tbl.slots[ti].lru_seq = tbl.lru_seq
+					break
+				end
+				ti += 1
+			end
+			return true
+		end
+
+		// Fast path: check 4-slot LRU shard cache before touching disk/BLAKE3
+		local si: usize = 0
+		while si < VPAK_SHARD_CACHE_SLOTS do
+			if tbl.slots[si].loaded ~= 0 and tbl.slots[si].zx == zx and tbl.slots[si].zy == zy then
+				tbl.lru_seq += 1
+				tbl.slots[si].lru_seq = tbl.lru_seq
+				v.zone_buf = tbl.slots[si].buf
+				v.zone_len = tbl.slots[si].len
+				v.zone_alloc_bytes = tbl.slots[si].alloc_bytes
+				v.cur_zx = zx
+				v.cur_zy = zy
+				v.zone_loaded = 1
+				return true
+			end
+			si += 1
+		end
+
 		local zpath: [512]u8
 		local p: usize = append_cstr(&zpath[0], 512, 0, v.dir_path as *const u8)
 		if p > 0 and zpath[p - 1] ~= 47 then
@@ -409,9 +459,34 @@ region text
 		if load_validated_rpak_buf(&zpath[0] as *const u8, &zbuf, &zlen, &zalloc) ~= 0 then
 			return false
 		end
-		if v.zone_buf ~= (0 as *u8) and v.zone_alloc_bytes > 0 then
-			local _ = vm.free(v.zone_buf, v.zone_alloc_bytes)
+
+		// Pick first empty slot or least-recently-used slot
+		local victim: usize = 0
+		local min_seq: u64 = 0xFFFFFFFFFFFFFFFF
+		local vi: usize = 0
+		while vi < VPAK_SHARD_CACHE_SLOTS do
+			if tbl.slots[vi].loaded == 0 then
+				victim = vi
+				break
+			end
+			if tbl.slots[vi].lru_seq < min_seq then
+				min_seq = tbl.slots[vi].lru_seq
+				victim = vi
+			end
+			vi += 1
 		end
+		if tbl.slots[victim].loaded ~= 0 and tbl.slots[victim].buf ~= (0 as *u8) and tbl.slots[victim].alloc_bytes > 0 then
+			local _ = vm.free(tbl.slots[victim].buf, tbl.slots[victim].alloc_bytes)
+		end
+		tbl.lru_seq += 1
+		tbl.slots[victim].buf = zbuf
+		tbl.slots[victim].len = zlen
+		tbl.slots[victim].alloc_bytes = zalloc
+		tbl.slots[victim].lru_seq = tbl.lru_seq
+		tbl.slots[victim].zx = zx
+		tbl.slots[victim].zy = zy
+		tbl.slots[victim].loaded = 1
+
 		v.zone_buf = zbuf
 		v.zone_len = zlen
 		v.zone_alloc_bytes = zalloc
@@ -421,16 +496,23 @@ region text
 		return true
 	end
 
-	// Frees the archive backing buffers (core + active zone shard + dir_path) and zeroes VpakArchive cleanly.
+	// Frees the archive backing buffers (core + all 4 LRU zone shards + dir_path) and zeroes VpakArchive cleanly.
 	export function vpak_close(v: *VpakArchive)
 		if v == (0 as *VpakArchive) then
 			return
 		end
-		if v.zone_buf ~= (0 as *u8) and v.zone_alloc_bytes > 0 then
-			vm.free(v.zone_buf, v.zone_alloc_bytes)
-		end
 		if v.dir_path ~= (0 as *u8) then
+			local tbl: *VpakShardTable = ((v.dir_path as u64) + (VPAK_SHARD_TABLE_OFF as u64)) as *VpakShardTable
+			local si: usize = 0
+			while si < VPAK_SHARD_CACHE_SLOTS do
+				if tbl.slots[si].loaded ~= 0 and tbl.slots[si].buf ~= (0 as *u8) and tbl.slots[si].alloc_bytes > 0 then
+					vm.free(tbl.slots[si].buf, tbl.slots[si].alloc_bytes)
+				end
+				si += 1
+			end
 			vm.free(v.dir_path, VPAK_PAGE_SIZE)
+		elseif v.zone_buf ~= (0 as *u8) and v.zone_alloc_bytes > 0 then
+			vm.free(v.zone_buf, v.zone_alloc_bytes)
 		end
 		if v.buf ~= (0 as *u8) and v.alloc_bytes > 0 then
 			vm.free(v.buf, v.alloc_bytes)
@@ -455,6 +537,17 @@ region text
 			end
 		end
 		return false
+	end
+
+	// True iff region_id has an RPAK_TYPE_REGION_MAP chunk in the archive (loading its shard into the 4-slot LRU if needed).
+	export function vpak_region_exists(v: *VpakArchive, region_id: u32): bool
+		if not vpak_ensure_region(v, region_id) then
+			return false
+		end
+		local ent: rpak.RpakTocEntry
+		local sbuf: *const u8 = 0 as *const u8
+		local slen: usize = 0
+		return resolve_chunk_source(v as *const VpakArchive, rpak.RPAK_TYPE_REGION_MAP, region_id, &ent, &sbuf, &slen)
 	end
 
 	// Looks up (chunk_type, chunk_id) in an open VpakArchive and extracts it into dst[0..dst_cap).

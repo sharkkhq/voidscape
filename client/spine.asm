@@ -91,6 +91,7 @@ mach_hdr:
 	emit rs578.rodata
 	emit assets.rodata
 	emit skel_mod.text
+	emit skel_mod.rodata
 	emit rfast.text
 	emit rast.text
 	emit assets.text
@@ -243,6 +244,7 @@ _start:
 	emit rs578.rodata
 	emit assets.rodata
 	emit skel_mod.text
+	emit skel_mod.rodata
 	emit rfast.text
 	emit rast.text
 	emit assets.text
@@ -356,6 +358,7 @@ _start:
 	emit rpak.text
 	emit vpak.text
 	emit skel_mod.text
+	emit skel_mod.rodata
 	emit rfast.text
 	emit rast.text
 	emit assets.text

@@ -73,6 +73,7 @@ emit terr_mod.text
 emit rs578.text
 emit rs578.rodata
 emit skel_mod.text
+emit skel_mod.rodata
 emit swfb.text
 emit rfast.text
 emit rast.text

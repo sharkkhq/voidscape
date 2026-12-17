@@ -260,6 +260,7 @@ export struct VpakScene
 	loaded_defs_zx:        u16
 	loaded_defs_zy:        u16
 	_links_pad:            u32
+	seam:                  *terr.TerrainSeamApron
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
@@ -1027,6 +1028,9 @@ region text
 		if sc.links_raw ~= (0 as *u8) and sc.links_alloc > 0 then
 			vm.free(sc.links_raw, sc.links_alloc)
 		end
+		if sc.seam ~= (0 as *terr.TerrainSeamApron) then
+			vm.free(sc.seam as *u8, 4096)
+		end
 
 		sc.region_id = 0
 		sc.has_region = 0
@@ -1061,6 +1065,7 @@ region text
 		sc.loc_toggled_alloc = 0
 		sc.has_coll = 0
 		sc.blended_underlay = 0 as *u32
+		sc.seam = 0 as *terr.TerrainSeamApron
 		sc.loc_wy = 0 as *f32
 		sc.loc_wy_alloc = 0
 		sc.loc_aux = 0 as *u32
@@ -1713,6 +1718,145 @@ region text
 		return true
 	end
 
+	function tile_raw_is_water(ov: u8, fl: u8): u8
+		if (fl & terr.TILE_FLAG_WATER) ~= 0 then
+			return 1
+		end
+		if ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 113 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141 then
+			return 1
+		end
+		return 0
+	end
+
+	// Peeks up to 8 neighboring REGION_MAP(21) chunks (never crossing ry == 64 <-> 65 surface/underground split)
+	// to populate the 4-plane 65x65 TerrainSeamApron and a 68x68 underlay border pad for seamless 5x5 color blending.
+	function populate_seam_and_ul_pad(arc: *vpak.VpakArchive, region_id: u32, chunk: *const terr.TerrainChunk, heights_raw: *const i16, apron: *terr.TerrainSeamApron, ul_pad: *u8)
+		terr.terrain_seam_init_default(apron, chunk, heights_raw)
+		smem.zero(ul_pad, 4624)
+		// Copy center 64x64 underlays into ul_pad[2..65][2..65]
+		local y0: usize = 0
+		while y0 < 64 do
+			local drow: usize = (y0 + 2) * 68 + 2
+			local srow: usize = y0 << 6
+			local x0: usize = 0
+			while x0 < 64 do
+				ul_pad[drow + x0] = chunk.tiles[srow | x0].underlay_id
+				x0 += 1
+			end
+			y0 += 1
+		end
+
+		local nscratch: *u8 = vm.alloc_rw(VPAK_SCRATCH_BYTES)
+		if nscratch == (0 as *u8) then
+			return
+		end
+		local rx: i32 = ((region_id >> 8) & 0xFF) as i32
+		local ry: i32 = (region_id & 0xFF) as i32
+		local is_ug: bool = ry >= 65
+
+		local dy: i32 = -1
+		while dy <= 1 do
+			local dx: i32 = -1
+			while dx <= 1 do
+				if dx ~= 0 or dy ~= 0 then
+					local nrx: i32 = rx + dx
+					local nry: i32 = ry + dy
+					local n_ug: bool = nry >= 65
+					if nrx >= 0 and nrx < 256 and nry >= 0 and nry < 256 and n_ug == is_ug then
+						local nrid: u32 = ((nrx as u32) << 8) | (nry as u32)
+						if vpak.vpak_ensure_region(arc, nrid) then
+							local got: isize = vpak.vpak_extract_chunk(arc, rpak.RPAK_TYPE_REGION_MAP, nrid, nscratch, VPAK_SCRATCH_BYTES)
+							if got == (VPAK_REGION_MAP_BYTES as isize) then
+								local m: *const u8 = nscratch as *const u8
+								// Populate height + water apron borders
+								if dx == 1 and dy == 0 then
+									apron.has_east = 1
+									local tz: usize = 0
+									while tz < 64 do
+										local ti: usize = tz << 6
+										apron.east_water[tz] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										local pl: usize = 0
+										while pl < 4 do
+											apron.east_h[(pl << 6) | tz] = rd_le16(m, ((pl << 12) | ti) * 2) as i16
+											pl += 1
+										end
+										tz += 1
+									end
+								elseif dx == 0 and dy == 1 then
+									apron.has_north = 1
+									local tx: usize = 0
+									while tx < 64 do
+										apron.north_water[tx] = tile_raw_is_water(m[49152 + tx], m[98304 + tx])
+										local pl: usize = 0
+										while pl < 4 do
+											apron.north_h[(pl << 6) | tx] = rd_le16(m, ((pl << 12) | tx) * 2) as i16
+											pl += 1
+										end
+										tx += 1
+									end
+								elseif dx == 1 and dy == 1 then
+									apron.has_ne = 1
+									apron.ne_water = tile_raw_is_water(m[49152], m[98304])
+									local pl: usize = 0
+									while pl < 4 do
+										apron.ne_h[pl] = rd_le16(m, (pl << 12) * 2) as i16
+										pl += 1
+									end
+								elseif dx == -1 and dy == 0 then
+									apron.has_west = 1
+									local tz: usize = 0
+									while tz < 64 do
+										local ti: usize = (tz << 6) | 63
+										apron.west_h[tz] = rd_le16(m, ti * 2) as i16
+										apron.west_water[tz] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										tz += 1
+									end
+								elseif dx == 0 and dy == -1 then
+									apron.has_south = 1
+									local tx: usize = 0
+									while tx < 64 do
+										local ti: usize = (63 << 6) | tx
+										apron.south_h[tx] = rd_le16(m, ti * 2) as i16
+										apron.south_water[tx] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										tx += 1
+									end
+								end
+
+								// Populate 2-tile underlay border in ul_pad (68x68)
+								local sx0: usize = 0
+								local sw: usize = 64
+								local dx0: usize = 2
+								if dx == -1 then sx0 = 62; sw = 2; dx0 = 0
+								elseif dx == 1 then sx0 = 0; sw = 2; dx0 = 66 end
+								local sy0: usize = 0
+								local sh: usize = 64
+								local dy0: usize = 2
+								if dy == -1 then sy0 = 62; sh = 2; dy0 = 0
+								elseif dy == 1 then sy0 = 0; sh = 2; dy0 = 66 end
+								local py: usize = 0
+								while py < sh do
+									local srow: usize = 32768 + ((sy0 + py) << 6) + sx0
+									local drow: usize = (dy0 + py) * 68 + dx0
+									local px: usize = 0
+									while px < sw do
+										ul_pad[drow + px] = m[srow + px]
+										px += 1
+									end
+									py += 1
+								end
+							end
+						end
+					end
+				end
+				dx += 1
+			end
+			dy += 1
+		end
+		vm.free(nscratch, VPAK_SCRATCH_BYTES)
+		// Restore active region's shard in the 4-slot LRU (O(1) cache hit!)
+		local _rest: bool = vpak.vpak_ensure_region(arc, region_id)
+	end
+
 	// Loads a region's terrain chunk (21), collision (22), links (35), and all uncapped 3D landscape placements (23) + unique models (24).
 	export function vpak_scene_load_region(sc: *VpakScene, region_id: u32, chunk: *terr.TerrainChunk, bank: *const assets.Rs578AssetBank): bool
 		if sc == (0 as *VpakScene) or sc.loaded == 0 or chunk == (0 as *terr.TerrainChunk) then
@@ -1826,7 +1970,16 @@ region text
 			idx += 1
 		end
 
-		// 1a. Precompute smooth 5x5 RS2 underlay blend table (16,384 B)
+		// 1a. Populate 4-plane 65x65 TerrainSeamApron + 8-neighbor 68x68 smooth 5x5 RS2 underlay blend table
+		local seam_mem: *u8 = vm.alloc_rw(4096)
+		local ul_pad_mem: *u8 = vm.alloc_rw(8192)
+		if seam_mem ~= (0 as *u8) and ul_pad_mem ~= (0 as *u8) then
+			sc.seam = (seam_mem as u64) as *terr.TerrainSeamApron
+			populate_seam_and_ul_pad(&sc.arc, region_id, chunk as *const terr.TerrainChunk, sc.heights_raw as *const i16, sc.seam, ul_pad_mem)
+		elseif seam_mem ~= (0 as *u8) then
+			sc.seam = (seam_mem as u64) as *terr.TerrainSeamApron
+			terr.terrain_seam_init_default(sc.seam, chunk as *const terr.TerrainChunk, sc.heights_raw as *const i16)
+		end
 		if bank ~= (0 as *const assets.Rs578AssetBank) and bank.palette.loaded ~= 0 then
 			local bu_mem: *u8 = vm.alloc_rw(VPAK_BLENDED_UNDERLAY_BYTES)
 			if bu_mem ~= (0 as *u8) then
@@ -1843,25 +1996,25 @@ region text
 						local dy: i32 = -2
 						while dy <= 2 do
 							local ny: i32 = by + dy
-							if ny >= 0 and ny < 64 then
-								local nrow: usize = (ny as usize) << 6
-								local dx: i32 = -2
-								while dx <= 2 do
-									local nx: i32 = bx + dx
-									if nx >= 0 and nx < 64 then
-										local ul: u8 = chunk.tiles[nrow | (nx as usize)].underlay_id
-										if ul > 0 then
-											local c: u32 = bank.palette.underlay_rgb[ul as usize]
-											if c ~= 0 then
-												sr += (c >> 16) & 0xFF
-												sg += (c >> 8) & 0xFF
-												sb += c & 0xFF
-												cnt += 1
-											end
-										end
-									end
-									dx += 1
+							local dx: i32 = -2
+							while dx <= 2 do
+								local nx: i32 = bx + dx
+								local ul: u8 = 0
+								if ul_pad_mem ~= (0 as *u8) then
+									ul = ul_pad_mem[((ny + 2) as usize) * 68 + ((nx + 2) as usize)]
+								elseif ny >= 0 and ny < 64 and nx >= 0 and nx < 64 then
+									ul = chunk.tiles[((ny as usize) << 6) | (nx as usize)].underlay_id
 								end
+								if ul > 0 then
+									local c: u32 = bank.palette.underlay_rgb[ul as usize]
+									if c ~= 0 then
+										sr += (c >> 16) & 0xFF
+										sg += (c >> 8) & 0xFF
+										sb += c & 0xFF
+										cnt += 1
+									end
+								end
+								dx += 1
 							end
 							dy += 1
 						end
@@ -1876,6 +2029,9 @@ region text
 					by += 1
 				end
 			end
+		end
+		if ul_pad_mem ~= (0 as *u8) then
+			vm.free(ul_pad_mem, 8192)
 		end
 
 		// 1b. Load all 4 collision planes (RPAK_TYPE_REGION_COLL = 22) for client LOS & synced door state
@@ -2367,6 +2523,20 @@ region text
 		return sc.blended_underlay as *const u32
 	end
 
+	export function vpak_scene_seam(sc: *const VpakScene): *const terr.TerrainSeamApron
+		if sc == (0 as *const VpakScene) or sc.has_region == 0 then
+			return 0 as *const terr.TerrainSeamApron
+		end
+		return sc.seam as *const terr.TerrainSeamApron
+	end
+
+	export function vpak_scene_region_exists(sc: *VpakScene, region_id: u32): bool
+		if sc == (0 as *VpakScene) or sc.loaded == 0 then
+			return false
+		end
+		return vpak.vpak_region_exists(&sc.arc, region_id)
+	end
+
 	export function vpak_scene_coll_plane(sc: *const VpakScene, plane: u8): *const col.CollisionPlane
 		if sc == (0 as *const VpakScene) or sc.has_coll == 0 or sc.coll_planes == (0 as *col.CollisionPlane) then
 			return 0 as *const col.CollisionPlane
@@ -2550,14 +2720,13 @@ region text
 		if sy == 0 then sy = 1 end
 		local cx1: usize = cx0 + sx
 		local cy1: usize = cy0 + sy
-		if cx1 > 63 then cx1 = 63 end
-		if cy1 > 63 then cy1 = 63 end
+		if cx1 > 64 then cx1 = 64 end
+		if cy1 > 64 then cy1 = 64 end
 
-		local base: usize = p << 12
-		local h00: i32 = sc.heights_raw[base + ((cy0 << 6) | cx0)] as i32
-		local h10: i32 = sc.heights_raw[base + ((cy0 << 6) | cx1)] as i32
-		local h01: i32 = sc.heights_raw[base + ((cy1 << 6) | cx0)] as i32
-		local h11: i32 = sc.heights_raw[base + ((cy1 << 6) | cx1)] as i32
+		local h00: i32 = terr.terrain_seam_height_plane(sc.heights_raw as *const i16, sc.seam as *const terr.TerrainSeamApron, p as u32, cx0 as i32, cy0 as i32) as i32
+		local h10: i32 = terr.terrain_seam_height_plane(sc.heights_raw as *const i16, sc.seam as *const terr.TerrainSeamApron, p as u32, cx1 as i32, cy0 as i32) as i32
+		local h01: i32 = terr.terrain_seam_height_plane(sc.heights_raw as *const i16, sc.seam as *const terr.TerrainSeamApron, p as u32, cx0 as i32, cy1 as i32) as i32
+		local h11: i32 = terr.terrain_seam_height_plane(sc.heights_raw as *const i16, sc.seam as *const terr.TerrainSeamApron, p as u32, cx1 as i32, cy1 as i32) as i32
 		if out_slope ~= (0 as *u8) then
 			// Q8 -> Q6: divide by 4, average 2 edges -> divide by 8 total (and divide by span sx/sy)
 			local dx_q6: i32 = ((h10 + h11) - (h00 + h01)) / ((8 * sx) as i32)

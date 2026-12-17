@@ -11,6 +11,7 @@ export const PICK_LOC: u32 = 2
 export const PICK_NPC: u32 = 3
 export const PICK_PLAYER: u32 = 4
 export const PICK_GROUND_ITEM: u32 = 5
+export const PICK_NEIGHBOR: u32 = 7
 
 export const CHUNK_SIZE: u32 = 64
 export const CHUNK_TILE_COUNT: u32 = 4096
@@ -55,6 +56,28 @@ export struct TerrainChunk
 end
 const assert(sizeof(TerrainChunk) == 32776)
 
+// 1-vertex border apron (4 planes E/N/NE + Plane-0 W/S + water border) enabling seamless 65x65 stitching
+// across 64x64 chunk seams (zero 1-tile crack at tx=63/tz=63 and zero normal/water crease at tx=0/tz=0).
+export struct TerrainSeamApron
+	east_h:      [256]i16  // (pl << 6) | tz -> neighbor (rx+1, ry) vertex (0, tz)
+	north_h:     [256]i16  // (pl << 6) | tx -> neighbor (rx, ry+1) vertex (tx, 0)
+	ne_h:        [4]i16    // pl -> neighbor (rx+1, ry+1) vertex (0, 0)
+	west_h:      [64]i16   // tz -> neighbor (rx-1, ry) Plane-0 vertex (63, tz)
+	south_h:     [64]i16   // tx -> neighbor (rx, ry-1) Plane-0 vertex (tx, 63)
+	east_water:  [64]u8
+	north_water: [64]u8
+	west_water:  [64]u8
+	south_water: [64]u8
+	ne_water:    u8
+	has_east:    u8
+	has_north:   u8
+	has_ne:      u8
+	has_west:    u8
+	has_south:   u8
+	_pad:        [2]u8
+end
+const assert(sizeof(TerrainSeamApron) == 1552)
+
 export struct RegionStreamState
 	cur_rx: u16
 	cur_ry: u16
@@ -83,6 +106,129 @@ region text
 			return -v
 		end
 		return v
+	end
+
+	// Initializes apron with clamped edge values from chunk/heights_raw (used as fallback when neighbors are absent).
+	export function terrain_seam_init_default(apron: *TerrainSeamApron, chunk: *const TerrainChunk, heights_raw: *const i16)
+		if apron == nil or chunk == nil then
+			return
+		end
+		apron.has_east = 0
+		apron.has_north = 0
+		apron.has_ne = 0
+		apron.has_west = 0
+		apron.has_south = 0
+		apron.ne_water = 0
+		apron._pad[0] = 0
+		apron._pad[1] = 0
+		local i: usize = 0
+		while i < 64 do
+			local eh0: i16 = chunk.tiles[(i << 6) | 63].height_q8
+			local nh0: i16 = chunk.tiles[(63 << 6) | i].height_q8
+			apron.east_h[i] = eh0
+			apron.north_h[i] = nh0
+			apron.west_h[i] = chunk.tiles[i << 6].height_q8
+			apron.south_h[i] = chunk.tiles[i].height_q8
+			apron.east_water[i] = 0
+			apron.north_water[i] = 0
+			apron.west_water[i] = 0
+			apron.south_water[i] = 0
+			if heights_raw ~= nil then
+				local pl: usize = 1
+				while pl < 4 do
+					local pb: usize = pl << 12
+					apron.east_h[(pl << 6) | i] = heights_raw[pb | (i << 6) | 63]
+					apron.north_h[(pl << 6) | i] = heights_raw[pb | (63 << 6) | i]
+					pl += 1
+				end
+			else
+				apron.east_h[64 + i] = eh0
+				apron.east_h[128 + i] = eh0
+				apron.east_h[192 + i] = eh0
+				apron.north_h[64 + i] = nh0
+				apron.north_h[128 + i] = nh0
+				apron.north_h[192 + i] = nh0
+			end
+			i += 1
+		end
+		apron.ne_h[0] = chunk.tiles[4095].height_q8
+		if heights_raw ~= nil then
+			apron.ne_h[1] = heights_raw[(1 << 12) | 4095]
+			apron.ne_h[2] = heights_raw[(2 << 12) | 4095]
+			apron.ne_h[3] = heights_raw[(3 << 12) | 4095]
+		else
+			apron.ne_h[1] = apron.ne_h[0]
+			apron.ne_h[2] = apron.ne_h[0]
+			apron.ne_h[3] = apron.ne_h[0]
+		end
+	end
+
+	// Reads Plane-0 Q8 height for vx, vz in [-1..64], using apron across chunk seams when non-nil.
+	export function terrain_seam_height_p0(chunk: *const TerrainChunk, apron: *const TerrainSeamApron, vx: i32, vz: i32): i16
+		if vx >= 0 and vx < 64 and vz >= 0 and vz < 64 then
+			return chunk.tiles[((vz as usize) << 6) | (vx as usize)].height_q8
+		end
+		if apron ~= nil then
+			if vx == 64 and vz == 64 then
+				return apron.ne_h[0]
+			elseif vx == 64 and vz >= 0 and vz < 64 then
+				return apron.east_h[vz as usize]
+			elseif vz == 64 and vx >= 0 and vx < 64 then
+				return apron.north_h[vx as usize]
+			elseif vx == -1 and vz >= 0 and vz < 64 then
+				return apron.west_h[vz as usize]
+			elseif vz == -1 and vx >= 0 and vx < 64 then
+				return apron.south_h[vx as usize]
+			end
+		end
+		local cx: i32 = vx
+		local cz: i32 = vz
+		if cx < 0 then cx = 0 elseif cx > 63 then cx = 63 end
+		if cz < 0 then cz = 0 elseif cz > 63 then cz = 63 end
+		return chunk.tiles[((cz as usize) << 6) | (cx as usize)].height_q8
+	end
+
+	// Reads Q8 height on plane (0..3) for vx, vz in [0..64], using apron across East/North/NE seams.
+	export function terrain_seam_height_plane(heights_raw: *const i16, apron: *const TerrainSeamApron, plane: u32, vx: i32, vz: i32): i16
+		local pl: usize = (plane & 3) as usize
+		if vx >= 0 and vx < 64 and vz >= 0 and vz < 64 then
+			return heights_raw[(pl << 12) | ((vz as usize) << 6) | (vx as usize)]
+		end
+		if apron ~= nil then
+			if vx == 64 and vz == 64 then
+				return apron.ne_h[pl]
+			elseif vx == 64 and vz >= 0 and vz < 64 then
+				return apron.east_h[(pl << 6) | (vz as usize)]
+			elseif vz == 64 and vx >= 0 and vx < 64 then
+				return apron.north_h[(pl << 6) | (vx as usize)]
+			end
+		end
+		local cx: i32 = vx
+		local cz: i32 = vz
+		if cx < 0 then cx = 0 elseif cx > 63 then cx = 63 end
+		if cz < 0 then cz = 0 elseif cz > 63 then cz = 63 end
+		return heights_raw[(pl << 12) | ((cz as usize) << 6) | (cx as usize)]
+	end
+
+	// True iff tile (tx, tz) in [-1..64] is water (overlay/flag water from chunk or neighbor apron).
+	export function terrain_seam_is_water(chunk: *const TerrainChunk, apron: *const TerrainSeamApron, tx: i32, tz: i32): bool
+		if tx >= 0 and tx < 64 and tz >= 0 and tz < 64 then
+			local idx: usize = ((tz as usize) << 6) | (tx as usize)
+			if (chunk.tiles[idx].flags & TILE_FLAG_WATER) ~= 0 then
+				return true
+			end
+			local ov: u8 = chunk.tiles[idx].overlay_id
+			return ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 113 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141
+		end
+		if apron ~= nil then
+			if tx == 64 and tz == 64 then return apron.ne_water ~= 0
+			elseif tx == 64 and tz >= 0 and tz < 64 then return apron.east_water[tz as usize] ~= 0
+			elseif tz == 64 and tx >= 0 and tx < 64 then return apron.north_water[tx as usize] ~= 0
+			elseif tx == -1 and tz >= 0 and tz < 64 then return apron.west_water[tz as usize] ~= 0
+			elseif tz == -1 and tx >= 0 and tx < 64 then return apron.south_water[tx as usize] ~= 0
+			end
+		end
+		return false
 	end
 
 	export function terrain_generate_lumbridge(chunk: *TerrainChunk)
