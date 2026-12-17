@@ -239,6 +239,122 @@ region text
 		return 7
 	end
 
+	export function vfx_spell_element(sid: u16): u8
+		return spell_element_class(sid)
+	end
+
+	export function vfx_arrow_tip_color(kind: u16): u32
+		return arrow_tip_color(kind)
+	end
+
+	export function vfx_spell_tint_rgb(sid: u16): u32
+		local cls: u8 = spell_element_class(sid)
+		if cls == 1 then return 0x002888FF end // Water: vibrant sapphire/aqua
+		if cls == 2 then return 0x007A6818 end // Earth: ochre/emerald
+		if cls == 4 then return 0x0020E058 end // Bind/Snare/Entangle: emerald
+		if cls == 6 then return 0x00D81828 end // Blood: crimson
+		if cls == 7 then return 0x00A868FF end // Arcane: violet
+		return 0 // Wind (3081 pre-recolored silver-white), Fire (3087 fiery orange-red), Ice (6387 frost)
+	end
+
+	export function vfx_spell_scale(sid: u16): f32
+		local cls: u8 = spell_element_class(sid)
+		if cls == 5 then return 0.36 end // Ice crystal projectile
+		if sid == 1 or sid == 5 or sid == 6 or sid == 7 then return 0.72 end // Strike tier
+		if sid >= 8 and sid <= 11 then return 0.86 end                       // Bolt tier
+		if sid >= 12 and sid <= 15 then return 0.98 end                      // Blast tier
+		if sid >= 16 and sid <= 19 then return 1.12 end                      // Wave tier
+		if sid == 2 or (sid >= 20 and sid <= 22) then return 1.24 end        // Surge tier
+		if cls == 6 then return 0.88 end                                     // Blood
+		return 0.80
+	end
+
+	export function vfx_spell_hand_argb(sid: u16): u32
+		local cls: u8 = spell_element_class(sid)
+		if cls == 0 then return 0xFFE8F4FF end // Wind: bright white-silver air
+		if cls == 1 then return 0xFF3898FF end // Water: sapphire blue
+		if cls == 2 then return 0xFFA89828 end // Earth: warm ochre
+		if cls == 3 then return 0xFFFF6818 end // Fire: orange-red flame
+		if cls == 4 then return 0xFF30E868 end // Bind: emerald
+		if cls == 5 then return 0xFF70ECFF end // Ice: icy cyan
+		if cls == 6 then return 0xFFE82030 end // Blood: crimson
+		return 0xFFB878FF
+	end
+
+	function vfx_atan_unit(x: f32): f32
+		local x2: f32 = x * x
+		return x * (0.999866 + x2 * (-0.3302995 + x2 * (0.180141 + x2 * (-0.085133 + x2 * 0.0208351))))
+	end
+
+	// Returns RsModelXform.yaw_rad pointing RS2 Build 578 local -Z nose straight along (dx, dz)!
+	export function vfx_yaw_from_delta(dx: f32, dz: f32): f32
+		local ax: f32 = dx; if ax < 0.0 then ax = -ax end
+		local az: f32 = dz; if az < 0.0 then az = -az end
+		if ax < 1e-6 and az < 1e-6 then
+			return 0.0
+		end
+		local ang: f32 = 0.0
+		if az >= ax then
+			ang = vfx_atan_unit(ax / az)
+		else
+			ang = 1.5707963 - vfx_atan_unit(az / ax)
+		end
+		if dz < 0.0 then ang = 3.1415927 - ang end
+		if dx < 0.0 then ang = -ang end
+		return ang + 3.14159265
+	end
+
+	export function vfx_proj_arc_height(dist: f32, is_arrow: bool): f32
+		if is_arrow then
+			local ah: f32 = 0.16 + dist * 0.045
+			if ah < 0.18 then ah = 0.18 elseif ah > 0.55 then ah = 0.55 end
+			return ah
+		end
+		local sh: f32 = 0.34 + dist * 0.105
+		if sh < 0.36 then sh = 0.36 elseif sh > 1.35 then sh = 1.35 end
+		return sh
+	end
+
+	// Packs parabolic arc tangent slope (dx, dz, dy_dt, dist) into xf._pad[0..1] (Q6 slope)
+	// so RS2 -Z projectile meshes tilt nose-UP on launch, LEVEL at apex, and nose-DOWN into the target!
+	export function vfx_proj_pack_pitch_slope(dx: f32, dz: f32, dy_dt: f32, dist: f32, out_pad: *u8)
+		out_pad[0] = 0
+		out_pad[1] = 0
+		if dist < 0.25 then return end
+		local inv_d: f32 = 1.0 / dist
+		local slope: f32 = dy_dt * inv_d
+		if slope > 1.6 then slope = 1.6 elseif slope < -1.6 then slope = -1.6 end
+		local slx_q6: i32 = (dx * inv_d * slope * 64.0) as i32
+		local slz_q6: i32 = (dz * inv_d * slope * 64.0) as i32
+		if slx_q6 > 110 then slx_q6 = 110 elseif slx_q6 < -110 then slx_q6 = -110 end
+		if slz_q6 > 110 then slz_q6 = 110 elseif slz_q6 < -110 then slz_q6 = -110 end
+		out_pad[0] = (slx_q6 as i8) as u8
+		out_pad[1] = (slz_q6 as i8) as u8
+	end
+
+	// Spawns authentic elemental impact burst + ice block when a flying spell lands on target!
+	export function vfx_trigger_proj_impact(v: *VfxState, spell_id: u16, tx: f32, ty: f32, tz: f32, now_ns: u64)
+		if v == nil or spell_id >= 100 then return end
+		local ipos: VfxPos3
+		ipos.x = tx; ipos.y = ty; ipos.z = tz
+		local cls: u8 = spell_element_class(spell_id)
+		if cls == 3 then
+			vfx_spawn_burst(v, VFX_BURST_FIRE, &ipos, now_ns)
+		elseif cls == 5 then
+			spawn_ice_block(v, tx, tz, now_ns)
+			vfx_spawn_burst(v, VFX_BURST_ICE, &ipos, now_ns)
+		elseif cls == 6 then
+			vfx_spawn_burst(v, VFX_BURST_BLOOD, &ipos, now_ns)
+		elseif cls == 4 then
+			vfx_spawn_burst(v, VFX_BURST_BIND, &ipos, now_ns)
+		elseif cls == 2 then
+			vfx_spawn_burst(v, VFX_BURST_ORE, &ipos, now_ns)
+		else
+			// Wind (silver-white/cyan) & Water (sapphire/white) impact puff
+			vfx_spawn_burst(v, VFX_BURST_SPLASH, &ipos, now_ns)
+		end
+	end
+
 	function arrow_tip_color(kind: u16): u32
 		if kind == 100 then return 0xFFB87333 end // Bronze
 		if kind == 101 then return 0xFF8C9298 end // Iron
@@ -649,7 +765,7 @@ region text
 				found = true
 				break
 			end
-			if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+			if v.projs[i].dur_ns == 0 or (now_ns >= v.projs[i].start_ns and (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns) then
 				slot = i
 				found = true
 				break
@@ -706,8 +822,12 @@ region text
 		recount_active(v)
 	end
 
+	const CAST_RELEASE_DELAY_NS:  u64 = 420000000 // 420ms into seq 711 arms-thrust release frame
+	const ARROW_RELEASE_DELAY_NS: u64 = 240000000 // 240ms bow drawback release
+
 	// Server-driven projectile / spotanim entry point (5 args, ABI-safe):
 	// src_tile_pk / dst_tile_pk = (tile_x & 0xFFFF) | ((tile_z & 0xFFFF) << 16)
+	// Plays cast animation first, holds elemental cast glow during wind-up, then launches arc + triggers impact on arrival!
 	export function vfx_spawn_server_proj(v: *VfxState, proj_kind: u16, src_tile_pk: u32, dst_tile_pk: u32, now_ns: u64)
 		if v == nil then
 			return
@@ -720,7 +840,89 @@ region text
 		local sz: f32 = (sz_u as f32) + 0.5
 		local tx: f32 = (tx_u as f32) + 0.5
 		local tz: f32 = (tz_u as f32) + 0.5
-		vfx_spawn_spell(v, proj_kind, vfx_pack_xz(sx, sz), vfx_pack_xz(tx, tz), now_ns)
+
+		// Deferred Magic Splash (200) / Freeze (202): align with matching flying spell's arrival time!
+		if proj_kind == 200 or proj_kind == 202 then
+			local land_ns: u64 = now_ns + CAST_RELEASE_DELAY_NS + 360000000
+			local pi: usize = 0
+			while pi < VFX_MAX_PROJ do
+				if v.projs[pi].active ~= 0 and v.projs[pi].spell_id < 100 then
+					local dtx: f32 = v.projs[pi].tx - tx; if dtx < 0.0 then dtx = -dtx end
+					local dtz: f32 = v.projs[pi].tz - tz; if dtz < 0.0 then dtz = -dtz end
+					if dtx < 1.5 and dtz < 1.5 then
+						land_ns = v.projs[pi].start_ns + v.projs[pi].dur_ns
+						if proj_kind == 200 then
+							// Suppress normal elemental hit burst if this cast splashed!
+							v.projs[pi]._pad0 = 0
+						end
+						break
+					end
+				end
+				pi += 1
+			end
+			if proj_kind == 200 then
+				spawn_spotanim(v, 200, tx, tz, land_ns, SPOT_SPLASH_NS)
+				local spos: VfxPos3
+				spos.x = tx; spos.y = 0.85; spos.z = tz
+				vfx_spawn_burst(v, VFX_BURST_SPLASH, &spos, land_ns)
+			else
+				spawn_ice_block(v, tx, tz, land_ns)
+			end
+			recount_active(v)
+			return
+		end
+
+		// Non-projectile spotanims (Vengeance 4/203, Teleport 204, Heal 205, Spec 210..212): immediate
+		if proj_kind == 4 or (proj_kind >= 200 and proj_kind <= 219) then
+			vfx_spawn_spell(v, proj_kind, vfx_pack_xz(sx, sz), vfx_pack_xz(tx, tz), now_ns)
+			return
+		end
+
+		// Allocate projectile slot with cast-release delay & distance-scaled flight duration
+		local slot: usize = 0
+		local found: bool = false
+		local oldest_ns: u64 = 0xFFFFFFFFFFFFFFFF
+		local oldest_idx: usize = 0
+		local i: usize = 0
+		while i < VFX_MAX_PROJ do
+			if v.projs[i].active == 0 then
+				slot = i; found = true; break
+			end
+			if v.projs[i].dur_ns == 0 or (now_ns >= v.projs[i].start_ns and (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns) then
+				slot = i; found = true; break
+			end
+			if v.projs[i].start_ns < oldest_ns then
+				oldest_ns = v.projs[i].start_ns
+				oldest_idx = i
+			end
+			i += 1
+		end
+		if not found then slot = oldest_idx end
+
+		local dx: f32 = tx - sx
+		local dz: f32 = tz - sz
+		local dist: f32 = cam_mod.sqrt_f32(dx * dx + dz * dz)
+		local is_arrow: bool = (proj_kind >= 100 and proj_kind <= 109)
+		local delay_ns: u64 = CAST_RELEASE_DELAY_NS
+		local dur_ns: u64 = 280000000 + ((dist as u64) * 42000000)
+		if is_arrow then
+			delay_ns = ARROW_RELEASE_DELAY_NS
+			dur_ns = 200000000 + ((dist as u64) * 28000000)
+			if dur_ns < 220000000 then dur_ns = 220000000 elseif dur_ns > 560000000 then dur_ns = 560000000 end
+		else
+			if dur_ns < 320000000 then dur_ns = 320000000 elseif dur_ns > 820000000 then dur_ns = 820000000 end
+		end
+
+		v.projs[slot].active   = 1
+		v.projs[slot]._pad0    = 1 // trigger elemental impact burst upon landing!
+		v.projs[slot].spell_id = proj_kind
+		v.projs[slot].sx       = sx
+		v.projs[slot].sz       = sz
+		v.projs[slot].tx       = tx
+		v.projs[slot].tz       = tz
+		v.projs[slot].start_ns = now_ns + delay_ns
+		v.projs[slot].dur_ns   = dur_ns
+		recount_active(v)
 	end
 
 	// Render a procedural ranged arrow or crossbow bolt oriented along travel direction (pick_id = 0)
@@ -895,7 +1097,11 @@ region text
 		local i: usize = 0
 		while i < VFX_MAX_SPOTS do
 			if v.spotanims[i].active ~= 0 then
-				if v.spotanims[i].dur_ns == 0 or now_ns < v.spotanims[i].start_ns or (now_ns - v.spotanims[i].start_ns) >= v.spotanims[i].dur_ns then
+				if v.spotanims[i].dur_ns == 0 then
+					v.spotanims[i].active = 0
+				elseif now_ns < v.spotanims[i].start_ns then
+					// Deferred arrival spotanim waiting for projectile impact
+				elseif (now_ns - v.spotanims[i].start_ns) >= v.spotanims[i].dur_ns then
 					v.spotanims[i].active = 0
 				else
 					local dt_ns: u64 = now_ns - v.spotanims[i].start_ns
@@ -991,7 +1197,11 @@ region text
 		local i: usize = 0
 		while i < VFX_MAX_PARTS do
 			if v.parts[i].active ~= 0 then
-				if v.parts[i].dur_ns == 0 or now_ns < v.parts[i].start_ns or (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
+				if v.parts[i].dur_ns == 0 then
+					v.parts[i].active = 0
+				elseif now_ns < v.parts[i].start_ns then
+					active_parts += 1 // deferred arrival burst particle
+				elseif (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
 					v.parts[i].active = 0
 				else
 					local dt_ns: u64 = now_ns - v.parts[i].start_ns
@@ -1032,7 +1242,15 @@ region text
 		local i: usize = 0
 		while i < VFX_MAX_PROJ do
 			if v.projs[i].active ~= 0 then
-				if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+				if v.projs[i].dur_ns == 0 then
+					v.projs[i].active = 0
+				elseif now_ns < v.projs[i].start_ns then
+					active_projs += 1
+				elseif (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+					if v.projs[i]._pad0 ~= 0 then
+						local ty_imp: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+						vfx_trigger_proj_impact(v, v.projs[i].spell_id, v.projs[i].tx, ty_imp + 0.90, v.projs[i].tz, now_ns)
+					end
 					v.projs[i].active = 0
 				else
 					local elapsed_ns: u64 = now_ns - v.projs[i].start_ns
@@ -1133,7 +1351,25 @@ region text
 		local i: usize = 0
 		while i < VFX_MAX_PROJ do
 			if v.projs[i].active ~= 0 then
-				if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+				if v.projs[i].dur_ns == 0 then
+					v.projs[i].active = 0
+				elseif now_ns < v.projs[i].start_ns then
+					// Cast wind-up: draw pulsing elemental cast-hand glow at caster before launch!
+					local sid_w: u16 = v.projs[i].spell_id
+					if sid_w < 100 then
+						local sy_w: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
+						local pulse: f32 = 0.16 + 0.08 * ((now_ns >> 24) & 1) as f32
+						local hbox: [6]f32
+						hbox[0] = v.projs[i].sx; hbox[1] = sy_w + 1.15; hbox[2] = v.projs[i].sz
+						hbox[3] = pulse; hbox[4] = pulse; hbox[5] = pulse
+						rast.render_box_entity(rt, cam, &hbox[0], vfx_spell_hand_argb(sid_w), 0)
+					end
+					active_projs += 1
+				elseif (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+					if v.projs[i]._pad0 ~= 0 then
+						local ty_imp: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+						vfx_trigger_proj_impact(v, v.projs[i].spell_id, v.projs[i].tx, ty_imp + 0.90, v.projs[i].tz, now_ns)
+					end
 					v.projs[i].active = 0
 				else
 					local elapsed_ns: u64 = now_ns - v.projs[i].start_ns
@@ -1141,61 +1377,38 @@ region text
 					if t < 0.0 then t = 0.0 end
 					if t > 1.0 then t = 1.0 end
 
-					local wx: f32 = v.projs[i].sx + (v.projs[i].tx - v.projs[i].sx) * t
-					local wz: f32 = v.projs[i].sz + (v.projs[i].tz - v.projs[i].sz) * t
+					local dx: f32 = v.projs[i].tx - v.projs[i].sx
+					local dz: f32 = v.projs[i].tz - v.projs[i].sz
+					local dist: f32 = cam_mod.sqrt_f32(dx * dx + dz * dz)
+					local wx: f32 = v.projs[i].sx + dx * t
+					local wz: f32 = v.projs[i].sz + dz * t
 					local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
 					local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
 					local gy: f32 = sy_g + t * (ty_g - sy_g)
 
 					local sid: u16 = v.projs[i].spell_id
 					if sid >= 100 and sid <= 109 then
-						local wy: f32 = gy + 0.95 + 0.22 * 4.0 * t * (1.0 - t)
+						local ah: f32 = vfx_proj_arc_height(dist, true)
+						local wy: f32 = gy + 0.95 + ah * 4.0 * t * (1.0 - t)
 						render_arrow_3d(rt, cam, &v.projs[i], wy, t)
 					else
-						local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
-						xf.wx = wx
-						xf.wy = wy
-						xf.wz = wz
-						xf.yaw_rad = 0.0
-						xf.tint_rgb = 0
+						local ah: f32 = vfx_proj_arc_height(dist, false)
+						local wy: f32 = gy + 1.05 + ah * 4.0 * t * (1.0 - t)
+						local dy_dt: f32 = (ty_g - sy_g) + ah * 4.0 * (1.0 - 2.0 * t)
+						xf.wx       = wx
+						xf.wy       = wy
+						xf.wz       = wz
+						xf.yaw_rad  = vfx_yaw_from_delta(dx, dz)
+						xf.scale    = vfx_spell_scale(sid)
+						xf.tint_rgb = vfx_spell_tint_rgb(sid)
+						vfx_proj_pack_pitch_slope(dx, dz, dy_dt, dist, &xf._pad[0])
 
 						local cls: u8 = spell_element_class(sid)
-						if cls == 3 then
-							// Fire spells
-							xf.scale = 0.85
+						if cls == 3 or cls == 6 then
 							rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
 						elseif cls == 5 then
-							// Ice spells
-							xf.scale = 0.35
 							rast.render_rs578_model(rt, cam, &bank.vfx_ice_barrage, &xf)
-						elseif cls == 1 then
-							// Water spells: ocean blue tinted wind orb
-							xf.scale = 0.78
-							xf.tint_rgb = 0x002888FF
-							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
-						elseif cls == 2 then
-							// Earth spells: olive-brown tinted boulder
-							xf.scale = 0.80
-							xf.tint_rgb = 0x008A6838
-							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
-						elseif cls == 4 then
-							// Bind / Snare / Entangle: emerald green orb
-							xf.scale = 0.78
-							xf.tint_rgb = 0x0020E058
-							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
-						elseif cls == 6 then
-							// Blood spells: crimson tinted surge
-							xf.scale = 0.82
-							xf.tint_rgb = 0x00D81828
-							rast.render_rs578_model(rt, cam, &bank.vfx_fire_surge, &xf)
-						elseif cls == 7 then
-							// Arcane / other
-							xf.scale = 0.78
-							xf.tint_rgb = 0x00A868FF
-							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
 						else
-							// Wind spells
-							xf.scale = 0.75
 							rast.render_rs578_model(rt, cam, &bank.vfx_wind_strike, &xf)
 						end
 					end

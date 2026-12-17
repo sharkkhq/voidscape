@@ -4184,6 +4184,27 @@ region text
         return false
     end
 
+    function emit_vfx_box_bf(bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, cx: f32, by: f32, cz: f32, sz_and_col: u64)
+        // Packs: low 32 = argb, high 32 = size_q8 (0..65535 -> 0..256 tiles)
+        local argb: u32 = (sz_and_col & 0xFFFFFFFF) as u32
+        local s: f32 = (((sz_and_col >> 32) & 0xFFFF) as f32) * 0.00390625
+        local h: f32 = (((sz_and_col >> 48) & 0xFFFF) as f32) * 0.00390625
+        if h <= 0.0 then h = s end
+        local bdesc: bfmesh.BfBoxDesc
+        bdesc.cx = cx; bdesc.by = by; bdesc.cz = cz
+        bdesc.sx = s;  bdesc.sy = h;  bdesc.sz = s
+        bdesc.argb = argb; bdesc.pick_id = 0
+        bdesc.pass_kind = bfr.BF_PASS_VFX_OPAQUE; bdesc.no_fog = 0
+        bdesc._pad[0] = 0; bdesc._pad[1] = 0
+        bfmesh.bf_emit_box_ex(bf_r, cam, &bdesc)
+    end
+
+    function pack_sz_col(s: f32, h: f32, argb: u32): u64
+        local sq: u64 = ((s * 256.0) as u32) as u64
+        local hq: u64 = ((h * 256.0) as u32) as u64
+        return (argb as u64) | ((sq & 0xFFFF) << 32) | ((hq & 0xFFFF) << 48)
+    end
+
     function render_vfx_3d_bf(v: *vfx.VfxState, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, bank: *const assets.Rs578AssetBank, now_ns: u64)
         if v == nil or (bf_r as u64) == 0 or cam == nil then return end
         local has_m: bool = bank ~= nil and bank.loaded ~= 0 and bank.has_vfx_models ~= 0
@@ -4191,32 +4212,73 @@ region text
         xf.yaw_rad = 0.0; xf.pick_id = 0; xf.tint_rgb = 0; xf.two_sided = 1
         xf._pad[0] = 0; xf._pad[1] = 0; xf._pad[2] = 0
 
+        // 1. Active spell & ranged projectiles (cast-hand glow during wind-up -> oriented pitched arc -> arrival impact!)
         local active_projs: u32 = 0
         local i: usize = 0
         while i < vfx.VFX_MAX_PROJ do
             if v.projs[i].active ~= 0 then
-                if v.projs[i].dur_ns == 0 or now_ns < v.projs[i].start_ns or (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+                if v.projs[i].dur_ns == 0 then
+                    v.projs[i].active = 0
+                elseif now_ns < v.projs[i].start_ns then
+                    // Cast wind-up: pulsing elemental glow at caster's hands before spell launches!
+                    local sid_w: u16 = v.projs[i].spell_id
+                    if sid_w < 100 then
+                        local sy_w: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
+                        local pulse: f32 = 0.16 + 0.09 * (((now_ns >> 24) & 1) as f32)
+                        emit_vfx_box_bf(bf_r, cam, v.projs[i].sx, sy_w + 1.08, v.projs[i].sz, pack_sz_col(pulse, pulse, vfx.vfx_spell_hand_argb(sid_w)))
+                    end
+                    active_projs += 1
+                elseif (now_ns - v.projs[i].start_ns) >= v.projs[i].dur_ns then
+                    if v.projs[i]._pad0 ~= 0 then
+                        local ty_imp: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
+                        vfx.vfx_trigger_proj_impact(v, v.projs[i].spell_id, v.projs[i].tx, ty_imp + 0.90, v.projs[i].tz, now_ns)
+                    end
                     v.projs[i].active = 0
                 else
                     local t: f32 = ((now_ns - v.projs[i].start_ns) as f32) / (v.projs[i].dur_ns as f32)
                     if t < 0.0 then t = 0.0 elseif t > 1.0 then t = 1.0 end
-                    local wx: f32 = v.projs[i].sx + (v.projs[i].tx - v.projs[i].sx) * t
-                    local wz: f32 = v.projs[i].sz + (v.projs[i].tz - v.projs[i].sz) * t
+                    local dx: f32 = v.projs[i].tx - v.projs[i].sx
+                    local dz: f32 = v.projs[i].tz - v.projs[i].sz
+                    local dist: f32 = cam_mod.sqrt_f32(dx * dx + dz * dz)
+                    local wx: f32 = v.projs[i].sx + dx * t
+                    local wz: f32 = v.projs[i].sz + dz * t
                     local sy_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].sx, v.projs[i].sz)
                     local ty_g: f32 = rast.terrain_surface_height(chunk, v.projs[i].tx, v.projs[i].tz)
                     local gy: f32 = sy_g + t * (ty_g - sy_g)
-                    local wy: f32 = gy + 0.9 + 0.5 * 4.0 * t * (1.0 - t)
-                    if has_m and (v.projs[i].spell_id < 100 or v.projs[i].spell_id > 109) then
-                        xf.wx = wx; xf.wy = wy; xf.wz = wz; xf.scale = 0.80; xf.tint_rgb = 0
-                        bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_fire_surge, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                    local sid: u16 = v.projs[i].spell_id
+                    if sid >= 100 and sid <= 109 then
+                        // 3-segment oriented arrow/bolt along travel tangent (tip + wood shaft + red fletching)
+                        local ah: f32 = vfx.vfx_proj_arc_height(dist, true)
+                        local wy: f32 = gy + 0.95 + ah * 4.0 * t * (1.0 - t)
+                        local dy_dt: f32 = (ty_g - sy_g) + ah * 4.0 * (1.0 - 2.0 * t)
+                        local inv_l: f32 = 1.0 / cam_mod.sqrt_f32(dx * dx + dy_dt * dy_dt + dz * dz + 0.0001)
+                        local ux: f32 = dx * inv_l; local uy: f32 = dy_dt * inv_l; local uz: f32 = dz * inv_l
+                        emit_vfx_box_bf(bf_r, cam, wx + ux * 0.22, wy + uy * 0.22 - 0.04, wz + uz * 0.22, pack_sz_col(0.08, 0.08, vfx.vfx_arrow_tip_color(sid)))
+                        emit_vfx_box_bf(bf_r, cam, wx,             wy - 0.03,             wz,             pack_sz_col(0.06, 0.06, 0xFF6B4214))
+                        emit_vfx_box_bf(bf_r, cam, wx - ux * 0.20, wy - uy * 0.20 - 0.04, wz - uz * 0.20, pack_sz_col(0.09, 0.09, 0xFFB02020))
+                    elseif has_m then
+                        local ah: f32 = vfx.vfx_proj_arc_height(dist, false)
+                        local wy: f32 = gy + 1.05 + ah * 4.0 * t * (1.0 - t)
+                        local dy_dt: f32 = (ty_g - sy_g) + ah * 4.0 * (1.0 - 2.0 * t)
+                        xf.wx       = wx
+                        xf.wy       = wy
+                        xf.wz       = wz
+                        xf.yaw_rad  = vfx.vfx_yaw_from_delta(dx, dz)
+                        xf.scale    = vfx.vfx_spell_scale(sid)
+                        xf.tint_rgb = vfx.vfx_spell_tint_rgb(sid)
+                        vfx.vfx_proj_pack_pitch_slope(dx, dz, dy_dt, dist, &xf._pad[0])
+                        local cls: u8 = vfx.vfx_spell_element(sid)
+                        if cls == 3 or cls == 6 then
+                            bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_fire_surge, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                        elseif cls == 5 then
+                            bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_ice_barrage, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                        else
+                            bfmesh.bf_emit_rs578_model(bf_r, cam, &bank.vfx_wind_strike, &xf, bfmesh.BF_MODEL_FLAG_VFX)
+                        end
                     else
-                        local bdesc: bfmesh.BfBoxDesc
-                        bdesc.cx = wx; bdesc.by = wy - 0.12; bdesc.cz = wz
-                        bdesc.sx = 0.24; bdesc.sy = 0.24; bdesc.sz = 0.24
-                        bdesc.argb = 0xFFFFB030; bdesc.pick_id = 0
-                        bdesc.pass_kind = bfr.BF_PASS_VFX_OPAQUE; bdesc.no_fog = 0
-                        bdesc._pad[0] = 0; bdesc._pad[1] = 0
-                        bfmesh.bf_emit_box_ex(bf_r, cam, &bdesc)
+                        local ah: f32 = vfx.vfx_proj_arc_height(dist, false)
+                        local wy: f32 = gy + 1.05 + ah * 4.0 * t * (1.0 - t)
+                        emit_vfx_box_bf(bf_r, cam, wx, wy - 0.12, wz, pack_sz_col(0.24, 0.24, vfx.vfx_spell_hand_argb(sid)))
                     end
                     active_projs += 1
                 end
@@ -4225,8 +4287,10 @@ region text
         end
         v.active_proj_count = active_projs
 
+        // 2. Ice Barrage crystal freeze blocks
         local any_ice: u8 = 0
         xf.tint_rgb = 0; xf.yaw_rad = 0.0; xf.scale = 0.85
+        xf._pad[0] = 0; xf._pad[1] = 0
         i = 0
         while i < vfx.VFX_MAX_ICE do
             if v.ice_blocks[i].active ~= 0 then
@@ -4249,6 +4313,82 @@ region text
             i += 1
         end
         v.ice_active = any_ice
+
+        // 3. Active 3D SpotAnims (Magic Splash 200, Teleport 204, Heal 205, Spec 210..212)
+        i = 0
+        while i < vfx.VFX_MAX_SPOTS do
+            if v.spotanims[i].active ~= 0 then
+                if v.spotanims[i].dur_ns == 0 then
+                    v.spotanims[i].active = 0
+                elseif now_ns < v.spotanims[i].start_ns then
+                    // Deferred arrival spotanim waiting for spell impact
+                elseif (now_ns - v.spotanims[i].start_ns) >= v.spotanims[i].dur_ns then
+                    v.spotanims[i].active = 0
+                else
+                    local t_s: f32 = ((now_ns - v.spotanims[i].start_ns) as f32) / (v.spotanims[i].dur_ns as f32)
+                    if t_s < 0.0 then t_s = 0.0 elseif t_s > 1.0 then t_s = 1.0 end
+                    local spx: f32 = v.spotanims[i].wx
+                    local spz: f32 = v.spotanims[i].wz
+                    local spgy: f32 = rast.terrain_surface_height(chunk, spx, spz)
+                    local sk: u16 = v.spotanims[i].kind
+                    if sk == 200 then
+                        local r_s: f32 = 0.18 + 0.45 * t_s
+                        local dy_s: f32 = spgy + 0.90 + 0.25 * (1.0 - t_s)
+                        local ss: f32 = 0.14 * (1.0 - 0.45 * t_s)
+                        emit_vfx_box_bf(bf_r, cam, spx + r_s, dy_s, spz, pack_sz_col(ss, ss, 0xFF70C8FF))
+                        emit_vfx_box_bf(bf_r, cam, spx - r_s, dy_s, spz, pack_sz_col(ss, ss, 0xFFE8F8FF))
+                        emit_vfx_box_bf(bf_r, cam, spx, dy_s, spz + r_s, pack_sz_col(ss, ss, 0xFF70C8FF))
+                        emit_vfx_box_bf(bf_r, cam, spx, dy_s, spz - r_s, pack_sz_col(ss, ss, 0xFFE8F8FF))
+                    elseif sk == 204 then
+                        local bw: f32 = 0.34 * (1.0 - 0.4 * t_s)
+                        local bh: f32 = 2.60 + 0.60 * t_s
+                        emit_vfx_box_bf(bf_r, cam, spx, spgy, spz, pack_sz_col(bw, bh, 0xFF9848FF))
+                        local ry_s: f32 = spgy + 0.20 + 2.10 * t_s
+                        emit_vfx_box_bf(bf_r, cam, spx + 0.38, ry_s, spz, pack_sz_col(0.14, 0.14, 0xFF58E8FF))
+                        emit_vfx_box_bf(bf_r, cam, spx - 0.38, ry_s, spz, pack_sz_col(0.14, 0.14, 0xFF58E8FF))
+                    elseif sk == 205 then
+                        local hy_s: f32 = spgy + 0.30 + 1.40 * t_s
+                        emit_vfx_box_bf(bf_r, cam, spx, hy_s, spz, pack_sz_col(0.20, 0.85, 0xFFFFD848))
+                    elseif sk >= 210 and sk <= 212 then
+                        local sc_a: u32 = 0xFFFFD038
+                        if sk == 211 then sc_a = 0xFFFF4040 elseif sk == 212 then sc_a = 0xFF58E860 end
+                        local sp_s: f32 = 0.22 * (1.0 - 0.3 * t_s)
+                        emit_vfx_box_bf(bf_r, cam, spx, spgy + 0.95, spz, pack_sz_col(sp_s, sp_s, sc_a))
+                    end
+                end
+            end
+            i += 1
+        end
+
+        // 4. Active elemental impact & skilling burst particles
+        local active_parts: u32 = 0
+        i = 0
+        while i < vfx.VFX_MAX_PARTS do
+            if v.parts[i].active ~= 0 then
+                if v.parts[i].dur_ns == 0 then
+                    v.parts[i].active = 0
+                elseif now_ns < v.parts[i].start_ns then
+                    active_parts += 1
+                elseif (now_ns - v.parts[i].start_ns) >= v.parts[i].dur_ns then
+                    v.parts[i].active = 0
+                else
+                    local dt_ns: u64 = now_ns - v.parts[i].start_ns
+                    local dt_p: f32 = (dt_ns as f32) * 0.000000001
+                    local ppx: f32 = v.parts[i].wx + v.parts[i].vx * dt_p
+                    local ppy: f32 = v.parts[i].wy + v.parts[i].vy * dt_p - 1.8 * dt_p * dt_p
+                    local ppz: f32 = v.parts[i].wz + v.parts[i].vz * dt_p
+                    local min_py: f32 = rast.terrain_surface_height(chunk, ppx, ppz) + 0.15
+                    if ppy < min_py then ppy = min_py end
+                    local lt: f32 = (dt_ns as f32) / (v.parts[i].dur_ns as f32)
+                    local psz: f32 = 0.14 * (1.0 - 0.5 * lt)
+                    if psz < 0.06 then psz = 0.06 end
+                    emit_vfx_box_bf(bf_r, cam, ppx, ppy, ppz, pack_sz_col(psz, psz, v.parts[i].col))
+                    active_parts += 1
+                end
+            end
+            i += 1
+        end
+        v.active_part_count = active_parts
     end
 
     function render_vengeance_3d_bf(v: *const vfx.VfxState, bf_r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, pos: *const vfx.VfxPos3, bank: *const assets.Rs578AssetBank, now_ns: u64)
@@ -6576,6 +6716,10 @@ region text
             if pev.src_kind == 0 and pev.src_idx == (nc.local_pid as u8) then
                 if (pev.proj_kind >= 1 and pev.proj_kind <= 32) or pev.proj_kind == 203 or pev.proj_kind == 204 or pev.proj_kind == 206 then
                     trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                elseif pev.proj_kind >= 100 and pev.proj_kind <= 109 then
+                    local rslot: u32 = vpak_scene.VPAK_ANIM_ATK_BOW
+                    if pev.proj_kind >= 106 then rslot = vpak_scene.VPAK_ANIM_ATK_CROSSBOW end
+                    trigger_player_oneshot(anim_ctrl, rslot, 1160, now_ns)
                 end
             end
             if audio_host ~= (0 as *audio_mod.AudioHost) and sfx_tone ~= (0 as *const i16) then
@@ -7044,6 +7188,10 @@ region text
 
     function trigger_local_attack_anim(pa: *PlayerAnimCtrl, vsc: *const vpak_scene.VpakScene, nc: *const netc.NetClient, now_ns: u64)
         if nc == (0 as *const netc.NetClient) then
+            return
+        end
+        // Never overwrite an active VPAK_ANIM_PLAYER_CAST just triggered by a manual spell S2C_PROJECTILE!
+        if pa.oneshot_slot == (vpak_scene.VPAK_ANIM_PLAYER_CAST as u8) and now_ns < pa.oneshot_until then
             return
         end
         if nc.autocast_spell ~= 0 then
