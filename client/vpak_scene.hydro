@@ -252,75 +252,83 @@ export struct VpakScene
 	idk_slot_cnt:          [14]u8
 	idk_slot_off:          [14]u16
 	_idk_pad:              [4]u8
+	// Per-region data-driven ladder/stair/underground transitions (RPAK_TYPE_REGION_LINKS = 35)
+	links_raw:             *u8
+	links_alloc:           usize
+	links:                 *vpak.VpakRegionLink
+	link_count:            usize
+	loaded_defs_zx:        u16
+	loaded_defs_zy:        u16
+	_links_pad:            u32
 end
 const assert(sizeof(VpakScene) <= 4096)
 const assert(alignof(VpakScene) == 8)
 const assert(offsetof(VpakScene, arc) == 0)
-const assert(offsetof(VpakScene, region_id) == 32)
-const assert(offsetof(VpakScene, loaded) == 36)
-const assert(offsetof(VpakScene, has_region) == 37)
-const assert(offsetof(VpakScene, _pad0) == 38)
-const assert(offsetof(VpakScene, locs_raw) == 40)
-const assert(offsetof(VpakScene, locs_alloc) == 48)
-const assert(offsetof(VpakScene, locs) == 56)
-const assert(offsetof(VpakScene, loc_count) == 64)
-const assert(offsetof(VpakScene, loc_model_idx) == 72)
-const assert(offsetof(VpakScene, loc_idx_alloc) == 80)
-const assert(offsetof(VpakScene, defs_raw) == 88)
-const assert(offsetof(VpakScene, defs_alloc) == 96)
-const assert(offsetof(VpakScene, defs) == 104)
-const assert(offsetof(VpakScene, def_count) == 112)
-const assert(offsetof(VpakScene, model_ids) == 120)
-const assert(offsetof(VpakScene, model_ids_alloc) == 128)
-const assert(offsetof(VpakScene, models) == 136)
-const assert(offsetof(VpakScene, models_alloc) == 144)
-const assert(offsetof(VpakScene, model_count) == 152)
-const assert(offsetof(VpakScene, heights_raw) == 160)
-const assert(offsetof(VpakScene, heights_alloc) == 168)
-const assert(offsetof(VpakScene, flags_raw) == 176)
-const assert(offsetof(VpakScene, flags_alloc) == 184)
-const assert(offsetof(VpakScene, sp_compass_bezel) == 192)
-const assert(offsetof(VpakScene, sp_minimap_bezel) == 216)
-const assert(offsetof(VpakScene, sp_sidepanel_bg) == 240)
-const assert(offsetof(VpakScene, sp_chatbox_bg) == 264)
-const assert(offsetof(VpakScene, sp_chat_tab) == 288)
-const assert(offsetof(VpakScene, sp_report_btn) == 312)
-const assert(offsetof(VpakScene, sp_worldmap_orb) == 336)
-const assert(offsetof(VpakScene, sp_mapdots) == 360)
-const assert(offsetof(VpakScene, sp_sidepanel_opaque) == 504)
-const assert(offsetof(VpakScene, sp_pillar_lt) == 528)
-const assert(offsetof(VpakScene, sp_pillar_lb) == 552)
-const assert(offsetof(VpakScene, sp_pillar_r) == 576)
-const assert(offsetof(VpakScene, sp_tab_gold) == 600)
-const assert(offsetof(VpakScene, sp_chat_tray) == 624)
-const assert(offsetof(VpakScene, sp_chat_top) == 648)
-const assert(offsetof(VpakScene, sp_chat_side) == 672)
-const assert(offsetof(VpakScene, sp_btn_help) == 696)
-const assert(offsetof(VpakScene, sp_btn_logout) == 720)
-const assert(offsetof(VpakScene, sp_xp_pill) == 744)
-const assert(offsetof(VpakScene, has_chrome) == 768)
-const assert(offsetof(VpakScene, _pad1) == 769)
-const assert(offsetof(VpakScene, vscratch) == 776)
-const assert(offsetof(VpakScene, skel_bases) == 784)
-const assert(offsetof(VpakScene, anims) == 848)
-const assert(offsetof(VpakScene, player_merged) == 1360)
-const assert(offsetof(VpakScene, remote_player_merged) == 1368)
-const assert(offsetof(VpakScene, goblin_merged) == 1376)
-const assert(offsetof(VpakScene, anim_work) == 1384)
-const assert(offsetof(VpakScene, skel_pose_buf) == 1392)
-const assert(offsetof(VpakScene, csr_player) == 1400)
-const assert(offsetof(VpakScene, csr_remote_player) == 1408)
-const assert(offsetof(VpakScene, csr_cook) == 1416)
-const assert(offsetof(VpakScene, csr_goblin) == 1424)
-const assert(offsetof(VpakScene, has_anims) == 1432)
-const assert(offsetof(VpakScene, player_prev_vc) == 1434)
-const assert(offsetof(VpakScene, player_weapon_id) == 1436)
-const assert(offsetof(VpakScene, model_bound_r) == 1440)
-const assert(offsetof(VpakScene, model_bound_alloc) == 1448)
-const assert(offsetof(VpakScene, model_ndotl_off) == 1456)
-const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1464)
-const assert(offsetof(VpakScene, face_ndotl) == 1472)
-const assert(offsetof(VpakScene, face_ndotl_alloc) == 1480)
+const assert(offsetof(VpakScene, region_id) == 64)
+const assert(offsetof(VpakScene, loaded) == 68)
+const assert(offsetof(VpakScene, has_region) == 69)
+const assert(offsetof(VpakScene, _pad0) == 70)
+const assert(offsetof(VpakScene, locs_raw) == 72)
+const assert(offsetof(VpakScene, locs_alloc) == 80)
+const assert(offsetof(VpakScene, locs) == 88)
+const assert(offsetof(VpakScene, loc_count) == 96)
+const assert(offsetof(VpakScene, loc_model_idx) == 104)
+const assert(offsetof(VpakScene, loc_idx_alloc) == 112)
+const assert(offsetof(VpakScene, defs_raw) == 120)
+const assert(offsetof(VpakScene, defs_alloc) == 128)
+const assert(offsetof(VpakScene, defs) == 136)
+const assert(offsetof(VpakScene, def_count) == 144)
+const assert(offsetof(VpakScene, model_ids) == 152)
+const assert(offsetof(VpakScene, model_ids_alloc) == 160)
+const assert(offsetof(VpakScene, models) == 168)
+const assert(offsetof(VpakScene, models_alloc) == 176)
+const assert(offsetof(VpakScene, model_count) == 184)
+const assert(offsetof(VpakScene, heights_raw) == 192)
+const assert(offsetof(VpakScene, heights_alloc) == 200)
+const assert(offsetof(VpakScene, flags_raw) == 208)
+const assert(offsetof(VpakScene, flags_alloc) == 216)
+const assert(offsetof(VpakScene, sp_compass_bezel) == 224)
+const assert(offsetof(VpakScene, sp_minimap_bezel) == 248)
+const assert(offsetof(VpakScene, sp_sidepanel_bg) == 272)
+const assert(offsetof(VpakScene, sp_chatbox_bg) == 296)
+const assert(offsetof(VpakScene, sp_chat_tab) == 320)
+const assert(offsetof(VpakScene, sp_report_btn) == 344)
+const assert(offsetof(VpakScene, sp_worldmap_orb) == 368)
+const assert(offsetof(VpakScene, sp_mapdots) == 392)
+const assert(offsetof(VpakScene, sp_sidepanel_opaque) == 536)
+const assert(offsetof(VpakScene, sp_pillar_lt) == 560)
+const assert(offsetof(VpakScene, sp_pillar_lb) == 584)
+const assert(offsetof(VpakScene, sp_pillar_r) == 608)
+const assert(offsetof(VpakScene, sp_tab_gold) == 632)
+const assert(offsetof(VpakScene, sp_chat_tray) == 656)
+const assert(offsetof(VpakScene, sp_chat_top) == 680)
+const assert(offsetof(VpakScene, sp_chat_side) == 704)
+const assert(offsetof(VpakScene, sp_btn_help) == 728)
+const assert(offsetof(VpakScene, sp_btn_logout) == 752)
+const assert(offsetof(VpakScene, sp_xp_pill) == 776)
+const assert(offsetof(VpakScene, has_chrome) == 800)
+const assert(offsetof(VpakScene, _pad1) == 801)
+const assert(offsetof(VpakScene, vscratch) == 808)
+const assert(offsetof(VpakScene, skel_bases) == 816)
+const assert(offsetof(VpakScene, anims) == 880)
+const assert(offsetof(VpakScene, player_merged) == 1392)
+const assert(offsetof(VpakScene, remote_player_merged) == 1400)
+const assert(offsetof(VpakScene, goblin_merged) == 1408)
+const assert(offsetof(VpakScene, anim_work) == 1416)
+const assert(offsetof(VpakScene, skel_pose_buf) == 1424)
+const assert(offsetof(VpakScene, csr_player) == 1432)
+const assert(offsetof(VpakScene, csr_remote_player) == 1440)
+const assert(offsetof(VpakScene, csr_cook) == 1448)
+const assert(offsetof(VpakScene, csr_goblin) == 1456)
+const assert(offsetof(VpakScene, has_anims) == 1464)
+const assert(offsetof(VpakScene, player_prev_vc) == 1466)
+const assert(offsetof(VpakScene, player_weapon_id) == 1468)
+const assert(offsetof(VpakScene, model_bound_r) == 1472)
+const assert(offsetof(VpakScene, model_bound_alloc) == 1480)
+const assert(offsetof(VpakScene, model_ndotl_off) == 1488)
+const assert(offsetof(VpakScene, model_ndotl_off_alloc) == 1496)
+const assert(offsetof(VpakScene, face_ndotl) == 1504)
+const assert(offsetof(VpakScene, face_ndotl_alloc) == 1512)
 
 region text
 
@@ -1016,6 +1024,9 @@ region text
 		if sc.loc_toggled ~= (0 as *u8) and sc.loc_toggled_alloc > 0 then
 			vm.free(sc.loc_toggled, sc.loc_toggled_alloc)
 		end
+		if sc.links_raw ~= (0 as *u8) and sc.links_alloc > 0 then
+			vm.free(sc.links_raw, sc.links_alloc)
+		end
 
 		sc.region_id = 0
 		sc.has_region = 0
@@ -1059,21 +1070,30 @@ region text
 		sc.scenery_anim_count = 0
 		sc.scenery_posed = 0 as *rs578.Rs578Model
 		sc.scenery_posed_alloc = 0
+		sc.links_raw = 0 as *u8
+		sc.links_alloc = 0
+		sc.links = 0 as *vpak.VpakRegionLink
+		sc.link_count = 0
 		smem.zero(&sc.dep_loc_idx[0] as *u8, sizeof([64]u32))
 		smem.zero(&sc.dep_orig_model[0] as *u8, sizeof([64]u32))
 		smem.zero(&sc.dep_active[0], sizeof([64]u8))
 	end
 
-	// Opens a validated .rpak archive, extracts RPAK_TYPE_LOC_DEFS (27, id=0), and loads Build 578 UI chrome sprites.
-	export function vpak_scene_open(sc: *VpakScene, path: *const u8): bool
-		if sc == (0 as *VpakScene) or path == (0 as *const u8) then
-			return false
+	function reload_loc_defs_and_anims(sc: *VpakScene): bool
+		if sc.defs_raw ~= (0 as *u8) and sc.defs_alloc > 0 then
+			vm.free(sc.defs_raw, sc.defs_alloc)
 		end
-		smem.zero(sc as *u8, sizeof(VpakScene))
+		sc.defs_raw = 0 as *u8
+		sc.defs_alloc = 0
+		sc.defs = 0 as *vpak.VpakLocDef
+		sc.def_count = 0
 
-		if vpak.vpak_open_file(path, &sc.arc) ~= 0 then
-			return false
+		if sc.loc_anims_raw ~= (0 as *u8) and sc.loc_anims_alloc > 0 then
+			vm.free(sc.loc_anims_raw, sc.loc_anims_alloc)
 		end
+		sc.loc_anims_raw = 0 as *u8
+		sc.loc_anims_alloc = 0
+		sc.loc_anim_count = 0
 
 		local defs_len: usize = 0
 		local defs_alloc: usize = 0
@@ -1082,16 +1102,12 @@ region text
 			if defs_raw ~= (0 as *u8) and defs_alloc > 0 then
 				vm.free(defs_raw, defs_alloc)
 			end
-			vpak.vpak_close(&sc.arc)
-			smem.zero(sc as *u8, sizeof(VpakScene))
 			return false
 		end
 
 		local count: usize = rd_le32(defs_raw as *const u8, 0) as usize
 		if count > ((defs_len - 4) / sizeof(vpak.VpakLocDef)) then
 			vm.free(defs_raw, defs_alloc)
-			vpak.vpak_close(&sc.arc)
-			smem.zero(sc as *u8, sizeof(VpakScene))
 			return false
 		end
 
@@ -1099,7 +1115,6 @@ region text
 		sc.defs_alloc = defs_alloc
 		sc.defs = ((defs_raw as u64) + 4) as *vpak.VpakLocDef
 		sc.def_count = count
-		sc.loaded = 1
 
 		// Load optional Build 578 animated scenery table (RPAK_TYPE_LOC_ANIMS = 31, id=0)
 		local la_len: usize = 0
@@ -1119,6 +1134,30 @@ region text
 				if la_alloc > 0 then vm.free(la_raw, la_alloc) end
 			end
 		end
+		return true
+	end
+
+	// Opens a validated .rpak archive (or sharded build/world directory), extracts LocDefs (or defers per-shard), and loads Build 578 UI chrome sprites.
+	export function vpak_scene_open(sc: *VpakScene, path: *const u8): bool
+		if sc == (0 as *VpakScene) or path == (0 as *const u8) then
+			return false
+		end
+		smem.zero(sc as *u8, sizeof(VpakScene))
+
+		if vpak.vpak_open_file(path, &sc.arc) ~= 0 then
+			return false
+		end
+		sc.loaded_defs_zx = 0xFFFF
+		sc.loaded_defs_zy = 0xFFFF
+
+		if sc.arc.is_sharded == 0 then
+			if not reload_loc_defs_and_anims(sc) then
+				vpak.vpak_close(&sc.arc)
+				smem.zero(sc as *u8, sizeof(VpakScene))
+				return false
+			end
+		end
+		sc.loaded = 1
 
 		// Load Build 578 large UI chrome sprites (optional; degrades gracefully if absent)
 		local chrome_ok: bool = true
@@ -1674,10 +1713,18 @@ region text
 		return true
 	end
 
-	// Loads a region's terrain chunk (21) and all uncapped 3D landscape placements (23) + unique models (24).
+	// Loads a region's terrain chunk (21), collision (22), links (35), and all uncapped 3D landscape placements (23) + unique models (24).
 	export function vpak_scene_load_region(sc: *VpakScene, region_id: u32, chunk: *terr.TerrainChunk, bank: *const assets.Rs578AssetBank): bool
 		if sc == (0 as *VpakScene) or sc.loaded == 0 or chunk == (0 as *terr.TerrainChunk) then
 			return false
+		end
+		if not vpak.vpak_ensure_region(&sc.arc, region_id) then
+			return false
+		end
+		if sc.arc.is_sharded ~= 0 and (sc.loaded_defs_zx ~= sc.arc.cur_zx or sc.loaded_defs_zy ~= sc.arc.cur_zy) then
+			local _ok_defs: bool = reload_loc_defs_and_anims(sc)
+			sc.loaded_defs_zx = sc.arc.cur_zx
+			sc.loaded_defs_zy = sc.arc.cur_zy
 		end
 		vpak_scene_unload_region(sc)
 
@@ -1838,6 +1885,26 @@ region text
 				sc.has_coll = 1
 			else
 				vm.free(coll_mem, coll_sz)
+			end
+		end
+
+		// 1c. Optionally load per-region ladder/stair/underground transition links (RPAK_TYPE_REGION_LINKS = 35)
+		local lks_len: usize = 0
+		local lks_alloc: usize = 0
+		local lks_raw: *u8 = vpak.vpak_extract_alloc(&sc.arc, rpak.RPAK_TYPE_REGION_LINKS, region_id, &lks_len, &lks_alloc)
+		if lks_raw ~= (0 as *u8) then
+			if lks_len >= 4 then
+				local lks_cnt: usize = rd_le32(lks_raw as *const u8, 0) as usize
+				if lks_cnt > 0 and lks_cnt <= ((lks_len - 4) / sizeof(vpak.VpakRegionLink)) then
+					sc.links_raw = lks_raw
+					sc.links_alloc = lks_alloc
+					sc.links = ((lks_raw as u64) + 4) as *vpak.VpakRegionLink
+					sc.link_count = lks_cnt
+				else
+					if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
+				end
+			else
+				if lks_alloc > 0 then vm.free(lks_raw, lks_alloc) end
 			end
 		end
 
@@ -3055,6 +3122,29 @@ region text
 			return 0 as *const vpak.VpakLocDef
 		end
 		return vpak.vpak_find_loc_def(sc.defs as *const vpak.VpakLocDef, sc.def_count, obj_id)
+	end
+
+	// Queries RPAK_TYPE_REGION_LINKS (35) for a matching transition on (obj_id, lx, ly, eff_plane).
+	// dir_filter: 0 = first matching link, 1 = UP, 2 = DOWN, 3 = PORTAL.
+	export function vpak_scene_find_link_at(sc: *const VpakScene, obj_id: u32, lx: u8, ly: u8, plane: u8, dir_filter: u8): *const vpak.VpakRegionLink
+		if sc == (0 as *const VpakScene) or sc.loaded == 0 or sc.links == (0 as *vpak.VpakRegionLink) or sc.link_count == 0 then
+			return 0 as *const vpak.VpakRegionLink
+		end
+		local i: usize = 0
+		while i < sc.link_count do
+			local lk: *const vpak.VpakRegionLink = &sc.links[i]
+			if lk.src_lx == lx and lk.src_ly == ly and lk.src_plane == plane and (obj_id == 0 or lk.src_oid == obj_id) then
+				if dir_filter == 0 or lk.dir_kind == dir_filter then
+					return lk
+				end
+			end
+			i += 1
+		end
+		return 0 as *const vpak.VpakRegionLink
+	end
+
+	export function vpak_scene_has_link_at(sc: *const VpakScene, obj_id: u32, lx: u8, ly: u8, plane: u8): bool
+		return vpak_scene_find_link_at(sc, obj_id, lx, ly, plane, 0) ~= (0 as *const vpak.VpakRegionLink)
 	end
 
 	export function vpak_scene_find_npc_def(sc: *const VpakScene, npc_id: u16): *const vpak.VpakNpcDef

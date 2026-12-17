@@ -83,7 +83,8 @@ emit script_host.rodata
 emit content.rodata
 emit qvm_mod.rodata
 emit region_vm.rodata
-emit reactor.rodata
+emit gameplay.rodata
+	emit reactor.rodata
 
 emit osfs.text
 emit ostime.text

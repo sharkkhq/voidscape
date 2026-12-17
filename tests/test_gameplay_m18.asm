@@ -69,7 +69,8 @@ emit content.rodata
 emit packer.rodata
 emit qvm_mod.rodata
 emit region_vm.rodata
-emit reactor.rodata
+emit gameplay.rodata
+	emit reactor.rodata
 emit netc.rodata
 emit tmain.rodata
 

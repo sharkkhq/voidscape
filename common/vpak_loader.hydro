@@ -18,19 +18,61 @@ const VPAK_COLL_PLANE_BYTES: usize = 16384
 // ---- Public Structs ----
 
 export struct VpakArchive
-	buf:         *u8
-	len:         usize
-	alloc_bytes: usize
-	loaded:      u8
-	_pad:        [7]u8
+	buf:              *u8
+	len:              usize
+	alloc_bytes:      usize
+	zone_buf:         *u8
+	zone_len:         usize
+	zone_alloc_bytes: usize
+	dir_path:         *u8
+	loaded:           u8
+	is_sharded:       u8
+	zone_loaded:      u8
+	_pad0:            u8
+	cur_zx:           u16
+	cur_zy:           u16
 end
-const assert(sizeof(VpakArchive) == 32)
+const assert(sizeof(VpakArchive) == 64)
 const assert(alignof(VpakArchive) == 8)
 const assert(offsetof(VpakArchive, buf) == 0)
 const assert(offsetof(VpakArchive, len) == 8)
 const assert(offsetof(VpakArchive, alloc_bytes) == 16)
-const assert(offsetof(VpakArchive, loaded) == 24)
-const assert(offsetof(VpakArchive, _pad) == 25)
+const assert(offsetof(VpakArchive, zone_buf) == 24)
+const assert(offsetof(VpakArchive, zone_len) == 32)
+const assert(offsetof(VpakArchive, zone_alloc_bytes) == 40)
+const assert(offsetof(VpakArchive, dir_path) == 48)
+const assert(offsetof(VpakArchive, loaded) == 56)
+const assert(offsetof(VpakArchive, is_sharded) == 57)
+const assert(offsetof(VpakArchive, zone_loaded) == 58)
+const assert(offsetof(VpakArchive, cur_zx) == 60)
+const assert(offsetof(VpakArchive, cur_zy) == 62)
+
+// Matches tools/convert_cache.py `<BBBBIHHBBH` 16-byte RPAK_TYPE_REGION_LINKS (35) record.
+export const VPAK_LINK_DIR_UP: u8         = 1
+export const VPAK_LINK_DIR_DOWN: u8       = 2
+export const VPAK_LINK_DIR_PORTAL: u8     = 3
+export const VPAK_LINK_FLAG_SAME_TILE: u8 = 1
+
+export struct VpakRegionLink
+	src_lx:    u8
+	src_ly:    u8
+	src_plane: u8
+	dir_kind:  u8
+	src_oid:   u32
+	dst_wx:    u16
+	dst_wy:    u16
+	dst_plane: u8
+	flags:     u8
+	_pad:      u16
+end
+const assert(sizeof(VpakRegionLink) == 16)
+const assert(alignof(VpakRegionLink) == 4)
+const assert(offsetof(VpakRegionLink, src_lx) == 0)
+const assert(offsetof(VpakRegionLink, src_oid) == 4)
+const assert(offsetof(VpakRegionLink, dst_wx) == 8)
+const assert(offsetof(VpakRegionLink, dst_wy) == 10)
+const assert(offsetof(VpakRegionLink, dst_plane) == 12)
+const assert(offsetof(VpakRegionLink, flags) == 13)
 
 // Matches tools/convert_cache.py `<IIBBBB` 12-byte RPAK_TYPE_REGION_LOCS record.
 // flags: bits 0..1 = rot, bits 2..6 = ltype.
@@ -152,53 +194,267 @@ region text
 		return (n + (VPAK_PAGE_SIZE - 1)) & VPAK_PAGE_MASK
 	end
 
-	// Opens, reads, and cryptographically validates a Voidscape .rpak archive from disk.
-	// Returns 0 on success, or < 0 on I/O, allocation, or validation failure (freeing all memory).
-	export function vpak_open_file(path: *const u8, out: *VpakArchive): i32
-		if path == (0 as *const u8) or out == (0 as *VpakArchive) then
-			return -1
+	function cstr_len_bounded(s: *const u8, max_n: usize): usize
+		local n: usize = 0
+		while n < max_n and s[n] ~= 0 do
+			n += 1
 		end
-		local _ = smem.zero(out as *u8, sizeof(VpakArchive))
+		return n
+	end
 
+	function append_ch(dst: *u8, cap: usize, pos: usize, ch: u8): usize
+		if (pos + 1) < cap then
+			dst[pos] = ch
+			dst[pos + 1] = 0
+			return pos + 1
+		end
+		return pos
+	end
+
+	function append_core_rpak(dst: *u8, cap: usize, pos: usize): usize
+		local p: usize = pos
+		p = append_ch(dst, cap, p, 99)  // c
+		p = append_ch(dst, cap, p, 111) // o
+		p = append_ch(dst, cap, p, 114) // r
+		p = append_ch(dst, cap, p, 101) // e
+		p = append_ch(dst, cap, p, 46)  // .
+		p = append_ch(dst, cap, p, 114) // r
+		p = append_ch(dst, cap, p, 112) // p
+		p = append_ch(dst, cap, p, 97)  // a
+		p = append_ch(dst, cap, p, 107) // k
+		return p
+	end
+
+	function append_zone_prefix(dst: *u8, cap: usize, pos: usize): usize
+		local p: usize = pos
+		p = append_ch(dst, cap, p, 122) // z
+		p = append_ch(dst, cap, p, 111) // o
+		p = append_ch(dst, cap, p, 110) // n
+		p = append_ch(dst, cap, p, 101) // e
+		p = append_ch(dst, cap, p, 95)  // _
+		return p
+	end
+
+	function append_dot_rpak(dst: *u8, cap: usize, pos: usize): usize
+		local p: usize = pos
+		p = append_ch(dst, cap, p, 46)  // .
+		p = append_ch(dst, cap, p, 114) // r
+		p = append_ch(dst, cap, p, 112) // p
+		p = append_ch(dst, cap, p, 97)  // a
+		p = append_ch(dst, cap, p, 107) // k
+		return p
+	end
+
+	function append_cstr(dst: *u8, cap: usize, pos: usize, s: *const u8): usize
+		local p: usize = pos
+		local i: usize = 0
+		while s[i] ~= 0 and (p + 1) < cap do
+			dst[p] = s[i]
+			p += 1
+			i += 1
+		end
+		if p < cap then
+			dst[p] = 0
+		end
+		return p
+	end
+
+	function append_u32_dec(dst: *u8, cap: usize, pos: usize, val: u32): usize
+		local tmp: [12]u8
+		local n: usize = 0
+		local v: u32 = val
+		if v == 0 then
+			tmp[0] = 48
+			n = 1
+		else
+			while v > 0 and n < 11 do
+				tmp[n] = (48 + (v % 10)) as u8
+				v = v / 10
+				n += 1
+			end
+		end
+		local p: usize = pos
+		local i: usize = 0
+		while i < n and (p + 1) < cap do
+			dst[p] = tmp[n - 1 - i]
+			p += 1
+			i += 1
+		end
+		if p < cap then
+			dst[p] = 0
+		end
+		return p
+	end
+
+	// Reads and validates a single .rpak file from disk into a fresh vm.alloc_rw buffer.
+	function load_validated_rpak_buf(path: *const u8, out_buf: **u8, out_len: *usize, out_alloc: *usize): i32
 		local fsz: i64 = osfs.file_size(path)
 		if fsz <= 0 or (fsz as u64) > VPAK_MAX_FILE_BYTES then
 			return -2
 		end
-
 		local file_len: usize = fsz as usize
 		local alloc_sz: usize = page_round_up(file_len)
 		local buf: *u8 = vm.alloc_rw(alloc_sz)
 		if buf == (0 as *u8) then
 			return -3
 		end
-
 		local nread: isize = osfs.read_file_buf(path, buf, file_len)
 		if nread < 0 or (nread as usize) ~= file_len then
 			local _ = vm.free(buf, alloc_sz)
 			return -4
 		end
-
 		if rpak.rpak_validate_archive(buf as *const u8, file_len) ~= 0 then
 			local _ = vm.free(buf, alloc_sz)
 			return -5
 		end
-
-		out.buf = buf
-		out.len = file_len
-		out.alloc_bytes = alloc_sz
-		out.loaded = 1
+		out_buf[0] = buf
+		out_len[0] = file_len
+		out_alloc[0] = alloc_sz
 		return 0
 	end
 
-	// Frees the archive backing buffer and zeroes VpakArchive cleanly.
+	// Opens either a sharded world directory (<path>/core.rpak + lazy zone_<zx>_<zy>.rpak)
+	// or a single validated Voidscape .rpak archive file. Returns 0 on success, or < 0 on error.
+	export function vpak_open_file(path: *const u8, out: *VpakArchive): i32
+		if path == (0 as *const u8) or out == (0 as *VpakArchive) then
+			return -1
+		end
+		local _ = smem.zero(out as *u8, sizeof(VpakArchive))
+
+		// Probe <path>/core.rpak first to detect sharded world directory transparently
+		local plen: usize = cstr_len_bounded(path, 480)
+		if plen > 0 and plen < 480 then
+			local core_path: [512]u8
+			local p: usize = append_cstr(&core_path[0], 512, 0, path)
+			if p > 0 and core_path[p - 1] ~= 47 then
+				p = append_ch(&core_path[0], 512, p, 47)
+			end
+			p = append_core_rpak(&core_path[0], 512, p)
+			if osfs.file_size(&core_path[0] as *const u8) > 0 then
+				local cbuf: *u8 = 0 as *u8
+				local clen: usize = 0
+				local calloc: usize = 0
+				local crc: i32 = load_validated_rpak_buf(&core_path[0] as *const u8, &cbuf, &clen, &calloc)
+				if crc ~= 0 then
+					return crc
+				end
+				local dp: *u8 = vm.alloc_rw(VPAK_PAGE_SIZE)
+				if dp == (0 as *u8) then
+					local _ = vm.free(cbuf, calloc)
+					return -3
+				end
+				smem.zero(dp, VPAK_PAGE_SIZE)
+				local _dp: usize = append_cstr(dp, VPAK_PAGE_SIZE, 0, path)
+				out.buf = cbuf
+				out.len = clen
+				out.alloc_bytes = calloc
+				out.dir_path = dp
+				out.loaded = 1
+				out.is_sharded = 1
+				out.zone_loaded = 0
+				out.cur_zx = 0xFFFF
+				out.cur_zy = 0xFFFF
+				return 0
+			end
+		end
+
+		local sbuf: *u8 = 0 as *u8
+		local slen: usize = 0
+		local salloc: usize = 0
+		local rc: i32 = load_validated_rpak_buf(path, &sbuf, &slen, &salloc)
+		if rc ~= 0 then
+			return rc
+		end
+		out.buf = sbuf
+		out.len = slen
+		out.alloc_bytes = salloc
+		out.loaded = 1
+		out.is_sharded = 0
+		out.cur_zx = 0xFFFF
+		out.cur_zy = 0xFFFF
+		return 0
+	end
+
+	// Ensures the 8x8 super-sector shard zone_<rx>>3>_<ry>>3>.rpak for region_id is resident.
+	// No-op returning true for single-file archives or when the shard is already active.
+	export function vpak_ensure_region(v: *VpakArchive, region_id: u32): bool
+		if v == (0 as *VpakArchive) or v.loaded == 0 then
+			return false
+		end
+		if v.is_sharded == 0 then
+			return true
+		end
+		local zx: u16 = ((region_id >> 8) >> 3) as u16
+		local zy: u16 = ((region_id & 0xFF) >> 3) as u16
+		if v.zone_loaded ~= 0 and v.cur_zx == zx and v.cur_zy == zy then
+			return true
+		end
+		if v.dir_path == (0 as *u8) then
+			return false
+		end
+		local zpath: [512]u8
+		local p: usize = append_cstr(&zpath[0], 512, 0, v.dir_path as *const u8)
+		if p > 0 and zpath[p - 1] ~= 47 then
+			p = append_ch(&zpath[0], 512, p, 47)
+		end
+		p = append_zone_prefix(&zpath[0], 512, p)
+		p = append_u32_dec(&zpath[0], 512, p, zx as u32)
+		p = append_ch(&zpath[0], 512, p, 95)
+		p = append_u32_dec(&zpath[0], 512, p, zy as u32)
+		p = append_dot_rpak(&zpath[0], 512, p)
+
+		local zbuf: *u8 = 0 as *u8
+		local zlen: usize = 0
+		local zalloc: usize = 0
+		if load_validated_rpak_buf(&zpath[0] as *const u8, &zbuf, &zlen, &zalloc) ~= 0 then
+			return false
+		end
+		if v.zone_buf ~= (0 as *u8) and v.zone_alloc_bytes > 0 then
+			local _ = vm.free(v.zone_buf, v.zone_alloc_bytes)
+		end
+		v.zone_buf = zbuf
+		v.zone_len = zlen
+		v.zone_alloc_bytes = zalloc
+		v.cur_zx = zx
+		v.cur_zy = zy
+		v.zone_loaded = 1
+		return true
+	end
+
+	// Frees the archive backing buffers (core + active zone shard + dir_path) and zeroes VpakArchive cleanly.
 	export function vpak_close(v: *VpakArchive)
 		if v == (0 as *VpakArchive) then
 			return
+		end
+		if v.zone_buf ~= (0 as *u8) and v.zone_alloc_bytes > 0 then
+			vm.free(v.zone_buf, v.zone_alloc_bytes)
+		end
+		if v.dir_path ~= (0 as *u8) then
+			vm.free(v.dir_path, VPAK_PAGE_SIZE)
 		end
 		if v.buf ~= (0 as *u8) and v.alloc_bytes > 0 then
 			vm.free(v.buf, v.alloc_bytes)
 		end
 		smem.zero(v as *u8, sizeof(VpakArchive))
+	end
+
+	// Resolves (chunk_type, chunk_id) checking active zone shard first (if sharded), then core/single archive.
+	function resolve_chunk_source(v: *const VpakArchive, chunk_type: u16, chunk_id: u32, out_entry: *rpak.RpakTocEntry, out_buf: **const u8, out_len: *usize): bool
+		if v.is_sharded ~= 0 and v.zone_loaded ~= 0 and v.zone_buf ~= (0 as *u8) then
+			if rpak.rpak_find_chunk_by_id(v.zone_buf as *const u8, v.zone_len, chunk_type, chunk_id, out_entry) == 0 then
+				out_buf[0] = v.zone_buf as *const u8
+				out_len[0] = v.zone_len
+				return true
+			end
+		end
+		if v.buf ~= (0 as *u8) then
+			if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, out_entry) == 0 then
+				out_buf[0] = v.buf as *const u8
+				out_len[0] = v.len
+				return true
+			end
+		end
+		return false
 	end
 
 	// Looks up (chunk_type, chunk_id) in an open VpakArchive and extracts it into dst[0..dst_cap).
@@ -210,7 +466,9 @@ region text
 		end
 
 		local entry: rpak.RpakTocEntry
-		if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, &entry) ~= 0 then
+		local src_base: *const u8 = 0 as *const u8
+		local src_total: usize = 0
+		if not resolve_chunk_source(v, chunk_type, chunk_id, &entry, &src_base, &src_total) then
 			return -2
 		end
 
@@ -222,7 +480,7 @@ region text
 			return -1
 		end
 
-		local total: u64 = v.len as u64
+		local total: u64 = src_total as u64
 		local data_off: u64 = entry.offset
 		local comp_sz: u64 = entry.comp_size as u64
 		if data_off < (rpak.RPAK_HEADER_SIZE as u64) or data_off > total or comp_sz > (total - data_off) then
@@ -232,7 +490,7 @@ region text
 			return -5
 		end
 
-		local src_ptr: *const u8 = ((v.buf as u64) + data_off) as *const u8
+		local src_ptr: *const u8 = ((src_base as u64) + data_off) as *const u8
 
 		if (entry.flags & rpak.RPAK_FLAG_LZ4) ~= 0 then
 			if (raw_sz == 0 and comp_sz ~= 0) or (raw_sz > 0 and comp_sz == 0) then
@@ -275,7 +533,9 @@ region text
 		end
 
 		local entry: rpak.RpakTocEntry
-		if rpak.rpak_find_chunk_by_id(v.buf as *const u8, v.len, chunk_type, chunk_id, &entry) ~= 0 then
+		local src_base: *const u8 = 0 as *const u8
+		local src_total: usize = 0
+		if not resolve_chunk_source(v, chunk_type, chunk_id, &entry, &src_base, &src_total) then
 			return 0 as *u8
 		end
 
