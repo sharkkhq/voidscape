@@ -531,14 +531,14 @@ region text
 		end
 		init_sky_geometry(r)
 
-		rc = bf.alloc_slab(&r.dev, (ubo_init as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD, &r.ubo_slab)
+		rc = bf.alloc_slab(&r.dev, (ubo_init as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK, &r.ubo_slab)
 		if rc ~= bt.OK then
 			bf_destroy(r)
 			return rc
 		end
 		r.ubo_cap = ubo_init
 
-		rc = bf.alloc_slab(&r.dev, (dyn_init as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD, &r.dyn_vb_slab)
+		rc = bf.alloc_slab(&r.dev, (dyn_init as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK, &r.dyn_vb_slab)
 		if rc ~= bt.OK then
 			bf_destroy(r)
 			return rc
@@ -618,7 +618,7 @@ region text
 		end
 		local new_sl: bt.Slab
 		smem.zero(&new_sl as *u8, sizeof(bt.Slab))
-		if bf.alloc_slab(&r.dev, (new_cap as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD, &new_sl) ~= bt.OK then
+		if bf.alloc_slab(&r.dev, (new_cap as u64) * BF_UBO_STRIDE, bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK, &new_sl) ~= bt.OK then
 			return false
 		end
 		if r.ubo_used > 0 and r.ubo_slab.cpu_va ~= 0 then
@@ -734,7 +734,7 @@ region text
 		end
 		local new_sl: bt.Slab
 		smem.zero(&new_sl as *u8, sizeof(bt.Slab))
-		if bf.alloc_slab(&r.dev, (new_cap as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD, &new_sl) ~= bt.OK then
+		if bf.alloc_slab(&r.dev, (new_cap as u64) * (BF_VERTEX_STRIDE as u64), bt.MEM_GPU | bt.MEM_UPLOAD | bt.MEM_READBACK, &new_sl) ~= bt.OK then
 			return false
 		end
 		if r.dyn_vb_used > 0 and r.dyn_vb_slab.cpu_va ~= 0 then

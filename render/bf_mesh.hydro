@@ -1,0 +1,1894 @@
+// render/bf_mesh.hydro — Voidscape Bifrost 3D World Mesher & Persistent Region Batch Cache
+// Target-agnostic portable Hydro (all 6 ABIs, zero artificial caps, Win64 stack-probe safe).
+// Translates Voidscape's RS2 Build 578 terrain, animated water, upper floors, 590+ .rpak scenery
+// models, skeletal actors, procedural BonePose16 boxes, and 3D VFX into Bifrost 48B vertices.
+
+import "std/mem.asm" as smem
+import "std/os/vm.asm" as vm
+import "std/bifrost/types.asm" as bt
+import "std/bifrost/bifrost.asm" as bf
+import "build/gen/render/camera.hydro.asm" as cam_mod
+import "build/gen/render/terrain.hydro.asm" as terr_mod
+import "build/gen/common/rs578_cache.hydro.asm" as rs578
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/render/skel_anim.hydro.asm" as skel
+import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
+import "build/gen/render/bf_render.hydro.asm" as bfr
+
+export const BF_MODEL_FLAG_VFX:    u32 = 0x10000
+export const BF_MODEL_FLAG_NO_FOG: u32 = 0x20000
+
+const TERRAIN_VIEW_RADIUS: i32 = 64
+const LOC_PICK_CHUNK_SIZE: u32 = 4095 // max loc index span per pick_base (< 2^24 with 12-bit sub_id)
+
+// Descriptor for bf_region_cache_render (<= 4 GP args on all 6 ABIs!)
+export struct BfRegionRenderDesc
+	sc:            *vpak_scene.VpakScene
+	chunk:         *const terr_mod.TerrainChunk
+	pal:           *const rs578.Rs578Palette
+	center_packed: u64
+	plane_and_ms:  u64
+end
+const assert(sizeof(BfRegionRenderDesc) == 40)
+
+// Descriptor for bf_emit_box_ex
+export struct BfBoxDesc
+	cx:        f32
+	by:        f32
+	cz:        f32
+	sx:        f32
+	sy:        f32
+	sz:        f32
+	argb:      u32
+	pick_id:   u32
+	pass_kind: u8
+	no_fog:    u8
+	_pad:      [2]u8
+end
+const assert(sizeof(BfBoxDesc) == 36)
+
+// One baked contiguous vertex range inside BfRegionCache.static_slab
+struct BfStaticBucket
+	first_vert: u32
+	vert_count: u32
+	pick_base:  u32
+	cx:         f32
+	cy:         f32
+	cz:         f32
+	radius:     f32
+	eff_plane:  u8  // 0..3; 0xFF = always visible (Plane-0 dry terrain)
+	is_roof:    u8  // 1 if ltype 12..21 (hidden when under_roof)
+	force_p0:   u8  // 1 if flags_raw & 8 (visible even when under_roof)
+	two_sided:  u8
+	pass_kind:  u8  // BF_PASS_OPAQUE / BF_PASS_TRANS
+	prelit:     u8  // 1 if vertex color already shaded
+	is_upper:   u8  // 1 if upper-floor slab (pick_base = PICK_TILE only when eff_plane == active_plane)
+	is_wind:    u8  // 1 if canopy wind-sway matrix applied in GameUniforms.mvp (zero per-frame CPU vertex work!)
+end
+const assert(sizeof(BfStaticBucket) == 36)
+
+export struct BfRegionCache
+	dev:             *bt.Device
+	static_slab:     bt.Slab
+	buckets:         *BfStaticBucket
+	buckets_bytes:   usize
+	bucket_count:    u32
+	bucket_cap:      u32
+	water_tiles:     *u16
+	water_bytes:     usize
+	water_count:     u32
+	dyn_locs:        *u32
+	dyn_locs_bytes:  usize
+	dyn_loc_count:   u32
+	built_region_id: u32
+	scenery_hash:    u64
+	built:           u8
+	_pad:            [7]u8
+end
+
+export const BF_REGION_CACHE_ALLOC_BYTES: usize = 4096
+const assert(sizeof(BfRegionCache) <= BF_REGION_CACHE_ALLOC_BYTES)
+
+// Helper context for counting or emitting vertices into a flat array without stack bloat
+struct VertSink
+	base:    *bfr.BfVertex
+	cursor:  u32
+	count_only: u8
+	_pad:    [3]u8
+end
+
+struct ModelBakeCtx
+	cos_y:      f32
+	sin_y:      f32
+	scale_s:    f32
+	wx:         f32
+	wy:         f32
+	wz:         f32
+	sh_vx:      f32
+	sh_vz:      f32
+	wx_sh:      f32
+	wz_sh:      f32
+	tint_rgb:   u32
+	pick_off:   u32
+	two_sided:  u8
+	want_trans: u8
+	_pad:       [2]u8
+end
+
+struct QuadCorner4
+	x: [4]f32
+	y: [4]f32
+	z: [4]f32
+end
+
+struct TileEmitCtx
+	nx:       f32
+	ny:       f32
+	nz:       f32
+	ul_col:   u32
+	ov_col:   u32
+	pick_off: u32
+	shape:    u8
+	rot:      u8
+	_pad:     [2]u8
+end
+
+region text
+
+	function page_align(n: usize): usize
+		return (n + 4095) & (~(4095 as usize))
+	end
+
+	function apply_tint_argb(base: u32, tint_rgb: u32): u32
+		if (tint_rgb & 0x00FFFFFF) == 0 then
+			return base
+		end
+		local orig_a: u32 = base & 0xFF000000
+		local br: u32 = (base >> 16) & 0xFF
+		local bg: u32 = (base >> 8) & 0xFF
+		local bb: u32 = base & 0xFF
+		local tr: u32 = (tint_rgb >> 16) & 0xFF
+		local tg: u32 = (tint_rgb >> 8) & 0xFF
+		local tb: u32 = tint_rgb & 0xFF
+		local r: u32 = (br + ((br * tr) >> 8)) >> 1
+		local g: u32 = (bg + ((bg * tg) >> 8)) >> 1
+		local b: u32 = (bb + ((bb * tb) >> 8)) >> 1
+		return orig_a | (r << 16) | (g << 8) | b
+	end
+
+	function lerp_argb(c0: u32, c1: u32, t_q8: u32): u32
+		local t: u32 = t_q8
+		if t > 256 then t = 256 end
+		local inv: u32 = 256 - t
+		local r: u32 = ((((c0 >> 16) & 0xFF) * inv) + (((c1 >> 16) & 0xFF) * t)) >> 8
+		local g: u32 = ((((c0 >> 8) & 0xFF) * inv) + (((c1 >> 8) & 0xFF) * t)) >> 8
+		local b: u32 = (((c0 & 0xFF) * inv) + ((c1 & 0xFF) * t)) >> 8
+		return 0xFF000000 | (r << 16) | (g << 8) | b
+	end
+
+	function is_color_water(col: u32): bool
+		if col == 0 then return false end
+		local br: u32 = (col >> 16) & 0xFF
+		local bg: u32 = (col >> 8) & 0xFF
+		local bb: u32 = col & 0xFF
+		return bb > br + 24 and bb > bg + 4
+	end
+
+	function is_tile_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, tx: u32, tz: u32): bool
+		local idx: usize = ((tz as usize) << 6) | (tx as usize)
+		local ov: u8 = chunk.tiles[idx].overlay_id
+		if ov == 112 then return true end
+		if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+			if is_color_water(pal.overlay_rgb[ov as usize]) then
+				return true
+			end
+		end
+		local ul: u8 = chunk.tiles[idx].underlay_id
+		if ul > 0 and pal.underlay_rgb[ul as usize] ~= 0 and chunk.tiles[idx].height_q8 <= 16 then
+			if is_color_water(pal.underlay_rgb[ul as usize]) then
+				return true
+			end
+		end
+		return false
+	end
+
+	function is_vertex_interior_water(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, vx: u32, vz: u32): bool
+		local tx0: u32 = vx
+		if tx0 > 0 then tx0 -= 1 end
+		local tx1: u32 = vx
+		if tx1 > 62 then tx1 = 62 end
+		local tz0: u32 = vz
+		if tz0 > 0 then tz0 -= 1 end
+		local tz1: u32 = vz
+		if tz1 > 62 then tz1 = 62 end
+		if not is_tile_water(chunk, pal, tx0, tz0) then return false end
+		if tx1 ~= tx0 and not is_tile_water(chunk, pal, tx1, tz0) then return false end
+		if tz1 ~= tz0 then
+			if not is_tile_water(chunk, pal, tx0, tz1) then return false end
+			if tx1 ~= tx0 and not is_tile_water(chunk, pal, tx1, tz1) then return false end
+		end
+		return true
+	end
+
+	function sample_underlay_3x3(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32): u32
+		local sr: u32 = 0
+		local sg: u32 = 0
+		local sb: u32 = 0
+		local cnt: u32 = 0
+		local dz: i32 = -1
+		while dz <= 1 do
+			local nz: i32 = (utz as i32) + dz
+			if nz >= 0 and nz < 64 then
+				local row: usize = (nz as usize) << 6
+				local dx: i32 = -1
+				while dx <= 1 do
+					local nx: i32 = (utx as i32) + dx
+					if nx >= 0 and nx < 64 then
+						local ul: u8 = chunk.tiles[row | (nx as usize)].underlay_id
+						if ul > 0 then
+							local c: u32 = pal.underlay_rgb[ul as usize]
+							if c ~= 0 then
+								sr += (c >> 16) & 0xFF
+								sg += (c >> 8) & 0xFF
+								sb += c & 0xFF
+								cnt += 1
+							end
+						end
+					end
+					dx += 1
+				end
+			end
+			dz += 1
+		end
+		if cnt == 0 then return 0xFF3E6A30 end
+		return 0xFF000000 | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
+	end
+
+	function apply_water_fx(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32, base_col: u32, wave_phase: f32): u32
+		local fx: f32 = utx as f32
+		local fz: f32 = utz as f32
+		local col_in: u32 = lerp_argb(base_col, 0xFF2872A8, 120)
+		local s1: f32 = cam_mod.sin_f32(wave_phase + fx * 0.72 + fz * 0.58)
+		local s2: f32 = cam_mod.cos_f32(wave_phase * 2.0 - fx * 0.48 + fz * 0.88)
+		local wave_v: f32 = 0.6 * s1 + 0.4 * s2
+		local glint: f32 = 0.0
+		if wave_v > 0.60 then
+			glint = (wave_v - 0.60) * 56.0
+		end
+		local wr: i32 = (((col_in >> 16) & 0xFF) as i32) + ((wave_v * 6.0 + glint * 0.9) as i32)
+		local wg: i32 = (((col_in >> 8) & 0xFF) as i32) + ((wave_v * 12.0 + glint * 1.1) as i32)
+		local wb: i32 = ((col_in & 0xFF) as i32) + ((wave_v * 16.0 + glint * 1.2) as i32)
+		if wr < 0 then wr = 0 elseif wr > 255 then wr = 255 end
+		if wg < 0 then wg = 0 elseif wg > 255 then wg = 255 end
+		if wb < 0 then wb = 0 elseif wb > 255 then wb = 255 end
+		local w_col: u32 = 0xFF000000 | ((wr as u32) << 16) | ((wg as u32) << 8) | (wb as u32)
+
+		local near_shore: bool = false
+		if utx > 0 and not is_tile_water(chunk, pal, utx - 1, utz) then near_shore = true
+		elseif utx < 63 and not is_tile_water(chunk, pal, utx + 1, utz) then near_shore = true
+		elseif utz > 0 and not is_tile_water(chunk, pal, utx, utz - 1) then near_shore = true
+		elseif utz < 63 and not is_tile_water(chunk, pal, utx, utz + 1) then near_shore = true
+		end
+		if near_shore then
+			local pulse: f32 = 0.5 + 0.5 * cam_mod.sin_f32(wave_phase * 1.4 + fx * 0.9 - fz * 0.7)
+			local foam_q8: u32 = (46.0 + pulse * 26.0) as u32
+			w_col = lerp_argb(w_col, 0xFFB8E8EC, foam_q8)
+		end
+		return w_col
+	end
+
+	// Writes 1 CCW triangle into VertSink from 3 world positions p9[0..8], normal n3[0..2], argb, pick_off.
+	// Note: input vertices (v0, v1, v2) are in raster3d order (CW in screen Y-down); we emit (v0, v2, v1) = CCW!
+	function sink_tri_swapped(sink: *VertSink, p9: *const f32, n3: *const f32, argb: u32, pick_off: u32)
+		if sink.count_only ~= 0 then
+			sink.cursor += 3
+			return
+		end
+		local idx: usize = sink.cursor as usize
+		sink.cursor += 3
+		local dst: *bfr.BfVertex = &sink.base[idx]
+		local nx: f32 = n3[0]; local ny: f32 = n3[1]; local nz: f32 = n3[2]
+
+		// v0
+		dst[0].px = p9[0]; dst[0].py = p9[1]; dst[0].pz = p9[2]; dst[0].pw = 1.0
+		dst[0].nx = nx;    dst[0].ny = ny;    dst[0].nz = nz;    dst[0].u  = 0.0; dst[0].v = 0.0
+		bfr.bf_vertex_set_color(&dst[0], argb, pick_off)
+		// v2 (swapped for CCW!)
+		dst[1].px = p9[6]; dst[1].py = p9[7]; dst[1].pz = p9[8]; dst[1].pw = 1.0
+		dst[1].nx = nx;    dst[1].ny = ny;    dst[1].nz = nz;    dst[1].u  = 0.0; dst[1].v = 0.0
+		bfr.bf_vertex_set_color(&dst[1], argb, pick_off)
+		// v1 (swapped for CCW!)
+		dst[2].px = p9[3]; dst[2].py = p9[4]; dst[2].pz = p9[5]; dst[2].pw = 1.0
+		dst[2].nx = nx;    dst[2].ny = ny;    dst[2].nz = nz;    dst[2].u  = 0.0; dst[2].v = 0.0
+		bfr.bf_vertex_set_color(&dst[2], argb, pick_off)
+	end
+
+	// Emits RS2 Build 578 shaped tile (exact match to raster3d.raster_shaped_tile, CCW-swapped)
+	function sink_shaped_tile(sink: *VertSink, q: *const QuadCorner4, tc: *const TileEmitCtx)
+		local r0: usize = (tc.rot & 3) as usize
+		local r1: usize = (r0 + 1) & 3
+		local r2: usize = (r0 + 2) & 3
+		local r3: usize = (r0 + 3) & 3
+
+		local x0: f32 = q.x[r0]; local y0: f32 = q.y[r0]; local z0: f32 = q.z[r0]
+		local x1: f32 = q.x[r1]; local y1: f32 = q.y[r1]; local z1: f32 = q.z[r1]
+		local x2: f32 = q.x[r2]; local y2: f32 = q.y[r2]; local z2: f32 = q.z[r2]
+		local x3: f32 = q.x[r3]; local y3: f32 = q.y[r3]; local z3: f32 = q.z[r3]
+
+		local n3: [3]f32
+		n3[0] = tc.nx; n3[1] = tc.ny; n3[2] = tc.nz
+		local p9: [9]f32
+		local shape: u8 = tc.shape
+		local ul_col: u32 = tc.ul_col
+		local ov_col: u32 = tc.ov_col
+		local pid: u32 = tc.pick_off
+
+		if shape == 1 then
+			if ov_col ~= 0 then
+				p9[0] = x3; p9[1] = y3; p9[2] = z3
+				p9[3] = x0; p9[4] = y0; p9[5] = z0
+				p9[6] = x1; p9[7] = y1; p9[8] = z1
+				sink_tri_swapped(sink, &p9[0], &n3[0], ov_col, pid)
+			end
+			if ul_col ~= 0 then
+				p9[0] = x1; p9[1] = y1; p9[2] = z1
+				p9[3] = x2; p9[4] = y2; p9[5] = z2
+				p9[6] = x3; p9[7] = y3; p9[8] = z3
+				sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+			end
+			return
+		end
+
+		if shape == 7 or shape == 8 or shape == 9 or shape == 10 then
+			local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local c_col: u32 = ov_col
+			local r_col: u32 = ul_col
+			if shape == 8 or shape == 10 then
+				c_col = ul_col; r_col = ov_col
+			end
+			if c_col ~= 0 then
+				p9[0] = m01x; p9[1] = m01y; p9[2] = m01z
+				p9[3] = x1;   p9[4] = y1;   p9[5] = z1
+				p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+				sink_tri_swapped(sink, &p9[0], &n3[0], c_col, pid)
+			end
+			if r_col ~= 0 then
+				p9[0] = x3;   p9[1] = y3;   p9[2] = z3
+				p9[3] = x0;   p9[4] = y0;   p9[5] = z0
+				p9[6] = m01x; p9[7] = m01y; p9[8] = m01z
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+				p9[3] = m01x; p9[4] = m01y; p9[5] = m01z
+				p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+				p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+				p9[6] = x2;   p9[7] = y2;   p9[8] = z2
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+			end
+			return
+		end
+
+		if shape == 2 or shape == 4 then
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local w_col: u32 = ov_col; local r_col: u32 = ul_col
+			if shape == 4 then w_col = ul_col; r_col = ov_col end
+			if w_col ~= 0 then
+				p9[0] = x0;   p9[1] = y0;   p9[2] = z0
+				p9[3] = x1;   p9[4] = y1;   p9[5] = z1
+				p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+				sink_tri_swapped(sink, &p9[0], &n3[0], w_col, pid)
+			end
+			if r_col ~= 0 then
+				p9[0] = x0;   p9[1] = y0;   p9[2] = z0
+				p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+				p9[6] = x2;   p9[7] = y2;   p9[8] = z2
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+				p9[3] = x2;   p9[4] = y2;   p9[5] = z2
+				p9[6] = x3;   p9[7] = y3;   p9[8] = z3
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+			end
+			return
+		end
+
+		if shape == 3 or shape == 5 then
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local w_col: u32 = ov_col; local r_col: u32 = ul_col
+			if shape == 5 then w_col = ul_col; r_col = ov_col end
+			if w_col ~= 0 then
+				p9[0] = m12x; p9[1] = m12y; p9[2] = m12z
+				p9[3] = x2;   p9[4] = y2;   p9[5] = z2
+				p9[6] = x3;   p9[7] = y3;   p9[8] = z3
+				sink_tri_swapped(sink, &p9[0], &n3[0], w_col, pid)
+			end
+			if r_col ~= 0 then
+				p9[0] = x0;   p9[1] = y0;   p9[2] = z0
+				p9[3] = x1;   p9[4] = y1;   p9[5] = z1
+				p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+				p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+				p9[6] = x3;   p9[7] = y3;   p9[8] = z3
+				sink_tri_swapped(sink, &p9[0], &n3[0], r_col, pid)
+			end
+			return
+		end
+
+		if shape == 6 then
+			local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+			local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
+			if ov_col ~= 0 then
+				p9[0] = x0;   p9[1] = y0;   p9[2] = z0
+				p9[3] = x1;   p9[4] = y1;   p9[5] = z1
+				p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+				sink_tri_swapped(sink, &p9[0], &n3[0], ov_col, pid)
+				p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+				p9[6] = m30x; p9[7] = m30y; p9[8] = m30z
+				sink_tri_swapped(sink, &p9[0], &n3[0], ov_col, pid)
+			end
+			if ul_col ~= 0 then
+				p9[0] = m30x; p9[1] = m30y; p9[2] = m30z
+				p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+				p9[6] = x2;   p9[7] = y2;   p9[8] = z2
+				sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+				p9[3] = x2;   p9[4] = y2;   p9[5] = z2
+				p9[6] = x3;   p9[7] = y3;   p9[8] = z3
+				sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+			end
+			return
+		end
+
+		// shape == 11 (or fallback): 4-corner diamond bevel
+		local m01x: f32 = (x0 + x1) * 0.5; local m01y: f32 = (y0 + y1) * 0.5; local m01z: f32 = (z0 + z1) * 0.5
+		local m12x: f32 = (x1 + x2) * 0.5; local m12y: f32 = (y1 + y2) * 0.5; local m12z: f32 = (z1 + z2) * 0.5
+		local m23x: f32 = (x2 + x3) * 0.5; local m23y: f32 = (y2 + y3) * 0.5; local m23z: f32 = (z2 + z3) * 0.5
+		local m30x: f32 = (x3 + x0) * 0.5; local m30y: f32 = (y3 + y0) * 0.5; local m30z: f32 = (z3 + z0) * 0.5
+		if ov_col ~= 0 then
+			p9[0] = m01x; p9[1] = m01y; p9[2] = m01z
+			p9[3] = m12x; p9[4] = m12y; p9[5] = m12z
+			p9[6] = m23x; p9[7] = m23y; p9[8] = m23z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ov_col, pid)
+			p9[3] = m23x; p9[4] = m23y; p9[5] = m23z
+			p9[6] = m30x; p9[7] = m30y; p9[8] = m30z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ov_col, pid)
+		end
+		if ul_col ~= 0 then
+			p9[0] = x0;   p9[1] = y0;   p9[2] = z0
+			p9[3] = m01x; p9[4] = m01y; p9[5] = m01z
+			p9[6] = m30x; p9[7] = m30y; p9[8] = m30z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+
+			p9[0] = m01x; p9[1] = m01y; p9[2] = m01z
+			p9[3] = x1;   p9[4] = y1;   p9[5] = z1
+			p9[6] = m12x; p9[7] = m12y; p9[8] = m12z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+
+			p9[0] = m12x; p9[1] = m12y; p9[2] = m12z
+			p9[3] = x2;   p9[4] = y2;   p9[5] = z2
+			p9[6] = m23x; p9[7] = m23y; p9[8] = m23z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+
+			p9[0] = m23x; p9[1] = m23y; p9[2] = m23z
+			p9[3] = x3;   p9[4] = y3;   p9[5] = z3
+			p9[6] = m30x; p9[7] = m30y; p9[8] = m30z
+			sink_tri_swapped(sink, &p9[0], &n3[0], ul_col, pid)
+		end
+	end
+
+	// ---- 1. Box Entity Emitter (drop-in for rast.render_box_entity & procedural VFX) ----
+
+	export function bf_emit_box_ex(r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, bd: *const BfBoxDesc)
+		if (r as u64) == 0 or (cam as u64) == 0 or (bd as u64) == 0 then
+			return
+		end
+		if not (bd.sx > 0.0 and bd.sy > 0.0 and bd.sz > 0.0) then
+			return
+		end
+
+		local ubo_slot: u32 = 0
+		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+		if (u as u64) == 0 then return end
+		local uflags: u32 = bfr.BF_UBO_FLAG_FOG
+		if bd.no_fog ~= 0 then uflags = 0 end
+		bfr.bf_ubo_setup_world(u, cam, bd.pick_id, uflags)
+
+		local first_v: u32 = 0
+		local verts: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, 36, &first_v)
+		if (verts as u64) == 0 then return end
+
+		local sink: VertSink
+		sink.base = verts
+		sink.cursor = 0
+		sink.count_only = 0
+
+		local hx: f32 = bd.sx * 0.5
+		local hz: f32 = bd.sz * 0.5
+		local x0: f32 = bd.cx - hx; local x1: f32 = bd.cx + hx
+		local y0: f32 = bd.by;      local y1: f32 = bd.by + bd.sy
+		local z0: f32 = bd.cz - hz; local z1: f32 = bd.cz + hz
+		local col: u32 = bd.argb
+		local p9: [9]f32
+		local n3: [3]f32
+
+		// 1. Top (+Y)
+		n3[0] = 0.0; n3[1] = 1.0; n3[2] = 0.0
+		p9[0] = x0; p9[1] = y1; p9[2] = z0; p9[3] = x0; p9[4] = y1; p9[5] = z1; p9[6] = x1; p9[7] = y1; p9[8] = z0
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x1; p9[1] = y1; p9[2] = z0; p9[3] = x0; p9[4] = y1; p9[5] = z1; p9[6] = x1; p9[7] = y1; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		// 2. Bottom (-Y)
+		n3[0] = 0.0; n3[1] = -1.0; n3[2] = 0.0
+		p9[0] = x0; p9[1] = y0; p9[2] = z0; p9[3] = x1; p9[4] = y0; p9[5] = z0; p9[6] = x0; p9[7] = y0; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x0; p9[1] = y0; p9[2] = z1; p9[3] = x1; p9[4] = y0; p9[5] = z0; p9[6] = x1; p9[7] = y0; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		// 3. Front (+Z)
+		n3[0] = 0.0; n3[1] = 0.0; n3[2] = 1.0
+		p9[0] = x0; p9[1] = y1; p9[2] = z1; p9[3] = x0; p9[4] = y0; p9[5] = z1; p9[6] = x1; p9[7] = y1; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x1; p9[1] = y1; p9[2] = z1; p9[3] = x0; p9[4] = y0; p9[5] = z1; p9[6] = x1; p9[7] = y0; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		// 4. Back (-Z)
+		n3[0] = 0.0; n3[1] = 0.0; n3[2] = -1.0
+		p9[0] = x1; p9[1] = y1; p9[2] = z0; p9[3] = x1; p9[4] = y0; p9[5] = z0; p9[6] = x0; p9[7] = y1; p9[8] = z0
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x0; p9[1] = y1; p9[2] = z0; p9[3] = x1; p9[4] = y0; p9[5] = z0; p9[6] = x0; p9[7] = y0; p9[8] = z0
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		// 5. Right (+X)
+		n3[0] = 1.0; n3[1] = 0.0; n3[2] = 0.0
+		p9[0] = x1; p9[1] = y1; p9[2] = z1; p9[3] = x1; p9[4] = y0; p9[5] = z1; p9[6] = x1; p9[7] = y1; p9[8] = z0
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x1; p9[1] = y1; p9[2] = z0; p9[3] = x1; p9[4] = y0; p9[5] = z1; p9[6] = x1; p9[7] = y0; p9[8] = z0
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		// 6. Left (-X)
+		n3[0] = -1.0; n3[1] = 0.0; n3[2] = 0.0
+		p9[0] = x0; p9[1] = y1; p9[2] = z0; p9[3] = x0; p9[4] = y0; p9[5] = z0; p9[6] = x0; p9[7] = y1; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+		p9[0] = x0; p9[1] = y1; p9[2] = z1; p9[3] = x0; p9[4] = y0; p9[5] = z0; p9[6] = x0; p9[7] = y0; p9[8] = z1
+		sink_tri_swapped(&sink, &p9[0], &n3[0], col, 0)
+
+		local rec: bfr.BfDrawRec
+		smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+		rec.vb_va      = bfr.bf_dyn_vb_va(r)
+		rec.ubo_slot   = ubo_slot
+		rec.first_vert = first_v
+		rec.count      = 36
+		rec.pass_kind  = bd.pass_kind
+		rec.two_sided  = 0
+		bfr.bf_push_draw(r, &rec)
+	end
+
+	export function bf_emit_box_entity(r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, pos_size_6f: *const f32, argb: u32, pick_id: u32)
+		if (pos_size_6f as u64) == 0 then return end
+		local bd: BfBoxDesc
+		bd.cx        = pos_size_6f[0]
+		bd.by        = pos_size_6f[1]
+		bd.cz        = pos_size_6f[2]
+		bd.sx        = pos_size_6f[3]
+		bd.sy        = pos_size_6f[4]
+		bd.sz        = pos_size_6f[5]
+		bd.argb      = argb
+		bd.pick_id   = pick_id
+		bd.pass_kind = bfr.BF_PASS_OPAQUE
+		if (argb >> 24) < 255 then
+			bd.pass_kind = bfr.BF_PASS_TRANS
+		end
+		bd.no_fog    = 0
+		bd._pad[0]   = 0; bd._pad[1] = 0
+		bf_emit_box_ex(r, cam, &bd)
+	end
+
+	// ---- 2. RS578 Model Baking & Dynamic Emitter ----
+
+	function setup_model_bake_ctx(xf: *const rast.RsModelXform, wind_packed: u32, pick_off: u32, want_trans: u8, out: *ModelBakeCtx)
+		local cos_y: f32 = 1.0
+		local sin_y: f32 = 0.0
+		if xf.yaw_rad ~= 0.0 then
+			cos_y = cam_mod.cos_f32(xf.yaw_rad)
+			sin_y = cam_mod.sin_f32(xf.yaw_rad)
+		end
+		local s: f32 = xf.scale * 0.0078125 // scale / 128.0
+		local slx: f32 = ((xf._pad[0] as i8) as f32) * 0.015625
+		local slz: f32 = ((xf._pad[1] as i8) as f32) * 0.015625
+
+		out.cos_y      = cos_y
+		out.sin_y      = sin_y
+		out.scale_s    = s
+		out.wx         = xf.wx
+		out.wy         = xf.wy
+		out.wz         = xf.wz
+		out.sh_vx      = cos_y * slx - sin_y * slz
+		out.sh_vz      = sin_y * slx + cos_y * slz
+		out.wx_sh      = 0.0
+		out.wz_sh      = 0.0
+		if wind_packed ~= 0 then
+			local wx_b: u8 = (wind_packed & 0xFF) as u8
+			local wz_b: u8 = ((wind_packed >> 8) & 0xFF) as u8
+			out.wx_sh = ((wx_b as i8) as f32) * 0.002
+			out.wz_sh = ((wz_b as i8) as f32) * 0.002
+		end
+		out.tint_rgb   = xf.tint_rgb
+		out.pick_off   = pick_off
+		out.two_sided  = xf.two_sided
+		out.want_trans = want_trans
+	end
+
+	function sink_rs578_model_faces(sink: *VertSink, model: *const rs578.Rs578Model, mc: *const ModelBakeCtx)
+		local vc: u32 = model.vert_count as u32
+		local fc: u32 = model.face_count as u32
+		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
+			return
+		end
+
+		local s: f32 = mc.scale_s
+		local neg_s: f32 = -s
+		local cos_y: f32 = mc.cos_y
+		local sin_y: f32 = mc.sin_y
+		local wx: f32 = mc.wx
+		local wy: f32 = mc.wy
+		local wz: f32 = mc.wz
+		local sh_vx: f32 = mc.sh_vx
+		local sh_vz: f32 = mc.sh_vz
+		local wx_sh: f32 = mc.wx_sh
+		local wz_sh: f32 = mc.wz_sh
+		local want_tr: bool = (mc.want_trans ~= 0)
+		local two_s: bool = (mc.two_sided ~= 0)
+
+		local fi: u32 = 0
+		while fi < fc do
+			local col: u32 = model.face_rgb[fi as usize]
+			local a8: u32 = col >> 24
+			if a8 ~= 0 then
+				local is_tr: bool = (a8 < 255)
+				if is_tr == want_tr then
+					local ia: u32 = model.fa[fi as usize] as u32
+					local ib: u32 = model.fb[fi as usize] as u32
+					local ic: u32 = model.fc[fi as usize] as u32
+					if ia < vc and ib < vc and ic < vc then
+						if sink.count_only ~= 0 then
+							sink.cursor += 3
+						else
+							// Transform vertices (ia, ib, ic) -> world space.
+							// Note: raster3d used (A, C, B) for CW screen space; native (A, B, C) is CCW for Bifrost!
+							local vax: f32 = model.vx[ia as usize] as f32
+							local vay: f32 = model.vy[ia as usize] as f32
+							local vaz: f32 = model.vz[ia as usize] as f32
+							local ax: f32 = (cos_y * vax + sin_y * vaz - wx_sh * vay) * s + wx
+							local ay: f32 = (sh_vx * vax + sh_vz * vaz - vay) * s + wy
+							local az: f32 = (-sin_y * vax + cos_y * vaz - wz_sh * vay) * s + wz
+
+							local vbx: f32 = model.vx[ib as usize] as f32
+							local vby: f32 = model.vy[ib as usize] as f32
+							local vbz: f32 = model.vz[ib as usize] as f32
+							local bx: f32 = (cos_y * vbx + sin_y * vbz - wx_sh * vby) * s + wx
+							local by: f32 = (sh_vx * vbx + sh_vz * vbz - vby) * s + wy
+							local bz: f32 = (-sin_y * vbx + cos_y * vbz - wz_sh * vby) * s + wz
+
+							local vcx: f32 = model.vx[ic as usize] as f32
+							local vcy: f32 = model.vy[ic as usize] as f32
+							local vcz: f32 = model.vz[ic as usize] as f32
+							local cx: f32 = (cos_y * vcx + sin_y * vcz - wx_sh * vcy) * s + wx
+							local cy: f32 = (sh_vx * vcx + sh_vz * vcz - vcy) * s + wy
+							local cz: f32 = (-sin_y * vcx + cos_y * vcz - wz_sh * vcy) * s + wz
+
+							// World-space face normal for front face (A, C, B) in LH Y-up: e1 = C - A, e2 = B - A, N = e2 x e1
+							// Wait: verify sign against raster3d: in local space e1=C-A, e2=B-A, N_local=e1 x e2, N_world = -M * N_local!
+							// Since det(M) = -1 (due to -vy reflection), (M*e1) x (M*e2) = det(M) * M * (e1 x e2) = -M * N_local = N_world!
+							// So N_world = (C_w - A_w) x (B_w - A_w) directly!
+							local e1x: f32 = cx - ax; local e1y: f32 = cy - ay; local e1z: f32 = cz - az
+							local e2x: f32 = bx - ax; local e2y: f32 = by - ay; local e2z: f32 = bz - az
+							local nx: f32 = e1y * e2z - e1z * e2y
+							local ny: f32 = e1z * e2x - e1x * e2z
+							local nz: f32 = e1x * e2y - e1y * e2x
+
+							// Handle degenerate normal safely
+							if (nx * nx + ny * ny + nz * nz) < 0.0000000001 then
+								nx = 0.0; ny = 1.0; nz = 0.0
+							elseif two_s then
+								// Exact two-sided |dot(N, sun)| parity with raster3d.sun_light_twosided_q8!
+								if (nx * 0.45 + ny * 0.80 + nz * 0.395) < 0.0 then
+									nx = -nx; ny = -ny; nz = -nz
+								end
+							end
+
+							local fcol: u32 = col
+							if (mc.tint_rgb & 0x00FFFFFF) ~= 0 then
+								fcol = apply_tint_argb(fcol, mc.tint_rgb)
+							end
+
+							local idx: usize = sink.cursor as usize
+							sink.cursor += 3
+							local dst: *bfr.BfVertex = &sink.base[idx]
+							dst[0].px = ax; dst[0].py = ay; dst[0].pz = az; dst[0].pw = 1.0
+							dst[0].nx = nx; dst[0].ny = ny; dst[0].nz = nz; dst[0].u  = 0.0; dst[0].v = 0.0
+							bfr.bf_vertex_set_color(&dst[0], fcol, mc.pick_off)
+
+							dst[1].px = bx; dst[1].py = by; dst[1].pz = bz; dst[1].pw = 1.0
+							dst[1].nx = nx; dst[1].ny = ny; dst[1].nz = nz; dst[1].u  = 0.0; dst[1].v = 0.0
+							bfr.bf_vertex_set_color(&dst[1], fcol, mc.pick_off)
+
+							dst[2].px = cx; dst[2].py = cy; dst[2].pz = cz; dst[2].pw = 1.0
+							dst[2].nx = nx; dst[2].ny = ny; dst[2].nz = nz; dst[2].u  = 0.0; dst[2].v = 0.0
+							bfr.bf_vertex_set_color(&dst[2], fcol, mc.pick_off)
+						end
+					end
+				end
+			end
+			fi += 1
+		end
+	end
+
+	// Exact Cauchy-Schwarz L2 clip-space bounding-sphere frustum test (matches raster3d.model_outside_frustum)
+	function sphere_outside_frustum(cam: *const cam_mod.OrbitCamera, wx: f32, wy: f32, wz: f32, r_world: f32): bool
+		local mcx: f32 = cam.view_proj[0] * wx + cam.view_proj[4] * wy + cam.view_proj[8] * wz + cam.view_proj[12]
+		local mcy: f32 = cam.view_proj[1] * wx + cam.view_proj[5] * wy + cam.view_proj[9] * wz + cam.view_proj[13]
+		local mcz: f32 = cam.view_proj[2] * wx + cam.view_proj[6] * wy + cam.view_proj[10] * wz + cam.view_proj[14]
+		local mcw: f32 = cam.view_proj[3] * wx + cam.view_proj[7] * wy + cam.view_proj[11] * wz + cam.view_proj[15]
+		local r: f32 = r_world
+		if r < 1.5 then r = 1.5 end
+		r = r + 1.0
+		local sx: f32 = cam_mod.sqrt_f32(cam.view_proj[0] * cam.view_proj[0] + cam.view_proj[4] * cam.view_proj[4] + cam.view_proj[8] * cam.view_proj[8])
+		local sy: f32 = cam_mod.sqrt_f32(cam.view_proj[1] * cam.view_proj[1] + cam.view_proj[5] * cam.view_proj[5] + cam.view_proj[9] * cam.view_proj[9])
+		local sz: f32 = cam_mod.sqrt_f32(cam.view_proj[2] * cam.view_proj[2] + cam.view_proj[6] * cam.view_proj[6] + cam.view_proj[10] * cam.view_proj[10])
+		if mcw < -r or mcz < -(r * sz) then return true end
+		local rx: f32 = r * (sx + 1.0)
+		local ry: f32 = r * (sy + 1.0)
+		if mcx < -(mcw + rx) or mcx > (mcw + rx) then return true end
+		if mcy < -(mcw + ry) or mcy > (mcw + ry) then return true end
+		return false
+	end
+
+	export function bf_emit_rs578_model(r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, model: *const rs578.Rs578Model, xf: *const rast.RsModelXform, extra_flags: u32)
+		if (r as u64) == 0 or (cam as u64) == 0 or (model as u64) == 0 or (xf as u64) == 0 then
+			return
+		end
+		if not (xf.scale > 0.0001 and 1.0e6 >= xf.scale) then
+			return
+		end
+		local tdx: f32 = xf.wx - cam.target_x
+		local tdz: f32 = xf.wz - cam.target_z
+		if not ((tdx * tdx + tdz * tdz) <= 3600.0) then
+			return
+		end
+		local r_pad: f32 = xf.scale * 4.0
+		if xf._pad[2] ~= 0 then
+			r_pad = xf.scale * ((xf._pad[2] as f32) * 0.0625)
+		end
+		if sphere_outside_frustum(cam, xf.wx, xf.wy + 1.0, xf.wz, r_pad) then
+			return
+		end
+
+		local is_vfx: bool = (extra_flags & BF_MODEL_FLAG_VFX) ~= 0
+		local uflags: u32 = bfr.BF_UBO_FLAG_FOG
+		if (extra_flags & BF_MODEL_FLAG_NO_FOG) ~= 0 then uflags = 0 end
+
+		local wind_pk: u32 = extra_flags & 0xFFFF
+		local mc: ModelBakeCtx
+		local sink: VertSink
+
+		// Pass A: Opaque faces
+		setup_model_bake_ctx(xf, wind_pk, 0, 0, &mc)
+		sink.base = 0 as *bfr.BfVertex
+		sink.cursor = 0
+		sink.count_only = 1
+		sink_rs578_model_faces(&sink, model, &mc)
+		local op_verts: u32 = sink.cursor
+
+		if op_verts > 0 then
+			local ubo_slot: u32 = 0
+			local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+			if (u as u64) ~= 0 then
+				local pid: u32 = xf.pick_id
+				if is_vfx then pid = 0 end
+				bfr.bf_ubo_setup_world(u, cam, pid, uflags)
+				local first_v: u32 = 0
+				local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, op_verts, &first_v)
+				if (vb as u64) ~= 0 then
+					sink.base = vb
+					sink.cursor = 0
+					sink.count_only = 0
+					sink_rs578_model_faces(&sink, model, &mc)
+
+					local rec: bfr.BfDrawRec
+					smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+					rec.vb_va      = bfr.bf_dyn_vb_va(r)
+					rec.ubo_slot   = ubo_slot
+					rec.first_vert = first_v
+					rec.count      = op_verts
+					rec.pass_kind  = bfr.BF_PASS_OPAQUE
+					if is_vfx then rec.pass_kind = bfr.BF_PASS_VFX_OPAQUE end
+					rec.two_sided  = xf.two_sided
+					bfr.bf_push_draw(r, &rec)
+				end
+			end
+		end
+
+		// Pass B: Translucent faces (0 < alpha < 255)
+		setup_model_bake_ctx(xf, wind_pk, 0, 1, &mc)
+		sink.base = 0 as *bfr.BfVertex
+		sink.cursor = 0
+		sink.count_only = 1
+		sink_rs578_model_faces(&sink, model, &mc)
+		local tr_verts: u32 = sink.cursor
+
+		if tr_verts > 0 then
+			local ubo_slot: u32 = 0
+			local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+			if (u as u64) ~= 0 then
+				bfr.bf_ubo_setup_world(u, cam, 0, uflags)
+				local first_v: u32 = 0
+				local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, tr_verts, &first_v)
+				if (vb as u64) ~= 0 then
+					sink.base = vb
+					sink.cursor = 0
+					sink.count_only = 0
+					sink_rs578_model_faces(&sink, model, &mc)
+
+					local rec: bfr.BfDrawRec
+					smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+					rec.vb_va      = bfr.bf_dyn_vb_va(r)
+					rec.ubo_slot   = ubo_slot
+					rec.first_vert = first_v
+					rec.count      = tr_verts
+					rec.pass_kind  = bfr.BF_PASS_TRANS
+					rec.two_sided  = xf.two_sided
+					bfr.bf_push_draw(r, &rec)
+				end
+			end
+		end
+	end
+
+	// ---- 3. Procedural Terrain Emitter (drop-in for rast.render_terrain_visible & --headless-smoke) ----
+
+	export function bf_emit_terrain_procedural(r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, tick: u32)
+		if (r as u64) == 0 or (cam as u64) == 0 or (chunk as u64) == 0 then
+			return
+		end
+		local cx: i32 = cam.target_x as i32
+		local cz: i32 = cam.target_z as i32
+		local tx0: i32 = cx - TERRAIN_VIEW_RADIUS; if tx0 < 0 then tx0 = 0 end
+		local tz0: i32 = cz - TERRAIN_VIEW_RADIUS; if tz0 < 0 then tz0 = 0 end
+		local tx1: i32 = cx + TERRAIN_VIEW_RADIUS; if tx1 > 62 then tx1 = 62 end
+		local tz1: i32 = cz + TERRAIN_VIEW_RADIUS; if tz1 > 62 then tz1 = 62 end
+		if tx0 > tx1 or tz0 > tz1 then return end
+
+		local max_tiles: u32 = ((tx1 - tx0 + 1) as u32) * ((tz1 - tz0 + 1) as u32)
+		local ubo_slot: u32 = 0
+		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+		if (u as u64) == 0 then return end
+		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, bfr.BF_UBO_FLAG_FOG)
+
+		local first_v: u32 = 0
+		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, max_tiles * 6, &first_v)
+		if (vb as u64) == 0 then return end
+
+		local sink: VertSink
+		sink.base = vb
+		sink.cursor = 0
+		sink.count_only = 0
+
+		local p9: [9]f32
+		local n3: [3]f32
+		local rad_sq: i32 = TERRAIN_VIEW_RADIUS * TERRAIN_VIEW_RADIUS
+
+		local tz: i32 = tz0
+		while tz <= tz1 do
+			local dz: i32 = tz - cz
+			local dz2: i32 = dz * dz
+			local utz: u32 = tz as u32
+			local fz0: f32 = utz as f32
+			local fz1: f32 = (utz + 1) as f32
+			local tx: i32 = tx0
+			while tx <= tx1 do
+				local dx: i32 = tx - cx
+				if dx * dx + dz2 <= rad_sq then
+					local utx: u32 = tx as u32
+					local fx0: f32 = utx as f32
+					local fx1: f32 = (utx + 1) as f32
+					local h00: f32 = terr_mod.terrain_height_at(chunk, utx, utz)
+					local h10: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz)
+					local h01: f32 = terr_mod.terrain_height_at(chunk, utx, utz + 1)
+					local h11: f32 = terr_mod.terrain_height_at(chunk, utx + 1, utz + 1)
+
+					n3[0] = h00 - h10; n3[1] = 1.0; n3[2] = h00 - h01
+					local tile_idx: usize = ((utz as usize) << 6) | (utx as usize)
+					local base_col: u32 = terr_mod.terrain_tile_color(&chunk.tiles[tile_idx], tick)
+					local poff: u32 = ((utx << 6) | utz) << 12
+
+					p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+					p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+					p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+					sink_tri_swapped(&sink, &p9[0], &n3[0], base_col, poff)
+
+					p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+					p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+					p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+					sink_tri_swapped(&sink, &p9[0], &n3[0], base_col, poff)
+				end
+				tx += 1
+			end
+			tz += 1
+		end
+
+		if sink.cursor > 0 then
+			local rec: bfr.BfDrawRec
+			smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+			rec.vb_va      = bfr.bf_dyn_vb_va(r)
+			rec.ubo_slot   = ubo_slot
+			rec.first_vert = first_v
+			rec.count      = sink.cursor
+			rec.pass_kind  = bfr.BF_PASS_OPAQUE
+			rec.two_sided  = 0
+			bfr.bf_push_draw(r, &rec)
+		end
+	end
+
+	// ---- 4. Persistent Region Cache (Dry Terrain + Upper Floors + Static .rpak Scenery) ----
+
+	export function bf_region_cache_destroy(rc: *BfRegionCache)
+		if (rc as u64) == 0 then return end
+		if (rc.dev as u64) ~= 0 and rc.static_slab.size ~= 0 then
+			bf.free_slab(rc.dev, &rc.static_slab)
+		end
+		if (rc.buckets as u64) ~= 0 and rc.buckets_bytes ~= 0 then
+			vm.free(rc.buckets as *u8, rc.buckets_bytes)
+		end
+		if (rc.water_tiles as u64) ~= 0 and rc.water_bytes ~= 0 then
+			vm.free(rc.water_tiles as *u8, rc.water_bytes)
+		end
+		if (rc.dyn_locs as u64) ~= 0 and rc.dyn_locs_bytes ~= 0 then
+			vm.free(rc.dyn_locs as *u8, rc.dyn_locs_bytes)
+		end
+		smem.zero(rc as *u8, sizeof(BfRegionCache))
+	end
+
+	function compute_scenery_hash(sc: *const vpak_scene.VpakScene): u64
+		local h: u64 = 0xCBF29CE484222325
+		h = (h ^ (sc.region_id as u64)) * 0x100000001B3
+		h = (h ^ (sc.loc_count as u64)) * 0x100000001B3
+		h = (h ^ (sc.has_region as u64)) * 0x100000001B3
+		if sc.loc_toggled ~= (0 as *u8) then
+			local i: usize = 0
+			while i < sc.loc_count do
+				local b: u64 = sc.loc_toggled[i] as u64
+				if b ~= 0 then
+					h = (h ^ ((i as u64) ^ (b << 24))) * 0x100000001B3
+				end
+				i += 1
+			end
+		end
+		local d: usize = 0
+		while d < 64 do
+			if sc.dep_active[d] ~= 0 then
+				h = (h ^ ((sc.dep_loc_idx[d] as u64) | 0x80000000)) * 0x100000001B3
+			end
+			d += 1
+		end
+		return h
+	end
+
+	function push_bucket(rc: *BfRegionCache, b: *const BfStaticBucket): bool
+		if rc.bucket_count >= rc.bucket_cap then
+			local ncap: u32 = rc.bucket_cap * 2
+			if ncap < 64 then ncap = 64 end
+			local nb: usize = page_align((ncap as usize) * sizeof(BfStaticBucket))
+			local np: *BfStaticBucket = vm.alloc_rw(nb) as *BfStaticBucket
+			if (np as u64) == 0 then return false end
+			if rc.bucket_count > 0 and (rc.buckets as u64) ~= 0 then
+				smem.copy(np as *u8, rc.buckets as *const u8, (rc.bucket_count as usize) * sizeof(BfStaticBucket))
+			end
+			if (rc.buckets as u64) ~= 0 and rc.buckets_bytes ~= 0 then
+				vm.free(rc.buckets as *u8, rc.buckets_bytes)
+			end
+			rc.buckets       = np
+			rc.buckets_bytes = nb
+			rc.bucket_cap    = ncap
+		end
+		rc.buckets[rc.bucket_count as usize] = b[0]
+		rc.bucket_count += 1
+		return true
+	end
+
+	// Evaluates dry terrain tiles inside one 8x8 spatial cell [tx0..tx1) x [tz0..tz1) (64 cells total)
+	function bake_dry_terrain_cell(sink: *VertSink, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, blended: *const u32, cell_id: u32, rc: *BfRegionCache)
+		local has_bl: bool = (blended as u64) ~= 0
+		local cx_c: u32 = (cell_id & 7) << 3
+		local cz_c: u32 = ((cell_id >> 3) & 7) << 3
+		local tx_end: u32 = cx_c + 8; if tx_end > 63 then tx_end = 63 end
+		local tz_end: u32 = cz_c + 8; if tz_end > 63 then tz_end = 63 end
+
+		local q: QuadCorner4
+		local tc: TileEmitCtx
+		local p9: [9]f32
+		local n3: [3]f32
+		local wc: u32 = rc.water_count
+
+		local tz: u32 = cz_c
+		while tz < tz_end do
+			local z_row: usize = (tz as usize) << 6
+			local zp_row: usize = ((tz + 1) as usize) << 6
+			local zm: usize = 0
+			if tz > 0 then zm = (tz - 1) as usize end
+			local zm_row: usize = zm << 6
+			local fz0: f32 = tz as f32
+			local fz1: f32 = (tz + 1) as f32
+			local tx: u32 = cx_c
+			while tx < tx_end do
+				if is_tile_water(chunk, pal, tx, tz) then
+					if sink.count_only == 0 and (rc.water_tiles as u64) ~= 0 then
+						rc.water_tiles[wc as usize] = ((tz << 6) | tx) as u16
+					end
+					wc += 1
+				else
+					local ix0: usize = tx as usize
+					local ix1: usize = ix0 + 1
+					local xm: usize = 0
+					if tx > 0 then xm = ix0 - 1 end
+					local h_xm: i32 = chunk.tiles[z_row | xm].height_q8 as i32
+					local h_xp: i32 = chunk.tiles[z_row | ix1].height_q8 as i32
+					local h_zm: i32 = chunk.tiles[zm_row | ix0].height_q8 as i32
+					local h_zp: i32 = chunk.tiles[zp_row | ix0].height_q8 as i32
+					local nx: f32 = ((h_xm - h_xp) as f32) * 0.00390625
+					local nz: f32 = ((h_zm - h_zp) as f32) * 0.00390625
+
+					local tile_idx: usize = z_row | ix0
+					local ov: u8 = chunk.tiles[tile_idx].overlay_id
+					local shape: u8 = chunk.tiles[tile_idx].shape
+					local rot: u8 = chunk.tiles[tile_idx].rot & 3
+					local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
+					local poff: u32 = ((tx << 6) | tz) << 12
+
+					local h00: f32 = (chunk.tiles[tile_idx].height_q8 as f32) * 0.00390625
+					local h10: f32 = (chunk.tiles[z_row | ix1].height_q8 as f32) * 0.00390625
+					local h01: f32 = (chunk.tiles[zp_row | ix0].height_q8 as f32) * 0.00390625
+					local h11: f32 = (chunk.tiles[zp_row | ix1].height_q8 as f32) * 0.00390625
+					local fx0: f32 = tx as f32
+					local fx1: f32 = (tx + 1) as f32
+
+					if has_ov and shape >= 1 then
+						local ul_col: u32 = 0
+						if has_bl then ul_col = blended[tile_idx] end
+						if ul_col == 0 then ul_col = sample_underlay_3x3(chunk, pal, tx, tz) end
+						local ov_col: u32 = pal.overlay_rgb[ov as usize]
+						q.x[0] = fx0; q.y[0] = h00; q.z[0] = fz0
+						q.x[1] = fx0; q.y[1] = h01; q.z[1] = fz1
+						q.x[2] = fx1; q.y[2] = h11; q.z[2] = fz1
+						q.x[3] = fx1; q.y[3] = h10; q.z[3] = fz0
+						tc.nx = nx; tc.ny = 2.0; tc.nz = nz
+						tc.ul_col = ul_col; tc.ov_col = ov_col
+						tc.pick_off = poff; tc.shape = shape; tc.rot = rot
+						sink_shaped_tile(sink, &q, &tc)
+					else
+						local base_col: u32 = 0
+						if has_ov then
+							base_col = pal.overlay_rgb[ov as usize]
+						else
+							if has_bl then base_col = blended[tile_idx] end
+							if base_col == 0 then base_col = sample_underlay_3x3(chunk, pal, tx, tz) end
+						end
+						n3[0] = nx; n3[1] = 2.0; n3[2] = nz
+						p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+						p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+						p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+						sink_tri_swapped(sink, &p9[0], &n3[0], base_col, poff)
+						p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+						p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+						p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+						sink_tri_swapped(sink, &p9[0], &n3[0], base_col, poff)
+					end
+				end
+				tx += 1
+			end
+			tz += 1
+		end
+		rc.water_count = wc
+	end
+
+	// Bakes upper-floor slabs for a specific effective plane (0..3)
+	function bake_upper_floors_plane(sink: *VertSink, sc: *const vpak_scene.VpakScene, pal: *const rs578.Rs578Palette, target_eff_p: u32)
+		if sc.heights_raw == (0 as *i16) or sc.upper_tiles == (0 as *u32) or pal == (0 as *const rs578.Rs578Palette) or pal.loaded == 0 then
+			return
+		end
+		local heights: *const i16 = sc.heights_raw
+		local utiles: *const u32 = sc.upper_tiles
+		local q: QuadCorner4
+		local tc: TileEmitCtx
+		local p9: [9]f32
+		local n3: [3]f32
+
+		local pl: u32 = 1
+		while pl <= 3 do
+			local hbase: usize = (pl as usize) << 12
+			local ubase: usize = ((pl - 1) as usize) << 12
+			local tz: u32 = 0
+			while tz < 63 do
+				local z_row: usize = (tz as usize) << 6
+				local zp_row: usize = ((tz + 1) as usize) << 6
+				local fz0: f32 = tz as f32
+				local fz1: f32 = (tz + 1) as f32
+				local tx: u32 = 0
+				while tx < 63 do
+					local idx: usize = z_row | (tx as usize)
+					local packed: u32 = utiles[ubase | idx]
+					if packed ~= 0 then
+						local is_br: u32 = (packed >> 22) & 1
+						local eff_p: u32 = pl
+						if is_br ~= 0 then eff_p = pl - 1 end
+						if eff_p == target_eff_p then
+							local uul: usize = (packed & 0xFF) as usize
+							local uov: usize = ((packed >> 8) & 0xFF) as usize
+							local shape: u8 = ((packed >> 16) & 15) as u8
+							local rot: u8   = ((packed >> 20) & 3) as u8
+
+							local ul_base: u32 = 0
+							if uul > 0 and pal.underlay_rgb[uul] ~= 0 then
+								ul_base = 0xFF000000 | pal.underlay_rgb[uul]
+							end
+							local ov_base: u32 = 0
+							if uov > 0 and (pal.overlay_rgb[uov] >> 24) ~= 0 then
+								ov_base = pal.overlay_rgb[uov]
+							end
+
+							local draw_kind: u32 = 0
+							if uov == 0 then
+								if ul_base ~= 0 then draw_kind = 1 end
+							elseif shape == 0 then
+								if ov_base ~= 0 then draw_kind = 2 end
+							else
+								if ov_base ~= 0 or ul_base ~= 0 then draw_kind = 3 end
+							end
+
+							if draw_kind ~= 0 then
+								local h00: f32 = (heights[hbase | idx] as f32) * 0.00390625 + 0.004
+								local h10: f32 = (heights[hbase | (z_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
+								local h01: f32 = (heights[hbase | (zp_row | (tx as usize))] as f32) * 0.00390625 + 0.004
+								local h11: f32 = (heights[hbase | (zp_row | ((tx + 1) as usize))] as f32) * 0.00390625 + 0.004
+								local fx0: f32 = tx as f32
+								local fx1: f32 = (tx + 1) as f32
+								local poff: u32 = ((tx << 6) | tz) << 12
+								local nx_t: f32 = h00 - h10
+								local nz_t: f32 = h00 - h01
+
+								if draw_kind == 3 then
+									q.x[0] = fx0; q.y[0] = h00; q.z[0] = fz0
+									q.x[1] = fx0; q.y[1] = h01; q.z[1] = fz1
+									q.x[2] = fx1; q.y[2] = h11; q.z[2] = fz1
+									q.x[3] = fx1; q.y[3] = h10; q.z[3] = fz0
+									tc.nx = nx_t; tc.ny = 1.0; tc.nz = nz_t
+									tc.ul_col = ul_base; tc.ov_col = ov_base
+									tc.pick_off = poff; tc.shape = shape; tc.rot = rot
+									sink_shaped_tile(sink, &q, &tc)
+								else
+									local bc: u32 = ov_base
+									if draw_kind == 1 then bc = ul_base end
+									n3[0] = nx_t; n3[1] = 1.0; n3[2] = nz_t
+									p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+									p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+									p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+									sink_tri_swapped(sink, &p9[0], &n3[0], bc, poff)
+									p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+									p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+									p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+									sink_tri_swapped(sink, &p9[0], &n3[0], bc, poff)
+								end
+							end
+						end
+					end
+					tx += 1
+				end
+				tz += 1
+			end
+			pl += 1
+		end
+	end
+
+	// Resolves placement transform matching vpak_scene_render_anim bit-for-bit
+	function resolve_loc_xf(sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, i: usize, out_xf: *rast.RsModelXform, out_meta: *u32): bool
+		local packed_m: u32 = sc.loc_model_idx[i]
+		if packed_m == 0xFFFFFFFF then return false end
+		local mi: usize = (packed_m & 0xFFFFFF) as usize
+		if mi >= sc.model_count then return false end
+
+		local loc: *const vpak.VpakLocPlacement = &sc.locs[i]
+		local pl: u32 = loc.plane as u32
+		if pl > 3 then return false end
+		local fl: u8 = loc.flags
+		local rot: u32 = (fl & 3) as u32
+		local ltype: u32 = ((fl >> 2) & 31) as u32
+
+		local eff_pl: u32 = pl
+		local force_p0: u32 = 0
+		if sc.flags_raw ~= (0 as *u8) then
+			local bfi: usize = (1 << 12) | (((loc.y as usize) & 63) << 6) | ((loc.x as usize) & 63)
+			local bfl: u8 = sc.flags_raw[bfi]
+			if pl > 0 and (bfl & 2) ~= 0 then eff_pl = pl - 1 end
+			if pl == 1 and (bfl & 8) ~= 0 then force_p0 = 1 end
+		end
+		local is_roof: u32 = 0
+		if ltype >= 12 and ltype <= 21 then is_roof = 1 end
+
+		local eff_sx: u32 = (packed_m >> 24) & 0xF
+		local eff_sy: u32 = (packed_m >> 28) & 0xF
+		local wx: f32 = (loc.x as f32) + (eff_sx as f32) * 0.5
+		local wz: f32 = (loc.y as f32) + (eff_sy as f32) * 0.5
+
+		out_xf.wx = wx
+		out_xf.wz = wz
+		out_xf.tint_rgb = 0
+		out_xf._pad[0] = 0; out_xf._pad[1] = 0; out_xf._pad[2] = 0
+
+		local aux: u32 = 0
+		if sc.loc_wy ~= (0 as *f32) and sc.loc_aux ~= (0 as *u32) then
+			out_xf.wy = sc.loc_wy[i]
+			aux = sc.loc_aux[i]
+			out_xf._pad[0] = (aux & 0xFF) as u8
+			out_xf._pad[1] = ((aux >> 8) & 0xFF) as u8
+		else
+			out_xf.wy = rast.terrain_surface_height(chunk, wx, wz) + (pl as f32) * 1.875
+		end
+
+		out_xf.scale = 1.0
+		if ltype == 5 then
+			if rot == 0 then out_xf.wx += 0.022
+			elseif rot == 1 then out_xf.wz -= 0.022
+			elseif rot == 2 then out_xf.wx -= 0.022
+			else out_xf.wz += 0.022 end
+		elseif ltype == 1 then
+			out_xf.scale = 1.003
+		elseif ltype == 22 then
+			if pl >= 1 then out_xf.wy += 0.012 else out_xf.wy += 0.008 end
+		end
+
+		local yaw: f32 = (rot as f32) * 1.57079632
+		if ltype == 11 then yaw += 0.78539816 end
+		out_xf.yaw_rad = yaw
+
+		if ltype == 0 or ltype == 2 or ltype == 3 or ltype == 9 then
+			out_xf.two_sided = 1
+		else
+			out_xf.two_sided = 0
+		end
+		if i < 0x1FFFF then
+			out_xf.pick_id = rast.pick_pack(terr_mod.PICK_LOC, (i + 1) as u32, 1)
+		else
+			out_xf.pick_id = rast.pick_pack(terr_mod.PICK_LOC, loc.obj_id, 0)
+		end
+
+		// Pack metadata: [0..1]=eff_pl, [2]=is_roof, [3]=force_p0, [4]=is_dynamic (skeletal anim only!), [5]=is_wind
+		local is_dyn: u32 = 0
+		local is_wind: u32 = 0
+		local anim_slot: u32 = (aux >> 20) & 0xFFF
+		if anim_slot > 0 then
+			is_dyn = 1
+		elseif ((aux >> 16) & 1) ~= 0 then
+			is_wind = 1
+		end
+		out_meta[0] = (eff_pl & 3) | (is_roof << 2) | (force_p0 << 3) | (is_dyn << 4) | (is_wind << 5)
+		return true
+	end
+
+	function cell_id_from_xz(wx: f32, wz: f32): u32
+		local cx: i32 = (wx as i32) >> 3
+		local cz: i32 = (wz as i32) >> 3
+		if cx < 0 then cx = 0 elseif cx > 7 then cx = 7 end
+		if cz < 0 then cz = 0 elseif cz > 7 then cz = 7 end
+		return ((cz as u32) << 3) | (cx as u32)
+	end
+
+	// Counts opaque & translucent vertices for a single RS578 model in O(fc)
+	function count_model_op_tr(model: *const rs578.Rs578Model, out_op: *u32, out_tr: *u32)
+		local vc: u32 = model.vert_count as u32
+		local fc: u32 = model.face_count as u32
+		if vc == 0 or fc == 0 or vc > rs578.RS578_MAX_VERTS or fc > rs578.RS578_MAX_FACES then
+			out_op[0] = 0; out_tr[0] = 0
+			return
+		end
+		local op: u32 = 0
+		local tr: u32 = 0
+		local fi: u32 = 0
+		while fi < fc do
+			local a8: u32 = model.face_rgb[fi as usize] >> 24
+			if a8 ~= 0 then
+				local ia: u32 = model.fa[fi as usize] as u32
+				local ib: u32 = model.fb[fi as usize] as u32
+				local ic: u32 = model.fc[fi as usize] as u32
+				if ia < vc and ib < vc and ic < vc then
+					if a8 < 255 then tr += 3 else op += 3 end
+				end
+			end
+			fi += 1
+		end
+		out_op[0] = op
+		out_tr[0] = tr
+	end
+
+	// Computes exact tight bounding sphere (cx, cy, cz, radius) from a baked vertex range
+	function compute_bucket_bounds(verts: *const bfr.BfVertex, first: u32, count: u32, b: *BfStaticBucket)
+		if count == 0 then return end
+		local v0: *const bfr.BfVertex = &verts[first as usize]
+		local minx: f32 = v0.px; local maxx: f32 = v0.px
+		local miny: f32 = v0.py; local maxy: f32 = v0.py
+		local minz: f32 = v0.pz; local maxz: f32 = v0.pz
+		local i: u32 = 1
+		while i < count do
+			local v: *const bfr.BfVertex = &verts[(first + i) as usize]
+			if v.px < minx then minx = v.px elseif v.px > maxx then maxx = v.px end
+			if v.py < miny then miny = v.py elseif v.py > maxy then maxy = v.py end
+			if v.pz < minz then minz = v.pz elseif v.pz > maxz then maxz = v.pz end
+			i += 1
+		end
+		b.cx = (minx + maxx) * 0.5
+		b.cy = (miny + maxy) * 0.5
+		b.cz = (minz + maxz) * 0.5
+		local dx: f32 = (maxx - minx) * 0.5
+		local dy: f32 = (maxy - miny) * 0.5
+		local dz: f32 = (maxz - minz) * 0.5
+		b.radius = cam_mod.sqrt_f32(dx * dx + dy * dy + dz * dz) + 0.5
+	end
+
+	// O(N) single-pass 8x8 spatial-cell region baker + tight AABB bounds + CPU RAM staging burst upload!
+	function build_region_cache(rc: *BfRegionCache, r: *bfr.BfRenderer, sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette): bool
+		bf_region_cache_destroy(rc)
+		rc.dev = &r.dev
+
+		// Step 1A: Count dry terrain per 8x8 spatial cell (64 cells) & total water tiles
+		rc.water_count = 0
+		local cell_dry_v: [64]u32
+		local sink: VertSink
+		sink.base = 0 as *bfr.BfVertex
+		sink.cursor = 0
+		sink.count_only = 1
+
+		local blended: *const u32 = vpak_scene.vpak_scene_blended_underlay(sc)
+		local cid: u32 = 0
+		while cid < 64 do
+			local s0: u32 = sink.cursor
+			bake_dry_terrain_cell(&sink, chunk, pal, blended, cid, rc)
+			cell_dry_v[cid as usize] = sink.cursor - s0
+			cid += 1
+		end
+
+		if rc.water_count > 0 then
+			local wb: usize = page_align((rc.water_count as usize) * 2)
+			rc.water_tiles = vm.alloc_rw(wb) as *u16
+			if (rc.water_tiles as u64) == 0 then return false end
+			rc.water_bytes = wb
+		end
+
+		// Step 1B: Count upper floors per effective plane 0..3
+		local uf_verts: [4]u32
+		local ep: u32 = 0
+		while ep < 4 do
+			local s0: u32 = sink.cursor
+			bake_upper_floors_plane(&sink, sc, pal, ep)
+			uf_verts[ep as usize] = sink.cursor - s0
+			ep += 1
+		end
+
+		// Step 1C: O(N) single-pass static+wind scenery bucket counting + skeletal-anim dynamic loc collection
+		// Bucket table per 4095-loc chunk: 64 cells x 128 state keys (bit6 = is_wind) = 8192 slots (32 KiB)
+		local num_chunks: u32 = 0
+		if sc.loc_count > 0 then
+			num_chunks = (((sc.loc_count - 1) / (LOC_PICK_CHUNK_SIZE as usize)) + 1) as u32
+		end
+		local total_slots: usize = (num_chunks as usize) * 8192
+		local slot_counts_b: usize = 0
+		local slot_counts: *u32 = 0 as *u32
+		local slot_offsets: *u32 = 0 as *u32
+		if total_slots > 0 then
+			slot_counts_b = page_align(total_slots * 4)
+			slot_counts   = vm.alloc_rw(slot_counts_b) as *u32
+			slot_offsets  = vm.alloc_rw(slot_counts_b) as *u32
+			if (slot_counts as u64) == 0 or (slot_offsets as u64) == 0 then
+				if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
+				if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+				bf_region_cache_destroy(rc)
+				return false
+			end
+			smem.zero(slot_counts as *u8, slot_counts_b)
+			smem.zero(slot_offsets as *u8, slot_counts_b)
+		end
+
+		// Precompute per-model (op_verts, tr_verts) once in O(model_count)
+		local mop_b: usize = 0
+		local mop: *u32 = 0 as *u32
+		local mtr: *u32 = 0 as *u32
+		if sc.model_count > 0 then
+			mop_b = page_align(sc.model_count * 4)
+			mop = vm.alloc_rw(mop_b) as *u32
+			mtr = vm.alloc_rw(mop_b) as *u32
+			if (mop as u64) == 0 or (mtr as u64) == 0 then
+				if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+				if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
+				if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
+				if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+				bf_region_cache_destroy(rc)
+				return false
+			end
+			local mi: usize = 0
+			while mi < sc.model_count do
+				count_model_op_tr(&sc.models[mi], &mop[mi], &mtr[mi])
+				mi += 1
+			end
+		end
+
+		// Single O(N) scan over all placements! (Wind trees stay static in GPU/CPU slab with shader-matrix sway!)
+		local dyn_cnt: u32 = 0
+		local xf: rast.RsModelXform
+		local meta: u32 = 0
+		local li: usize = 0
+		while li < sc.loc_count do
+			if resolve_loc_xf(sc, chunk, li, &xf, &meta) then
+				if ((meta >> 4) & 1) ~= 0 then
+					dyn_cnt += 1
+				else
+					local mi: usize = (sc.loc_model_idx[li] & 0xFFFFFF) as usize
+					local ch_i: usize = li / (LOC_PICK_CHUNK_SIZE as usize)
+					local cell_i: u32 = cell_id_from_xz(xf.wx, xf.wz)
+					local wind_b: u32 = ((meta >> 5) & 1) << 6
+					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b
+					local slot_base: usize = (ch_i * 8192) + ((cell_i as usize) * 128)
+					local op_v: u32 = mop[mi]
+					local tr_v: u32 = mtr[mi]
+					if op_v > 0 then
+						slot_counts[slot_base + (base_key as usize)] += op_v
+					end
+					if tr_v > 0 then
+						slot_counts[slot_base + ((base_key | 32) as usize)] += tr_v
+					end
+				end
+			end
+			li += 1
+		end
+
+		if dyn_cnt > 0 then
+			local db: usize = page_align((dyn_cnt as usize) * 4)
+			rc.dyn_locs = vm.alloc_rw(db) as *u32
+			if (rc.dyn_locs as u64) ~= 0 then
+				rc.dyn_locs_bytes = db
+				rc.dyn_loc_count  = dyn_cnt
+				local dw: usize = 0
+				li = 0
+				while li < sc.loc_count do
+					if resolve_loc_xf(sc, chunk, li, &xf, &meta) then
+						if ((meta >> 4) & 1) ~= 0 then
+							rc.dyn_locs[dw] = li as u32
+							dw += 1
+						end
+					end
+					li += 1
+				end
+			end
+		end
+
+		// Compute exact prefix sums for all non-empty static scenery buckets
+		local scenery_base: u32 = sink.cursor
+		local cur_v: u32 = scenery_base
+		local si: usize = 0
+		while si < total_slots do
+			local cnt: u32 = slot_counts[si]
+			if cnt > 0 then
+				slot_offsets[si] = cur_v
+				local ch_i: u32 = (si / 8192) as u32
+				local rem: u32  = (si % 8192) as u32
+				local cell_i: u32 = rem >> 7
+				local key: u32 = rem & 127
+				local b: BfStaticBucket
+				b.first_vert = cur_v
+				b.vert_count = cnt
+				b.pick_base  = (terr_mod.PICK_LOC << 29) | ((ch_i * LOC_PICK_CHUNK_SIZE) << 12)
+				b.cx         = (((cell_i & 7) << 3) as f32) + 4.0
+				b.cy         = ((key & 3) as f32) * 2.0 + 1.5
+				b.cz         = ((((cell_i >> 3) & 7) << 3) as f32) + 4.0
+				b.radius     = 8.0
+				b.eff_plane  = (key & 3) as u8
+				b.is_roof    = ((key >> 2) & 1) as u8
+				b.force_p0   = ((key >> 3) & 1) as u8
+				b.two_sided  = ((key >> 4) & 1) as u8
+				b.pass_kind  = bfr.BF_PASS_OPAQUE
+				if ((key >> 5) & 1) ~= 0 then
+					b.pass_kind = bfr.BF_PASS_TRANS
+					b.pick_base = 0
+				end
+				b.prelit   = 0
+				b.is_upper = 0
+				b.is_wind  = ((key >> 6) & 1) as u8
+				push_bucket(rc, &b)
+				cur_v += cnt
+			end
+			si += 1
+		end
+		local scenery_bucket_cnt: u32 = rc.bucket_count
+
+		local total_verts: u32 = cur_v
+		if total_verts == 0 then total_verts = 3 end
+		local slab_bytes: u64 = (total_verts as u64) * (bfr.BF_VERTEX_STRIDE as u64)
+		local stage_bytes: usize = page_align(slab_bytes as usize)
+		local stage_mem: *u8 = vm.alloc_rw(stage_bytes)
+		if (stage_mem as u64) == 0 then
+			if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
+			if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
+			if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+			bf_region_cache_destroy(rc)
+			return false
+		end
+
+		// Allocate GPU static slab
+		if bf.alloc_slab(&r.dev, slab_bytes, bt.MEM_GPU | bt.MEM_UPLOAD, &rc.static_slab) ~= bt.OK then
+			vm.free(stage_mem, stage_bytes)
+			if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+			if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
+			if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
+			if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+			bf_region_cache_destroy(rc)
+			return false
+		end
+
+		// Pass 2: Emit all vertices into fast CPU RAM staging buffer (zero WC stalls!)
+		local stage_v: *bfr.BfVertex = stage_mem as *bfr.BfVertex
+		sink.base = stage_v
+		sink.cursor = 0
+		sink.count_only = 0
+
+		// 2A. Dry terrain (64 spatial cells with tight AABB bounds)
+		rc.water_count = 0
+		cid = 0
+		while cid < 64 do
+			local c_first: u32 = sink.cursor
+			bake_dry_terrain_cell(&sink, chunk, pal, blended, cid, rc)
+			if cell_dry_v[cid as usize] > 0 then
+				local b: BfStaticBucket
+				b.first_vert = c_first
+				b.vert_count = cell_dry_v[cid as usize]
+				b.pick_base  = terr_mod.PICK_TILE << 29
+				b.eff_plane  = 0xFF
+				b.is_roof    = 0
+				b.force_p0   = 1
+				b.two_sided  = 0
+				b.pass_kind  = bfr.BF_PASS_OPAQUE
+				b.prelit     = 0
+				b.is_upper   = 0
+				b.is_wind    = 0
+				compute_bucket_bounds(stage_v, c_first, b.vert_count, &b)
+				push_bucket(rc, &b)
+			end
+			cid += 1
+		end
+
+		// 2B. Upper floors per effective plane 0..3
+		ep = 0
+		while ep < 4 do
+			local uf_first: u32 = sink.cursor
+			bake_upper_floors_plane(&sink, sc, pal, ep)
+			if uf_verts[ep as usize] > 0 then
+				local b: BfStaticBucket
+				b.first_vert = uf_first
+				b.vert_count = uf_verts[ep as usize]
+				b.pick_base  = terr_mod.PICK_TILE << 29
+				b.eff_plane  = ep as u8
+				b.is_roof    = 0
+				b.force_p0   = 0
+				b.two_sided  = 1
+				b.pass_kind  = bfr.BF_PASS_OPAQUE
+				b.prelit     = 0
+				b.is_upper   = 1
+				b.is_wind    = 0
+				compute_bucket_bounds(stage_v, uf_first, b.vert_count, &b)
+				push_bucket(rc, &b)
+			end
+			ep += 1
+		end
+
+		// 2C. Single O(N) scatter of all static+wind scenery placements into their bucket slices!
+		local mc: ModelBakeCtx
+		li = 0
+		while li < sc.loc_count do
+			if resolve_loc_xf(sc, chunk, li, &xf, &meta) then
+				if ((meta >> 4) & 1) == 0 then
+					local mi: usize = (sc.loc_model_idx[li] & 0xFFFFFF) as usize
+					local ch_i: usize = li / (LOC_PICK_CHUNK_SIZE as usize)
+					local ch_start: usize = ch_i * (LOC_PICK_CHUNK_SIZE as usize)
+					local cell_i: u32 = cell_id_from_xz(xf.wx, xf.wz)
+					local wind_b: u32 = ((meta >> 5) & 1) << 6
+					local base_key: u32 = (meta & 15) | ((xf.two_sided as u32) << 4) | wind_b
+					local slot_base: usize = (ch_i * 8192) + ((cell_i as usize) * 128)
+					if mop[mi] > 0 then
+						local slot_i: usize = slot_base + (base_key as usize)
+						local poff: u32 = ((((li - ch_start) + 1) as u32) << 12) | 1
+						sink.cursor = slot_offsets[slot_i]
+						setup_model_bake_ctx(&xf, 0, poff, 0, &mc)
+						sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
+						slot_offsets[slot_i] = sink.cursor
+					end
+					if mtr[mi] > 0 then
+						local slot_i: usize = slot_base + ((base_key | 32) as usize)
+						sink.cursor = slot_offsets[slot_i]
+						setup_model_bake_ctx(&xf, 0, 0, 1, &mc)
+						sink_rs578_model_faces(&sink, &sc.models[mi], &mc)
+						slot_offsets[slot_i] = sink.cursor
+					end
+				end
+			end
+			li += 1
+		end
+
+		// Compute exact tight AABB bounding spheres for all scenery buckets
+		local bi_b: u32 = 0
+		while bi_b < scenery_bucket_cnt do
+			local b: *BfStaticBucket = &rc.buckets[bi_b as usize]
+			compute_bucket_bounds(stage_v, b.first_vert, b.vert_count, b)
+			bi_b += 1
+		end
+
+		// Single sequential burst copy from CPU RAM staging -> GPU static_slab!
+		smem.copy(rc.static_slab.cpu_va as *u8, stage_mem as *const u8, slab_bytes as usize)
+
+		vm.free(stage_mem, stage_bytes)
+		if (mop as u64) ~= 0 then vm.free(mop as *u8, mop_b) end
+		if (mtr as u64) ~= 0 then vm.free(mtr as *u8, mop_b) end
+		if (slot_counts as u64) ~= 0 then vm.free(slot_counts as *u8, slot_counts_b) end
+		if (slot_offsets as u64) ~= 0 then vm.free(slot_offsets as *u8, slot_counts_b) end
+
+		rc.built_region_id = sc.region_id
+		rc.scenery_hash    = compute_scenery_hash(sc)
+		rc.built           = 1
+		return true
+	end
+
+	function check_under_roof(sc: *const vpak_scene.VpakScene, cam: *const cam_mod.OrbitCamera, cx: f32, cz: f32, active_plane: u32): bool
+		if sc.flags_raw == (0 as *u8) then return false end
+		local p_pl: usize = (active_plane & 3) as usize
+		local ix: i32 = cx as i32; if ix < 0 then ix = 0 elseif ix > 63 then ix = 63 end
+		local iz: i32 = cz as i32; if iz < 0 then iz = 0 elseif iz > 63 then iz = 63 end
+		if (sc.flags_raw[(p_pl << 12) | ((iz as usize) << 6) | (ix as usize)] & 4) ~= 0 then
+			return true
+		end
+		if sc.heights_raw ~= (0 as *i16) then
+			local ex: i32 = cam.eye_x as i32; if ex < 0 then ex = 0 elseif ex > 63 then ex = 63 end
+			local ez: i32 = cam.eye_z as i32; if ez < 0 then ez = 0 elseif ez > 63 then ez = 63 end
+			local eidx: usize = ((ez as usize) << 6) | (ex as usize)
+			local eg_y: f32 = (sc.heights_raw[(p_pl << 12) | eidx] as f32) * 0.00390625
+			if (cam.eye_y - eg_y) < 6.25 and (sc.flags_raw[(p_pl << 12) | eidx] & 4) ~= 0 then
+				return true
+			end
+		end
+		return false
+	end
+
+	// Emits ONLY the cached animated water tiles dynamically (usually ~200 tiles, < 0.1 ms)
+	function emit_dynamic_water(rc: *const BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, anim_ms: u32)
+		if rc.water_count == 0 or (rc.water_tiles as u64) == 0 then return end
+
+		local ubo_slot: u32 = 0
+		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+		if (u as u64) == 0 then return end
+		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, bfr.BF_UBO_FLAG_FOG)
+
+		local first_v: u32 = 0
+		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, rc.water_count * 6, &first_v)
+		if (vb as u64) == 0 then return end
+
+		local sink: VertSink
+		sink.base = vb
+		sink.cursor = 0
+		sink.count_only = 0
+
+		local wave_phase: f32 = ((anim_ms % 6283) as f32) * 0.001
+		local p9: [9]f32
+		local n3: [3]f32
+		n3[0] = 0.0; n3[1] = 1.0; n3[2] = 0.0
+
+		local wi: u32 = 0
+		while wi < rc.water_count do
+			local pk: u32 = rc.water_tiles[wi as usize] as u32
+			local tx: u32 = pk & 63
+			local tz: u32 = (pk >> 6) & 63
+			local idx00: usize = ((tz as usize) << 6) | (tx as usize)
+			local idx10: usize = ((tz as usize) << 6) | ((tx + 1) as usize)
+			local idx01: usize = (((tz + 1) as usize) << 6) | (tx as usize)
+			local idx11: usize = (((tz + 1) as usize) << 6) | ((tx + 1) as usize)
+
+			local fx0: f32 = tx as f32; local fx1: f32 = (tx + 1) as f32
+			local fz0: f32 = tz as f32; local fz1: f32 = (tz + 1) as f32
+
+			local h00: f32 = (chunk.tiles[idx00].height_q8 as f32) * 0.00390625
+			local h10: f32 = (chunk.tiles[idx10].height_q8 as f32) * 0.00390625
+			local h01: f32 = (chunk.tiles[idx01].height_q8 as f32) * 0.00390625
+			local h11: f32 = (chunk.tiles[idx11].height_q8 as f32) * 0.00390625
+
+			if is_vertex_interior_water(chunk, pal, tx, tz) then
+				h00 += 0.036 * cam_mod.sin_f32(wave_phase + fx0 * 0.85 + fz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx0 * 0.55 + fz0 * 0.95)
+			end
+			if is_vertex_interior_water(chunk, pal, tx + 1, tz) then
+				h10 += 0.036 * cam_mod.sin_f32(wave_phase + fx1 * 0.85 + fz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx1 * 0.55 + fz0 * 0.95)
+			end
+			if is_vertex_interior_water(chunk, pal, tx, tz + 1) then
+				h01 += 0.036 * cam_mod.sin_f32(wave_phase + fx0 * 0.85 + fz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx0 * 0.55 + fz1 * 0.95)
+			end
+			if is_vertex_interior_water(chunk, pal, tx + 1, tz + 1) then
+				h11 += 0.036 * cam_mod.sin_f32(wave_phase + fx1 * 0.85 + fz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - fx1 * 0.55 + fz1 * 0.95)
+			end
+
+			local ov: u8 = chunk.tiles[idx00].overlay_id
+			local base_col: u32 = 0xFF2872A8
+			if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
+				base_col = pal.overlay_rgb[ov as usize]
+			end
+			local wcol: u32 = apply_water_fx(chunk, pal, tx, tz, base_col, wave_phase)
+			local poff: u32 = ((tx << 6) | tz) << 12
+
+			p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+			p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+			p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+			sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+			p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+			p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+			p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+			sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+			wi += 1
+		end
+
+		if sink.cursor > 0 then
+			local rec: bfr.BfDrawRec
+			smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+			rec.vb_va      = bfr.bf_dyn_vb_va(r)
+			rec.ubo_slot   = ubo_slot
+			rec.first_vert = first_v
+			rec.count      = sink.cursor
+			rec.pass_kind  = bfr.BF_PASS_OPAQUE
+			rec.two_sided  = 0
+			bfr.bf_push_draw(r, &rec)
+		end
+	end
+
+	// Main entry point: renders cached dry terrain + upper floors + static scenery + dynamic water + dynamic scenery!
+	export function bf_region_cache_render(rc: *BfRegionCache, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc)
+		if (rc as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 then
+			return
+		end
+		local sc: *vpak_scene.VpakScene = desc.sc
+		local chunk: *const terr_mod.TerrainChunk = desc.chunk
+		local pal: *const rs578.Rs578Palette = desc.pal
+		if (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
+			return
+		end
+
+		// Rebuild static cache automatically on first frame, region stream change, or door/tree toggle!
+		local cur_hash: u64 = compute_scenery_hash(sc)
+		if rc.built == 0 or rc.built_region_id ~= sc.region_id or rc.scenery_hash ~= cur_hash or (rc.dev as u64) ~= (&r.dev as u64) then
+			if not build_region_cache(rc, r, sc, chunk, pal) then
+				return
+			end
+		end
+
+		local active_plane: u32 = (desc.plane_and_ms & 3) as u32
+		local anim_ms: u32 = ((desc.plane_and_ms >> 32) & 0xFFFFFFFF) as u32
+		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local under_roof: bool = check_under_roof(sc, cam, cx, cz, active_plane)
+
+		// 1. Submit all visible static+wind buckets (tight 8x8 spatial-cell frustum + distance cull!)
+		local static_va: u64 = rc.static_slab.gpu_va
+		local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
+		local bi: u32 = 0
+		while bi < rc.bucket_count do
+			local b: *const BfStaticBucket = &rc.buckets[bi as usize]
+			local vis: bool = true
+			if b.eff_plane ~= 0xFF then
+				if under_roof and b.force_p0 == 0 then
+					if (b.eff_plane as u32) > active_plane or b.is_roof ~= 0 then
+						vis = false
+					end
+				end
+			end
+			if vis and b.vert_count > 0 then
+				local bdx: f32 = b.cx - cx
+				local bdz: f32 = b.cz - cz
+				local max_r: f32 = 60.0 + b.radius
+				if (bdx * bdx + bdz * bdz) <= (max_r * max_r) and not sphere_outside_frustum(cam, b.cx, b.cy, b.cz, b.radius) then
+					local pbase: u32 = b.pick_base
+					if b.is_upper ~= 0 and (b.eff_plane as u32) ~= active_plane then
+						pbase = 0
+					end
+					local ubo_slot: u32 = 0
+					local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
+					if (u as u64) ~= 0 then
+						local uflags: u32 = bfr.BF_UBO_FLAG_FOG
+						if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
+						bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
+						if b.is_wind ~= 0 then
+							// Zero-CPU-vertex canopy wind sway: apply ShearY(wx_sh, wz_sh) directly in MVP!
+							local wx_sh: f32 = cam_mod.sin_f32(wphase + b.cx * 0.37 + b.cz * 0.53) * 0.028
+							local wz_sh: f32 = cam_mod.cos_f32(wphase * 2.0 + b.cx * 0.51 - b.cz * 0.33) * 0.020
+							local y0: f32 = b.cy - 1.5
+							local r_i: usize = 0
+							while r_i < 4 do
+								local m0: f32 = u.mvp[r_i * 4 + 0]
+								local m2: f32 = u.mvp[r_i * 4 + 2]
+								local sh: f32 = m0 * wx_sh + m2 * wz_sh
+								u.mvp[r_i * 4 + 1] += sh
+								u.mvp[r_i * 4 + 3] -= sh * y0
+								r_i += 1
+							end
+						end
+						local rec: bfr.BfDrawRec
+						smem.zero(&rec as *u8, sizeof(bfr.BfDrawRec))
+						rec.vb_va      = static_va
+						rec.ubo_slot   = ubo_slot
+						rec.first_vert = b.first_vert
+						rec.count      = b.vert_count
+						rec.pass_kind  = b.pass_kind
+						rec.two_sided  = b.two_sided
+						bfr.bf_push_draw(r, &rec)
+					end
+				end
+			end
+			bi += 1
+		end
+
+		// 2. Emit dynamic animated water tiles
+		emit_dynamic_water(rc, r, cam, chunk, pal, anim_ms)
+
+		// 3. Evaluate unique animated scenery models once per frame & draw dynamic locs (wind trees + animated windmills/flags)
+		if sc.scenery_anim_count > 0 and sc.scenery_anims ~= (0 as *vpak_scene.SceneryAnimSlot) and sc.scenery_posed ~= (0 as *rs578.Rs578Model) and sc.skel_pose_buf ~= (0 as *i32) then
+			local pbase_i: u64 = sc.skel_pose_buf as u64
+			local sctx: skel.SkelEvalCtx
+			smem.zero(&sctx as *u8, sizeof(skel.SkelEvalCtx))
+			sctx.pose0 = pbase_i as *i32
+			sctx.pose1 = (pbase_i + 12288) as *i32
+			local si: usize = 0
+			while si < sc.scenery_anim_count do
+				local slot: *const vpak_scene.SceneryAnimSlot = &sc.scenery_anims[si]
+				local smi: usize = slot.model_idx as usize
+				if smi < sc.model_count and slot.base.loaded ~= 0 and slot.anim.loaded ~= 0 then
+					sctx.base = &slot.base
+					sctx.anim = &slot.anim
+					sctx.rest = &sc.models[smi]
+					sctx.csr  = &slot.csr
+					sctx.dst  = &sc.scenery_posed[si]
+					local _ = skel.skel_sample_pose(&sctx, anim_ms)
+				end
+				si += 1
+			end
+		end
+
+		if rc.dyn_loc_count > 0 and (rc.dyn_locs as u64) ~= 0 then
+			local wphase: f32 = ((anim_ms % 6283) as f32) * 0.001
+			local xf: rast.RsModelXform
+			local meta: u32 = 0
+			local di: u32 = 0
+			while di < rc.dyn_loc_count do
+				local li: usize = rc.dyn_locs[di as usize] as usize
+				if li < sc.loc_count and resolve_loc_xf(sc, chunk, li, &xf, &meta) then
+					local vis: bool = true
+					if under_roof and ((meta >> 3) & 1) == 0 then
+						if (meta & 3) > active_plane or ((meta >> 2) & 1) ~= 0 then
+							vis = false
+						end
+					end
+					if vis then
+						local mi: usize = (sc.loc_model_idx[li] & 0xFFFFFF) as usize
+						local aux: u32 = 0
+						if sc.loc_aux ~= (0 as *u32) then aux = sc.loc_aux[li] end
+						local anim_slot: usize = ((aux >> 20) & 0xFFF) as usize
+						if anim_slot > 0 and (anim_slot - 1) < sc.scenery_anim_count and sc.scenery_posed ~= (0 as *rs578.Rs578Model) then
+							bf_emit_rs578_model(r, cam, &sc.scenery_posed[anim_slot - 1], &xf, 0)
+						else
+							local wx_i: i32 = (cam_mod.sin_f32(wphase + xf.wx * 0.37 + xf.wz * 0.53) * 14.0) as i32
+							local wz_i: i32 = (cam_mod.cos_f32(wphase * 2.0 + xf.wx * 0.51 - xf.wz * 0.33) * 10.0) as i32
+							local wpk: u32 = ((wx_i & 0xFF) as u32) | (((wz_i & 0xFF) as u32) << 8)
+							bf_emit_rs578_model(r, cam, &sc.models[mi], &xf, wpk)
+						end
+					end
+				end
+				di += 1
+			end
+		end
+	end
+
+end
