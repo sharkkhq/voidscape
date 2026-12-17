@@ -5670,6 +5670,33 @@ region text
         awork.audio_worker_play_jingle(aw, jid)
     end
 
+    function client_audio_init(vsc: *const vpak_scene.VpakScene, out_ah: **audio_mod.AudioHost, out_bk: **abank.AudioBank, out_aw: **awork.AudioWorker)
+        out_ah[0] = 0 as *audio_mod.AudioHost
+        out_bk[0] = 0 as *abank.AudioBank
+        out_aw[0] = 0 as *awork.AudioWorker
+        local ah_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
+        if (ah_mem as u64) == 0 then return end
+        local ah: *audio_mod.AudioHost = ah_mem as *audio_mod.AudioHost
+        if not audio_mod.audio_host_open(ah, false) then
+            vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
+            return
+        end
+        audio_mod.audio_host_unlock_track(ah, abank.TRACK_SCAPE_MAIN_2009)
+        audio_mod.audio_host_unlock_track(ah, abank.TRACK_HARMONY)
+        out_ah[0] = ah
+        local bk: *abank.AudioBank = (vm.alloc_rw(abank.AUDIO_BANK_BYTES) as u64) as *abank.AudioBank
+        out_bk[0] = bk
+        local aw: *awork.AudioWorker = (vm.alloc_rw(awork.AUDIO_WORKER_BYTES) as u64) as *awork.AudioWorker
+        if (aw as u64) ~= 0 then
+            local src_arc_p: *const vpak.VpakArchive = 0 as *const vpak.VpakArchive
+            if vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+                src_arc_p = &vsc.arc as *const vpak.VpakArchive
+            end
+            local _ws_ok: bool = awork.audio_worker_start(aw, ah, bk, src_arc_p)
+            out_aw[0] = aw
+        end
+    end
+
     function audio_client_frame(aw: *awork.AudioWorker, ui_st: *const uiviews.UiState, mode_rid: u32, px: f32, pz: f32)
         if (aw as u64) == 0 then return end
         local mq15: u16 = 0
@@ -8312,36 +8339,13 @@ region text
             vfx.vfx_set_assets(vfx_st, bank as *const assets.Rs578AssetBank)
         end
 
-        local audio_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
         local audio_host: *audio_mod.AudioHost = 0 as *audio_mod.AudioHost
-        local audio_bank_mem: *u8 = 0 as *u8
         local audio_bank: *abank.AudioBank = 0 as *abank.AudioBank
-        local audio_worker_mem: *u8 = 0 as *u8
         local audio_worker: *awork.AudioWorker = 0 as *awork.AudioWorker
-        if (audio_mem as u64) ~= 0 then
-            audio_host = audio_mem as *audio_mod.AudioHost
-            if audio_mod.audio_host_open(audio_host, false) then
-                audio_mod.audio_host_unlock_track(audio_host, abank.TRACK_SCAPE_MAIN_2009)
-                audio_mod.audio_host_unlock_track(audio_host, abank.TRACK_HARMONY)
-                audio_bank_mem = vm.alloc_rw(abank.AUDIO_BANK_BYTES)
-                if (audio_bank_mem as u64) ~= 0 then
-                    audio_bank = (audio_bank_mem as u64) as *abank.AudioBank
-                end
-                audio_worker_mem = vm.alloc_rw(awork.AUDIO_WORKER_BYTES)
-                if (audio_worker_mem as u64) ~= 0 then
-                    audio_worker = (audio_worker_mem as u64) as *awork.AudioWorker
-                    local src_arc_p: *const vpak.VpakArchive = 0 as *const vpak.VpakArchive
-                    if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                        src_arc_p = &vsc.arc as *const vpak.VpakArchive
-                    end
-                    local _ws_ok: bool = awork.audio_worker_start(audio_worker, audio_host, audio_bank, src_arc_p)
-                end
-            else
-                vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
-                audio_mem = nil
-                audio_host = 0 as *audio_mod.AudioHost
-            end
-        end
+        client_audio_init(vsc as *const vpak_scene.VpakScene, &audio_host, &audio_bank, &audio_worker)
+        local audio_mem: *u8 = audio_host as *u8
+        local audio_bank_mem: *u8 = audio_bank as *u8
+        local audio_worker_mem: *u8 = audio_worker as *u8
 
         local last_hit_count: u32 = 0
         local last_local_atk_seq: u32 = 0
