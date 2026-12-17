@@ -3,8 +3,8 @@
 
 [cache]
 build = 578
-cache_dir = "/tmp/opencode/rs578/cache"
-xteas_path = "/tmp/opencode/rs578/xteas.json"
+cache_dir = "build/rs578/cache"
+xteas_path = "build/rs578/xteas.json"
 defs_out_dir = "build/defs"
 
 [presets.lumbridge]

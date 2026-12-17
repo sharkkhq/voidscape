@@ -47,6 +47,48 @@ RPAK_TYPE_LOC_ANIMS = 31
 RPAK_TYPE_NPC_DEFS = 32
 RPAK_TYPE_ITEM_DEFS = 33
 RPAK_TYPE_IDK = 34
+RPAK_TYPE_REGION_LINKS = 35
+
+LINK_DIR_UP = 1
+LINK_DIR_DOWN = 2
+LINK_DIR_PORTAL = 3
+LINK_FLAG_SAME_TILE = 1
+
+# Exhaustive Build 578 premium / members / toll / border access gates removed during world baking
+# (verified globally against idx 16 + all 1,265 decrypted regions: zero reuse on ordinary buildings/farms)
+PREMIUM_GATE_OBJ_IDS = frozenset({
+    28690, 28691,                                           # Taverley members gate (45_53)
+    24369, 24370,                                           # Falador SW/Taverley, Karamja/Brimhaven, Varrock NE/Silvarea borders
+    35549, 35551,                                           # Al Kharid <-> Lumbridge 10gp toll gate (51_50)
+    45852, 45853,                                           # Al Kharid N <-> Digsite border gate (51_52)
+    24560, 24561,                                           # Varrock East Fence <-> Digsite border gate (51_53)
+    45845, 45846,                                           # Barbarian Village <-> Edgeville border gate (48_53)
+    35400, 35542, 35543, 35544, 35545, 35546, 35547, 35548, # Shantay Pass desert barrier (51_48)
+    1596, 1597,                                             # Wilderness F2P <-> Members fence gates (6 pairs)
+    29319, 29320,                                           # Edgeville Dungeon <-> Wilderness members gate (48_154)
+    27852, 27854,                                           # Duel Arena members tournament gate (52_51)
+    27845, 27847,                                           # Al Kharid Palace East unopenable gate (51_50)
+    46282, 46283, 46307, 31152,                             # Varrock Sawmill members gates & west office door (51_54)
+    26810,                                                  # Cooking Guild members bank door (49_53)
+    3944, 3945,                                             # Arandar Pass <-> Tirannwn/Elf Lands huge gate (37_52)
+    9738, 9330,                                             # East <-> West Ardougne wall doors (39_51)
+    190,                                                    # Tree Gnome Stronghold 5x2 main gate (38_52)
+    3506, 3507,                                             # Mort Myre Swamp gate (53_54)
+    9038, 9039,                                             # Tai Bwo Wannai Hardwood Grove toll gate (44_48)
+    12045, 12047,                                           # Zanaris Market diamond toll gates (38_69)
+})
+
+# Coordinate-specific removals for shared IDs (obj_id, wx, wy, plane)
+PREMIUM_GATE_COORDS = frozenset({
+    (3550, 3303, 3116, 0), (3550, 3305, 3116, 0),           # Shantay Pass inner walls under pass tiles
+    (20391, 3283, 2809, 0), (20391, 3284, 2809, 0),         # Sophanem plague gate (do NOT open empty Menaphos!)
+})
+
+# Ground tiles where m<rx>_<ry> tile_flags & 1 (CLIP_GROUND) was baked under a removed border gate (wx, wy, plane)
+PREMIUM_GATE_CLEAR_GROUND = frozenset({
+    (2384, 3334, 0), (2385, 3334, 0), (2386, 3334, 0), (2387, 3334, 0), # Arandar Pass
+    (2558, 3299, 0), (2558, 3300, 0),                                   # East <-> West Ardougne wall
+})
 
 NPC_MODEL_ID_BASE = 910000
 ITEM_MODEL_ID_BASE = 920000
@@ -1173,7 +1215,13 @@ def decode_landscape_locs(buf: bytes) -> List[Tuple[int, int, int, int, int, int
     n = len(buf)
     obj_id = -1
     while pos < n:
-        d_obj, pos = _read_smart_inc(buf, pos)
+        # Build 578 uses extended smart (readIncrSmallSmart) for d_obj since LocDef IDs exceed 32767
+        d_obj = 0
+        while pos < n:
+            part, pos = _read_smart_inc(buf, pos)
+            d_obj += part
+            if part != 32767:
+                break
         if d_obj == 0:
             break
         obj_id += d_obj
@@ -1390,7 +1438,11 @@ def parse_loc_def(obj_id: int, buf: bytes) -> LocDef:
             if d.anim_id < 0 and best_aid >= 0:
                 d.anim_id = best_aid
         elif 150 <= op < 155:
-            pos = buf.index(0, pos) + 1
+            z = buf.index(0, pos)
+            act_m = buf[pos:z].decode("latin-1")
+            if not d.actions[op - 150]:
+                d.actions[op - 150] = act_m
+            pos = z + 1
         elif op == 160:
             cnt = buf[pos]
             pos += 1 + cnt * 2
@@ -3701,14 +3753,484 @@ def pack_loc_anims_chunk(loc_anims: Dict[int, Tuple[int, int]]) -> bytes:
     return b"".join(parts)
 
 
+def _filter_premium_gates(
+    region_id: int,
+    locs: Sequence[Tuple[int, int, int, int, int, int]],
+    tile_flags: List[List[int]],
+) -> List[Tuple[int, int, int, int, int, int]]:
+    """Remove Build 578 premium/members/toll access gates and clear baked CLIP_GROUND beneath them."""
+    rx, ry = region_id >> 8, region_id & 255
+    bx, by = rx * 64, ry * 64
+    for gwx, gwy, gpl in PREMIUM_GATE_CLEAR_GROUND:
+        if bx <= gwx < bx + 64 and by <= gwy < by + 64 and 0 <= gpl < 4:
+            lx, ly = gwx - bx, gwy - by
+            tile_flags[gpl][(ly << 6) | lx] &= ~1
+    if not locs:
+        return []
+    out: List[Tuple[int, int, int, int, int, int]] = []
+    for rec in locs:
+        oid, lx, ly, pl, ltype, rot = rec
+        if oid in PREMIUM_GATE_OBJ_IDS:
+            continue
+        if PREMIUM_GATE_COORDS and (oid, bx + lx, by + ly, pl) in PREMIUM_GATE_COORDS:
+            continue
+        out.append(rec)
+    return out
+
+
+# Verified Build 578 special non-+6400 & wide-offset underground/dungeon/city portals:
+# (a_oid, a_wx, a_wy, a_eff_p, b_oid, b_wx, b_wy, b_eff_p, a_dir, b_dir)
+# If b_oid > 0, emits BOTH directions (A -> B and B -> A); if b_oid == 0, emits A -> B only.
+CURATED_WORLD_PORTALS: Tuple[Tuple[int, int, int, int, int, int, int, int, int, int], ...] = (
+    # Lumbridge Castle Cellar <-> Dorgeshuun Mines <-> Dorgesh-Kaan & Swamp Caves
+    (36687, 3209, 3216, 0, 29355, 3209, 9616, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (6898,  3219, 9618, 0, 6899,  3221, 9618, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (32952, 3316, 9601, 0, 22945, 2747, 5375, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (32953, 3318, 9601, 0, 0,     2747, 5374, 0, LINK_DIR_PORTAL, 0),
+    (5947,  3169, 3172, 0, 5946,  3169, 9572, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (32944, 3225, 9540, 0, 22914, 2742, 5260, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    # H.A.M. Hideout (d=16, exceeds auto r<=6)
+    (5492,  3165, 3252, 0, 5493,  3149, 9653, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Zanaris Fairy Rings (surface -> Zanaris hub & Zanaris hub -> Lumbridge Swamp)
+    (14064, 2996, 3114, 0, 0,     2412, 4434, 0, LINK_DIR_PORTAL, 0),
+    (14082, 3108, 3149, 0, 0,     2412, 4434, 0, LINK_DIR_PORTAL, 0),
+    (14097, 3129, 3496, 0, 12128, 2412, 4434, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (12094, 2452, 4473, 0, 0,     3201, 3169, 0, LINK_DIR_PORTAL, 0),
+    # Varrock Sewers, Edgeville Dungeon, Stronghold of Security & Stronghold of Player Safety
+    (881,   3237, 3458, 0, 24366, 3237, 9858, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (26933, 3097, 3468, 0, 29355, 3097, 9867, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (12389, 3116, 3452, 0, 29355, 3116, 9852, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (29358, 3088, 3571, 0, 29355, 3088, 9971, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (16154, 3081, 3420, 0, 16148, 1859, 5244, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (29603, 3075, 3456, 0, 29623, 3139, 4230, 2, LINK_DIR_DOWN, LINK_DIR_UP),
+    (29728, 3076, 3463, 0, 29729, 3159, 4280, 3, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Dwarven Mine, Living Rock Caverns, Falador Giant Mole Lair & Taverley Dungeon
+    (30942, 3019, 3450, 0, 30941, 3019, 9850, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (30944, 3059, 3376, 0, 30943, 3059, 9776, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (45077, 3012, 9831, 0, 45078, 3651, 5122, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (12202, 2996, 3377, 0, 12230, 1752, 5136, 1, LINK_DIR_DOWN, LINK_DIR_UP),
+    (20987, 2884, 3397, 0, 32015, 2884, 9797, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Karamja Volcano <-> TzHaar City & Brimhaven Dungeon
+    (492,   2856, 3168, 0, 1764,  2856, 9569, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (31284, 2867, 9570, 0, 9359,  2479, 5176, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (5083,  2743, 3153, 0, 5084,  2714, 9564, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # God Wars Dungeon, Corporeal Beast & Chaos Tunnels (5 Wilderness Rifts)
+    (26342, 2917, 3745, 0, 26293, 2881, 5311, 2, LINK_DIR_DOWN, LINK_DIR_UP),
+    (38815, 3209, 3780, 0, 37928, 2883, 4370, 2, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (28891, 3059, 3550, 0, 28782, 3183, 5470, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (28893, 3119, 3571, 0, 28782, 3248, 5490, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (28893, 3107, 3639, 0, 28782, 3234, 5559, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (28892, 3165, 3561, 0, 28782, 3292, 5479, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (28892, 3165, 3618, 0, 28782, 3291, 5538, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Paterdomus Basement <-> Morytania (Holy Barrier 3443 portal!)
+    (30571, 3405, 3507, 0, 30575, 3405, 9907, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (30573, 3422, 3484, 0, 3443,  3440, 9886, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Barrows Crypt Stairs -> Surface Mounds
+    (6707,  3578, 9703, 3, 0,     3557, 3298, 0, LINK_DIR_UP, 0),
+    (6704,  3557, 9718, 3, 0,     3575, 3298, 0, LINK_DIR_UP, 0),
+    (6703,  3557, 9718, 3, 0,     3575, 3298, 0, LINK_DIR_UP, 0),
+    (6702,  3558, 9703, 3, 0,     3565, 3289, 0, LINK_DIR_UP, 0),
+    (6705,  3534, 9705, 3, 0,     3577, 3283, 0, LINK_DIR_UP, 0),
+    (6704,  3534, 9705, 3, 0,     3577, 3283, 0, LINK_DIR_UP, 0),
+    (6706,  3546, 9685, 3, 0,     3565, 3276, 0, LINK_DIR_UP, 0),
+    (6706,  3565, 9683, 3, 0,     3553, 3283, 0, LINK_DIR_UP, 0),
+    # Kalphite Lair & Smoke Dungeon
+    (3827,  3227, 3108, 0, 3829,  3483, 9510, 2, LINK_DIR_DOWN, LINK_DIR_UP),
+    (23596, 3515, 9520, 2, 3832,  3508, 9494, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (36002, 3310, 2962, 0, 31367, 3318, 9356, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (6481,  3233, 2888, 0, 6439,  3205, 9379, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    # Kandarin / Fremennik: Waterfall, Ancient Cavern, Fremennik Slayer, Keldagrim, Waterbirth, Underground Pass
+    (37247, 2511, 3464, 0, 32711, 2574, 9860, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (25274, 2510, 3506, 1, 0,     1763, 5365, 1, LINK_DIR_DOWN, 0),
+    (25216, 1761, 5362, 0, 0,     2531, 3446, 0, LINK_DIR_UP, 0),
+    (4499,  2797, 3614, 0, 4500,  2809, 10001, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (5008,  2731, 3712, 0, 5014,  2771, 10161, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (5973,  2781, 10161, 0, 5998, 2838, 10123, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (8929,  2519, 3738, 0, 8966,  2440, 10146, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+    (4006,  2313, 3215, 0, 4007,  2312, 9623, 0, LINK_DIR_PORTAL, LINK_DIR_PORTAL),
+    (41425, 2723, 3375, 0, 29355, 2723, 9774, 0, LINK_DIR_DOWN, LINK_DIR_UP),
+)
+
+_TRANS_NAME_KWS = (
+    "ladder", "stair", "trapdoor", "manhole", "cave", "dungeon", "tunnel",
+    "steps", "hole", "entrance", "exit", "cellar", "basement", "sewer",
+    "crevice", "rope", "well", "rift", "whirlpool", "fairy ring", "holy barrier",
+)
+_UG_AUTO_EXCLUDE_KWS = ("portal", "teleport", "pipe", "railing", "dense forest", "bush", "tree")
+
+
+def _classify_trans_loc(name: str, actions: Sequence[str]) -> Tuple[bool, bool, bool, bool, bool]:
+    """Return (is_trans, can_up, can_down, is_vert_ladder_stair, allow_same_tile)."""
+    nm = name.lower()
+    acts = [a.lower() for a in actions if a]
+    has_up = any(a.startswith(("climb-up", "walk-up", "go-up", "ascend")) or a == "climb" for a in acts)
+    has_dn = any(a.startswith(("climb-down", "walk-down", "go-down", "descend")) or a == "climb" for a in acts)
+    has_en = any(a.startswith(("enter", "exit", "leave", "crawl", "squeeze", "pass-through", "go-through")) for a in acts)
+    has_op = any(a.startswith(("open", "climb")) for a in acts) and any(k in nm for k in ("trapdoor", "manhole", "hole"))
+    is_vert = ("ladder" in nm or "stair" in nm or "steps" in nm or "rope" in nm) and (has_up or has_dn)
+    is_trans = has_up or has_dn or has_en or has_op or any(k in nm for k in _TRANS_NAME_KWS)
+    if not acts and not any(k in nm for k in ("trapdoor", "manhole", "ladder", "stair", "cave", "dungeon", "tunnel")):
+        is_trans = False
+    same_tile = any(k in nm for k in ("trapdoor", "manhole", "hole", "stair", "ladder", "rope", "steps"))
+    return is_trans, has_up, has_dn or has_en or has_op, is_vert, same_tile
+
+
+def pack_region_links_chunk(links: Sequence[Tuple[int, int, int, int, int, int, int, int, int]]) -> bytes:
+    """Pack RPAK_TYPE_REGION_LINKS (35): <I count + N * 16B VpakRegionLink records."""
+    parts = [struct.pack("<I", len(links))]
+    for src_lx, src_ly, src_p, dir_k, src_oid, dst_wx, dst_wy, dst_p, flags in links:
+        parts.append(struct.pack(
+            "<BBBBIHHBBH",
+            src_lx & 63, src_ly & 63, src_p & 3, dir_k & 0xFF,
+            src_oid & 0xFFFFFFFF,
+            dst_wx & 0x3FFF, dst_wy & 0x3FFF, dst_p & 3, flags & 0xFF, 0,
+        ))
+    return b"".join(parts)
+
+
+def _worker_scan_region_links(
+    args: Tuple[str, int, int, Optional[int], Optional[List[int]]],
+) -> Tuple[int, List[bytes], List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]]]:
+    """Lightweight parallel scan for global link solving: returns (rid, coll_planes_bytes[4], trans_locs)."""
+    cache_dir, region_id, m_aid, l_aid, key4 = args
+    rx, ry = region_id >> 8, region_id & 255
+    bx, by = rx * 64, ry * 64
+    m_raw = js5_decompress(open(os.path.join(cache_dir, "5", f"{m_aid}.dat"), "rb").read())
+    _h, _u, _o, _s, _r, tile_flags = decode_map_4planes(m_raw)
+    locs: List[Tuple[int, int, int, int, int, int]] = []
+    if l_aid is not None:
+        l_path = os.path.join(cache_dir, "5", f"{l_aid}.dat")
+        if os.path.exists(l_path):
+            l_file = open(l_path, "rb").read()
+            if key4 is not None:
+                l_file = xtea_decrypt_js5(l_file, key4)
+            try:
+                locs = decode_landscape_locs(js5_decompress(l_file))
+            except Exception:
+                locs = []
+    locs = _filter_premium_gates(region_id, locs, tile_flags)
+    loc_cache = LocCache(cache_dir)
+    coll = bake_region_collision(tile_flags, locs, loc_cache)
+    # Compact 1-bit-per-tile walkability + cardinal wall bits (4x4096 uint32 -> packed bytes)
+    p = struct.Struct("<4096I").pack
+    coll_packed = [p(*coll[pl]) for pl in range(4)]
+
+    trans: List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]] = []
+    for oid, lx, ly, pl, ltype, rot in locs:
+        d = loc_cache.resolve_effective(oid)
+        if d is None:
+            continue
+        nm = d.name or ""
+        acts = tuple(a for a in d.actions if a)
+        is_t, _u, _dn, _v, _st = _classify_trans_loc(nm, acts)
+        if not is_t:
+            continue
+        eff_p = pl - 1 if (tile_flags[1][(ly << 6) | lx] & 2) != 0 else pl
+        if eff_p < 0 or eff_p > 3:
+            continue
+        sx, sy = (d.size_y, d.size_x) if (rot & 1) else (d.size_x, d.size_y)
+        trans.append((bx + lx, by + ly, eff_p, oid, ltype, rot, max(1, sx), max(1, sy), nm, acts))
+    return region_id, coll_packed, trans
+
+
+def solve_global_region_links(
+    cache_dir: str,
+    names5: Dict[int, int],
+    xteas: Dict[int, List[int]],
+    region_ids: Sequence[int],
+    jobs: int = 1,
+    quiet: bool = False,
+) -> Dict[int, List[Tuple[int, int, int, int, int, int, int, int, int]]]:
+    """
+    Global 3-tier transition solver across all target regions:
+      Tier A: CURATED_WORLD_PORTALS (non-+6400 & wide-offset underground/dungeon/city links)
+      Tier B: Automatic Chebyshev <= 6 surface <-> underground (y +/- 6400) pairing
+      Tier C: Automatic footprint Chebyshev <= 4 intra-region vertical (eff_p <-> eff_p +/- 1) pairing
+    Every destination tile is verified walkable against baked 4-plane collision!
+    """
+    tasks = []
+    for rid in sorted(set(region_ids)):
+        rx, ry = rid >> 8, rid & 255
+        m_aid = names5.get(rs578_djb2(f"m{rx}_{ry}"))
+        if m_aid is None:
+            continue
+        l_aid = names5.get(rs578_djb2(f"l{rx}_{ry}"))
+        tasks.append((cache_dir, rid, m_aid, l_aid, xteas.get(rid)))
+
+    if jobs > 1 and len(tasks) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+            scanned = list(pool.map(_worker_scan_region_links, tasks))
+    else:
+        scanned = [_worker_scan_region_links(t) for t in tasks]
+
+    coll_by_rid: Dict[int, List[Tuple[int, ...]]] = {}
+    trans_by_rid: Dict[int, List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]]] = {}
+    all_trans: List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]] = []
+    unpack_plane = struct.Struct("<4096I").unpack
+    for rid, cbytes, tlist in scanned:
+        coll_by_rid[rid] = [unpack_plane(b) for b in cbytes]
+        trans_by_rid[rid] = tlist
+        all_trans.extend(tlist)
+
+    def tile_flags_at(wx: int, wy: int, pl: int) -> Optional[int]:
+        if pl < 0 or pl > 3 or wx < 0 or wy < 0:
+            return None
+        rid = ((wx >> 6) << 8) | (wy >> 6)
+        c = coll_by_rid.get(rid)
+        if c is None:
+            return None
+        return c[pl][((wx & 63) << 6) | (wy & 63)]
+
+    def is_walkable_with_exit(wx: int, wy: int, pl: int) -> bool:
+        fl = tile_flags_at(wx, wy, pl)
+        if fl is None or (fl & CLIP_WALK_BLOCKED) != 0:
+            return False
+        # Require at least one open cardinal neighbor so player never lands trapped in a 1x1 box
+        for dx, dy, wbit, rbit in (
+            (0, 1, CLIP_WALL_NORTH, CLIP_WALL_SOUTH),
+            (1, 0, CLIP_WALL_EAST, CLIP_WALL_WEST),
+            (0, -1, CLIP_WALL_SOUTH, CLIP_WALL_NORTH),
+            (-1, 0, CLIP_WALL_WEST, CLIP_WALL_EAST),
+        ):
+            if (fl & wbit) != 0:
+                continue
+            nf = tile_flags_at(wx + dx, wy + dy, pl)
+            if nf is not None and (nf & (CLIP_WALK_BLOCKED | rbit)) == 0:
+                return True
+        return False
+
+    def find_walkable_landing(wx: int, wy: int, pl: int, sx: int = 1, sy: int = 1, rot: int = 0) -> Optional[Tuple[int, int]]:
+        # Check cardinal ring around footprint [wx..wx+sx-1] x [wy..wy+sy-1] first, then own tiles, then radius 2
+        cands: List[Tuple[int, int]] = []
+        # Preferred facing direction by RS2 rot (0=W,1=N,2=E,3=S)
+        sides = [
+            [(wx - 1, wy + dy) for dy in range(sy)],
+            [(wx + dx, wy + sy) for dx in range(sx)],
+            [(wx + sx, wy + dy) for dy in range(sy)],
+            [(wx + dx, wy - 1) for dx in range(sx)],
+        ]
+        for k in range(4):
+            cands.extend(sides[(rot + k) & 3])
+        # Own tile(s) (e.g. walkable trapdoor / portal)
+        for dx in range(sx):
+            for dy in range(sy):
+                cands.append((wx + dx, wy + dy))
+        # Diagonals & ring 2
+        for rad in (1, 2):
+            for dx in range(-rad, sx + rad):
+                for dy in range(-rad, sy + rad):
+                    cands.append((wx + dx, wy + dy))
+        seen_c: Set[Tuple[int, int]] = set()
+        for cx, cy in cands:
+            if (cx, cy) in seen_c:
+                continue
+            seen_c.add((cx, cy))
+            if is_walkable_with_exit(cx, cy, pl):
+                return (cx, cy)
+        # Relaxed fallback: tile itself not CLIP_WALK_BLOCKED
+        for cx, cy in cands:
+            fl = tile_flags_at(cx, cy, pl)
+            if fl is not None and (fl & CLIP_WALK_BLOCKED) == 0:
+                return (cx, cy)
+        return None
+
+    # Index locs by exact (oid, wx, wy, eff_p) for Tier A footprint lookup
+    loc_meta: Dict[Tuple[int, int, int, int], Tuple[int, int, int]] = {}
+    for wx, wy, pl, oid, _lt, rot, sx, sy, _nm, _acts in all_trans:
+        loc_meta[(oid, wx, wy, pl)] = (sx, sy, rot)
+
+    links_by_rid: Dict[int, List[Tuple[int, int, int, int, int, int, int, int, int]]] = {}
+    seen_key: Set[Tuple[int, int, int, int, int]] = set()  # (rid, lx, ly, eff_p, dir_k) -> unique per (loc, dir)
+    linked_ug_exit: Set[Tuple[int, int, int, int]] = set()  # (oid, wx, wy, eff_p)
+
+    def add_link(src_oid: int, src_wx: int, src_wy: int, src_p: int, dir_k: int, dst_wx: int, dst_wy: int, dst_p: int, same_tile: bool) -> bool:
+        srid = ((src_wx >> 6) << 8) | (src_wy >> 6)
+        drid = ((dst_wx >> 6) << 8) | (dst_wy >> 6)
+        if srid not in coll_by_rid or drid not in coll_by_rid:
+            return False
+        lx, ly = src_wx & 63, src_wy & 63
+        key = (srid, lx, ly, src_p, dir_k)
+        if key in seen_key:
+            return False
+        seen_key.add(key)
+        flags = LINK_FLAG_SAME_TILE if same_tile else 0
+        links_by_rid.setdefault(srid, []).append((lx, ly, src_p, dir_k, src_oid, dst_wx, dst_wy, dst_p, flags))
+        return True
+
+    # ---- Tier A: Curated Special / Non-+6400 / Wide-Offset Portals ----
+    tier_a_cnt = 0
+    for a_oid, a_wx, a_wy, a_p, b_oid, b_wx, b_wy, b_p, a_dir, b_dir in CURATED_WORLD_PORTALS:
+        bsx, bsy, brot = loc_meta.get((b_oid, b_wx, b_wy, b_p), (1, 1, 0)) if b_oid else (1, 1, 0)
+        land_b = find_walkable_landing(b_wx, b_wy, b_p, bsx, bsy, brot)
+        if land_b is not None and add_link(a_oid, a_wx, a_wy, a_p, a_dir, land_b[0], land_b[1], b_p, True):
+            tier_a_cnt += 1
+            if a_wy >= 4200 and b_wy < 4200:
+                linked_ug_exit.add((a_oid, a_wx, a_wy, a_p))
+        if b_oid > 0 and b_dir > 0:
+            asx, asy, arot = loc_meta.get((a_oid, a_wx, a_wy, a_p), (1, 1, 0))
+            land_a = find_walkable_landing(a_wx, a_wy, a_p, asx, asy, arot)
+            if land_a is not None and add_link(b_oid, b_wx, b_wy, b_p, b_dir, land_a[0], land_a[1], a_p, True):
+                tier_a_cnt += 1
+                if b_wy >= 4200 and a_wy < 4200:
+                    linked_ug_exit.add((b_oid, b_wx, b_wy, b_p))
+
+    # ---- Tier B: Auto Surface <-> Underground (y +/- 6400, Chebyshev <= 6, 0 false positives) ----
+    ug_by_cell: Dict[Tuple[int, int], List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]]] = {}
+    surf_by_cell: Dict[Tuple[int, int], List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]]] = {}
+    for rec in all_trans:
+        wx, wy, pl, oid, _lt, _rot, _sx, _sy, nm, acts = rec
+        if pl != 0:
+            continue
+        nml = nm.lower()
+        if any(ex in nml for ex in _UG_AUTO_EXCLUDE_KWS):
+            continue
+        if 8900 <= wy <= 10600:
+            ug_by_cell.setdefault((wx >> 3, wy >> 3), []).append(rec)
+        elif 2496 <= wy <= 4200:
+            surf_by_cell.setdefault((wx >> 3, wy >> 3), []).append(rec)
+
+    tier_b_cnt = 0
+    for rec in all_trans:
+        wx, wy, pl, oid, _lt, rot, sx, sy, nm, acts = rec
+        if pl != 0 or not (2496 <= wy <= 4200):
+            continue
+        nml = nm.lower()
+        if any(ex in nml for ex in _UG_AUTO_EXCLUDE_KWS):
+            continue
+        _is_t, _u, can_dn, _v, same_t = _classify_trans_loc(nm, acts)
+        if not can_dn:
+            continue
+        tx, ty = wx, wy + 6400
+        best = None
+        for cx in range((tx >> 3) - 1, (tx >> 3) + 2):
+            for cy in range((ty >> 3) - 1, (ty >> 3) + 2):
+                for urec in ug_by_cell.get((cx, cy), ()):
+                    dx, dy = abs(urec[0] - tx), abs(urec[1] - ty)
+                    if max(dx, dy) > 6:
+                        continue
+                    _ut, u_up, _udn, _uv, _ust = _classify_trans_loc(urec[8], urec[9])
+                    u_exit = u_up or any(a.lower().startswith(("exit", "leave", "climb")) for a in urec[9]) or ("exit" in urec[8].lower())
+                    if not u_exit:
+                        continue
+                    score = (dx * dx + dy * dy, 0 if (nml == urec[8].lower()) else 1)
+                    if best is None or score < best[0]:
+                        best = (score, urec)
+        if best is not None:
+            urec = best[1]
+            land_u = find_walkable_landing(urec[0], urec[1], 0, urec[6], urec[7], urec[5])
+            land_s = find_walkable_landing(wx, wy, 0, sx, sy, rot)
+            if land_u is not None and add_link(oid, wx, wy, 0, LINK_DIR_DOWN, land_u[0], land_u[1], 0, same_t):
+                tier_b_cnt += 1
+            if land_s is not None and add_link(urec[3], urec[0], urec[1], 0, LINK_DIR_UP, land_s[0], land_s[1], 0, True):
+                tier_b_cnt += 1
+                linked_ug_exit.add((urec[3], urec[0], urec[1], 0))
+
+    # Symmetrically catch any remaining UG p0 upward exits whose surface counterpart is within r<=6
+    for rec in all_trans:
+        wx, wy, pl, oid, _lt, rot, sx, sy, nm, acts = rec
+        if pl != 0 or not (8900 <= wy <= 10600) or (oid, wx, wy, 0) in linked_ug_exit:
+            continue
+        nml = nm.lower()
+        if any(ex in nml for ex in _UG_AUTO_EXCLUDE_KWS):
+            continue
+        _is_t, can_up, _dn, _v, same_t = _classify_trans_loc(nm, acts)
+        if not (can_up or any(a.lower().startswith(("exit", "leave")) for a in acts)):
+            continue
+        tx, ty = wx, wy - 6400
+        best = None
+        for cx in range((tx >> 3) - 1, (tx >> 3) + 2):
+            for cy in range((ty >> 3) - 1, (ty >> 3) + 2):
+                for srec in surf_by_cell.get((cx, cy), ()):
+                    dx, dy = abs(srec[0] - tx), abs(srec[1] - ty)
+                    if max(dx, dy) <= 6:
+                        score = dx * dx + dy * dy
+                        if best is None or score < best[0]:
+                            best = (score, srec)
+        if best is not None:
+            srec = best[1]
+            land_s = find_walkable_landing(srec[0], srec[1], 0, srec[6], srec[7], srec[5])
+            if land_s is not None and add_link(oid, wx, wy, 0, LINK_DIR_UP, land_s[0], land_s[1], 0, same_t):
+                tier_b_cnt += 1
+                linked_ug_exit.add((oid, wx, wy, 0))
+
+    # ---- Tier C: Auto Intra-Region Vertical Floor Ladders & Staircases (eff_p <-> eff_p +/- 1, fd <= 4) ----
+    def fp_cheb_dist(x0: int, y0: int, sx0: int, sy0: int, x1: int, y1: int, sx1: int, sy1: int) -> int:
+        dx = max(0, max(x0 - (x1 + sx1 - 1), x1 - (x0 + sx0 - 1)))
+        dy = max(0, max(y0 - (y1 + sy1 - 1), y1 - (y0 + sy0 - 1)))
+        return max(dx, dy)
+
+    tier_c_cnt = 0
+    for rid, tlist in trans_by_rid.items():
+        if not tlist:
+            continue
+        by_plane: Dict[int, List[Tuple[int, int, int, int, int, int, int, int, str, Tuple[str, ...]]]] = {0: [], 1: [], 2: [], 3: []}
+        for rec in tlist:
+            _is_t, _u, _dn, is_vert, _st = _classify_trans_loc(rec[8], rec[9])
+            if is_vert or ("trapdoor" in rec[8].lower()):
+                by_plane[rec[2]].append(rec)
+
+        for pl in range(4):
+            for rec in by_plane[pl]:
+                wx, wy, _p, oid, _lt, rot, sx, sy, nm, acts = rec
+                _is_t, can_up, can_dn, _v, same_t = _classify_trans_loc(nm, acts)
+                is_ladder = "ladder" in nm.lower() or "rope" in nm.lower()
+                # Upward (pl -> pl + 1): never hijack an already-linked underground p0 surface exit!
+                if can_up and pl < 3 and not (pl == 0 and (oid, wx, wy, 0) in linked_ug_exit):
+                    best = None
+                    for cand in by_plane[pl + 1]:
+                        _ct, _cu, c_dn, _cv, _cst = _classify_trans_loc(cand[8], cand[9])
+                        if not c_dn:
+                            continue
+                        fd = fp_cheb_dist(wx, wy, sx, sy, cand[0], cand[1], cand[6], cand[7])
+                        if fd > 4:
+                            continue
+                        c_lad = "ladder" in cand[8].lower() or "rope" in cand[8].lower()
+                        md = abs(wx - cand[0]) + abs(wy - cand[1])
+                        score = (fd, 0 if (is_ladder == c_lad) else 1, md, 0 if (rot == cand[5]) else 1)
+                        if best is None or score < best[0]:
+                            best = (score, cand)
+                    if best is not None:
+                        cand = best[1]
+                        land = find_walkable_landing(cand[0], cand[1], pl + 1, cand[6], cand[7], cand[5])
+                        if land is not None and add_link(oid, wx, wy, pl, LINK_DIR_UP, land[0], land[1], pl + 1, same_t):
+                            tier_c_cnt += 1
+                # Downward (pl -> pl - 1): only for pl > 0 (p0 downward goes underground via Tier A/B)
+                if can_dn and pl > 0:
+                    best = None
+                    for cand in by_plane[pl - 1]:
+                        _ct, c_up, _cd, _cv, _cst = _classify_trans_loc(cand[8], cand[9])
+                        if not c_up:
+                            continue
+                        fd = fp_cheb_dist(wx, wy, sx, sy, cand[0], cand[1], cand[6], cand[7])
+                        if fd > 4:
+                            continue
+                        c_lad = "ladder" in cand[8].lower() or "rope" in cand[8].lower()
+                        md = abs(wx - cand[0]) + abs(wy - cand[1])
+                        score = (fd, 0 if (is_ladder == c_lad) else 1, md, 0 if (rot == cand[5]) else 1)
+                        if best is None or score < best[0]:
+                            best = (score, cand)
+                    if best is not None:
+                        cand = best[1]
+                        land = find_walkable_landing(cand[0], cand[1], pl - 1, cand[6], cand[7], cand[5])
+                        if land is not None and add_link(oid, wx, wy, pl, LINK_DIR_DOWN, land[0], land[1], pl - 1, same_t):
+                            tier_c_cnt += 1
+
+    if not quiet:
+        print(
+            f"[ok] global link solver: regions={len(links_by_rid)} | "
+            f"links={tier_a_cnt + tier_b_cnt + tier_c_cnt} "
+            f"(tierA_portals={tier_a_cnt}, tierB_ug6400={tier_b_cnt}, tierC_vertical={tier_c_cnt})"
+        )
+    return links_by_rid
+
+
 def _worker_decode_region(
     args: Tuple[str, int, int, Optional[int], Optional[List[int]]],
 ) -> Tuple[int, bytes, bytes, bool, List[Tuple[int, int, int, int, int, int]], Optional[int]]:
-    """Top-level picklable worker: decode m<rx>_<ry>, optional l<rx>_<ry>, and bake collision."""
+    """Top-level picklable worker: decode m<rx>_<ry>, optional l<rx>_<ry>, strip premium gates, and bake collision."""
     cache_dir, region_id, m_aid, l_aid, key4 = args
     m_raw = js5_decompress(open(os.path.join(cache_dir, "5", f"{m_aid}.dat"), "rb").read())
     heights, underlays, overlays, shapes, rots, tile_flags = decode_map_4planes(m_raw)
-    map_blob = pack_region_map_chunk(heights, underlays, overlays, shapes, rots, tile_flags)
 
     locs: List[Tuple[int, int, int, int, int, int]] = []
     has_landscape = False
@@ -3724,6 +4246,9 @@ def _worker_decode_region(
                 has_landscape = True
             except Exception:
                 has_landscape = False
+
+    locs = _filter_premium_gates(region_id, locs, tile_flags)
+    map_blob = pack_region_map_chunk(heights, underlays, overlays, shapes, rots, tile_flags)
 
     loc_cache = LocCache(cache_dir)
     coll = bake_region_collision(tile_flags, locs if has_landscape else (), loc_cache)
@@ -3741,6 +4266,8 @@ def _pack_regions_and_scenery(
     include_core_assets: bool,
     jobs: int = 1,
     quiet: bool = False,
+    links_by_region: Optional[Dict[int, List[Tuple[int, int, int, int, int, int, int, int, int]]]] = None,
+    synth_base: int = 0x100000,
 ) -> Tuple[
     Dict[int, Dict[int, Tuple[str, str, int, Tuple[int, int, int]]]],
     int,
@@ -3799,7 +4326,7 @@ def _pack_regions_and_scenery(
             return mid0
         vid = synth_key_to_vid.get(spec)
         if vid is None:
-            vid = 0x100000 + len(synth_key_to_vid)
+            vid = synth_base + len(synth_key_to_vid)
             synth_key_to_vid[spec] = vid
             models_to_pack[vid] = spec
         return vid
@@ -4018,6 +4545,10 @@ def _pack_regions_and_scenery(
         rx, ry = region_id >> 8, region_id & 255
         pak.add_chunk(RPAK_TYPE_REGION_MAP, region_id, map_blob, f"m{rx}_{ry}")
         pak.add_chunk(RPAK_TYPE_REGION_COLL, region_id, coll_blob, f"coll_{rx}_{ry}")
+        if links_by_region:
+            rlinks = links_by_region.get(region_id)
+            if rlinks:
+                pak.add_chunk(RPAK_TYPE_REGION_LINKS, region_id, pack_region_links_chunk(rlinks), f"links_{rx}_{ry}")
 
         if region_id == 12850 and spawn_flags is not None and not quiet:
             spawn_walkable = (spawn_flags & CLIP_WALK_BLOCKED) == 0
@@ -4107,8 +4638,9 @@ def _pack_regions_and_scenery(
         elif not quiet:
             print(f"[region] {region_id} ({rx}_{ry}): terrain+coll only (l{rx}_{ry} encrypted without key)")
 
-    # 3. LocDefs (RPAK_TYPE_LOC_DEFS = 27, id = 0)
-    pak.add_chunk(RPAK_TYPE_LOC_DEFS, 0, pack_loc_defs_chunk(used_loc_defs), "loc_defs")
+    # 3. LocDefs (RPAK_TYPE_LOC_DEFS = 27, id = 0) — omit in core-only packs so zone shards own LOC_DEFS cleanly
+    if region_ids or used_loc_defs:
+        pak.add_chunk(RPAK_TYPE_LOC_DEFS, 0, pack_loc_defs_chunk(used_loc_defs), "loc_defs")
 
     # Prepare skeletal animation caches for scenery animation validation & core anims
     ref20 = js5_decompress(open(os.path.join(cache_dir, "255", "20.dat"), "rb").read())
@@ -4151,7 +4683,7 @@ def _pack_regions_and_scenery(
                 stats=model_stats,
             )
             if part is not None:
-                if mid in IDENTIKIT_HEAD_MODEL_IDS or vmodel_id >= 910000:
+                if mid in IDENTIKIT_HEAD_MODEL_IDS or (NPC_MODEL_ID_BASE <= vmodel_id < ITEM_MODEL_ID_BASE):
                     enhance_head_eyes(*part)
                 decoded_parts.append(part)
         if not decoded_parts:
@@ -4337,7 +4869,8 @@ def _pack_regions_and_scenery(
         pak.add_chunk(RPAK_TYPE_ANIM, anim_id, ablob, f"anim_{anim_id}_scenery")
         packed_anims.add(anim_id)
 
-    pak.add_chunk(RPAK_TYPE_LOC_ANIMS, 0, pack_loc_anims_chunk(loc_anims), "loc_anims")
+    if region_ids or loc_anims:
+        pak.add_chunk(RPAK_TYPE_LOC_ANIMS, 0, pack_loc_anims_chunk(loc_anims), "loc_anims")
     if not quiet:
         print(
             f"[ok] scenery animations: loc_anims={len(loc_anims)}, "
@@ -4732,10 +5265,12 @@ def convert_cache(
     ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
     _, names5, _ = parse_ref_table(ref5)
 
+    links_by_region = solve_global_region_links(cache_dir, names5, xteas, region_ids, jobs=jobs, quiet=False)
     pak = RpakBuilder()
     kahlua_summaries, packed_models, skipped_models, _n_loc_anims = _pack_regions_and_scenery(
         cache_dir, xteas, names5, region_ids, pak,
         include_core_assets=True, jobs=jobs, quiet=False,
+        links_by_region=links_by_region,
     )
 
     archive = pak.build()
@@ -4764,6 +5299,7 @@ def convert_cache(
         RPAK_TYPE_NPC_DEFS: "NPC_DEFS(32)",
         RPAK_TYPE_ITEM_DEFS: "ITEM_DEFS(33)",
         RPAK_TYPE_IDK: "IDK(34)",
+        RPAK_TYPE_REGION_LINKS: "REGION_LINKS(35)",
     }
     for t in sorted(counts.keys()):
         print(f"     {type_names.get(t, str(t)):16s}: {counts[t]}")
@@ -4815,7 +5351,11 @@ def _file_stat_sig(path: str) -> str:
 def _compute_core_input_digest(cache_dir: str) -> str:
     h = hashlib.sha256()
     h.update(f"{PIPELINE_SCHEMA_VER}|core|script={_script_sha256()}\n".encode("utf-8"))
-    for rel in ("255/2.dat", "2/1.dat", "2/4.dat", "26/0.dat", "255/20.dat", "255/0.dat", "255/7.dat", "255/8.dat"):
+    for rel in (
+        "255/2.dat", "2/1.dat", "2/3.dat", "2/4.dat", "26/0.dat",
+        "255/20.dat", "255/0.dat", "255/7.dat", "255/8.dat",
+        "255/13.dat", "255/18.dat", "255/19.dat",
+    ):
         h.update(f"{rel}={_file_stat_sig(os.path.join(cache_dir, rel))}\n".encode("utf-8"))
     h.update(f"core_models={CORE_MODEL_IDS}|identikit={IDENTIKIT_SINGLE_MODEL_IDS}|anims={BUILD578_ANIM_SPECS}\n".encode("utf-8"))
     return h.hexdigest()
@@ -4858,18 +5398,20 @@ def build_core_rpak(cache_dir: str, out_path: str) -> Tuple[int, int, str]:
 
 
 def _worker_build_shard(
-    args: Tuple[str, str, int, int, List[int], str, str],
+    args: Tuple[str, str, int, int, List[int], str, str, Dict[int, List[Tuple[int, int, int, int, int, int, int, int, int]]]],
 ) -> Dict[str, Any]:
     """Top-level picklable worker: build a single zone_<zx>_<zy>.rpak shard."""
-    cache_dir, xteas_path, zx, zy, region_ids, out_path, input_digest = args
+    cache_dir, xteas_path, zx, zy, region_ids, out_path, input_digest, shard_links = args
     xteas = _load_xteas(xteas_path)
     ref5 = js5_decompress(open(os.path.join(cache_dir, "255", "5.dat"), "rb").read())
     _, names5, _ = parse_ref_table(ref5)
 
+    synth_base = 0x1000000 | ((zx & 0xF) << 20) | ((zy & 0x1F) << 15)
     pak = RpakBuilder()
     _kahlua, packed_models, _skipped, packed_loc_anims = _pack_regions_and_scenery(
         cache_dir, xteas, names5, region_ids, pak,
         include_core_assets=False, jobs=1, quiet=True,
+        links_by_region=shard_links, synth_base=synth_base,
     )
     archive = pak.build()
     _atomic_write_bytes(out_path, archive)
@@ -4883,6 +5425,7 @@ def _worker_build_shard(
         "chunks": sum(counts.values()),
         "models": packed_models,
         "loc_anims": packed_loc_anims,
+        "links": sum(len(v) for v in shard_links.values()),
         "bytes": len(archive),
         "input_digest": input_digest,
         "blake3": archive[32:64].hex(),
@@ -4950,9 +5493,9 @@ def convert_world_sharded(
         }
         core_rebuilt = True
 
-    # 2. Zone shards (incremental check + parallel ProcessPoolExecutor)
+    # 2. Zone shards (incremental check + global link pre-pass + parallel ProcessPoolExecutor)
     shard_metas: Dict[str, Dict[str, Any]] = {}
-    tasks: List[Tuple[str, str, int, int, List[int], str, str]] = []
+    pending_shards: List[Tuple[int, int, List[int], str, str]] = []
     skipped_shards = 0
     for zx, zy in sorted(sectors.keys()):
         sname = f"zone_{zx}_{zy}"
@@ -4971,10 +5514,18 @@ def convert_world_sharded(
             shard_metas[sname] = prev_entry
             skipped_shards += 1
         else:
-            tasks.append((cache_dir, xteas_path, zx, zy, rids, spath, sdigest))
+            pending_shards.append((zx, zy, rids, spath, sdigest))
 
-    rebuilt_shards = len(tasks)
-    if tasks:
+    rebuilt_shards = len(pending_shards)
+    if pending_shards:
+        all_links = solve_global_region_links(cache_dir, names5, xteas, all_regions, jobs=jobs, quiet=False)
+        tasks = [
+            (
+                cache_dir, xteas_path, zx, zy, rids, spath, sdigest,
+                {rid: all_links[rid] for rid in rids if rid in all_links},
+            )
+            for zx, zy, rids, spath, sdigest in pending_shards
+        ]
         if jobs > 1 and len(tasks) > 1:
             with concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
                 for res in pool.map(_worker_build_shard, tasks):
