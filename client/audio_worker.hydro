@@ -1,0 +1,277 @@
+// client/audio_worker.hydro — Dedicated Lock-Free SPSC Background Audio Thread (All 5 Sapphire ABIs)
+// Moves ALL audio synthesis, IADP sample decoding, and OS/PulseAudio socket I/O off the main
+// input/movement/render thread! Uses an immutable core-only VpakArchive snapshot (is_sharded = 0)
+// so it NEVER races with the main thread's shard LRU (`vsc.arc.zone_buf`).
+// Falls back cleanly to inline pumping if headless or if thread.spawn is unavailable on the host OS.
+
+import "std/os/vm.asm" as vm
+import "std/os/time.asm" as ostime
+import "std/os/thread.asm" as thr
+import "std/atomic.asm" as atom
+import "std/mem.asm" as smem
+import "build/gen/common/vpak_loader.hydro.asm" as vpak
+import "build/gen/audio/mixer.hydro.asm" as mixer_mod
+import "build/gen/client/audio_host.hydro.asm" as audio_mod
+import "build/gen/client/audio_bank.hydro.asm" as abank
+
+export const ACMD_PLAY_SFX: u8         = 1
+export const ACMD_PLAY_SFX_SPATIAL: u8 = 2
+export const ACMD_PLAY_MUSIC: u8       = 3
+export const ACMD_PLAY_JINGLE: u8      = 4
+export const ACMD_SET_MIXER: u8        = 5
+
+const ACMD_RING_CAP: usize     = 256
+const ACMD_RING_MASK: u32      = 255
+const WORKER_STACK_BYTES: usize = 65536 // 64 KiB 16B-aligned thread stack
+
+export struct AudioCmd
+	kind: u8
+	a0:   u8
+	a1:   u16
+	p0:   u32
+	p1:   u32
+	p2:   u32
+end
+const assert(sizeof(AudioCmd) == 16)
+
+export struct AudioWorker
+	// Worker-owned pointers (touched exclusively by worker thread while running == 1!)
+	ah:              *audio_mod.AudioHost
+	bk:              *abank.AudioBank
+	core_arc:        vpak.VpakArchive // immutable core.rpak snapshot (is_sharded = 0, alloc_bytes = 0)
+	thr_mem:         [8]u64           // std/os/thread.asm Thread (64B)
+	stack_mem:       *u8
+	stack_bytes:     usize
+	// Main-thread-owned shadow state (deduplicates per-frame music/volume/listener commands!)
+	cur_track_id:    u32
+	cur_region_id:   u32
+	manual_track:    u8
+	threaded:        u8
+	active:          u8
+	_pad_m0:         u8
+	last_master_q15: u16
+	last_lx:         i16
+	last_ly:         i16
+	_pad_m1:         u16
+	// Separate 64-byte cache lines for lock-free SPSC producer/consumer + explicit atomic quit flag
+	_pad_cl0:        [48]u8
+	head:            u32 // written only by main thread (store_release)
+	quit_flag:       u32 // written by main thread (store_release), read by worker (load_acquire)
+	_pad_cl1:        [56]u8
+	tail:            u32 // written only by worker thread (store_release)
+	_pad_cl2:        [60]u8
+	ring:            [256]AudioCmd
+end
+
+export const AUDIO_WORKER_BYTES: usize = 8192
+const assert(sizeof(AudioWorker) <= AUDIO_WORKER_BYTES)
+
+region text
+
+	function worker_push(w: *AudioWorker, hdr: u32, p0: u32, p1: u32, p2: u32)
+		if (w as u64) == 0 or w.active == 0 then return end
+		local h: u32 = w.head
+		local t: u32 = atom.load_acquire_u32(&w.tail as *const u32)
+		if (h - t) >= (ACMD_RING_CAP as u32) then
+			return // ring full; drop non-critical event rather than stalling main thread
+		end
+		local idx: usize = (h & ACMD_RING_MASK) as usize
+		w.ring[idx].kind = (hdr & 0xFF) as u8
+		w.ring[idx].a0   = ((hdr >> 8) & 0xFF) as u8
+		w.ring[idx].a1   = ((hdr >> 16) & 0xFFFF) as u16
+		w.ring[idx].p0   = p0
+		w.ring[idx].p1   = p1
+		w.ring[idx].p2   = p2
+		atom.store_release_u32(&w.head, h + 1)
+	end
+
+	function worker_drain_cmds(w: *AudioWorker)
+		local t: u32 = w.tail
+		local h: u32 = atom.load_acquire_u32(&w.head as *const u32)
+		while t ~= h do
+			local idx: usize = (t & ACMD_RING_MASK) as usize
+			local k: u8   = w.ring[idx].kind
+			local a0: u8  = w.ring[idx].a0
+			local a1: u16 = w.ring[idx].a1
+			local p0: u32 = w.ring[idx].p0
+			local p1: u32 = w.ring[idx].p1
+			local p2: u32 = w.ring[idx].p2
+			t += 1
+			atom.store_release_u32(&w.tail, t)
+
+			if k == ACMD_PLAY_SFX then
+				local _v: i32 = abank.audio_bank_play_sfx(w.ah, w.bk, p0, a0 as u32)
+			elseif k == ACMD_PLAY_SFX_SPATIAL then
+				local _v: i32 = abank.audio_bank_play_sfx_spatial(w.ah, w.bk, p0, p1 as i32, p2 as i32)
+			elseif k == ACMD_PLAY_MUSIC then
+				local _m: bool = abank.audio_bank_play_music(0 as *audio_mod.AudioHost, w.bk, p0, a0 ~= 0)
+			elseif k == ACMD_PLAY_JINGLE then
+				local _j: bool = abank.audio_bank_play_jingle(w.bk, p0)
+			elseif k == ACMD_SET_MIXER then
+				if (w.ah as u64) ~= 0 then
+					w.ah.mixer.master_q15 = a1
+					mixer_mod.mixer_set_listener(&w.ah.mixer, p1 as i32, p2 as i32)
+				end
+			end
+		end
+	end
+
+	function audio_worker_thread_entry(arg: *u8): u64
+		local w: *AudioWorker = (arg as u64) as *AudioWorker
+		if (w as u64) == 0 then return 0 end
+		while atom.load_acquire_u32(&w.quit_flag as *const u32) == 0 do
+			worker_drain_cmds(w)
+			abank.audio_bank_pump_frame(w.ah, w.bk)
+			ostime.sleep_ns(4_000_000) // 4 ms wakeup vs 85-155 ms PulseAudio buffer -> 0 underflows!
+		end
+		return 0
+	end
+
+	// Initializes AudioWorker with an immutable core-only VpakArchive copy and starts the background audio thread.
+	export function audio_worker_start(w: *AudioWorker, ah: *audio_mod.AudioHost, bk: *abank.AudioBank, src_arc: *const vpak.VpakArchive): bool
+		if (w as u64) == 0 or (ah as u64) == 0 or ah.opened == 0 then return false end
+		smem.zero(w as *u8, sizeof(AudioWorker))
+		w.ah              = ah
+		w.bk              = bk
+		w.cur_track_id    = 0xFFFFFFFF
+		w.cur_region_id   = 0xFFFFFFFF
+		w.last_master_q15 = 0xFFFF
+		w.last_lx         = -1
+		w.last_ly         = -1
+
+		// Build immutable core-only archive copy (is_sharded = 0) so worker NEVER touches main thread's zone_buf LRU!
+		if (bk as u64) ~= 0 and (src_arc as u64) ~= 0 and src_arc.loaded ~= 0 then
+			w.core_arc.buf         = src_arc.buf
+			w.core_arc.len         = src_arc.len
+			w.core_arc.alloc_bytes = 0
+			w.core_arc.loaded      = src_arc.loaded
+			w.core_arc.is_sharded  = 0
+			if not abank.audio_bank_init(bk, &w.core_arc as *const vpak.VpakArchive) then
+				w.bk = 0 as *abank.AudioBank
+			end
+		else
+			w.bk = 0 as *abank.AudioBank
+		end
+
+		w.active = 1
+		// Only spawn background thread for live OS audio streams (keep headless ring-only deterministic & zero-thread)
+		if ah.headless == 0 then
+			local st_mem: *u8 = vm.alloc_rw(WORKER_STACK_BYTES)
+			if (st_mem as u64) ~= 0 then
+				w.stack_mem   = st_mem
+				w.stack_bytes = WORKER_STACK_BYTES
+				local ts: thr.ThreadStack
+				ts.base = st_mem as u64
+				ts.size = WORKER_STACK_BYTES as u64
+				local tptr: *thr.Thread = (&w.thr_mem[0] as u64) as *thr.Thread
+				local rc: i64 = thr.spawn(tptr, audio_worker_thread_entry as *const u8, w as *u8, &ts)
+				if rc == 0 then
+					w.threaded = 1
+				else
+					// Graceful fallback (e.g. Darwin without DarwinThreadProcs): free stack and run inline
+					vm.free(st_mem, WORKER_STACK_BYTES)
+					w.stack_mem   = 0 as *u8
+					w.stack_bytes = 0
+				end
+			end
+		end
+		return true
+	end
+
+	// Stops and joins the background audio thread strictly BEFORE AudioBank/AudioHost/VpakScene teardown!
+	export function audio_worker_stop(w: *AudioWorker)
+		if (w as u64) == 0 or w.active == 0 then return end
+		atom.store_release_u32(&w.quit_flag, 1)
+		if w.threaded ~= 0 then
+			local tptr: *thr.Thread = (&w.thr_mem[0] as u64) as *thr.Thread
+			local _jr: i64 = thr.join(tptr)
+			w.threaded = 0
+		end
+		if (w.stack_mem as u64) ~= 0 and w.stack_bytes > 0 then
+			vm.free(w.stack_mem, w.stack_bytes)
+			w.stack_mem   = 0 as *u8
+			w.stack_bytes = 0
+		end
+		if (w.bk as u64) ~= 0 then
+			abank.audio_bank_free(w.bk)
+			w.bk = 0 as *abank.AudioBank
+		end
+		w.active = 0
+	end
+
+	// Non-blocking main-thread API: enqueues SFX playback onto the background audio thread.
+	export function audio_worker_play_sfx(w: *AudioWorker, sfx_id: u32, bus: u32)
+		if (w as u64) == 0 or w.active == 0 or (w.bk as u64) == 0 then return end
+		worker_push(w, (ACMD_PLAY_SFX as u32) | ((bus & 3) << 8), sfx_id, 0, 0)
+	end
+
+	export function audio_worker_play_sfx_spatial(w: *AudioWorker, sfx_id: u32, sx: i32, sy: i32)
+		if (w as u64) == 0 or w.active == 0 or (w.bk as u64) == 0 then return end
+		worker_push(w, ACMD_PLAY_SFX_SPATIAL as u32, sfx_id, sx as u32, sy as u32)
+	end
+
+	// Non-blocking main-thread API: unlocks track on main-thread bitmap & enqueues music playback on worker.
+	export function audio_worker_play_music(w: *AudioWorker, track_id: u32, is_manual: bool)
+		if (w as u64) == 0 or w.active == 0 or (w.bk as u64) == 0 then return end
+		if is_manual then w.manual_track = 1 else w.manual_track = 0 end
+		if (w.ah as u64) ~= 0 then
+			audio_mod.audio_host_unlock_track(w.ah, track_id)
+		end
+		if w.cur_track_id == track_id and not is_manual then return end
+		w.cur_track_id = track_id
+		local man_u32: u32 = 0
+		if is_manual then man_u32 = 1 end
+		worker_push(w, (ACMD_PLAY_MUSIC as u32) | (man_u32 << 8), track_id, 0, 0)
+	end
+
+	export function audio_worker_play_jingle(w: *AudioWorker, jingle_id: u32)
+		if (w as u64) == 0 or w.active == 0 or (w.bk as u64) == 0 then return end
+		worker_push(w, ACMD_PLAY_JINGLE as u32, jingle_id, 0, 0)
+	end
+
+	// Main-thread per-frame sync: pushes mixer/track updates ONLY on change; pumps inline only if non-threaded!
+	export function audio_worker_sync_frame(w: *AudioWorker, master_q15: u16, mode_rid: u32, lx: i32, ly: i32)
+		if (w as u64) == 0 or w.active == 0 then return end
+		local login_active: u32 = mode_rid >> 24
+		local region_id: u32    = mode_rid & 0xFFFF
+
+		if master_q15 ~= w.last_master_q15 or (lx as i16) ~= w.last_lx or (ly as i16) ~= w.last_ly then
+			w.last_master_q15 = master_q15
+			w.last_lx         = lx as i16
+			w.last_ly         = ly as i16
+			worker_push(w, (ACMD_SET_MIXER as u32) | ((master_q15 as u32) << 16), 0, lx as u32, ly as u32)
+		end
+
+		if (w.bk as u64) ~= 0 then
+			if login_active ~= 0 then
+				if w.cur_track_id ~= abank.TRACK_SCAPE_MAIN_2009 then
+					audio_worker_play_music(w, abank.TRACK_SCAPE_MAIN_2009, false)
+				end
+			else
+				if w.cur_track_id == abank.TRACK_SCAPE_MAIN_2009 and w.manual_track == 0 then
+					w.cur_region_id = 0xFFFFFFFF
+				end
+				if w.cur_region_id ~= region_id then
+					w.cur_region_id = region_id
+					if w.manual_track == 0 then
+						local tid: u32 = abank.audio_region_track_id(region_id)
+						if tid ~= w.cur_track_id then
+							audio_worker_play_music(w, tid, false)
+						end
+					end
+				end
+			end
+		end
+
+		// Fallback inline pump only when running headless or on platforms without background thread
+		if w.threaded == 0 then
+			worker_drain_cmds(w)
+			if (w.bk as u64) ~= 0 then
+				abank.audio_bank_pump_frame(w.ah, w.bk)
+			else
+				audio_mod.audio_host_pump_frame(w.ah)
+			end
+		end
+	end
+
+end

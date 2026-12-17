@@ -11,7 +11,6 @@ import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as ostime
 import "std/os/net.asm" as osnet
 import "std/os/audio.asm" as os_audio
-import "client/pulse_audio.asm" as pulse_audio
 import "std/mem.asm" as mem
 import "std/str.asm" as sstr
 import "std/hash/crc32.asm" as crc32
@@ -57,6 +56,7 @@ import "build/gen/render/kit_mesh.hydro.asm" as kit_mod
 import "build/gen/client/input.hydro.asm" as inp
 import "build/gen/client/audio_host.hydro.asm" as audio_mod
 import "build/gen/client/audio_bank.hydro.asm" as abank
+import "build/gen/client/audio_worker.hydro.asm" as awork
 import "build/gen/client/hud_panel.hydro.asm" as hud_mod
 import "build/gen/engine/sim/era2009.hydro.asm" as era_mod
 import "build/gen/engine/sim/skilling.hydro.asm" as skilling_mod
@@ -111,6 +111,7 @@ mach_hdr:
 	emit inp.text
 	emit audio_mod.text
 	emit abank.text
+	emit awork.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
@@ -139,7 +140,6 @@ mach_hdr:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
-	emit pulse_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -267,6 +267,7 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit abank.text
+	emit awork.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
@@ -300,9 +301,7 @@ _start:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
-	emit pulse_audio.text
 	emit os_audio.rodata
-	emit pulse_audio.rodata
 	emit fe.text
 	emit x25519.text
 	emit cc.text
@@ -385,6 +384,7 @@ _start:
 	emit inp.text
 	emit audio_mod.text
 	emit abank.text
+	emit awork.text
 	emit hud_mod.text
 	emit era_mod.text
 	emit skilling_mod.text
@@ -400,7 +400,6 @@ _start:
 	emit ostime.text
 	emit osnet.text
 	emit os_audio.text
-	emit pulse_audio.text
 	emit fe.text
 	emit x25519.text
 	emit cc.text

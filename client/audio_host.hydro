@@ -5,7 +5,6 @@
 
 import "std/os/vm.asm" as vm
 import "std/os/audio.asm" as os_audio
-import "client/pulse_audio.asm" as pulse_audio
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 
 export const AUDIO_SAMPLE_RATE: u32       = 48000
@@ -16,8 +15,8 @@ export const MUSIC_TRACK_MAX: u32         = 768
 export const AIR_GUITAR_UNLOCK_COUNT: u32 = 500
 
 const AUDIO_RING_FRAMES: u32      = 16384 // 65536 / (2 ch * 2 bytes/sample)
-const AUDIO_LIVE_BUF_FRAMES: u32  = 4096  // ~85 ms ring for low-latency live output
-const AUDIO_TARGET_CUSHION: u32   = 1536  // ~32 ms cushion (never underruns even at 30 FPS)
+const AUDIO_LIVE_BUF_FRAMES: u32  = 6144  // 24,576 B = 128 ms (~112 ms server-side on WSLg RDPSink)
+const AUDIO_TARGET_CUSHION: u32   = 6144  // >= tlength so PulseAudio prebuf (= tlength) ALWAYS starts playback immediately!
 
 // Layout-identical mirror of std/os/audio.asm AudioConfig (40B, align 8).
 struct AudioOpenConfig
@@ -55,8 +54,6 @@ export struct AudioHost
 	tracks_unlocked:     u32
 	_pad1:               u32
 	music_bitmap:        [24]u32
-	pulse_procs:         [5]u64
-	pulse_ctx:           [16]u64
 end
 const assert(sizeof(AudioHost) <= 4096)
 const assert(alignof(AudioHost) == 8)
@@ -109,10 +106,6 @@ region text
 			ah.music_bitmap[b] = 0
 			b += 1
 		end
-		local pi: u32 = 0
-		while pi < 5 do ah.pulse_procs[pi] = 0; pi += 1 end
-		pi = 0
-		while pi < 16 do ah.pulse_ctx[pi] = 0; pi += 1 end
 
 		local ring: *u8 = vm.alloc_rw(AUDIO_RING_BYTES)
 		if ring == (0 as *u8) then
@@ -148,14 +141,6 @@ region text
 			cfg.buffer_frames = AUDIO_LIVE_BUF_FRAMES
 			cfg.platform_ctx = 0
 			local rc: i64 = os_audio.open(stream, cfg_ptr)
-			if rc ~= os_audio.OK then
-				// Linux WSLg / PulseAudio / PipeWire-Pulse fallback via pure-Sapphire AF_UNIX AudioProcs
-				local prc: i64 = pulse_audio.init_procs((&ah.pulse_procs[0] as u64) as *u8, (&ah.pulse_ctx[0] as u64) as *u8)
-				if prc == os_audio.OK then
-					cfg.platform_ctx = (&ah.pulse_procs[0] as u64)
-					rc = os_audio.open(stream, cfg_ptr)
-				end
-			end
 			if rc ~= os_audio.OK then
 				cfg.buffer_frames = AUDIO_RING_FRAMES
 				cfg.platform_ctx = os_audio.CTX_RING_ONLY as u64
@@ -247,8 +232,7 @@ region text
 		return wr as i32
 	end
 
-	// Adaptive main-loop audio pump: flushes pending ring frames into PulseAudio/ALSA/WinMM first,
-	// then fills up to AUDIO_TARGET_CUSHION (~32 ms) so live audio never underruns at 30-60 FPS!
+	// Adaptive audio pump using accurate os_audio.delay_frames() (ring + OS/PulseAudio server buffer).
 	export function audio_host_pump_frame(ah: *AudioHost)
 		if ah == (0 as *AudioHost) or ah.opened == 0 then
 			return
@@ -260,9 +244,9 @@ region text
 		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
 		local _fl: i64 = os_audio.write_frames(stream, 0 as *const u8, 0)
 		local blocks: u32 = 0
-		while blocks < 12 do
-			local avail: u32 = os_audio.available_frames(stream)
-			if avail >= AUDIO_TARGET_CUSHION then
+		while blocks < 16 do
+			local dly: u32 = os_audio.delay_frames(stream as *const os_audio.AudioStream)
+			if dly >= AUDIO_TARGET_CUSHION then
 				break
 			end
 			if audio_host_pump_block(ah, AUDIO_BLOCK_FRAMES) <= 0 then
@@ -272,14 +256,23 @@ region text
 		end
 	end
 
-	// Flushes pending live audio frames and returns currently buffered frame count in the ring.
-	export function audio_host_flush_and_avail(ah: *AudioHost): u32
+	// Flushes pending live audio frames and returns total downstream delay (ring + server/device frames).
+	export function audio_host_flush(ah: *AudioHost)
+		if ah == (0 as *AudioHost) or ah.opened == 0 or ah.headless ~= 0 then return end
+		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
+		local _fl: i64 = os_audio.write_frames(stream, 0 as *const u8, 0)
+	end
+
+	export function audio_host_delay_frames(ah: *AudioHost): u32
 		if ah == (0 as *AudioHost) or ah.opened == 0 then return 0 end
 		local stream: *os_audio.AudioStream = (&ah.dev_mem[0] as u64) as *os_audio.AudioStream
-		if ah.headless == 0 then
-			local _fl: i64 = os_audio.write_frames(stream, 0 as *const u8, 0)
-		end
-		return os_audio.available_frames(stream)
+		return os_audio.delay_frames(stream as *const os_audio.AudioStream)
+	end
+
+	export function audio_host_flush_and_avail(ah: *AudioHost): u32
+		if ah == (0 as *AudioHost) or ah.opened == 0 then return 0 end
+		audio_host_flush(ah)
+		return audio_host_delay_frames(ah)
 	end
 
 	// Pushes a pre-rendered stereo i16 block (up to AUDIO_BLOCK_FRAMES) into the AudioHost stream.

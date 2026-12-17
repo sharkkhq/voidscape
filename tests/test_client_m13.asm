@@ -4,7 +4,6 @@ import "std/host_exe.asm" as host
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as vm
 import "std/os/audio.asm" as os_audio
-import "client/pulse_audio.asm" as pulse_audio
 import "std/mem.asm" as smem
 import "build/gen/audio/mixer.hydro.asm" as mixer_mod
 import "build/gen/client/audio_host.hydro.asm" as audio_host
@@ -19,14 +18,12 @@ emit host.start_main(entry_fn=tmain.run_test)
 
 if_abi linux
 	emit os_audio.rodata
-	emit pulse_audio.rodata
 end
 emit tmain.rodata
 
 emit osfs.text
 emit vm.text
 emit os_audio.text
-emit pulse_audio.text
 emit smem.text
 emit mixer_mod.text
 emit audio_host.text

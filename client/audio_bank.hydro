@@ -81,7 +81,7 @@ export const JINGLE_LEVEL_99: u32          = 231
 const SFX_CACHE_SLOTS: usize      = 32
 const SFX_PCM_ALLOC_BYTES: usize  = 65536 // 32,768 mono i16 samples @ 22,050 Hz (~1.49s)
 const SFX_PCM_MAX_SAMPLES: u32    = 32768
-const AUDIO_TARGET_CUSHION: u32   = 1536  // ~32 ms cushion @ 48 kHz
+const AUDIO_TARGET_CUSHION: u32   = 6144  // >= tlength so PulseAudio prebuf (= tlength) ALWAYS starts playback immediately!
 
 export struct AudioBank
 	arc:            *const vpak.VpakArchive
@@ -391,17 +391,18 @@ region text
 		return audio_mod.audio_host_push_pcm(ah, &pcm[0], audio_mod.AUDIO_BLOCK_FRAMES)
 	end
 
-	// Adaptive main-loop audio pump combining SFX mixer + Build 578 MIDI/Vorbis music synth.
+	// Adaptive audio pump combining SFX mixer + Build 578 MIDI/Vorbis music synth using accurate delay_frames().
 	export function audio_bank_pump_frame(ah: *audio_mod.AudioHost, bk: *AudioBank)
 		if (ah as u64) == 0 or ah.opened == 0 then return end
 		if ah.headless ~= 0 then
 			local _h: i32 = audio_bank_pump_block(ah, bk)
 			return
 		end
+		audio_mod.audio_host_flush(ah)
 		local blocks: u32 = 0
-		while blocks < 12 do
-			local avail: u32 = audio_mod.audio_host_flush_and_avail(ah)
-			if avail >= AUDIO_TARGET_CUSHION then
+		while blocks < 16 do
+			local dly: u32 = audio_mod.audio_host_delay_frames(ah)
+			if dly >= AUDIO_TARGET_CUSHION then
 				break
 			end
 			if audio_bank_pump_block(ah, bk) <= 0 then
