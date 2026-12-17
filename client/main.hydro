@@ -5746,6 +5746,27 @@ region text
         end
     end
 
+    function render_modal_previews(nc: *netc.NetClient, vsc: *vpak_scene.VpakScene, bank: *const assets.Rs578AssetBank, ui_st: *const uiviews.UiState, char_preview: *char_mod.CharPreviewBuf, talk_head: *TalkHeadBuf)
+        local now_ns: u64 = ostime.clock_monotonic_ns()
+        if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
+            char_mod.char_preview_render(char_preview, vsc as *const vpak_scene.VpakScene, now_ns)
+        elseif ui_st.modal_kind == uiviews.MODAL_DIALOGUE then
+            local dlg_ntype: u16 = find_online_npc_type(nc, ui_st.dialogue_npc_id as u32)
+            if nc == (0 as *netc.NetClient) or nc.connected == 0 then dlg_ntype = NPC_TYPE_COOK end
+            talk_head_render(talk_head, bank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, dlg_ntype, now_ns)
+        end
+    end
+
+    function frame_pace_sleep(now_ns: u64)
+        local frame_end_ns: u64 = ostime.clock_monotonic_ns()
+        if frame_end_ns >= now_ns then
+            local spent_ns: u64 = frame_end_ns - now_ns
+            if spent_ns < 16666667 then
+                ostime.sleep_ns(16666667 - spent_ns)
+            end
+        end
+    end
+
     function audio_client_frame(aw: *awork.AudioWorker, ui_st: *const uiviews.UiState, mode_rid: u32, px: f32, pz: f32)
         if (aw as u64) == 0 then return end
         local mq15: u16 = 0
@@ -9078,13 +9099,7 @@ region text
             end
 
             sync_net_appearance(nc, vsc, &char_app)
-            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
-                char_mod.char_preview_render(&char_preview, vsc as *const vpak_scene.VpakScene, now_ns)
-            elseif ui_st.modal_kind == uiviews.MODAL_DIALOGUE then
-                local dlg_ntype: u16 = find_online_npc_type(nc, ui_st.dialogue_npc_id as u32)
-                if nc == (0 as *netc.NetClient) or nc.connected == 0 then dlg_ntype = NPC_TYPE_COOK end
-                talk_head_render(&talk_head, bank as *const assets.Rs578AssetBank, vsc as *const vpak_scene.VpakScene, ui_st.dialogue_step == 1, dlg_ntype, now_ns)
-            end
+            render_modal_previews(nc, vsc, bank as *const assets.Rs578AssetBank, &ui_st as *const uiviews.UiState, &char_preview, &talk_head)
 
             if prepare_interactive_rt(&bf_ctx, &fbs, cur_w, cur_h, &rt) then
                 local p_plane_cur: u8 = resolve_active_plane(nc as *const netc.NetClient, player_plane)
@@ -9144,13 +9159,7 @@ region text
             audio_client_frame(audio_worker, &ui_st as *const uiviews.UiState, cur_rid_a, player_x, player_z)
 
             tick = tick + 1
-            local frame_end_ns: u64 = ostime.clock_monotonic_ns()
-            if frame_end_ns >= now_ns then
-                local spent_ns: u64 = frame_end_ns - now_ns
-                if spent_ns < 16666667 then
-                    ostime.sleep_ns(16666667 - spent_ns)
-                end
-            end
+            frame_pace_sleep(now_ns)
         end
 
         talk_head_free(&talk_head)
