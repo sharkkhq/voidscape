@@ -150,7 +150,7 @@ const RENDERER_BIFROST_CPU: u32 = 3
 
 struct BfClientCtx
     r:      *bfr.BfRenderer
-    rc:     *bfmesh.BfRegionCache
+    pool:   *bfmesh.BfChunkPool
     mode:   u32
     active: u8
     _pad:   [3]u8
@@ -165,6 +165,8 @@ struct ClientLaunchCfg
     assets_path:   *const u8
     renderer_mode: u32
     start_region:  u32
+    render_dist:   u32
+    _cfg_pad:      u32
 end
 
 const TALK_HEAD_SZ:          u32   = 156
@@ -233,7 +235,7 @@ struct WorldState
     flag_z:              u16
     login_st:            *const login_mod.LoginState
     bf_r:                *bfr.BfRenderer
-    bf_rc:               *bfmesh.BfRegionCache
+    bf_pool:             *bfmesh.BfChunkPool
 end
 
 region text
@@ -290,10 +292,10 @@ region text
 
     function bf_ctx_destroy(ctx: *BfClientCtx)
         if (ctx as u64) == 0 then return end
-        if (ctx.rc as u64) ~= 0 then
-            bfmesh.bf_region_cache_destroy(ctx.rc)
-            vm.free(ctx.rc as *u8, bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
-            ctx.rc = 0 as *bfmesh.BfRegionCache
+        if (ctx.pool as u64) ~= 0 then
+            bfmesh.bf_chunk_pool_destroy(ctx.pool)
+            vm.free(ctx.pool as *u8, bfmesh.BF_CHUNK_POOL_ALLOC_BYTES)
+            ctx.pool = 0 as *bfmesh.BfChunkPool
         end
         if (ctx.r as u64) ~= 0 then
             bfr.bf_destroy(ctx.r)
@@ -310,15 +312,15 @@ region text
             return true
         end
         local r_mem: *u8 = vm.alloc_rw(bfr.BF_RENDERER_ALLOC_BYTES)
-        local rc_mem: *u8 = vm.alloc_rw(bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
-        if (r_mem as u64) == 0 or (rc_mem as u64) == 0 then
+        local pool_mem: *u8 = vm.alloc_rw(bfmesh.BF_CHUNK_POOL_ALLOC_BYTES)
+        if (r_mem as u64) == 0 or (pool_mem as u64) == 0 then
             if (r_mem as u64) ~= 0 then vm.free(r_mem, bfr.BF_RENDERER_ALLOC_BYTES) end
-            if (rc_mem as u64) ~= 0 then vm.free(rc_mem, bfmesh.BF_REGION_CACHE_ALLOC_BYTES) end
+            if (pool_mem as u64) ~= 0 then vm.free(pool_mem, bfmesh.BF_CHUNK_POOL_ALLOC_BYTES) end
             return false
         end
-        mem.zero(rc_mem, bfmesh.BF_REGION_CACHE_ALLOC_BYTES)
-        ctx.r  = r_mem as *bfr.BfRenderer
-        ctx.rc = rc_mem as *bfmesh.BfRegionCache
+        ctx.r    = r_mem as *bfr.BfRenderer
+        ctx.pool = pool_mem as *bfmesh.BfChunkPool
+        bfmesh.bf_chunk_pool_init(ctx.pool)
 
         local bf_mode: u32 = bfr.BF_MODE_AUTO
         if mode == RENDERER_BIFROST_GPU then
@@ -339,11 +341,14 @@ region text
         return bfr.bf_resize(ctx.r, w, h) == bt.OK
     end
 
-    function init_interactive_render_bufs(bf_ctx: *BfClientCtx, fbs: *FrameBuffers, mode: u32): bool
+    function init_interactive_render_bufs(bf_ctx: *BfClientCtx, fbs: *FrameBuffers, mode: u32, render_dist: u32): bool
         mem.zero(fbs as *u8, sizeof(FrameBuffers))
         if not bf_ctx_init(bf_ctx, mode, 1280, 720) then
             write_stderr("[ERR] voidscape-client: Bifrost renderer init failed\n")
             return false
+        end
+        if bf_ctx.active ~= 0 and (bf_ctx.pool as u64) ~= 0 and render_dist > 0 then
+            bfmesh.bf_chunk_pool_set_render_dist(bf_ctx.pool, render_dist as f32)
         end
         if bf_ctx.active == 0 then
             if not fb_alloc(fbs, INITIAL_BUF_BYTES) then
@@ -2305,21 +2310,45 @@ region text
                         local dx_i: i64 = px - cx64
                         if dx_i * dx_i + dy2 <= r2 then
                             local col: u32 = 0xFF141210
-                            if wx >= 0.0 and wx < 64.0 and wz >= 0.0 and wz < 64.0 then
-                                local tx: u32 = wx as u32
-                                local tz: u32 = wz as u32
+                            local sample_chunk: *const terr_mod.TerrainChunk = 0 as *const terr_mod.TerrainChunk
+                            local lwx: f32 = wx
+                            local lwz: f32 = wz
+                            local is_center_mm: bool = true
+                            if lwx >= 0.0 and lwx < 64.0 and lwz >= 0.0 and lwz < 64.0 then
+                                sample_chunk = chunk
+                            elseif ws ~= (0 as *const WorldState) and (ws.bf_pool as u64) ~= 0 then
+                                local drx: i32 = 0
+                                local drz: i32 = 0
+                                if lwx < 0.0 then drx = -1; lwx += 64.0 elseif lwx >= 64.0 then drx = 1; lwx -= 64.0 end
+                                if lwz < 0.0 then drz = -1; lwz += 64.0 elseif lwz >= 64.0 then drz = 1; lwz -= 64.0 end
+                                if lwx >= 0.0 and lwx < 64.0 and lwz >= 0.0 and lwz < 64.0 then
+                                    local nrx: i32 = (chunk.region_x as i32) + drx
+                                    local nry: i32 = (chunk.region_y as i32) + drz
+                                    if nrx >= 0 and nrx < 256 and nry >= 0 and nry < 256 then
+                                        sample_chunk = bfmesh.bf_chunk_pool_find_chunk(ws.bf_pool as *const bfmesh.BfChunkPool, nrx as u16, nry as u16)
+                                        is_center_mm = false
+                                    end
+                                end
+                            end
+                            if (sample_chunk as u64) ~= 0 then
+                                local tx: u32 = lwx as u32
+                                local tz: u32 = lwz as u32
                                 if tx < 64 and tz < 64 then
                                     local tidx: usize = ((tz << 6) | tx) as usize
-                                    local flags: u8 = chunk.tiles[tidx].flags
-                                    local ov: u8 = chunk.tiles[tidx].overlay_id
-                                    local ul: u8 = chunk.tiles[tidx].underlay_id
+                                    local flags: u8 = sample_chunk.tiles[tidx].flags
+                                    local ov: u8 = sample_chunk.tiles[tidx].overlay_id
+                                    local ul: u8 = sample_chunk.tiles[tidx].underlay_id
                                     local has_mm_ov: bool = ov > 0 and (bank.palette.overlay_rgb[ov as usize] >> 24) ~= 0
-                                    if chunk.region_y >= 65 and ul == 0 and not has_mm_ov then
+                                    if sample_chunk.region_y >= 65 and ul == 0 and not has_mm_ov then
                                         col = 0xFF080810
                                     elseif (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
                                         col = 0xFF285898
                                     elseif (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
-                                        col = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &bank.palette, tidx)
+                                        if is_center_mm then
+                                            col = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &bank.palette, tidx)
+                                        else
+                                            col = 0xFF7A6648
+                                        end
                                     elseif ov > 0 then
                                         local orgb: u32 = bank.palette.overlay_rgb[ov as usize]
                                         if orgb ~= 0 then
@@ -4261,9 +4290,9 @@ region text
             end
         end
 
-        // 2. Render visible 64x64 region terrain tiles (and cached .rpak scenery when Bifrost is active)
+        // 2. Render visible 3x3 multi-chunk terrain & cached .rpak scenery when Bifrost is active
         if use_bf then
-            if has_assets and ws.chunk_is_rs578 ~= 0 and ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and (ws.bf_rc as u64) ~= 0 then
+            if has_assets and ws.chunk_is_rs578 ~= 0 and ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and (ws.bf_pool as u64) ~= 0 then
                 local rcx_q4: u32 = 0
                 if ws.player_x > 0.0 then rcx_q4 = (ws.player_x * 16.0) as u32 end
                 local rcz_q4: u32 = 0
@@ -4274,7 +4303,7 @@ region text
                 rdesc.pal           = &ws.assets.palette
                 rdesc.center_packed = (rcx_q4 as u64) | ((rcz_q4 as u64) << 32)
                 rdesc.plane_and_ms  = (ws.player_plane as u64) | ((anim_ms as u64) << 32)
-                bfmesh.bf_region_cache_render(ws.bf_rc, bf_r, cam, &rdesc)
+                bfmesh.bf_chunk_pool_render(ws.bf_pool, bf_r, cam, &rdesc, ws.assets)
             else
                 bfmesh.bf_emit_terrain_procedural(bf_r, cam, chunk, ws.tick)
             end
@@ -4910,7 +4939,7 @@ region text
         ws.flag_z              = 0
         ws.login_st            = 0 as *const login_mod.LoginState
         ws.bf_r                = bf_ctx.r
-        ws.bf_rc               = bf_ctx.rc
+        ws.bf_pool             = bf_ctx.pool
         local router: inp.InputRouter
         inp.input_init(&router)
         render_world_frame(&rt, cam, chunk, &ws, &router, 0 as *const netc.NetClient)
@@ -5194,18 +5223,20 @@ region text
         ws.flag_z              = 0
         ws.login_st            = 0 as *const login_mod.LoginState
         ws.bf_r                = bf_ctx.r
-        ws.bf_rc               = bf_ctx.rc
+        ws.bf_pool             = bf_ctx.pool
 
         local router: inp.InputRouter
         inp.input_init(&router)
 
         if bf_ctx.active ~= 0 then
-            // Warmup frame builds static BfRegionCache once
+            // Warmup frame builds full 3x3 Lumbridge neighborhood once so benchmark measures genuine multi-chunk steady-state FPS
+            bfmesh.bf_chunk_pool_set_bake_budget(bf_ctx.pool, 9)
             local b0_ns: u64 = ostime.clock_monotonic_ns()
             cam_mod.camera_update(&cam, 1280, 720)
             render_world_frame(&rt, &cam, chunk as *const terr_mod.TerrainChunk, &ws, &router, 0 as *const netc.NetClient)
             local b1_ns: u64 = ostime.clock_monotonic_ns()
             local bake_ms: u64 = (b1_ns - b0_ns) / 1000000
+            bfmesh.bf_chunk_pool_set_bake_budget(bf_ctx.pool, 1)
 
             local r3d_ns: u64 = 0
             local hud_ns: u64 = 0
@@ -5223,7 +5254,7 @@ region text
                 rdesc.pal           = &bank.palette
                 rdesc.center_packed = (((player_x * 16.0) as u32) as u64) | ((((player_z * 16.0) as u32) as u64) << 32)
                 rdesc.plane_and_ms  = (bench_ms as u64) << 32
-                bfmesh.bf_region_cache_render(bf_ctx.rc, bf_ctx.r, &cam, &rdesc)
+                bfmesh.bf_chunk_pool_render(bf_ctx.pool, bf_ctx.r, &cam, &rdesc, bank as *const assets.Rs578AssetBank)
                 local _bf_e: i32 = bfr.bf_end_frame(bf_ctx.r)
                 rt.color     = bfr.bf_color_pixels(bf_ctx.r)
                 rt.stride_px = bfr.bf_color_stride_px(bf_ctx.r)
@@ -6560,15 +6591,15 @@ region text
         local orx: i32 = chunk.region_x as i32
         local ory: i32 = chunk.region_y as i32
         local moved: bool = false
-        if px[0] < 0.75 and orx > 0 then
-            orx -= 1; px[0] = 61.5; moved = true
-        elseif px[0] > 63.25 and orx < 255 then
-            orx += 1; px[0] = 2.5; moved = true
+        if px[0] < 0.0 and orx > 0 then
+            orx -= 1; px[0] += 64.0; moved = true
+        elseif px[0] >= 64.0 and orx < 255 then
+            orx += 1; px[0] -= 64.0; moved = true
         end
-        if pz[0] < 0.75 and ory > 0 then
-            ory -= 1; pz[0] = 61.5; moved = true
-        elseif pz[0] > 63.25 and ory < 255 then
-            ory += 1; pz[0] = 2.5; moved = true
+        if pz[0] < 0.0 and ory > 0 then
+            ory -= 1; pz[0] += 64.0; moved = true
+        elseif pz[0] >= 64.0 and ory < 255 then
+            ory += 1; pz[0] -= 64.0; moved = true
         end
         if moved then
             out_rs578[0] = load_region_rs578_or_fallback(bank, vsc, orx as u16, ory as u16, chunk)
@@ -7725,7 +7756,7 @@ region text
 
         local bf_ctx: BfClientCtx
         local fbs: FrameBuffers
-        if not init_interactive_render_bufs(&bf_ctx, &fbs, cfg.renderer_mode) then
+        if not init_interactive_render_bufs(&bf_ctx, &fbs, cfg.renderer_mode, cfg.render_dist) then
             vm.free(backend, BACKEND_BYTES)
             if nc ~= (0 as *netc.NetClient) then
                 netc.net_client_disconnect(nc)
@@ -8762,7 +8793,7 @@ region text
                 ws.flag_z            = walk_pred.flag_y
                 ws.login_st          = login_st as *const login_mod.LoginState
                 ws.bf_r              = bf_ctx.r
-                ws.bf_rc             = bf_ctx.rc
+                ws.bf_pool           = bf_ctx.pool
                 ws.player_plane      = p_plane_cur
                 resolve_player_anim(&anim_ctrl, player_anim_slot, player_moving, now_ns, &ws)
                 ui_st.fullscreen = 0
@@ -8935,6 +8966,14 @@ region text
                 start_region = parsed_rid as u32
             end
         end
+        local render_dist: u32 = 0
+        local rdist_arg: *const u8 = cli.find_flag(argc, argv, "--render-dist")
+        if rdist_arg ~= (0 as *const u8) and rdist_arg[0] ~= 0 then
+            local parsed_rd: u64 = 0
+            if parse_u64_dec(rdist_arg, &parsed_rd) and parsed_rd >= 40 and parsed_rd <= 120 then
+                render_dist = parsed_rd as u32
+            end
+        end
         local lcfg: ClientLaunchCfg
         lcfg.connect_arg   = connect_arg
         lcfg.account_id    = account_id
@@ -8944,6 +8983,8 @@ region text
         lcfg.assets_path   = assets_arg
         lcfg.renderer_mode = renderer_mode
         lcfg.start_region  = start_region
+        lcfg.render_dist   = render_dist
+        lcfg._cfg_pad      = 0
         return run_interactive(platform_ctx, &lcfg)
     end
 

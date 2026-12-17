@@ -2494,23 +2494,23 @@ region text
 		end
 		local cx: f32 = wx
 		local cz: f32 = wz
-		if cx < 0.0 then cx = 0.0 elseif cx > 62.999 then cx = 62.999 end
-		if cz < 0.0 then cz = 0.0 elseif cz > 62.999 then cz = 62.999 end
-		local tx: usize = cx as usize
-		local tz: usize = cz as usize
+		if cx < 0.0 then cx = 0.0 elseif cx > 63.999 then cx = 63.999 end
+		if cz < 0.0 then cz = 0.0 elseif cz > 63.999 then cz = 63.999 end
+		local tx: i32 = cx as i32
+		local tz: i32 = cz as i32
 		local fx: f32 = cx - (tx as f32)
 		local fz: f32 = cz - (tz as f32)
-		local rpl: usize = pl as usize
+		local rpl: u32 = pl as u32
 		if sc.flags_raw ~= (0 as *u8) and rpl < 3 then
-			if (sc.flags_raw[4096 + ((tz << 6) | tx)] & 2) ~= 0 then
+			if (sc.flags_raw[4096 + (((tz as usize) << 6) | (tx as usize))] & 2) ~= 0 then
 				rpl += 1
 			end
 		end
-		local pbase: usize = rpl << 12
-		local h00: f32 = (sc.heights_raw[pbase | (tz << 6) | tx] as f32) * 0.00390625
-		local h10: f32 = (sc.heights_raw[pbase | (tz << 6) | (tx + 1)] as f32) * 0.00390625
-		local h01: f32 = (sc.heights_raw[pbase | ((tz + 1) << 6) | tx] as f32) * 0.00390625
-		local h11: f32 = (sc.heights_raw[pbase | ((tz + 1) << 6) | (tx + 1)] as f32) * 0.00390625
+		local ap: *const terr.TerrainSeamApron = sc.seam as *const terr.TerrainSeamApron
+		local h00: f32 = (terr.terrain_seam_height_plane(sc.heights_raw as *const i16, ap, rpl, tx, tz) as f32) * 0.00390625
+		local h10: f32 = (terr.terrain_seam_height_plane(sc.heights_raw as *const i16, ap, rpl, tx + 1, tz) as f32) * 0.00390625
+		local h01: f32 = (terr.terrain_seam_height_plane(sc.heights_raw as *const i16, ap, rpl, tx, tz + 1) as f32) * 0.00390625
+		local h11: f32 = (terr.terrain_seam_height_plane(sc.heights_raw as *const i16, ap, rpl, tx + 1, tz + 1) as f32) * 0.00390625
 		local h0: f32 = h00 + (h10 - h00) * fx
 		local h1: f32 = h01 + (h11 - h01) * fx
 		return h0 + (h1 - h0) * fz
@@ -2535,6 +2535,72 @@ region text
 			return false
 		end
 		return vpak.vpak_region_exists(&sc.arc, region_id)
+	end
+
+	// Loads a neighbor region into a temporary VpakScene borrowing parent.arc (4-slot shard LRU, zero global asset duplication!).
+	// Caller MUST pair with vpak_scene_unload_borrowed(parent, tmp) once done baking.
+	export function vpak_scene_load_region_borrowed(parent: *VpakScene, tmp: *VpakScene, region_id: u32, chunk: *terr.TerrainChunk, bank: *const assets.Rs578AssetBank): bool
+		if parent == (0 as *VpakScene) or parent.loaded == 0 or tmp == (0 as *VpakScene) or chunk == (0 as *terr.TerrainChunk) then
+			return false
+		end
+		smem.zero(tmp as *u8, sizeof(VpakScene))
+		smem.copy(&tmp.arc as *u8, &parent.arc as *const u8, sizeof(vpak.VpakArchive))
+		tmp.loaded = 1
+		// Borrow parent's LocDefs/LocAnims if target region is in the same 8x8 shard (saves 336 KiB extract!)
+		local tzx: u16 = (((region_id >> 8) & 0xFF) >> 3) as u16
+		local tzy: u16 = ((region_id & 0xFF) >> 3) as u16
+		if parent.arc.is_sharded == 0 or (parent.loaded_defs_zx == tzx and parent.loaded_defs_zy == tzy) then
+			tmp.defs_raw       = parent.defs_raw
+			tmp.defs_alloc     = parent.defs_alloc
+			tmp.defs           = parent.defs
+			tmp.def_count      = parent.def_count
+			tmp.loc_anims_raw  = parent.loc_anims_raw
+			tmp.loc_anims_alloc = parent.loc_anims_alloc
+			tmp.loc_anim_count = parent.loc_anim_count
+			tmp.loaded_defs_zx = parent.loaded_defs_zx
+			tmp.loaded_defs_zy = parent.loaded_defs_zy
+		else
+			tmp.loaded_defs_zx = 0xFFFF
+			tmp.loaded_defs_zy = 0xFFFF
+		end
+		local ok: bool = vpak_scene_load_region(tmp, region_id, chunk, bank)
+		// Sync shared 4-slot shard LRU state back to parent and restore parent's active shard
+		smem.copy(&parent.arc as *u8, &tmp.arc as *const u8, sizeof(vpak.VpakArchive))
+		if parent.has_region ~= 0 then
+			local _r: bool = vpak.vpak_ensure_region(&parent.arc, parent.region_id)
+		end
+		if not ok then
+			// Free any non-borrowed shard defs allocated on failure
+			if tmp.defs_raw ~= (0 as *u8) and tmp.defs_raw ~= parent.defs_raw and tmp.defs_alloc > 0 then
+				vm.free(tmp.defs_raw, tmp.defs_alloc)
+			end
+			if tmp.loc_anims_raw ~= (0 as *u8) and tmp.loc_anims_raw ~= parent.loc_anims_raw and tmp.loc_anims_alloc > 0 then
+				vm.free(tmp.loc_anims_raw, tmp.loc_anims_alloc)
+			end
+			smem.zero(tmp as *u8, sizeof(VpakScene))
+		end
+		return ok
+	end
+
+	// Releases all temporary per-region allocations (models, locs, etc.) from a borrowed neighbor VpakScene without touching parent.arc.
+	export function vpak_scene_unload_borrowed(parent: *const VpakScene, tmp: *VpakScene)
+		if tmp == (0 as *VpakScene) then
+			return
+		end
+		vpak_scene_unload_region(tmp)
+		local p_defs: *u8 = 0 as *u8
+		local p_lan: *u8  = 0 as *u8
+		if parent ~= (0 as *const VpakScene) then
+			p_defs = parent.defs_raw
+			p_lan  = parent.loc_anims_raw
+		end
+		if tmp.defs_raw ~= (0 as *u8) and tmp.defs_raw ~= p_defs and tmp.defs_alloc > 0 then
+			vm.free(tmp.defs_raw, tmp.defs_alloc)
+		end
+		if tmp.loc_anims_raw ~= (0 as *u8) and tmp.loc_anims_raw ~= p_lan and tmp.loc_anims_alloc > 0 then
+			vm.free(tmp.loc_anims_raw, tmp.loc_anims_alloc)
+		end
+		smem.zero(tmp as *u8, sizeof(VpakScene))
 	end
 
 	export function vpak_scene_coll_plane(sc: *const VpakScene, plane: u8): *const col.CollisionPlane

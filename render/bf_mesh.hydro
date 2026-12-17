@@ -13,6 +13,7 @@ import "build/gen/common/rs578_cache.hydro.asm" as rs578
 import "build/gen/common/vpak_loader.hydro.asm" as vpak
 import "build/gen/render/skel_anim.hydro.asm" as skel
 import "build/gen/render/raster3d.hydro.asm" as rast
+import "build/gen/client/cache_assets.hydro.asm" as assets
 import "build/gen/client/vpak_scene.hydro.asm" as vpak_scene
 import "build/gen/render/bf_render.hydro.asm" as bfr
 
@@ -36,6 +37,7 @@ const assert(sizeof(BfRegionRenderDesc) == 40)
 // Extended multi-chunk draw parameters (pre-extracted frustum, world offset, render distance & LOD thresholds)
 export struct BfChunkDrawParams
 	frustum:      *const bfr.BfFrustum6
+	seam:         *const terr_mod.TerrainSeamApron
 	ox:           f32
 	oz:           f32
 	render_dist:  f32
@@ -47,7 +49,7 @@ export struct BfChunkDrawParams
 	under_roof:   u8
 	_pad:         [2]u8
 end
-const assert(sizeof(BfChunkDrawParams) == 40)
+const assert(sizeof(BfChunkDrawParams) == 48)
 
 // Descriptor for bf_emit_box_ex
 export struct BfBoxDesc
@@ -113,6 +115,38 @@ end
 
 export const BF_REGION_CACHE_ALLOC_BYTES: usize = 4096
 const assert(sizeof(BfRegionCache) <= BF_REGION_CACHE_ALLOC_BYTES)
+
+export const BF_CHUNK_POOL_SLOTS: usize = 12
+const BF_MISSING_RING_CAP: usize = 32
+
+struct BfChunkPoolSlot
+	rc:              BfRegionCache
+	chunk:           *terr_mod.TerrainChunk
+	seam:            *terr_mod.TerrainSeamApron
+	flags_raw:       *u8
+	blended:         *u32
+	last_used_frame: u64
+	region_id:       u32
+	rx:              u16
+	ry:              u16
+	in_use:          u8
+	_pad:            [7]u8
+end
+
+export struct BfChunkPool
+	slots:           [12]BfChunkPoolSlot
+	tmp_vsc:         *vpak_scene.VpakScene
+	tmp_chunk:       *terr_mod.TerrainChunk
+	frame_seq:       u64
+	render_dist:     f32 // 0.0 = backend-adaptive default (88 GPU, 72 Bifrost CPU)
+	bakes_per_frame: u32 // 0 -> default 1/frame for smooth zero-hitch streaming
+	missing_rids:    [32]u32
+	missing_cursor:  u32
+	_pad0:           u32
+end
+
+export const BF_CHUNK_POOL_ALLOC_BYTES: usize = 16384
+const assert(sizeof(BfChunkPool) <= BF_CHUNK_POOL_ALLOC_BYTES)
 
 // Helper context for counting or emitting vertices into a flat array without stack bloat
 struct VertSink
@@ -1838,8 +1872,8 @@ region text
 		local chunk: *const terr_mod.TerrainChunk = desc.chunk
 		local pal: *const rs578.Rs578Palette = desc.pal
 		if (chunk as u64) == 0 or (pal as u64) == 0 then return end
-		local apron: *const terr_mod.TerrainSeamApron = 0 as *const terr_mod.TerrainSeamApron
-		if (desc.sc as u64) ~= 0 then
+		local apron: *const terr_mod.TerrainSeamApron = params.seam
+		if (apron as u64) == 0 and (desc.sc as u64) ~= 0 then
 			apron = vpak_scene.vpak_scene_seam(desc.sc as *const vpak_scene.VpakScene)
 		end
 
@@ -2235,6 +2269,7 @@ region text
 		bfr.bf_frustum_extract(cam, &f6)
 		local params: BfChunkDrawParams
 		params.frustum      = &f6
+		params.seam         = 0 as *const terr_mod.TerrainSeamApron
 		params.ox           = 0.0
 		params.oz           = 0.0
 		params.render_dist  = 64.0
@@ -2249,6 +2284,423 @@ region text
 		end
 		params._pad[0] = 0; params._pad[1] = 0
 		bf_region_cache_render_ex(rc, r, cam, desc, &params)
+	end
+
+	// =========================================================================
+	// Multi-Chunk 3x3 LRU Streaming Pool (12 slots, 1-bake/frame budget, zero-rebake border crossing)
+	// =========================================================================
+
+	const POOL_VSC_ALLOC: usize     = 4096
+	const POOL_CHUNK_ALLOC: usize   = 36864 // page_round_up(sizeof(TerrainChunk) = 32776)
+	const POOL_SEAM_ALLOC: usize    = 4096
+	const POOL_FLAGS_ALLOC: usize   = 16384
+	const POOL_BLENDED_ALLOC: usize = 16384
+
+	function pool_slot_free_meta(sl: *BfChunkPoolSlot)
+		if (sl.chunk as u64) ~= 0 then vm.free(sl.chunk as *u8, POOL_CHUNK_ALLOC); sl.chunk = 0 as *terr_mod.TerrainChunk end
+		if (sl.seam as u64) ~= 0 then vm.free(sl.seam as *u8, POOL_SEAM_ALLOC); sl.seam = 0 as *terr_mod.TerrainSeamApron end
+		if (sl.flags_raw as u64) ~= 0 then vm.free(sl.flags_raw, POOL_FLAGS_ALLOC); sl.flags_raw = 0 as *u8 end
+		if (sl.blended as u64) ~= 0 then vm.free(sl.blended as *u8, POOL_BLENDED_ALLOC); sl.blended = 0 as *u32 end
+	end
+
+	function pool_slot_copy_meta(sl: *BfChunkPoolSlot, sc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk)
+		if (sl.chunk as u64) == 0 then
+			sl.chunk = vm.alloc_rw(POOL_CHUNK_ALLOC) as *terr_mod.TerrainChunk
+		end
+		if (sl.chunk as u64) ~= 0 and (chunk as u64) ~= 0 then
+			smem.copy(sl.chunk as *u8, chunk as *const u8, sizeof(terr_mod.TerrainChunk))
+		end
+		local ap: *const terr_mod.TerrainSeamApron = vpak_scene.vpak_scene_seam(sc)
+		if (ap as u64) ~= 0 then
+			if (sl.seam as u64) == 0 then
+				sl.seam = vm.alloc_rw(POOL_SEAM_ALLOC) as *terr_mod.TerrainSeamApron
+			end
+			if (sl.seam as u64) ~= 0 then
+				smem.copy(sl.seam as *u8, ap as *const u8, sizeof(terr_mod.TerrainSeamApron))
+			end
+		end
+		if (sc.flags_raw as u64) ~= 0 then
+			if (sl.flags_raw as u64) == 0 then
+				sl.flags_raw = vm.alloc_rw(POOL_FLAGS_ALLOC)
+			end
+			if (sl.flags_raw as u64) ~= 0 then
+				smem.copy(sl.flags_raw, sc.flags_raw as *const u8, POOL_FLAGS_ALLOC)
+			end
+		end
+		local bl: *const u32 = vpak_scene.vpak_scene_blended_underlay(sc)
+		if (bl as u64) ~= 0 then
+			if (sl.blended as u64) == 0 then
+				sl.blended = vm.alloc_rw(POOL_BLENDED_ALLOC) as *u32
+			end
+			if (sl.blended as u64) ~= 0 then
+				smem.copy(sl.blended as *u8, bl as *const u8, POOL_BLENDED_ALLOC)
+			end
+		end
+	end
+
+	export function bf_chunk_pool_init(pool: *BfChunkPool)
+		if (pool as u64) == 0 then return end
+		smem.zero(pool as *u8, sizeof(BfChunkPool))
+		pool.bakes_per_frame = 1
+	end
+
+	export function bf_chunk_pool_destroy(pool: *BfChunkPool)
+		if (pool as u64) == 0 then return end
+		local i: usize = 0
+		while i < BF_CHUNK_POOL_SLOTS do
+			bf_region_cache_destroy(&pool.slots[i].rc)
+			pool_slot_free_meta(&pool.slots[i])
+			i += 1
+		end
+		if (pool.tmp_vsc as u64) ~= 0 then
+			vm.free(pool.tmp_vsc as *u8, POOL_VSC_ALLOC)
+			pool.tmp_vsc = 0 as *vpak_scene.VpakScene
+		end
+		if (pool.tmp_chunk as u64) ~= 0 then
+			vm.free(pool.tmp_chunk as *u8, POOL_CHUNK_ALLOC)
+			pool.tmp_chunk = 0 as *terr_mod.TerrainChunk
+		end
+		smem.zero(pool as *u8, sizeof(BfChunkPool))
+	end
+
+	export function bf_chunk_pool_set_render_dist(pool: *BfChunkPool, dist_tiles: f32)
+		if (pool as u64) == 0 then return end
+		if dist_tiles > 0.0 then
+			local d: f32 = dist_tiles
+			if d < 40.0 then d = 40.0 elseif d > 120.0 then d = 120.0 end
+			pool.render_dist = d
+		else
+			pool.render_dist = 0.0
+		end
+	end
+
+	export function bf_chunk_pool_set_bake_budget(pool: *BfChunkPool, max_per_frame: u32)
+		if (pool as u64) == 0 then return end
+		pool.bakes_per_frame = max_per_frame
+	end
+
+	function pool_find_slot(pool: *const BfChunkPool, rid: u32): i32
+		local i: usize = 0
+		while i < BF_CHUNK_POOL_SLOTS do
+			if pool.slots[i].in_use ~= 0 and pool.slots[i].region_id == rid then
+				return i as i32
+			end
+			i += 1
+		end
+		return -1
+	end
+
+	function pool_is_missing(pool: *const BfChunkPool, rid: u32): bool
+		local i: usize = 0
+		while i < BF_MISSING_RING_CAP do
+			if pool.missing_rids[i] == rid then
+				return true
+			end
+			i += 1
+		end
+		return false
+	end
+
+	function pool_mark_missing(pool: *BfChunkPool, rid: u32)
+		if rid == 0 or pool_is_missing(pool as *const BfChunkPool, rid) then return end
+		local idx: usize = (pool.missing_cursor as usize) % BF_MISSING_RING_CAP
+		pool.missing_rids[idx] = rid
+		pool.missing_cursor += 1
+	end
+
+	// Picks an empty slot or the least-recently-used slot (never evicting a slot touched on cur_seq).
+	function pool_alloc_slot(pool: *BfChunkPool, cur_seq: u64): i32
+		local best: i32 = -1
+		local min_seq: u64 = 0xFFFFFFFFFFFFFFFF
+		local i: usize = 0
+		while i < BF_CHUNK_POOL_SLOTS do
+			if pool.slots[i].in_use == 0 then
+				return i as i32
+			end
+			if pool.slots[i].last_used_frame < cur_seq and pool.slots[i].last_used_frame < min_seq then
+				min_seq = pool.slots[i].last_used_frame
+				best = i as i32
+			end
+			i += 1
+		end
+		if best >= 0 then
+			bf_region_cache_destroy(&pool.slots[best as usize].rc)
+			pool.slots[best as usize].in_use = 0
+			pool.slots[best as usize].region_id = 0
+		end
+		return best
+	end
+
+	// Minimap lookup helpers: query any cached region in the 3x3+ LRU pool!
+	export function bf_chunk_pool_find_chunk(pool: *const BfChunkPool, rx: u16, ry: u16): *const terr_mod.TerrainChunk
+		if (pool as u64) == 0 then return 0 as *const terr_mod.TerrainChunk end
+		local rid: u32 = ((rx as u32) << 8) | (ry as u32)
+		local si: i32 = pool_find_slot(pool, rid)
+		if si >= 0 then
+			return pool.slots[si as usize].chunk as *const terr_mod.TerrainChunk
+		end
+		return 0 as *const terr_mod.TerrainChunk
+	end
+
+	export function bf_chunk_pool_find_blended(pool: *const BfChunkPool, rx: u16, ry: u16): *const u32
+		if (pool as u64) == 0 then return 0 as *const u32 end
+		local rid: u32 = ((rx as u32) << 8) | (ry as u32)
+		local si: i32 = pool_find_slot(pool, rid)
+		if si >= 0 then
+			return pool.slots[si as usize].blended as *const u32
+		end
+		return 0 as *const u32
+	end
+
+	// Samples roof flag across the 3x3 pool (handles camera eye crossing < 0 or >= 64 near borders!).
+	function pool_tile_has_roof(pool: *const BfChunkPool, sc: *const vpak_scene.VpakScene, cur_rx: i32, cur_ry: i32, wxyz: *const i32): bool
+		local wx: i32 = wxyz[0]
+		local wz: i32 = wxyz[1]
+		local pl: usize = (wxyz[2] & 3) as usize
+		local drx: i32 = 0
+		local drz: i32 = 0
+		local lx: i32 = wx
+		local lz: i32 = wz
+		if lx < 0 then drx = -1; lx += 64 elseif lx >= 64 then drx = 1; lx -= 64 end
+		if lz < 0 then drz = -1; lz += 64 elseif lz >= 64 then drz = 1; lz -= 64 end
+		if lx < 0 or lx > 63 or lz < 0 or lz > 63 then return false end
+		local tidx: usize = (pl << 12) | (((lz as usize) << 6) | (lx as usize))
+		if drx == 0 and drz == 0 then
+			if (sc as u64) ~= 0 and sc.flags_raw ~= (0 as *u8) then
+				return (sc.flags_raw[tidx] & 4) ~= 0
+			end
+			return false
+		end
+		local nrx: i32 = cur_rx + drx
+		local nry: i32 = cur_ry + drz
+		if nrx < 0 or nrx > 255 or nry < 0 or nry > 255 then return false end
+		local si: i32 = pool_find_slot(pool, ((nrx as u32) << 8) | (nry as u32))
+		if si >= 0 and (pool.slots[si as usize].flags_raw as u64) ~= 0 then
+			return (pool.slots[si as usize].flags_raw[tidx] & 4) ~= 0
+		end
+		return false
+	end
+
+	function check_under_roof_pool(pool: *const BfChunkPool, sc: *const vpak_scene.VpakScene, cam: *const cam_mod.OrbitCamera, cx: f32, cz: f32, active_plane: u32): bool
+		if (sc as u64) == 0 or sc.flags_raw == (0 as *u8) then return false end
+		local cur_rx: i32 = ((sc.region_id >> 8) & 0xFF) as i32
+		local cur_ry: i32 = (sc.region_id & 0xFF) as i32
+		local q: [3]i32
+		q[0] = cx as i32; q[1] = cz as i32; q[2] = active_plane as i32
+		if pool_tile_has_roof(pool, sc, cur_rx, cur_ry, &q[0]) then return true end
+		if sc.heights_raw ~= (0 as *i16) then
+			local px: i32 = cx as i32; if px < 0 then px = 0 elseif px > 63 then px = 63 end
+			local pz: i32 = cz as i32; if pz < 0 then pz = 0 elseif pz > 63 then pz = 63 end
+			local g_y: f32 = (sc.heights_raw[((active_plane as usize) << 12) | (((pz as usize) << 6) | (px as usize))] as f32) * 0.00390625
+			if (cam.eye_y - g_y) < 6.25 then
+				q[0] = cam.eye_x as i32; q[1] = cam.eye_z as i32
+				if pool_tile_has_roof(pool, sc, cur_rx, cur_ry, &q[0]) then return true end
+				q[0] = ((cx + cam.eye_x) * 0.5) as i32; q[1] = ((cz + cam.eye_z) * 0.5) as i32
+				if pool_tile_has_roof(pool, sc, cur_rx, cur_ry, &q[0]) then return true end
+				q[0] = (cx * 0.75 + cam.eye_x * 0.25) as i32; q[1] = (cz * 0.75 + cam.eye_z * 0.25) as i32
+				if pool_tile_has_roof(pool, sc, cur_rx, cur_ry, &q[0]) then return true end
+			end
+		end
+		return false
+	end
+
+	// Main multi-chunk render entry point: renders active region + 8 surrounding neighbors with
+	// 12-slot LRU caching, 2-level frustum+distance culling, 3-band LOD, and frame-budgeted neighbor baking!
+	export function bf_chunk_pool_render(pool: *BfChunkPool, r: *bfr.BfRenderer, cam: *const cam_mod.OrbitCamera, desc: *const BfRegionRenderDesc, bank: *const assets.Rs578AssetBank)
+		if (pool as u64) == 0 or (r as u64) == 0 or (cam as u64) == 0 or (desc as u64) == 0 then
+			return
+		end
+		local sc: *vpak_scene.VpakScene = desc.sc
+		local chunk: *const terr_mod.TerrainChunk = desc.chunk
+		local pal: *const rs578.Rs578Palette = desc.pal
+		if (sc as u64) == 0 or sc.has_region == 0 or (chunk as u64) == 0 or (pal as u64) == 0 or pal.loaded == 0 then
+			return
+		end
+
+		pool.frame_seq += 1
+		local cur_seq: u64 = pool.frame_seq
+		local cur_rx: i32 = chunk.region_x as i32
+		local cur_ry: i32 = chunk.region_y as i32
+		local active_rid: u32 = ((cur_rx as u32) << 8) | (cur_ry as u32)
+		local is_ug: bool = cur_ry >= 65
+
+		local active_plane: u32 = (desc.plane_and_ms & 3) as u32
+		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
+		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
+
+		// Extract 6 normalized frustum planes ONCE for the entire 3x3 world!
+		local f6: bfr.BfFrustum6
+		bfr.bf_frustum_extract(cam, &f6)
+
+		// Backend-adaptive render distance, fog, and 3-band LOD thresholds
+		local rdist: f32 = pool.render_dist
+		local mid_lod: f32 = 22.0
+		local far_lod: f32 = 44.0
+		if rdist <= 0.0 then
+			if r.caps.kind == bt.BACKEND_CPU then
+				rdist = 72.0; mid_lod = 18.0; far_lod = 34.0
+			else
+				rdist = 88.0; mid_lod = 22.0; far_lod = 44.0
+			end
+		elseif r.caps.kind == bt.BACKEND_CPU then
+			mid_lod = 18.0; far_lod = 34.0
+		end
+		local fog_start: f32 = rdist * 0.58
+		local fog_end: f32   = rdist * 0.97
+
+		// 1. Render active center chunk (0, 0) FIRST (Early-Z win + instant cache hit on border crossing!)
+		local csi: i32 = pool_find_slot(pool as *const BfChunkPool, active_rid)
+		if csi < 0 then
+			csi = pool_alloc_slot(pool, cur_seq)
+		end
+		local under_roof: bool = check_under_roof_pool(pool as *const BfChunkPool, sc as *const vpak_scene.VpakScene, cam, cx, cz, active_plane)
+		local params: BfChunkDrawParams
+		params.frustum      = &f6
+		params.seam         = vpak_scene.vpak_scene_seam(sc as *const vpak_scene.VpakScene)
+		params.ox           = 0.0
+		params.oz           = 0.0
+		params.render_dist  = rdist
+		params.fog_start    = fog_start
+		params.fog_end      = fog_end
+		params.mid_lod_dist = mid_lod
+		params.far_lod_dist = far_lod
+		params.is_center    = 1
+		params.under_roof   = 0
+		if under_roof then params.under_roof = 1 end
+		params._pad[0] = 0; params._pad[1] = 0
+
+		if csi >= 0 then
+			local csl: *BfChunkPoolSlot = &pool.slots[csi as usize]
+			local need_meta: bool = (csl.in_use == 0 or csl.region_id ~= active_rid or (csl.chunk as u64) == 0)
+			csl.in_use          = 1
+			csl.region_id       = active_rid
+			csl.rx              = cur_rx as u16
+			csl.ry              = cur_ry as u16
+			csl.last_used_frame = cur_seq
+			if need_meta then
+				pool_slot_copy_meta(csl, sc as *const vpak_scene.VpakScene, chunk)
+			end
+			bf_region_cache_render_ex(&csl.rc, r, cam, desc, &params)
+		end
+
+		// 2. Pass A: Render all already-cached neighbors in the 3x3 window (0 ms!)
+		local n_dx: [8]i32
+		local n_dz: [8]i32
+		n_dx[0] =  0; n_dz[0] =  1; n_dx[1] =  1; n_dz[1] =  0
+		n_dx[2] =  0; n_dz[2] = -1; n_dx[3] = -1; n_dz[3] =  0
+		n_dx[4] =  1; n_dz[4] =  1; n_dx[5] =  1; n_dz[5] = -1
+		n_dx[6] = -1; n_dz[6] =  1; n_dx[7] = -1; n_dz[7] = -1
+
+		local ndesc: BfRegionRenderDesc
+		ndesc.sc            = 0 as *vpak_scene.VpakScene
+		ndesc.pal           = pal
+		ndesc.center_packed = desc.center_packed
+		ndesc.plane_and_ms  = desc.plane_and_ms
+
+		local ni: usize = 0
+		while ni < 8 do
+			local nrx: i32 = cur_rx + n_dx[ni]
+			local nry: i32 = cur_ry + n_dz[ni]
+			if nrx >= 0 and nrx < 256 and nry >= 0 and nry < 256 and (nry >= 65) == is_ug then
+				local nrid: u32 = ((nrx as u32) << 8) | (nry as u32)
+				local nsi: i32 = pool_find_slot(pool as *const BfChunkPool, nrid)
+				if nsi >= 0 then
+					local nsl: *BfChunkPoolSlot = &pool.slots[nsi as usize]
+					nsl.last_used_frame = cur_seq
+					if nsl.rc.built ~= 0 and (nsl.chunk as u64) ~= 0 then
+						params.ox        = (n_dx[ni] as f32) * 64.0
+						params.oz        = (n_dz[ni] as f32) * 64.0
+						params.is_center = 0
+						params.seam      = nsl.seam as *const terr_mod.TerrainSeamApron
+						ndesc.chunk      = nsl.chunk as *const terr_mod.TerrainChunk
+						bf_region_cache_render_ex(&nsl.rc, r, cam, &ndesc, &params)
+					end
+				end
+			end
+			ni += 1
+		end
+
+		// 3. Pass B: Frame-budgeted baking of missing neighbors (closest in-frustum neighbor first!)
+		local budget: u32 = pool.bakes_per_frame
+		if budget == 0 then budget = 1 end
+		local baked: u32 = 0
+		while baked < budget do
+			local best_ni: i32 = -1
+			local best_score: f32 = 1.0e18
+			local b_i: usize = 0
+			while b_i < 8 do
+				local nrx: i32 = cur_rx + n_dx[b_i]
+				local nry: i32 = cur_ry + n_dz[b_i]
+				if nrx >= 0 and nrx < 256 and nry >= 0 and nry < 256 and (nry >= 65) == is_ug then
+					local nrid: u32 = ((nrx as u32) << 8) | (nry as u32)
+					if pool_find_slot(pool as *const BfChunkPool, nrid) < 0 and not pool_is_missing(pool as *const BfChunkPool, nrid) then
+						local ox_b: f32 = (n_dx[b_i] as f32) * 64.0
+						local oz_b: f32 = (n_dz[b_i] as f32) * 64.0
+						local clx: f32 = cx; if clx < ox_b then clx = ox_b elseif clx > ox_b + 64.0 then clx = ox_b + 64.0 end
+						local clz: f32 = cz; if clz < oz_b then clz = oz_b elseif clz > oz_b + 64.0 then clz = oz_b + 64.0 end
+						local dsq: f32 = (clx - cx) * (clx - cx) + (clz - cz) * (clz - cz)
+						local nbmin: [3]f32
+						local nbmax: [3]f32
+						nbmin[0] = ox_b;        nbmin[1] = -8.0; nbmin[2] = oz_b
+						nbmax[0] = ox_b + 64.0; nbmax[1] = 28.0; nbmax[2] = oz_b + 64.0
+						local score: f32 = dsq
+						if bfr.bf_frustum_aabb_outside(&f6, &nbmin[0], &nbmax[0]) then
+							score += 100000.0 // bake visible in-frustum neighbors before behind-camera ones!
+						end
+						if score < best_score then
+							best_score = score
+							best_ni = b_i as i32
+						end
+					end
+				end
+				b_i += 1
+			end
+			if best_ni < 0 then
+				break
+			end
+			local bdx: i32 = n_dx[best_ni as usize]
+			local bdz: i32 = n_dz[best_ni as usize]
+			local brx: i32 = cur_rx + bdx
+			local bry: i32 = cur_ry + bdz
+			local brid: u32 = ((brx as u32) << 8) | (bry as u32)
+			if not vpak_scene.vpak_scene_region_exists(sc, brid) then
+				pool_mark_missing(pool, brid)
+				continue
+			end
+			if (pool.tmp_vsc as u64) == 0 then
+				pool.tmp_vsc = vm.alloc_rw(POOL_VSC_ALLOC) as *vpak_scene.VpakScene
+			end
+			if (pool.tmp_chunk as u64) == 0 then
+				pool.tmp_chunk = vm.alloc_rw(POOL_CHUNK_ALLOC) as *terr_mod.TerrainChunk
+			end
+			if (pool.tmp_vsc as u64) == 0 or (pool.tmp_chunk as u64) == 0 then
+				break
+			end
+			if not vpak_scene.vpak_scene_load_region_borrowed(sc, pool.tmp_vsc, brid, pool.tmp_chunk, bank) then
+				pool_mark_missing(pool, brid)
+				continue
+			end
+			local nsi: i32 = pool_alloc_slot(pool, cur_seq)
+			if nsi >= 0 then
+				local nsl: *BfChunkPoolSlot = &pool.slots[nsi as usize]
+				if bf_region_cache_bake(&nsl.rc, r, pool.tmp_vsc, pool.tmp_chunk as *const terr_mod.TerrainChunk, pal) then
+					nsl.in_use          = 1
+					nsl.region_id       = brid
+					nsl.rx              = brx as u16
+					nsl.ry              = bry as u16
+					nsl.last_used_frame = cur_seq
+					pool_slot_copy_meta(nsl, pool.tmp_vsc as *const vpak_scene.VpakScene, pool.tmp_chunk as *const terr_mod.TerrainChunk)
+					params.ox        = (bdx as f32) * 64.0
+					params.oz        = (bdz as f32) * 64.0
+					params.is_center = 0
+					params.seam      = nsl.seam as *const terr_mod.TerrainSeamApron
+					ndesc.chunk      = nsl.chunk as *const terr_mod.TerrainChunk
+					bf_region_cache_render_ex(&nsl.rc, r, cam, &ndesc, &params)
+				end
+			end
+			vpak_scene.vpak_scene_unload_borrowed(sc as *const vpak_scene.VpakScene, pool.tmp_vsc)
+			baked += 1
+		end
 	end
 
 end

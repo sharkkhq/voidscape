@@ -1402,18 +1402,18 @@ region text
 		local eye_z: f32 = cam.eye_z
 		local wave_phase: f32 = ((anim_ms % 6283) as f32) * 0.001
 
-		// 2-row rolling projected vertex buffers (2,176 B total; Win64 4 KB guard safe)
-		local row0_sx: [64]f32
-		local row0_sy: [64]f32
-		local row0_sz: [64]f32
-		local row0_h:  [64]f32
-		local row0_ok: [64]u8
+		// 2-row rolling projected vertex buffers (2,210 B total; Win64 4 KB guard safe, supports 65 vertices 0..64)
+		local row0_sx: [65]f32
+		local row0_sy: [65]f32
+		local row0_sz: [65]f32
+		local row0_h:  [65]f32
+		local row0_ok: [65]u8
 
-		local row1_sx: [64]f32
-		local row1_sy: [64]f32
-		local row1_sz: [64]f32
-		local row1_h:  [64]f32
-		local row1_ok: [64]u8
+		local row1_sx: [65]f32
+		local row1_sy: [65]f32
+		local row1_sz: [65]f32
+		local row1_h:  [65]f32
+		local row1_ok: [65]u8
 
 		local prev_buf: TerrainRowBuf
 		prev_buf.sx = &row0_sx[0]
