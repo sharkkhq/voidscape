@@ -5686,6 +5686,16 @@ region text
         awork.audio_worker_sync_frame(aw, mq15, mode_rid, lx, ly)
     end
 
+    function load_region_if_needed(rstream: *terr_mod.RegionStreamState, bank: *const assets.Rs578AssetBank, vsc: *vpak_scene.VpakScene, chunk: *terr_mod.TerrainChunk, nc: *const netc.NetClient, cur_rs578: u8): u8
+        local target_rid: u32 = ((nc.region_x as u32) << 8) | (nc.region_y as u32)
+        if cur_rs578 ~= 0 and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.region_id == target_rid then
+            return cur_rs578
+        end
+        local p_plane: u8 = nc.local_player.plane & 3
+        terr_mod.region_stream_sync(rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
+        return load_region_rs578_or_fallback(bank, vsc, nc.region_x, nc.region_y, chunk)
+    end
+
     function snap_region_pred_xy(nc: *const netc.NetClient, walk_pred: *wpred.WalkPredState, bfs_ptr: *pathfind.BfsScratch, out_xy: *f32)
         if nc ~= (0 as *const netc.NetClient) and nc.local_player.active ~= 0 then
             out_xy[0] = (nc.local_player.curr_x as f32) + 0.5
@@ -8405,13 +8415,7 @@ region text
                 end
                 if nc.logged_in ~= 0 and nc.region_x ~= 0 and nc.region_y ~= 0 then
                     if nc.region_x ~= last_net_rx or nc.region_y ~= last_net_ry then
-                        local target_rid: u32 = ((nc.region_x as u32) << 8) | (nc.region_y as u32)
-                        local already_loaded: bool = (chunk_is_rs578 ~= 0 and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.region_id == target_rid)
-                        if not already_loaded then
-                            local p_plane: u8 = nc.local_player.plane & 3
-                            terr_mod.region_stream_sync(&rstream, chunk, (nc.region_x as u32) * 64 + 32, (nc.region_y as u32) * 64 + 32, p_plane)
-                            chunk_is_rs578 = load_region_rs578_or_fallback(bank as *const assets.Rs578AssetBank, vsc, nc.region_x, nc.region_y, chunk)
-                        end
+                        chunk_is_rs578 = load_region_if_needed(&rstream, bank as *const assets.Rs578AssetBank, vsc, chunk, nc as *const netc.NetClient, chunk_is_rs578)
                         last_net_rx = nc.region_x
                         last_net_ry = nc.region_y
                         local snap_xy: [2]f32
