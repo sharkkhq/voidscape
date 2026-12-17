@@ -543,9 +543,8 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 			return 6
 		end
 		local coll_ok: bool = vpak.vpak_load_collision_planes(&assets_arc, 12850, &w.grids[0])
-		local door_cnt: u32 = 0
 		if coll_ok then
-			door_cnt = load_region_doors_from_vpak(&assets_arc, 12850, w)
+			local _ = load_region_doors_from_vpak(&assets_arc, 12850, w)
 			assets_open = true
 		else
 			vpak.vpak_close(&assets_arc)
@@ -558,15 +557,6 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		end
 		// Populate all 30 canonical Dec 2009 Lumbridge NPCs (planes 0..2) & 23 floor ground items on verified walkable tiles
 		world.world_populate_lumbridge(w)
-		print_cstr(STDOUT_FD, "[OK] loaded Lumbridge 4-plane collision (12850) + ")
-		print_u64(STDOUT_FD, door_cnt as u64)
-		print_cstr(STDOUT_FD, " dynamic doors + ")
-		print_u64(STDOUT_FD, w.npc_count as u64)
-		print_cstr(STDOUT_FD, " NPCs + ")
-		print_u64(STDOUT_FD, w.ground_item_count as u64)
-		print_cstr(STDOUT_FD, " ground items from --assets: ")
-		print_cstr(STDOUT_FD, assets_path)
-		print_cstr(STDOUT_FD, "\n")
 	end
 
 	local rmem: *u8 = vm.alloc_rw(REACTOR_ARENA_BYTES)
@@ -649,9 +639,6 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		if content.content_init(cs, content.CONTENT_RPAK_DEFAULT_CAP) and content.content_load_rpak(cs, rpak_path) then
 			cs_loaded = true
 			gameplay.sim_attach_content(sim, cs as *const content.ContentStore)
-			print_cstr(STDOUT_FD, "[OK] loaded .rpak archive: ")
-			print_cstr(STDOUT_FD, rpak_path)
-			print_cstr(STDOUT_FD, "\n")
 		else
 			content.content_destroy(cs)
 			vm.free(cs_mem, CONTENT_ARENA_BYTES)
@@ -747,9 +734,6 @@ function cmd_listen(port_str: *const u8, rpak_path: *const u8, assets_path: *con
 		if persist.persist_open(&ps, save_db_path) then
 			ps_ptr = &ps
 			ps_opened = true
-			print_cstr(STDOUT_FD, "[OK] opened save-db: ")
-			print_cstr(STDOUT_FD, save_db_path)
-			print_cstr(STDOUT_FD, "\n")
 		else
 			print_cstr(STDERR_FD, "[ERR] failed to open --save-db database\n")
 			if rvm_ok then

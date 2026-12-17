@@ -77,11 +77,9 @@ SERVER_BIN="$BIN_DIR/voidscape-server"
 CLIENT_BIN="$BIN_DIR/voidscape-client"
 TOOLKIT_BIN="$BIN_DIR/voidscape-toolkit"
 
-echo "[play] Voidscape Build 1 ($HOST_ABI)"
-
 # 1. Build binaries if any are missing
 if [ ! -x "$SERVER_BIN" ] || [ ! -x "$CLIENT_BIN" ] || [ ! -x "$TOOLKIT_BIN" ]; then
-	echo "[play] Building Voidscape Build 1 ($HOST_ABI)..."
+	echo "[sys] building voidscape ($HOST_ABI)..."
 	make all
 fi
 
@@ -92,7 +90,7 @@ if [ -z "$CACHE_DIR" ]; then
 	elif [ -f "/tmp/opencode/rs578/cache/255/5.dat" ]; then
 		CACHE_DIR="/tmp/opencode/rs578/cache"
 	elif [ -f "$TARBALL_DEFAULT" ]; then
-		echo "[play] Extracting Build 578 cache into build/rs578..."
+		echo "[sys] extracting Build 578 cache into build/rs578..."
 		mkdir -p build/rs578
 		tar -xzf "$TARBALL_DEFAULT" -C build/rs578
 		if [ -f "build/rs578/cache/255/5.dat" ]; then
@@ -117,7 +115,7 @@ fi
 
 # 2d. Convert cache + XTEAs into Voidscape's own .rpak asset pipeline if missing
 if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/null 2>&1; then
-	echo "[play] Converting 58-region F2P Build 578 world into $ASSETS_RPAK..."
+	echo "[sys] converting 58-region Build 578 world into $ASSETS_RPAK..."
 	JOBS="$(nproc 2>/dev/null || echo 4)"
 	CONV_ARGS=(--config content/pipeline.toml --preset f2p --cache "$CACHE_DIR" --out "$ASSETS_RPAK" --jobs "$JOBS")
 	if [ -n "$XTEAS_JSON" ]; then
@@ -127,8 +125,7 @@ if [ ! -f "$ASSETS_RPAK" ] && [ -n "$CACHE_DIR" ] && command -v python3 >/dev/nu
 fi
 
 # 3. Pack 10-chunk content .rpak archive (TOML + Kahlua Cook & Lumbridge scripts)
-echo "[play] Packing $RPAK_PATH..."
-"$TOOLKIT_BIN" pack "$RPAK_PATH"
+"$TOOLKIT_BIN" pack "$RPAK_PATH" >/dev/null
 
 # 4. Launch server with automatic cleanup on exit
 SRV_PID=""
@@ -171,7 +168,6 @@ start_server_on() {
 }
 
 if [ "$PORT_EXPLICIT" -eq 1 ]; then
-	echo "[play] Starting voidscape-server on 127.0.0.1:$PORT (save-db: $SAVE_DB)..."
 	if ! start_server_on "$PORT"; then
 		cat "$SRV_LOG" >&2
 		echo "[ERR] voidscape-server failed to listen on port $PORT" >&2
@@ -179,7 +175,7 @@ if [ "$PORT_EXPLICIT" -eq 1 ]; then
 	fi
 else
 	if ! start_server_on 43594; then
-		echo "[play] Port 43594 is busy; selecting a free loopback port..."
+		echo "[sys] port 43594 busy; binding ephemeral loopback port"
 		if ! start_server_on 0; then
 			cat "$SRV_LOG" >&2
 			echo "[ERR] voidscape-server failed to start" >&2
@@ -197,17 +193,11 @@ if [ -n "$ACCOUNT" ]; then
 fi
 if [ -f "$ASSETS_RPAK" ]; then
 	CLIENT_ARGS+=(--assets "$ASSETS_RPAK")
-	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (assets: $ASSETS_RPAK)"
 elif [ -n "$CACHE_DIR" ]; then
 	CLIENT_ARGS+=(--cache "$CACHE_DIR")
 	if [ -n "$XTEAS_JSON" ]; then
 		CLIENT_ARGS+=(--xteas "$XTEAS_JSON")
-		echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR, xteas: $XTEAS_JSON)"
-	else
-		echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (cache: $CACHE_DIR)"
 	fi
-else
-	echo "[play] Opening Voidscape Build 1 client on 127.0.0.1:$PORT (procedural mode; pass --assets <file.rpak> or --cache <dir>)"
 fi
 
 "$CLIENT_BIN" "${CLIENT_ARGS[@]}"

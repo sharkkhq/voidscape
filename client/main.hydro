@@ -350,6 +350,24 @@ region text
                 bf_ctx_destroy(bf_ctx)
                 return false
             end
+            write_stdout("[sys] renderer: legacy\n")
+        else
+            local bkind: u32 = bfr.bf_backend_kind(bf_ctx.r)
+            if bkind == bt.BACKEND_AMD then
+                write_stdout("[sys] renderer: bifrost-gpu (amd)\n")
+            elseif bkind == bt.BACKEND_INTEL then
+                write_stdout("[sys] renderer: bifrost-gpu (intel)\n")
+            elseif bkind == bt.BACKEND_NVIDIA then
+                write_stdout("[sys] renderer: bifrost-gpu (nvidia)\n")
+            elseif bkind == bt.BACKEND_ADRENO then
+                write_stdout("[sys] renderer: bifrost-gpu (adreno)\n")
+            elseif bkind == bt.BACKEND_METAL then
+                write_stdout("[sys] renderer: bifrost-gpu (metal)\n")
+            elseif bkind == bt.BACKEND_CPU then
+                write_stdout("[sys] renderer: bifrost-cpu\n")
+            else
+                write_stdout("[sys] renderer: bifrost\n")
+            end
         end
         return true
     end
@@ -4941,19 +4959,19 @@ region text
         local caps: [8]u32
         local ok_caps: u32 = rhi.rhi_query_caps(&caps[0] as *u8)
         if ok_caps ~= 1 then
-            write_stdout("[FAIL] voidscape-client headless-smoke: rhi_query_caps failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: rhi_query_caps failed\n")
             return 1
         end
         local req_flags: u32 = rhi.CAP_DEPTH32F | rhi.CAP_MRT_R32U | rhi.CAP_NATIVE_SHADERS
         if (caps[1] & req_flags) ~= req_flags or caps[4] == 0 or caps[5] == 0 or caps[6] == 0 then
-            write_stdout("[FAIL] voidscape-client headless-smoke: invalid RHI caps\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: invalid RHI caps\n")
             return 1
         end
 
         // 2. Initialize Bifrost context (if selected) or legacy framebuffers + Lumbridge TerrainChunk
         local bf_ctx: BfClientCtx
         if not bf_ctx_init(&bf_ctx, renderer_mode, 640, 480) then
-            write_stdout("[FAIL] voidscape-client headless-smoke: bf_ctx_init failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: bf_ctx_init failed\n")
             return 1
         end
 
@@ -4962,7 +4980,7 @@ region text
         if bf_ctx.active == 0 then
             if not fb_alloc(&fbs, INITIAL_BUF_BYTES) then
                 bf_ctx_destroy(&bf_ctx)
-                write_stdout("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
+                write_stderr("[FAIL] voidscape-client headless-smoke: vm.alloc_rw failed\n")
                 return 1
             end
         end
@@ -4971,7 +4989,7 @@ region text
         if (chunk_mem as u64) == 0 then
             fb_free(&fbs)
             bf_ctx_destroy(&bf_ctx)
-            write_stdout("[FAIL] voidscape-client headless-smoke: terrain alloc failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: terrain alloc failed\n")
             return 1
         end
         local chunk: *terr_mod.TerrainChunk = chunk_mem as *terr_mod.TerrainChunk
@@ -4985,21 +5003,21 @@ region text
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
             bf_ctx_destroy(&bf_ctx)
-            write_stdout("[FAIL] voidscape-client headless-smoke: 640x480 failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: 640x480 failed\n")
             return 2
         end
         if not smoke_one_res(&bf_ctx, &fbs, chunk, &cam, 1920, 1080) then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
             bf_ctx_destroy(&bf_ctx)
-            write_stdout("[FAIL] voidscape-client headless-smoke: 1920x1080 failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: 1920x1080 failed\n")
             return 3
         end
         if not smoke_one_res(&bf_ctx, &fbs, chunk, &cam, 3440, 1440) then
             vm.free(chunk_mem, CHUNK_ALLOC_BYTES)
             fb_free(&fbs)
             bf_ctx_destroy(&bf_ctx)
-            write_stdout("[FAIL] voidscape-client headless-smoke: 3440x1440 failed\n")
+            write_stderr("[FAIL] voidscape-client headless-smoke: 3440x1440 failed\n")
             return 4
         end
 
@@ -5275,13 +5293,13 @@ region text
     function run_selftest_audio_soak(): i64
         local ah_mem: *u8 = vm.alloc_rw(AUDIO_HOST_ALLOC_BYTES)
         if (ah_mem as u64) == 0 then
-            write_stdout("[FAIL] voidscape-client audio-soak: vm.alloc_rw failed\n")
+            write_stderr("[FAIL] voidscape-client audio-soak: vm.alloc_rw failed\n")
             return 1
         end
         local ah: *audio_mod.AudioHost = ah_mem as *audio_mod.AudioHost
         if not audio_mod.audio_host_open(ah, true) then
             vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
-            write_stdout("[FAIL] voidscape-client audio-soak: audio_host_open failed\n")
+            write_stderr("[FAIL] voidscape-client audio-soak: audio_host_open failed\n")
             return 1
         end
 
@@ -5307,7 +5325,7 @@ region text
         if v0 < 0 or v1 < 0 or v2 < 0 then
             audio_mod.audio_host_close(ah)
             vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
-            write_stdout("[FAIL] voidscape-client audio-soak: mixer_play_sfx failed\n")
+            write_stderr("[FAIL] voidscape-client audio-soak: mixer_play_sfx failed\n")
             return 2
         end
         ah.mixer.voices[v0 as usize].looping = 1
@@ -5321,7 +5339,7 @@ region text
             if wr ~= (audio_mod.AUDIO_BLOCK_FRAMES as i32) then
                 audio_mod.audio_host_close(ah)
                 vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
-                write_stdout("[FAIL] voidscape-client audio-soak: pump_block failed\n")
+                write_stderr("[FAIL] voidscape-client audio-soak: pump_block failed\n")
                 return 3
             end
             blk = blk + 1
@@ -5331,7 +5349,7 @@ region text
         audio_mod.audio_host_close(ah)
         vm.free(ah_mem, AUDIO_HOST_ALLOC_BYTES)
         if not ok then
-            write_stdout("[FAIL] voidscape-client audio-soak: underrun or frame mismatch\n")
+            write_stderr("[FAIL] voidscape-client audio-soak: underrun or frame mismatch\n")
             return 4
         end
         write_stdout("[PASS] voidscape-client audio-soak: 65536 frames, 0 underruns\n")
@@ -5768,9 +5786,6 @@ region text
             if chat_log ~= (0 as *examine_mod.ChatLog) then
                 examine_mod.chat_log_push(chat_log, &ex_buf[0] as *const u8, 0xFF000000)
             end
-            write_stdout("[EXAMINE] ")
-            write_stdout(&ex_buf[0] as *const u8)
-            write_stdout("\n")
         end
     end
 
@@ -7198,7 +7213,7 @@ region text
                     mem.zero(token_ptr, 88)
                 end
                 vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
-                write_stdout("[FAIL] voidscape-client: invalid --connect address (expected ip:port)\n")
+                write_stderr("[FAIL] voidscape-client: invalid --connect address (expected ip:port)\n")
                 return 1
             end
             nc_mem = vm.alloc_rw(NET_CLIENT_ALLOC_BYTES)
@@ -7207,7 +7222,7 @@ region text
                     mem.zero(token_ptr, 88)
                 end
                 vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
-                write_stdout("[FAIL] voidscape-client: vm.alloc_rw for NetClient failed\n")
+                write_stderr("[FAIL] voidscape-client: vm.alloc_rw for NetClient failed\n")
                 return 1
             end
             nc = nc_mem as *netc.NetClient
@@ -7224,7 +7239,7 @@ region text
                 if not conn_ok then
                     vm.free(nc_mem, NET_CLIENT_ALLOC_BYTES)
                     vm.free(login_mem, login_mod.LOGIN_STATE_ALLOC_BYTES)
-                    write_stdout("[FAIL] voidscape-client: failed to connect/handshake with server\n")
+                    write_stderr("[FAIL] voidscape-client: failed to connect/handshake with server\n")
                     return 1
                 end
             else

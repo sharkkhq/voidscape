@@ -301,7 +301,7 @@ function print_chunk_line(base: u64, toc_off: u64, i: u64)
 	print_cstr(STDOUT_FD, "\n")
 end
 
-function print_archive_summary(label: *const u8, buf: *const u8, len: usize)
+function print_archive_summary(label: *const u8, buf: *const u8, len: usize, verbose: bool)
 	local hdr: *const rpak.RpakHeader = buf as *const rpak.RpakHeader
 	local base: u64 = buf as u64
 	local toc_off: u64 = hdr.toc_offset as u64
@@ -332,6 +332,10 @@ function print_archive_summary(label: *const u8, buf: *const u8, len: usize)
 	print_cstr(STDOUT_FD, " B, blake3=")
 	print_hex_bytes(STDOUT_FD, (base + 32) as *const u8, 8)
 	print_cstr(STDOUT_FD, "...)\n")
+
+	if not verbose then
+		return
+	end
 
 	if count > 32 then
 		i = 0
@@ -374,7 +378,7 @@ function cmd_pack(out_path: *const u8): i64
 
 	// Archive sits at ws + 36864 inside packer workspace
 	local archive_ptr: *const u8 = ((ws as u64) + 36864) as *const u8
-	print_archive_summary(out_path, archive_ptr, total_bytes as usize)
+	print_archive_summary(out_path, archive_ptr, total_bytes as usize, false)
 	local _ = vm.free(ws, PACK_WORKSPACE_BYTES)
 	return 0
 end
@@ -422,7 +426,7 @@ function cmd_inspect(path: *const u8): i64
 		return 2
 	end
 
-	print_archive_summary(path, buf as *const u8, nread as usize)
+	print_archive_summary(path, buf as *const u8, nread as usize, true)
 	local _ = vm.free(buf, alloc_size)
 	return 0
 end
