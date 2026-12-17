@@ -5697,6 +5697,35 @@ region text
         end
     end
 
+    function handle_hitsplat_vfx_audio(nc: *const netc.NetClient, chunk: *const terr_mod.TerrainChunk, vfx_st: *vfx.VfxState, aw: *awork.AudioWorker, px_z_pk: u64, now_ns: u64)
+        local hx: f32 = ((px_z_pk & 0xFFFF) as f32) * 0.00390625
+        local hz: f32 = (((px_z_pk >> 16) & 0xFFFF) as f32) * 0.00390625
+        local htid: u16 = 0
+        if nc.hitsplat_kind == 1 then htid = nc.hitsplat_npc as u16 end
+        local _hres: bool = netc.net_client_resolve_live_xz(nc, nc.hitsplat_kind, htid, now_ns, &hx, &hz)
+        if vfx_st ~= nil then
+            local hpos: vfx.VfxPos3
+            hpos.x = hx
+            hpos.y = rast.terrain_surface_height(chunk, hx, hz) + 0.9
+            hpos.z = hz
+            vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_HIT, &hpos, now_ns)
+        end
+        audio_play_hit_sfx(aw, nc, hx, hz)
+    end
+
+    function handle_levelup_vfx_audio(nc: *const netc.NetClient, chunk: *const terr_mod.TerrainChunk, vfx_st: *vfx.VfxState, aw: *awork.AudioWorker, px_z_pk: u64, now_ns: u64)
+        local px: f32 = ((px_z_pk & 0xFFFF) as f32) * 0.00390625
+        local pz: f32 = (((px_z_pk >> 16) & 0xFFFF) as f32) * 0.00390625
+        if vfx_st ~= nil then
+            local lpos: vfx.VfxPos3
+            lpos.x = px
+            lpos.y = rast.terrain_surface_height(chunk, px, pz) + 0.9
+            lpos.z = pz
+            vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_LEVELUP, &lpos, now_ns)
+        end
+        audio_play_levelup_jingle(aw, nc.level_up_skill, nc.level_up_lvl)
+    end
+
     function audio_client_frame(aw: *awork.AudioWorker, ui_st: *const uiviews.UiState, mode_rid: u32, px: f32, pz: f32)
         if (aw as u64) == 0 then return end
         local mq15: u16 = 0
@@ -8447,30 +8476,13 @@ region text
                 end
                 if nc.hit_count ~= last_hit_count then
                     last_hit_count = nc.hit_count
-                    local hx: f32 = player_x
-                    local hz: f32 = player_z
-                    local htid: u16 = 0
-                    if nc.hitsplat_kind == 1 then htid = nc.hitsplat_npc as u16 end
-                    local _hres: bool = netc.net_client_resolve_live_xz(nc as *const netc.NetClient, nc.hitsplat_kind, htid, now_ns, &hx, &hz)
-                    if vfx_st ~= nil then
-                        local hpos: vfx.VfxPos3
-                        hpos.x = hx
-                        hpos.y = rast.terrain_surface_height(chunk, hx, hz) + 0.9
-                        hpos.z = hz
-                        vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_HIT, &hpos, now_ns)
-                    end
-                    audio_play_hit_sfx(audio_worker, nc as *const netc.NetClient, hx, hz)
+                    local p_pk: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64 | (((((player_z * 256.0) as u32) & 0xFFFF) as u64) << 16)
+                    handle_hitsplat_vfx_audio(nc as *const netc.NetClient, chunk as *const terr_mod.TerrainChunk, vfx_st, audio_worker, p_pk, now_ns)
                 end
                 if nc.level_up_seq ~= last_level_up_seq then
                     last_level_up_seq = nc.level_up_seq
-                    if vfx_st ~= nil then
-                        local lpos: vfx.VfxPos3
-                        lpos.x = player_x
-                        lpos.y = rast.terrain_surface_height(chunk, player_x, player_z) + 0.9
-                        lpos.z = player_z
-                        vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_LEVELUP, &lpos, now_ns)
-                    end
-                    audio_play_levelup_jingle(audio_worker, nc.level_up_skill, nc.level_up_lvl)
+                    local l_pk: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64 | (((((player_z * 256.0) as u32) & 0xFFFF) as u64) << 16)
+                    handle_levelup_vfx_audio(nc as *const netc.NetClient, chunk as *const terr_mod.TerrainChunk, vfx_st, audio_worker, l_pk, now_ns)
                 end
             end
 
