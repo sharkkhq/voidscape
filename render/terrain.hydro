@@ -210,15 +210,12 @@ region text
 		return heights_raw[(pl << 12) | ((cz as usize) << 6) | (cx as usize)]
 	end
 
-	// True iff tile (tx, tz) in [-1..64] is water (overlay/flag water from chunk or neighbor apron).
+	// True iff tile (tx, tz) in [-1..64] is full water (never treats RS2 flags&1 CLIP_GROUND as water!).
 	export function terrain_seam_is_water(chunk: *const TerrainChunk, apron: *const TerrainSeamApron, tx: i32, tz: i32): bool
 		if tx >= 0 and tx < 64 and tz >= 0 and tz < 64 then
 			local idx: usize = ((tz as usize) << 6) | (tx as usize)
-			if (chunk.tiles[idx].flags & TILE_FLAG_WATER) ~= 0 then
-				return true
-			end
 			local ov: u8 = chunk.tiles[idx].overlay_id
-			return ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 113 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141
+			return ov == 112 or ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141
 		end
 		if apron ~= nil then
 			if tx == 64 and tz == 64 then return apron.ne_water ~= 0

@@ -252,11 +252,21 @@ region text
 		return false
 	end
 
-	function is_vertex_interior_water_apron(chunk: *const terr_mod.TerrainChunk, apron: *const terr_mod.TerrainSeamApron, vx: i32, vz: i32): bool
-		if not terr_mod.terrain_seam_is_water(chunk, apron, vx - 1, vz - 1) then return false end
-		if not terr_mod.terrain_seam_is_water(chunk, apron, vx,     vz - 1) then return false end
-		if not terr_mod.terrain_seam_is_water(chunk, apron, vx - 1, vz)     then return false end
-		if not terr_mod.terrain_seam_is_water(chunk, apron, vx,     vz)     then return false end
+	// True iff tile (tx, tz) in [-1..64] is FULL (shape==0) water (matching is_tile_water + apron, zero shoreline bob cracks!)
+	function is_full_water_apron(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, apron: *const terr_mod.TerrainSeamApron, tx: i32, tz: i32): bool
+		if tx >= 0 and tx < 64 and tz >= 0 and tz < 64 then
+			local idx: usize = ((tz as usize) << 6) | (tx as usize)
+			if chunk.tiles[idx].shape ~= 0 then return false end
+			return is_tile_water(chunk, pal, tx as u32, tz as u32)
+		end
+		return terr_mod.terrain_seam_is_water(chunk, apron, tx, tz)
+	end
+
+	function is_vertex_interior_water_apron(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, apron: *const terr_mod.TerrainSeamApron, vx: i32, vz: i32): bool
+		if not is_full_water_apron(chunk, pal, apron, vx - 1, vz - 1) then return false end
+		if not is_full_water_apron(chunk, pal, apron, vx,     vz - 1) then return false end
+		if not is_full_water_apron(chunk, pal, apron, vx - 1, vz)     then return false end
+		if not is_full_water_apron(chunk, pal, apron, vx,     vz)     then return false end
 		return true
 	end
 
@@ -315,9 +325,12 @@ region text
 		return 0xFF000000 | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
 	end
 
-	function apply_water_fx(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, utx: u32, utz: u32, base_col: u32, wave_phase: f32): u32
-		local fx: f32 = utx as f32
-		local fz: f32 = utz as f32
+	// World-space animated water color + seamless cross-border shore foam (uses apron at tx/tz == 0 or 63!)
+	function apply_water_fx_world(chunk: *const terr_mod.TerrainChunk, pal: *const rs578.Rs578Palette, apron: *const terr_mod.TerrainSeamApron, tx_tz_pk: u32, base_col: u32, wave_phase: f32): u32
+		local utx: i32 = (tx_tz_pk & 63) as i32
+		local utz: i32 = ((tx_tz_pk >> 6) & 63) as i32
+		local fx: f32 = ((((chunk.region_x as u32) & 63) * 64) as f32) + (utx as f32)
+		local fz: f32 = ((((chunk.region_y as u32) & 63) * 64) as f32) + (utz as f32)
 		local col_in: u32 = lerp_argb(base_col, 0xFF2872A8, 120)
 		local s1: f32 = cam_mod.sin_f32(wave_phase + fx * 0.72 + fz * 0.58)
 		local s2: f32 = cam_mod.cos_f32(wave_phase * 2.0 - fx * 0.48 + fz * 0.88)
@@ -335,10 +348,10 @@ region text
 		local w_col: u32 = 0xFF000000 | ((wr as u32) << 16) | ((wg as u32) << 8) | (wb as u32)
 
 		local near_shore: bool = false
-		if utx > 0 and not is_tile_water(chunk, pal, utx - 1, utz) then near_shore = true
-		elseif utx < 63 and not is_tile_water(chunk, pal, utx + 1, utz) then near_shore = true
-		elseif utz > 0 and not is_tile_water(chunk, pal, utx, utz - 1) then near_shore = true
-		elseif utz < 63 and not is_tile_water(chunk, pal, utx, utz + 1) then near_shore = true
+		if not is_full_water_apron(chunk, pal, apron, utx - 1, utz) then near_shore = true
+		elseif not is_full_water_apron(chunk, pal, apron, utx + 1, utz) then near_shore = true
+		elseif not is_full_water_apron(chunk, pal, apron, utx, utz - 1) then near_shore = true
+		elseif not is_full_water_apron(chunk, pal, apron, utx, utz + 1) then near_shore = true
 		end
 		if near_shore then
 			local pulse: f32 = 0.5 + 0.5 * cam_mod.sin_f32(wave_phase * 1.4 + fx * 0.9 - fz * 0.7)
@@ -1128,12 +1141,16 @@ region text
 			local fz1: f32 = (tz + 1) as f32
 			local tx: u32 = cx_c
 			while tx < tx_end do
-				if is_tile_water(chunk, pal, tx, tz) then
+				local tile_idx: usize = z_row | (tx as usize)
+				local shape: u8 = chunk.tiles[tile_idx].shape
+				local is_wat: bool = is_tile_water(chunk, pal, tx, tz)
+				if is_wat then
 					if sink.count_only == 0 and (rc.water_tiles as u64) ~= 0 then
 						rc.water_tiles[wc as usize] = ((tz << 6) | tx) as u16
 					end
 					wc += 1
-				else
+				end
+				if (not is_wat) or shape >= 1 then
 					local itx: i32 = tx as i32
 					local ix0: usize = tx as usize
 					local h_xm: i32 = terr_mod.terrain_seam_height_p0(chunk, apron, itx - 1, itz) as i32
@@ -1143,10 +1160,8 @@ region text
 					local nx: f32 = ((h_xm - h_xp) as f32) * 0.00390625
 					local nz: f32 = ((h_zm - h_zp) as f32) * 0.00390625
 
-					local tile_idx: usize = z_row | ix0
 					local ul_id: u8 = chunk.tiles[tile_idx].underlay_id
 					local ov: u8 = chunk.tiles[tile_idx].overlay_id
-					local shape: u8 = chunk.tiles[tile_idx].shape
 					local rot: u8 = chunk.tiles[tile_idx].rot & 3
 					local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
 					if chunk.region_y >= 65 and ul_id == 0 and not has_ov then
@@ -1162,7 +1177,20 @@ region text
 					local fx0: f32 = tx as f32
 					local fx1: f32 = (tx + 1) as f32
 
-					if has_ov and shape >= 1 then
+					if is_wat and shape >= 1 then
+						// Shaped shoreline tile: emit ONLY the dry bank underlay half statically (water half is dynamic!)
+						local ul_col: u32 = 0
+						if has_bl then ul_col = blended[tile_idx] end
+						if ul_col == 0 then ul_col = sample_underlay_3x3(chunk, pal, tx, tz) end
+						q.x[0] = fx0; q.y[0] = h00; q.z[0] = fz0
+						q.x[1] = fx0; q.y[1] = h01; q.z[1] = fz1
+						q.x[2] = fx1; q.y[2] = h11; q.z[2] = fz1
+						q.x[3] = fx1; q.y[3] = h10; q.z[3] = fz0
+						tc.nx = nx; tc.ny = 2.0; tc.nz = nz
+						tc.ul_col = ul_col; tc.ov_col = 0
+						tc.pick_off = poff; tc.shape = shape; tc.rot = rot
+						sink_shaped_tile(sink, &q, &tc)
+					elseif has_ov and shape >= 1 then
 						local ul_col: u32 = 0
 						if has_bl then ul_col = blended[tile_idx] end
 						if ul_col == 0 then ul_col = sample_underlay_3x3(chunk, pal, tx, tz) end
@@ -1883,7 +1911,7 @@ region text
 		local cx: f32 = (((desc.center_packed & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local cz: f32 = ((((desc.center_packed >> 32) & 0xFFFFFFFF) as i32) as f32) * 0.0625
 		local rdist_sq: f32 = (params.render_dist + 2.0) * (params.render_dist + 2.0)
-		local trig_dist_sq: f32 = 1600.0 // skip sin/cos wave trig beyond 40 tiles (huge win on coastal chunks!)
+		local wave_fade_end_sq: f32 = 1936.0 // smooth fade 36..44 tiles (zero 40-tile vertical crack or color ring!)
 
 		local ubo_slot: u32 = 0
 		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
@@ -1899,7 +1927,7 @@ region text
 		bfr.bf_ubo_apply_world_offset(u, ox, oz)
 
 		local first_v: u32 = 0
-		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, rc.water_count * 6, &first_v)
+		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, rc.water_count * 9, &first_v)
 		if (vb as u64) == 0 then return end
 
 		local sink: VertSink
@@ -1912,6 +1940,8 @@ region text
 		local wbase_z: f32 = (((chunk.region_y as u32) & 63) * 64) as f32
 		local p9: [9]f32
 		local n3: [3]f32
+		local q: QuadCorner4
+		local tc: TileEmitCtx
 		n3[0] = 0.0; n3[1] = 1.0; n3[2] = 0.0
 
 		local wi: u32 = 0
@@ -1928,6 +1958,8 @@ region text
 				local itx: i32 = tx as i32
 				local itz: i32 = tz as i32
 				local idx00: usize = ((tz as usize) << 6) | (tx as usize)
+				local shape: u8 = chunk.tiles[idx00].shape
+				local rot: u8   = chunk.tiles[idx00].rot & 3
 				local h00: f32 = (chunk.tiles[idx00].height_q8 as f32) * 0.00390625
 				local h10: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx + 1, itz) as f32) * 0.00390625
 				local h01: f32 = (terr_mod.terrain_seam_height_p0(chunk, apron, itx, itz + 1) as f32) * 0.00390625
@@ -1938,35 +1970,55 @@ region text
 				if ov > 0 and pal.overlay_rgb[ov as usize] ~= 0 then
 					base_col = pal.overlay_rgb[ov as usize]
 				end
-				local wcol: u32 = base_col
+				// Consistent blue-teal tint at all distances (zero 40-tile color step ring!)
+				local wcol: u32 = lerp_argb(base_col, 0xFF2872A8, 120)
 
-				if dsq <= trig_dist_sq then
-					local wx0: f32 = wbase_x + fx0; local wx1: f32 = wbase_x + fx1
-					local wz0: f32 = wbase_z + fz0; local wz1: f32 = wbase_z + fz1
-					if is_vertex_interior_water_apron(chunk, apron, itx, itz) then
-						h00 += 0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz0 * 0.95)
+				if dsq < wave_fade_end_sq then
+					local amp: f32 = 1.0
+					if dsq > 1296.0 then
+						amp = (44.0 - cam_mod.sqrt_f32(dsq)) * 0.125
+						if amp < 0.0 then amp = 0.0 end
 					end
-					if is_vertex_interior_water_apron(chunk, apron, itx + 1, itz) then
-						h10 += 0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz0 * 0.95)
+					if shape == 0 and amp > 0.0 then
+						local wx0: f32 = wbase_x + fx0; local wx1: f32 = wbase_x + fx1
+						local wz0: f32 = wbase_z + fz0; local wz1: f32 = wbase_z + fz1
+						if is_vertex_interior_water_apron(chunk, pal, apron, itx, itz) then
+							h00 += amp * (0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz0 * 0.95))
+						end
+						if is_vertex_interior_water_apron(chunk, pal, apron, itx + 1, itz) then
+							h10 += amp * (0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz0 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz0 * 0.95))
+						end
+						if is_vertex_interior_water_apron(chunk, pal, apron, itx, itz + 1) then
+							h01 += amp * (0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz1 * 0.95))
+						end
+						if is_vertex_interior_water_apron(chunk, pal, apron, itx + 1, itz + 1) then
+							h11 += amp * (0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz1 * 0.95))
+						end
 					end
-					if is_vertex_interior_water_apron(chunk, apron, itx, itz + 1) then
-						h01 += 0.036 * cam_mod.sin_f32(wave_phase + wx0 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx0 * 0.55 + wz1 * 0.95)
-					end
-					if is_vertex_interior_water_apron(chunk, apron, itx + 1, itz + 1) then
-						h11 += 0.036 * cam_mod.sin_f32(wave_phase + wx1 * 0.85 + wz1 * 0.65) + 0.018 * cam_mod.cos_f32(wave_phase * 2.0 - wx1 * 0.55 + wz1 * 0.95)
-					end
-					wcol = apply_water_fx(chunk, pal, tx, tz, base_col, wave_phase)
+					wcol = apply_water_fx_world(chunk, pal, apron, pk, base_col, wave_phase)
 				end
 
 				local poff: u32 = ((tx << 6) | tz) << 12
-				p9[0] = fx0; p9[1] = h00; p9[2] = fz0
-				p9[3] = fx0; p9[4] = h01; p9[5] = fz1
-				p9[6] = fx1; p9[7] = h10; p9[8] = fz0
-				sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
-				p9[0] = fx1; p9[1] = h10; p9[2] = fz0
-				p9[3] = fx0; p9[4] = h01; p9[5] = fz1
-				p9[6] = fx1; p9[7] = h11; p9[8] = fz1
-				sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+				if shape >= 1 then
+					// Shaped shoreline tile: emit ONLY the water overlay half (matches dry bank half in static terrain!)
+					q.x[0] = fx0; q.y[0] = h00; q.z[0] = fz0
+					q.x[1] = fx0; q.y[1] = h01; q.z[1] = fz1
+					q.x[2] = fx1; q.y[2] = h11; q.z[2] = fz1
+					q.x[3] = fx1; q.y[3] = h10; q.z[3] = fz0
+					tc.nx = 0.0; tc.ny = 1.0; tc.nz = 0.0
+					tc.ul_col = 0; tc.ov_col = wcol
+					tc.pick_off = poff; tc.shape = shape; tc.rot = rot
+					sink_shaped_tile(&sink, &q, &tc)
+				else
+					p9[0] = fx0; p9[1] = h00; p9[2] = fz0
+					p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+					p9[6] = fx1; p9[7] = h10; p9[8] = fz0
+					sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+					p9[0] = fx1; p9[1] = h10; p9[2] = fz0
+					p9[3] = fx0; p9[4] = h01; p9[5] = fz1
+					p9[6] = fx1; p9[7] = h11; p9[8] = fz1
+					sink_tri_swapped(&sink, &p9[0], &n3[0], wcol, poff)
+				end
 			end
 			wi += 1
 		end

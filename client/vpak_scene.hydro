@@ -1718,11 +1718,13 @@ region text
 		return true
 	end
 
-	function tile_raw_is_water(ov: u8, fl: u8): u8
-		if (fl & terr.TILE_FLAG_WATER) ~= 0 then
-			return 1
+	// Full-water tile classifier for TerrainSeamApron (matches raster3d/bf_mesh: never treats RS2 flags&1 CLIP_GROUND as water,
+	// and requires shape == 0 so vertices shared with shaped dry banks never bob vertically!).
+	function tile_raw_is_water(ov: u8, sh: u8): u8
+		if sh ~= 0 then
+			return 0
 		end
-		if ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 113 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141 then
+		if ov == 112 or ov == 6 or ov == 24 or ov == 25 or ov == 65 or ov == 66 or ov == 67 or ov == 92 or ov == 93 or ov == 94 or ov == 95 or ov == 96 or ov == 97 or ov == 135 or ov == 136 or ov == 137 or ov == 138 or ov == 139 or ov == 140 or ov == 141 then
 			return 1
 		end
 		return 0
@@ -1774,7 +1776,7 @@ region text
 									local tz: usize = 0
 									while tz < 64 do
 										local ti: usize = tz << 6
-										apron.east_water[tz] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										apron.east_water[tz] = tile_raw_is_water(m[49152 + ti], m[65536 + ti])
 										local pl: usize = 0
 										while pl < 4 do
 											apron.east_h[(pl << 6) | tz] = rd_le16(m, ((pl << 12) | ti) * 2) as i16
@@ -1786,7 +1788,7 @@ region text
 									apron.has_north = 1
 									local tx: usize = 0
 									while tx < 64 do
-										apron.north_water[tx] = tile_raw_is_water(m[49152 + tx], m[98304 + tx])
+										apron.north_water[tx] = tile_raw_is_water(m[49152 + tx], m[65536 + tx])
 										local pl: usize = 0
 										while pl < 4 do
 											apron.north_h[(pl << 6) | tx] = rd_le16(m, ((pl << 12) | tx) * 2) as i16
@@ -1796,7 +1798,7 @@ region text
 									end
 								elseif dx == 1 and dy == 1 then
 									apron.has_ne = 1
-									apron.ne_water = tile_raw_is_water(m[49152], m[98304])
+									apron.ne_water = tile_raw_is_water(m[49152], m[65536])
 									local pl: usize = 0
 									while pl < 4 do
 										apron.ne_h[pl] = rd_le16(m, (pl << 12) * 2) as i16
@@ -1808,7 +1810,7 @@ region text
 									while tz < 64 do
 										local ti: usize = (tz << 6) | 63
 										apron.west_h[tz] = rd_le16(m, ti * 2) as i16
-										apron.west_water[tz] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										apron.west_water[tz] = tile_raw_is_water(m[49152 + ti], m[65536 + ti])
 										tz += 1
 									end
 								elseif dx == 0 and dy == -1 then
@@ -1817,7 +1819,7 @@ region text
 									while tx < 64 do
 										local ti: usize = (63 << 6) | tx
 										apron.south_h[tx] = rd_le16(m, ti * 2) as i16
-										apron.south_water[tx] = tile_raw_is_water(m[49152 + ti], m[98304 + ti])
+										apron.south_water[tx] = tile_raw_is_water(m[49152 + ti], m[65536 + ti])
 										tx += 1
 									end
 								end
