@@ -5726,6 +5726,26 @@ region text
         audio_play_levelup_jingle(aw, nc.level_up_skill, nc.level_up_lvl)
     end
 
+    function client_audio_shutdown(aw: *awork.AudioWorker, bk: *abank.AudioBank, ah: *audio_mod.AudioHost)
+        if aw ~= (0 as *awork.AudioWorker) then
+            awork.audio_worker_stop(aw)
+            vm.free(aw as *u8, awork.AUDIO_WORKER_BYTES)
+        end
+        if bk ~= (0 as *abank.AudioBank) then
+            vm.free(bk as *u8, abank.AUDIO_BANK_BYTES)
+        end
+        if ah ~= (0 as *audio_mod.AudioHost) then
+            audio_mod.audio_host_close(ah)
+            vm.free(ah as *u8, AUDIO_HOST_ALLOC_BYTES)
+        end
+    end
+
+    function free_if_nonnull(p: *u8, bytes: usize)
+        if (p as u64) ~= 0 then
+            vm.free(p, bytes)
+        end
+    end
+
     function audio_client_frame(aw: *awork.AudioWorker, ui_st: *const uiviews.UiState, mode_rid: u32, px: f32, pz: f32)
         if (aw as u64) == 0 then return end
         local mq15: u16 = 0
@@ -9134,43 +9154,23 @@ region text
         end
 
         talk_head_free(&talk_head)
-        // Strict teardown order: stop & join audio worker BEFORE freeing AudioBank, AudioHost, or core.rpak (vsc)!
-        if audio_worker ~= (0 as *awork.AudioWorker) then
-            awork.audio_worker_stop(audio_worker)
-            vm.free(audio_worker_mem, awork.AUDIO_WORKER_BYTES)
-        end
-        if (audio_bank_mem as u64) ~= 0 then
-            vm.free(audio_bank_mem, abank.AUDIO_BANK_BYTES)
-        end
-        if bfs_mem ~= (0 as *u8) then
-            vm.free(bfs_mem, 32768)
-        end
+        // Strict teardown order: stop & join audio worker + close audio BEFORE freeing core.rpak (vsc)!
+        client_audio_shutdown(audio_worker, audio_bank, audio_host)
+        free_if_nonnull(bfs_mem, 32768)
         if vsc ~= (0 as *vpak_scene.VpakScene) then
             vpak_scene.vpak_scene_close(vsc)
             vm.free(vsc_mem, VPAK_SCENE_ALLOC_BYTES)
         end
-        if (bank_mem as u64) ~= 0 then
-            vm.free(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
-        end
+        free_if_nonnull(bank_mem, assets.ASSET_BANK_ALLOC_BYTES)
         if mesh_cache ~= (0 as *kit_mod.PlayerMeshCache) then
             if local_mesh_slot ~= kit_mod.CACHE_INVALID then
                 kit_mod.mesh_cache_release(mesh_cache, local_mesh_slot)
             end
             vm.free(mesh_cache_mem, MESH_CACHE_ALLOC_BYTES)
         end
-        if audio_host ~= (0 as *audio_mod.AudioHost) then
-            audio_mod.audio_host_close(audio_host)
-            vm.free(audio_mem, AUDIO_HOST_ALLOC_BYTES)
-        end
-        if (vfx_mem as u64) ~= 0 then
-            vm.free(vfx_mem, VFX_STATE_ALLOC_BYTES)
-        end
-        if hud_state ~= (0 as *hud_mod.HudState) then
-            vm.free(hud_state_mem, HUD_STATE_ALLOC_BYTES)
-        end
-        if chat_log ~= (0 as *examine_mod.ChatLog) then
-            vm.free(chat_log_mem, CHAT_LOG_ALLOC_BYTES)
-        end
+        free_if_nonnull(vfx_mem, VFX_STATE_ALLOC_BYTES)
+        free_if_nonnull(hud_state_mem, HUD_STATE_ALLOC_BYTES)
+        free_if_nonnull(chat_log_mem, CHAT_LOG_ALLOC_BYTES)
         char_mod.char_preview_free(&char_preview)
         win.close(&window)
         vm.free(evq_mem, 4096)
