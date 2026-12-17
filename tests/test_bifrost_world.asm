@@ -80,7 +80,6 @@ emit rast.text
 emit assets.text
 emit assets.rodata
 emit vpak_scene.text
-emit vpak_scene.rodata
 emit bfr.text
 emit bfmesh.text
 emit tmain.text

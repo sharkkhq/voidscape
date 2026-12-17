@@ -1712,7 +1712,7 @@ region text
 			return false
 		end
 
-		local use_stage: bool = (r.caps.kind == bt.BACKEND_AMD)
+		local use_stage: bool = (r.caps.kind == bt.BACKEND_AMD or r.caps.kind == bt.BACKEND_ADRENO)
 		local stage_bytes: usize = 0
 		local stage_mem: *u8 = 0 as *u8
 		local dst_v: *bfr.BfVertex = rc.static_slab.cpu_va as *bfr.BfVertex
@@ -2744,10 +2744,10 @@ region text
 			ni += 1
 		end
 
-		// 3. Pass B: Frame-budgeted baking of missing neighbors (deferred on click/input OR center-rebuild frames!)
+		// 3. Pass B: Frame-budgeted baking of missing neighbors (deferred on click/input OR normal 1-chunk center-rebuild frames!)
 		local budget: u32 = pool.bakes_per_frame
 		if budget == 0 then budget = 1 end
-		if pool._pad0 ~= 0 or center_rebuilt then
+		if pool._pad0 ~= 0 or (center_rebuilt and budget <= 1) then
 			pool._pad0 = 0
 			budget = 0
 		end
