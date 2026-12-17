@@ -29,10 +29,14 @@ export const BF_PASS_VFX_OPAQUE: u8 = 2
 
 export const BF_UBO_FLAG_FOG:    u32 = 1
 export const BF_UBO_FLAG_PRELIT: u32 = 2
+export const BF_UBO_FLAG_CAVERN: u32 = 4
 
-export const BF_FOG_HORIZON_RGB: u32 = 0xB8CFE0
-export const BF_SKY_TOP_ARGB:    u32 = 0xFF6FA8DC
-export const BF_SKY_BOT_ARGB:    u32 = 0xFFB8CFE0
+export const BF_FOG_HORIZON_RGB:  u32 = 0xB8CFE0
+export const BF_SKY_TOP_ARGB:     u32 = 0xFF6FA8DC
+export const BF_SKY_BOT_ARGB:     u32 = 0xFFB8CFE0
+export const BF_CAVERN_FOG_RGB:   u32 = 0x080810
+export const BF_CAVERN_TOP_ARGB:  u32 = 0xFF040408
+export const BF_CAVERN_BOT_ARGB:  u32 = 0xFF080810
 
 const DEV_ARENA_BYTES:    usize = 262144  // 256 KiB device arena for Bifrost DriverOps + ResTable
 const CMD_IB_BYTES:       u64   = 1048576 // 1 MiB command IB (matches AMDGPU_IB_MAX_SIZE)
@@ -706,9 +710,13 @@ region text
 		u.pick_base = pick_base
 
 		if (flags & BF_UBO_FLAG_FOG) ~= 0 then
-			// Unified Voidscape linear horizon fog: 36.0 .. 62.0 tiles toward 0xFFB8CFE0
+			// Unified Voidscape linear horizon fog: 36.0 .. 62.0 tiles toward horizon (or cavern dark underground)
+			local fog_rgb: u32 = BF_FOG_HORIZON_RGB
+			if (flags & BF_UBO_FLAG_CAVERN) ~= 0 then
+				fog_rgb = BF_CAVERN_FOG_RGB
+			end
 			u.pt_col_pad[3] = 36.0
-			u.fog_packed    = (1 << 24) | BF_FOG_HORIZON_RGB
+			u.fog_packed    = (1 << 24) | fog_rgb
 			u.fog_inv_range = 0.03846154
 		else
 			u.pt_col_pad[3] = 0.0

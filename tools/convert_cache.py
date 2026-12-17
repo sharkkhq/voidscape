@@ -1920,7 +1920,7 @@ def decode_model_parts(
                         if mat_id == src_m:
                             mat_id = dst_m
                 is_diffuse = (mat_low_detail[mat_id] != 0) if (0 <= mat_id < mat_low_detail_len) else True
-                if (is_diffuse or hsl == 0) and 0 <= mat_id < mat_hsl_len and mat_hsl[mat_id] != 0:
+                if is_diffuse and 0 <= mat_id < mat_hsl_len and mat_hsl[mat_id] != 0:
                     argb = rs578_hsl_to_argb(mat_hsl[mat_id])
                     is_tex_face = True
                     if stats is not None and hsl == 0:

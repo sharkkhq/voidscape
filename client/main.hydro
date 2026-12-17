@@ -164,7 +164,7 @@ struct ClientLaunchCfg
     xteas_path:    *const u8
     assets_path:   *const u8
     renderer_mode: u32
-    _pad:          u32
+    start_region:  u32
 end
 
 const TALK_HEAD_SZ:          u32   = 156
@@ -1511,7 +1511,11 @@ region text
                                 act_ptr = "Open"
                             end
                         end
-                        if act_ptr[0] ~= 0 then
+                        if ent.label_id == 1 then
+                            verb_s = "Climb-up"
+                        elseif ent.label_id == 2 then
+                            verb_s = "Climb-down"
+                        elseif act_ptr[0] ~= 0 then
                             verb_s = act_ptr
                         else
                             local fb_v: *const u8 = loc_fallback_verb(oid_m)
@@ -2307,7 +2311,9 @@ region text
                                     local flags: u8 = chunk.tiles[tidx].flags
                                     local ov: u8 = chunk.tiles[tidx].overlay_id
                                     local ul: u8 = chunk.tiles[tidx].underlay_id
-                                    if (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
+                                    if chunk.region_y >= 65 and ul == 0 and ov == 0 then
+                                        col = 0xFF080810
+                                    elseif (flags & terr_mod.TILE_FLAG_WATER) ~= 0 and (flags & terr_mod.TILE_FLAG_BRIDGE) == 0 then
                                         col = 0xFF285898
                                     elseif (flags & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
                                         col = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &bank.palette, tidx)
@@ -3217,7 +3223,9 @@ region text
                         local ov: u8 = chunk.tiles[tidx].overlay_id
                         local ul: u8 = chunk.tiles[tidx].underlay_id
                         local tcol: u32 = 0xFF3E6A30
-                        if (flags_w & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
+                        if chunk.region_y >= 65 and ul == 0 and ov == 0 then
+                            tcol = 0xFF080810
+                        elseif (flags_w & terr_mod.TILE_FLAG_BRIDGE) ~= 0 then
                             tcol = vpak_scene.vpak_scene_bridge_minimap_rgb(ws.vsc, &ws.assets.palette, tidx)
                         elseif ov > 0 and ws.assets.palette.overlay_rgb[ov as usize] ~= 0 then
                             tcol = ws.assets.palette.overlay_rgb[ov as usize] | 0xFF000000
@@ -4230,13 +4238,23 @@ region text
         end
         local has_vpak_locs: bool = ws.vsc ~= (0 as *const vpak_scene.VpakScene) and ws.vsc.has_region ~= 0 and ws.vsc.loc_count > 0
 
-        // 1. Clear color (sky gradient), depth (1.0), and R32_UINT pick (0)
+        // 1. Clear color (sky gradient or cavern dark underground), depth (1.0), and R32_UINT pick (0)
         if use_bf then
-            if bfr.bf_begin_frame(bf_r, bfr.BF_SKY_TOP_ARGB, bfr.BF_SKY_BOT_ARGB) ~= bt.OK then
+            local sky_t: u32 = bfr.BF_SKY_TOP_ARGB
+            local sky_b: u32 = bfr.BF_SKY_BOT_ARGB
+            if chunk.region_y >= 65 then
+                sky_t = bfr.BF_CAVERN_TOP_ARGB
+                sky_b = bfr.BF_CAVERN_BOT_ARGB
+            end
+            if bfr.bf_begin_frame(bf_r, sky_t, sky_b) ~= bt.OK then
                 return
             end
         else
-            rast.rt3d_clear(rt, SKY_RGBA)
+            if chunk.region_y >= 65 then
+                rast.rt3d_clear(rt, 0xFF06060C)
+            else
+                rast.rt3d_clear(rt, SKY_RGBA)
+            end
         end
 
         // 2. Render visible 64x64 region terrain tiles (and cached .rpak scenery when Bifrost is active)
@@ -5890,17 +5908,55 @@ region text
                 end
             end
         end
-        local resolved_loc_oid: u32 = resolve_loc_target(vsc, loc_id, loc_sub, 0 as *usize)
-        if picked_loc and loc_has_primary_action(vsc, resolved_loc_oid) then
-            local e_loc: inp.ContextMenuEntry
-            e_loc.action_code = inp.ACT_INTERACT
-            e_loc.priority = inp.PRIO_INTERACT
-            e_loc.target_kind = inp.TARGET_LOC
-            e_loc.target_sub = loc_sub
-            e_loc._pad = 0
-            e_loc.target_id = loc_id
-            e_loc.label_id = 0
-            inp.ctx_menu_push(router, &e_loc)
+        local li_ctx: usize = 0xFFFFFFFF
+        local resolved_loc_oid: u32 = resolve_loc_target(vsc, loc_id, loc_sub, &li_ctx)
+        local has_up_lk: bool = false
+        local has_dn_lk: bool = false
+        local has_any_lk: bool = false
+        if picked_loc and li_ctx ~= 0xFFFFFFFF and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
+            local lp_c: *const vpak.VpakLocPlacement = &vsc.locs[li_ctx]
+            local eff_pc: u8 = lp_c.plane & 3
+            if vsc.flags_raw ~= (0 as *u8) and eff_pc > 0 then
+                local midx_c: usize = (((lp_c.y as usize) & 63) << 6) | ((lp_c.x as usize) & 63)
+                if (vsc.flags_raw[4096 + midx_c] & 2) ~= 0 then
+                    eff_pc -= 1
+                end
+            end
+            has_up_lk = vpak_scene.vpak_scene_find_link_at(vsc, lp_c.obj_id, lp_c.x, lp_c.y, eff_pc, vpak.VPAK_LINK_DIR_UP) ~= (0 as *const vpak.VpakRegionLink)
+            has_dn_lk = vpak_scene.vpak_scene_find_link_at(vsc, lp_c.obj_id, lp_c.x, lp_c.y, eff_pc, vpak.VPAK_LINK_DIR_DOWN) ~= (0 as *const vpak.VpakRegionLink)
+            has_any_lk = has_up_lk or has_dn_lk or vpak_scene.vpak_scene_has_link_at(vsc, lp_c.obj_id, lp_c.x, lp_c.y, eff_pc)
+        end
+        if picked_loc and (has_any_lk or loc_has_primary_action(vsc, resolved_loc_oid)) then
+            if has_up_lk and has_dn_lk then
+                local e_up: inp.ContextMenuEntry
+                e_up.action_code = inp.ACT_INTERACT
+                e_up.priority = inp.PRIO_INTERACT
+                e_up.target_kind = inp.TARGET_LOC
+                e_up.target_sub = loc_sub
+                e_up._pad = 0
+                e_up.target_id = loc_id
+                e_up.label_id = 1
+                inp.ctx_menu_push(router, &e_up)
+                local e_dn: inp.ContextMenuEntry
+                e_dn.action_code = inp.ACT_INTERACT
+                e_dn.priority = inp.PRIO_INTERACT
+                e_dn.target_kind = inp.TARGET_LOC
+                e_dn.target_sub = loc_sub
+                e_dn._pad = 0
+                e_dn.target_id = loc_id
+                e_dn.label_id = 2
+                inp.ctx_menu_push(router, &e_dn)
+            else
+                local e_loc: inp.ContextMenuEntry
+                e_loc.action_code = inp.ACT_INTERACT
+                e_loc.priority = inp.PRIO_INTERACT
+                e_loc.target_kind = inp.TARGET_LOC
+                e_loc.target_sub = loc_sub
+                e_loc._pad = 0
+                e_loc.target_id = loc_id
+                e_loc.label_id = 0
+                inp.ctx_menu_push(router, &e_loc)
+            end
         end
         if picked_npc then
             local ntype: u16 = find_online_npc_type(nc, npc_id)
@@ -6127,7 +6183,363 @@ region text
         end
     end
 
-    function loc_allows_same_tile_client(obj_id: u32): u32
+    function loc_can_left_click(vsc: *const vpak_scene.VpakScene, oid_l: u32, li_l: usize): bool
+        if loc_has_primary_action(vsc, oid_l) then
+            return true
+        end
+        if li_l ~= 0xFFFFFFFF and vsc ~= (0 as *const vpak_scene.VpakScene) and vsc.locs ~= (0 as *vpak.VpakLocPlacement) and li_l < vsc.loc_count then
+            local lp: *const vpak.VpakLocPlacement = &vsc.locs[li_l]
+            local ep: u8 = lp.plane & 3
+            if vsc.flags_raw ~= (0 as *u8) and ep > 0 then
+                local mi: usize = (((lp.y as usize) & 63) << 6) | ((lp.x as usize) & 63)
+                if (vsc.flags_raw[4096 + mi] & 2) ~= 0 then ep -= 1 end
+            end
+            return vpak_scene.vpak_scene_has_link_at(vsc, lp.obj_id, lp.x, lp.y, ep)
+        end
+        return false
+    end
+
+    function try_offline_loc_link(vsc: *vpak_scene.VpakScene, bank: *const assets.Rs578AssetBank, chunk: *terr_mod.TerrainChunk, li_opt: u64, out_pos: *u64, out_rs578: *u8): bool
+        local li: usize = (li_opt & 0xFFFFFFFF) as usize
+        local opt: u8   = ((li_opt >> 32) & 3) as u8
+        if vsc == (0 as *vpak_scene.VpakScene) or li >= vsc.loc_count or vsc.locs == (0 as *vpak.VpakLocPlacement) then
+            return false
+        end
+        local lp: *const vpak.VpakLocPlacement = &vsc.locs[li]
+        local ep: u8 = lp.plane & 3
+        if vsc.flags_raw ~= (0 as *u8) and ep > 0 then
+            local mi: usize = (((lp.y as usize) & 63) << 6) | ((lp.x as usize) & 63)
+            if (vsc.flags_raw[4096 + mi] & 2) ~= 0 then ep -= 1 end
+        end
+        local lk: *const vpak.VpakRegionLink = vpak_scene.vpak_scene_find_link_at(vsc as *const vpak_scene.VpakScene, lp.obj_id, lp.x, lp.y, ep, opt)
+        if lk == (0 as *const vpak.VpakRegionLink) and opt ~= 0 then
+            lk = vpak_scene.vpak_scene_find_link_at(vsc as *const vpak_scene.VpakScene, lp.obj_id, lp.x, lp.y, ep, 0)
+        end
+        if lk == (0 as *const vpak.VpakRegionLink) then
+            return false
+        end
+        local drx: u16 = lk.dst_wx >> 6
+        local dry: u16 = lk.dst_wy >> 6
+        if drx ~= chunk.region_x or dry ~= chunk.region_y then
+            out_rs578[0] = load_region_rs578_or_fallback(bank, vsc, drx, dry, chunk)
+        end
+        out_pos[0] = ((lk.dst_wx & 63) as u64) | (((lk.dst_wy & 63) as u64) << 16) | (((lk.dst_plane & 3) as u64) << 32)
+        return true
+    end
+
+    function apply_offline_loc_click(vsc: *vpak_scene.VpakScene, bank: *const assets.Rs578AssetBank, chunk: *terr_mod.TerrainChunk, ui_st: *uiviews.UiState, pk: u64): u64
+        local li24: u32 = (pk & 0xFFFFFF) as u32
+        local opt: u64  = (pk >> 24) & 3
+        local oid: u32  = (pk >> 32) as u32
+        if li24 ~= 0xFFFFFF then
+            local opos: u64 = 0
+            local rs: u8 = 0xFF
+            if try_offline_loc_link(vsc, bank, chunk, (li24 as u64) | (opt << 32), &opos, &rs) then
+                return opos | ((rs as u64) << 40) | (1 as u64 << 56)
+            end
+        end
+        if oid == 36786 or oid == 36788 then
+            ui_st.modal_kind = uiviews.MODAL_BANK
+        end
+        return 0
+    end
+
+    function trigger_menu_loc_oneshot(nc: *const netc.NetClient, vsc: *const vpak_scene.VpakScene, anim_ctrl: *PlayerAnimCtrl, oid_act: u32, li_act: usize, now_ns: u64)
+        local in_loc_rng: bool = true
+        if li_act ~= 0xFFFFFFFF and nc ~= (0 as *const netc.NetClient) and nc.connected ~= 0 then
+            local lp_r: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
+            local dxl: i32 = (nc.local_player.curr_x as i32) - (lp_r.x as i32)
+            local dyl: i32 = (nc.local_player.curr_y as i32) - (lp_r.y as i32)
+            if dxl < -3 or dxl > 3 or dyl < -3 or dyl > 3 then
+                in_loc_rng = false
+            end
+        end
+        if in_loc_rng then
+            if oid_act == 1276 or oid_act == 1278 or oid_act == 1281 or oid_act == 1309 or oid_act == 5552 then
+                trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
+            elseif oid_act == 114 or oid_act == 2728 or oid_act == 36973 then
+                trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
+            end
+        end
+    end
+
+    function trigger_left_loc_fx(vsc: *const vpak_scene.VpakScene, chunk: *const terr_mod.TerrainChunk, anim_ctrl: *PlayerAnimCtrl, vfx_st: *vfx.VfxState, oid_li: u64, now_ns: u64)
+        local oid_l: u32 = (oid_li & 0xFFFFFFFF) as u32
+        local li_l: usize = (oid_li >> 32) as usize
+        local sk_fx: u8 = loc_skilling_fx_kind(oid_l)
+        if sk_fx == 0 then return end
+        local bpos_l: vfx.VfxPos3
+        local has_pos: bool = false
+        if li_l ~= 0xFFFFFFFF and li_l < vsc.loc_count and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
+            bpos_l.x = (vsc.locs[li_l].x as f32) + 0.5
+            bpos_l.z = (vsc.locs[li_l].y as f32) + 0.5
+            bpos_l.y = rast.terrain_surface_height(chunk, bpos_l.x, bpos_l.z) + 0.9
+            has_pos = true
+        end
+        if sk_fx == 1 then
+            trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
+            if has_pos and vfx_st ~= nil then
+                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_WOOD, &bpos_l, now_ns)
+            end
+        elseif sk_fx == 2 then
+            trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
+            if has_pos and vfx_st ~= nil then
+                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_ORE, &bpos_l, now_ns)
+            end
+        elseif sk_fx == 3 then
+            trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
+            if has_pos and vfx_st ~= nil then
+                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_FIRE, &bpos_l, now_ns)
+            end
+        end
+    end
+
+    function handle_panel_click_ui_act(ev_xy: u64, hud: *const fb.HudLayout, hud_state: *hud_mod.HudState, router: *inp.InputRouter, nc: *netc.NetClient, ui_st: *uiviews.UiState): u32
+        local eva: i32 = (ev_xy & 0xFFFFFFFF) as i32
+        local evb: i32 = ((ev_xy >> 32) & 0xFFFFFFFF) as i32
+        local ppx: i32 = hud.panel_x as i32
+        local ppy: i32 = hud.panel_y as i32
+        local ppw: i32 = hud.panel_w as i32
+        local pph: i32 = hud.panel_h as i32
+        local tab_h: i32 = pph / 10
+        if tab_h < 14 then tab_h = 14 end
+        if tab_h * 2 + 10 > pph then tab_h = (pph - 10) / 2 end
+        local tab_w: i32 = (ppw - 8) / 7
+        if tab_w > 4 and eva >= ppx + 4 and evb >= ppy + 4 and evb < ppy + 4 + tab_h then
+            local tcol: i32 = (eva - (ppx + 4)) / tab_w
+            if tcol >= 0 and tcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
+                hud_mod.hud_set_tab(hud_state, tcol as u32)
+                router.active_tab = tcol as u8
+                ui_st.use_active = 0
+                ui_st.use_slot = 255
+            end
+            return uiviews.UI_ACT_NONE
+        elseif tab_w > 4 and eva >= ppx + 4 and evb >= ppy + pph - tab_h - 4 and evb < ppy + pph - 4 then
+            local bcol: i32 = (eva - (ppx + 4)) / tab_w
+            if bcol >= 0 and bcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
+                hud_mod.hud_set_tab(hud_state, (7 + bcol) as u32)
+                router.active_tab = (7 + bcol) as u8
+                ui_st.use_active = 0
+                ui_st.use_slot = 255
+            end
+            return uiviews.UI_ACT_NONE
+        end
+        local active_tab: u32 = hud_mod.TAB_INVENTORY
+        if hud_state ~= (0 as *hud_mod.HudState) then
+            active_tab = hud_state.active_tab as u32
+        end
+        if active_tab == hud_mod.TAB_INVENTORY and (ui_st.cast_spell_id == 31 or ui_st.cast_spell_id == 32) then
+            local alch_slot: u8 = 0xFF
+            local no_runes: bool = false
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                local alch_iid: u32 = uiviews.ui_inv_item_at(hud, ev_xy, nc as *const netc.NetClient, &alch_slot)
+                if alch_iid ~= 0 and alch_iid ~= 995 and alch_slot < 28 and uiviews.ui_has_spell_runes(nc as *const netc.NetClient, ui_st.cast_spell_id) then
+                    local _as: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_HIGH_ALCH, alch_slot, ui_st.cast_spell_id)
+                elseif alch_iid ~= 0 then
+                    no_runes = true
+                end
+            end
+            ui_st.cast_spell_id = 0
+            if no_runes then return 0xFFFFFFFE end
+            return uiviews.UI_ACT_NONE
+        end
+        return uiviews.ui_click_stone_tab(hud, active_tab, ev_xy, nc, ui_st)
+    end
+
+    function handle_legacy_skill_loc_click(nc: *netc.NetClient, chunk: *const terr_mod.TerrainChunk, vfx_st: *vfx.VfxState, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, meta_pk: u64)
+        local peid: u32 = (meta_pk & 0xFFFFFFFF) as u32
+        local chunk_is_rs578: u8 = ((meta_pk >> 32) & 0xFF) as u8
+        local is_online_ready: bool = ((meta_pk >> 40) & 1) ~= 0
+        local skill_id: u32 = 0
+        local burst_id: u8 = 0
+        if peid >= 200 and peid <= 203 then
+            skill_id = 1; burst_id = vfx.VFX_BURST_WOOD
+        elseif peid >= 220 and peid <= 222 then
+            skill_id = 2; burst_id = vfx.VFX_BURST_ORE
+        elseif peid == 241 then
+            skill_id = 4; burst_id = vfx.VFX_BURST_FIRE
+        else
+            return
+        end
+        if is_online_ready then
+            netc.net_client_send_skill_action(nc, skill_id as u8, 0, 0)
+        end
+        local bpos: vfx.VfxPos3
+        resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
+        if vfx_st ~= nil then
+            vfx.vfx_spawn_burst(vfx_st, burst_id, &bpos, ostime.clock_monotonic_ns())
+        end
+        if audio_host ~= (0 as *audio_mod.AudioHost) and sfx_tone ~= (0 as *const i16) then
+            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
+        end
+    end
+
+    function apply_minimap_orb_action(mm_act: i32, nc: *netc.NetClient, ui_st: *uiviews.UiState, walk_pred: *wpred.WalkPredState, chat_log: *examine_mod.ChatLog, run_mode: u8)
+        if mm_act == 3 then
+            ui_st.run_mode = run_mode
+            if walk_pred.is_interact == 0 then
+                walk_pred.run_mode = run_mode
+                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                    if walk_pred.active ~= 0 then
+                        local _rs: bool = netc.net_client_send_walk(nc, walk_pred.dest_x, walk_pred.dest_y, run_mode)
+                        walk_pred.target_gen = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
+                        walk_pred.seq_acked = 0
+                    else
+                        local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, run_mode)
+                    end
+                end
+            end
+        elseif mm_act == 4 then
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                local _qp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_QUICK_PRAYER, 0, 0)
+            end
+        elseif mm_act == 5 then
+            if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
+                ui_st.spec_armed = ui_st.spec_armed ^ 1
+                nc.spec_armed = ui_st.spec_armed
+                local _sp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_SPEC_TOGGLE, ui_st.spec_armed, 0)
+            end
+        elseif mm_act == 6 then
+            if chat_log ~= (0 as *examine_mod.ChatLog) then
+                examine_mod.chat_log_push(chat_log, "Hitpoints orb: Eat food to restore Hitpoints.", 0xFF3A2814)
+            end
+        elseif mm_act == 7 then
+            ui_st.ui_flags = ui_st.ui_flags ^ 1
+        end
+    end
+
+    function handle_esc_or_tab_key(ev_a: i32, router: *inp.InputRouter, ui_st: *uiviews.UiState, hud_state: *hud_mod.HudState, nc: *netc.NetClient): u32
+        // Returns: 0 = not handled, 1 = handled, 2 = handled + restore_confirmed_appearance
+        if ev_a == EVDEV_KEY_ESC and ui_st.cast_spell_id ~= 0 then
+            ui_st.cast_spell_id = 0
+            return 1
+        elseif ev_a == EVDEV_KEY_ESC and ui_st.modal_kind ~= uiviews.MODAL_NONE then
+            inp.ctx_menu_clear(router)
+            ui_st.use_active = 0
+            ui_st.use_slot = 255
+            ui_st.cast_spell_id = 0
+            local need_restore: u32 = 1
+            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                need_restore = 2
+            elseif ui_st.modal_kind == uiviews.MODAL_SHOP and nc ~= (0 as *netc.NetClient) then
+                netc.net_client_send_shop_op(nc, proto.SHOP_OP_CLOSE, nc.shop_id, 0, 0, 0)
+            end
+            ui_st.modal_kind = uiviews.MODAL_NONE
+            ui_st.dialogue_step = 0
+            return need_restore
+        elseif ev_a == EVDEV_KEY_ESC and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+            hud_state.world_map.open = 0
+            ui_st.cast_spell_id = 0
+            return 1
+        elseif inp.input_handle_hotkey(router, ev_a as u32) then
+            ui_st.use_active = 0
+            ui_st.use_slot = 255
+            if ev_a == EVDEV_KEY_ESC or (router.active_tab ~= (hud_mod.TAB_INVENTORY as u8) and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32) then
+                ui_st.cast_spell_id = 0
+            end
+            if hud_state ~= (0 as *hud_mod.HudState) then
+                hud_mod.hud_set_tab(hud_state, router.active_tab as u32)
+            end
+            return 1
+        end
+        return 0
+    end
+
+    function update_arrow_mask(mask: u32, ev_a: i32, set_bit: bool): u32
+        local bit: u32 = 0
+        if ev_a == EVDEV_KEY_LEFT then
+            bit = 1
+        elseif ev_a == EVDEV_KEY_RIGHT then
+            bit = 2
+        elseif ev_a == EVDEV_KEY_UP then
+            bit = 4
+        elseif ev_a == EVDEV_KEY_DOWN then
+            bit = 8
+        end
+        if bit == 0 then return mask end
+        if set_bit then return mask | bit end
+        return mask & (bit ^ 0xF)
+    end
+
+    function apply_arrow_orbit(cam: *cam_mod.OrbitCamera, mask: u32)
+        if (mask & 1) ~= 0 then cam_mod.camera_orbit(cam, -0.045, 0.0) end
+        if (mask & 2) ~= 0 then cam_mod.camera_orbit(cam, 0.045, 0.0) end
+        if (mask & 4) ~= 0 then cam_mod.camera_orbit(cam, 0.0, 0.03) end
+        if (mask & 8) ~= 0 then cam_mod.camera_orbit(cam, 0.0, -0.03) end
+    end
+
+    function handle_pointer_axis(ev_a: i32, hud_state: *hud_mod.HudState, ui_st: *uiviews.UiState, char_preview: *char_mod.CharPreviewBuf, cam: *cam_mod.OrbitCamera)
+        if hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
+            if ev_a > 0 then
+                hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
+            elseif ev_a < 0 then
+                local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
+                if hud_state.world_map.zoom_q8 > 32 then
+                    nz = hud_state.world_map.zoom_q8 - 32
+                end
+                hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
+            end
+        elseif ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+            char_mod.char_preview_zoom(char_preview, ev_a)
+        elseif ui_st.modal_kind == uiviews.MODAL_SKILL_GUIDE then
+            if ev_a < 0 then
+                uiviews.ui_skill_guide_scroll_by(ui_st, -1)
+            elseif ev_a > 0 then
+                uiviews.ui_skill_guide_scroll_by(ui_st, 1)
+            end
+        elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X or ui_st.modal_kind == uiviews.MODAL_DISPLAY or ui_st.modal_kind == uiviews.MODAL_SHOP then
+            // Lock 3D camera zoom while Bank, Grand Exchange, or Make-X modal is open
+        else
+            cam_mod.camera_zoom(cam, (ev_a as f32) * 0.8)
+        end
+    end
+
+    function drain_net_proj_events(nc: *netc.NetClient, vfx_st: *vfx.VfxState, anim_ctrl: *PlayerAnimCtrl, audio_host: *audio_mod.AudioHost, sfx_tone: *const i16, now_ns: u64)
+        local pev: netc.NetProjEvent
+        while netc.net_client_pop_proj(nc, &pev) do
+            local src_pk: u32 = (pev.src_x as u32) | ((pev.src_y as u32) << 16)
+            local dst_pk: u32 = (pev.dst_x as u32) | ((pev.dst_y as u32) << 16)
+            if vfx_st ~= nil then
+                vfx.vfx_spawn_server_proj(vfx_st, pev.proj_kind, src_pk, dst_pk, now_ns)
+            end
+            if pev.src_kind == 0 and pev.src_idx == (nc.local_pid as u8) then
+                if (pev.proj_kind >= 1 and pev.proj_kind <= 32) or pev.proj_kind == 203 or pev.proj_kind == 204 or pev.proj_kind == 206 then
+                    trigger_player_oneshot(anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
+                end
+            end
+            if audio_host ~= (0 as *audio_mod.AudioHost) and sfx_tone ~= (0 as *const i16) then
+                if pev.src_x <= 64 and pev.src_y <= 64 then
+                    mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, pev.src_x as i32, pev.src_y as i32)
+                end
+            end
+        end
+    end
+
+    function check_offline_border_stream(vsc: *vpak_scene.VpakScene, bank: *const assets.Rs578AssetBank, chunk: *terr_mod.TerrainChunk, px: *f32, pz: *f32, out_rs578: *u8): bool
+        if vsc == (0 as *vpak_scene.VpakScene) or vsc.loaded == 0 then
+            return false
+        end
+        local orx: i32 = chunk.region_x as i32
+        local ory: i32 = chunk.region_y as i32
+        local moved: bool = false
+        if px[0] < 0.75 and orx > 0 then
+            orx -= 1; px[0] = 61.5; moved = true
+        elseif px[0] > 63.25 and orx < 255 then
+            orx += 1; px[0] = 2.5; moved = true
+        end
+        if pz[0] < 0.75 and ory > 0 then
+            ory -= 1; pz[0] = 61.5; moved = true
+        elseif pz[0] > 63.25 and ory < 255 then
+            ory += 1; pz[0] = 2.5; moved = true
+        end
+        if moved then
+            out_rs578[0] = load_region_rs578_or_fallback(bank, vsc, orx as u16, ory as u16, chunk)
+        end
+        return moved
+    end
+
+    function loc_allows_same_tile_client(vsc: *const vpak_scene.VpakScene, obj_id: u32, lx: u8, ly: u8, pl: u8): u32
+        if vpak_scene.vpak_scene_has_link_at(vsc, obj_id, lx, ly, pl) then return 1 end
         if obj_id == 36768 or obj_id == 36769 or obj_id == 36770 then return 1 end
         if obj_id >= 36773 and obj_id <= 36778 then return 1 end
         if obj_id == 45481 or obj_id == 45482 or obj_id == 36687 then return 1 end
@@ -6203,7 +6615,14 @@ region text
                 end
             end
         end
-        local allow_same: u32 = loc_allows_same_tile_client(loc_p.obj_id)
+        local eff_pl_c: u8 = loc_p.plane & 3
+        if vsc.flags_raw ~= (0 as *u8) and eff_pl_c > 0 then
+            local midx_st: usize = (((loc_p.y as usize) & 63) << 6) | ((loc_p.x as usize) & 63)
+            if (vsc.flags_raw[4096 + midx_st] & 2) ~= 0 then
+                eff_pl_c -= 1
+            end
+        end
+        local allow_same: u32 = loc_allows_same_tile_client(vsc, loc_p.obj_id, loc_p.x, loc_p.y, eff_pl_c)
         local loc_pk: u32 = ((loc_p.x as u32) & 63) | (other_rot << 6) | (((loc_p.y as u32) & 63) << 8) | (rot << 16) | (is_door << 18) | (n_cands << 19) | ((rm as u32) << 21) | (has_other << 22) | (allow_same << 23) | ((nc.last_walk_seq as u32) << 24)
         local _ok: bool = wpred.walk_pred_begin_loc(pred, nc as *const netc.NetClient, cg, pm.x, pm.z, loc_pk)
         wpred.walk_pred_set_start_ns(pred, now_ns)
@@ -7355,12 +7774,14 @@ region text
                     if (bank_mem as u64) ~= 0 then
                         bank = bank_mem as *assets.Rs578AssetBank
                         if vpak_scene.vpak_load_asset_bank(vsc as *const vpak_scene.VpakScene, bank) then
-                            if vpak_scene.vpak_scene_load_region(vsc, 12850, chunk, bank as *const assets.Rs578AssetBank) then
+                            local init_rid: u32 = cfg.start_region
+                            if init_rid == 0 then init_rid = 12850 end
+                            if vpak_scene.vpak_scene_load_region(vsc, init_rid, chunk, bank as *const assets.Rs578AssetBank) then
                                 chunk_is_rs578 = 1
                                 vpak_active = true
                                 login_mod.login_load_sprites(login_st, vsc as *const vpak_scene.VpakScene)
                             else
-                                write_stderr("[WARN] failed to load Lumbridge (12850) from --assets; using procedural fallback\n")
+                                write_stderr("[WARN] failed to load initial region from --assets; using procedural fallback\n")
                             end
                         else
                             write_stderr("[WARN] failed to load asset bank from --assets; using procedural fallback\n")
@@ -7472,6 +7893,11 @@ region text
         char_mod.char_appearance_default(&char_app)
         local char_preview: char_mod.CharPreviewBuf
         local _pv_ok: bool = char_mod.char_preview_init(&char_preview)
+        local player_plane: u8 = 0
+        if cfg.start_region ~= 0 and cfg.start_region ~= 12850 then
+            player_x = 32.5; player_z = 32.5
+            target_x = 32.5; target_z = 32.5
+        end
         local hp0: f32 = rast.terrain_surface_height(chunk, player_x, player_z)
 
         local cam: cam_mod.OrbitCamera
@@ -7484,10 +7910,7 @@ region text
         local running: bool = true
 
         // 2009 RS2 Input State
-        local key_left:  bool = false
-        local key_right: bool = false
-        local key_up:    bool = false
-        local key_down:  bool = false
+        local arrow_mask: u32 = 0
         local mmb_drag:  bool = false
         local drag_x:    i32  = 0
         local drag_y:    i32  = 0
@@ -7626,24 +8049,9 @@ region text
                     end
                 end
                 drain_net_events(nc, &net_drain)
-                local pev: netc.NetProjEvent
-                while netc.net_client_pop_proj(nc, &pev) do
-                    local src_pk: u32 = (pev.src_x as u32) | ((pev.src_y as u32) << 16)
-                    local dst_pk: u32 = (pev.dst_x as u32) | ((pev.dst_y as u32) << 16)
-                    if vfx_st ~= nil then
-                        vfx.vfx_spawn_server_proj(vfx_st, pev.proj_kind, src_pk, dst_pk, now_ns)
-                    end
-                    if pev.src_kind == 0 and pev.src_idx == (nc.local_pid as u8) then
-                        if (pev.proj_kind >= 1 and pev.proj_kind <= 32) or pev.proj_kind == 203 or pev.proj_kind == 204 or pev.proj_kind == 206 then
-                            trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_CAST, 1480, now_ns)
-                        end
-                    end
-                    if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                        if pev.src_x <= 64 and pev.src_y <= 64 then
-                            mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, pev.src_x as i32, pev.src_y as i32)
-                        end
-                    end
-                end
+                local proj_sfx: *const i16 = sfx_tone as *const i16
+                if ui_st.music_muted ~= 0 then proj_sfx = 0 as *const i16 end
+                drain_net_proj_events(nc, vfx_st, &anim_ctrl, audio_host, proj_sfx, now_ns)
                 if nc.local_atk_seq ~= last_local_atk_seq then
                     last_local_atk_seq = nc.local_atk_seq
                     trigger_local_attack_anim(&anim_ctrl, vsc as *const vpak_scene.VpakScene, nc as *const netc.NetClient, now_ns)
@@ -7732,52 +8140,16 @@ region text
                             if ev.a == EVDEV_KEY_C and ui_st.modal_kind == uiviews.MODAL_NONE then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
                             end
-                        elseif ev.a == EVDEV_KEY_ESC and ui_st.cast_spell_id ~= 0 then
-                            ui_st.cast_spell_id = 0
-                        elseif ev.a == EVDEV_KEY_ESC and ui_st.modal_kind ~= uiviews.MODAL_NONE then
-                            inp.ctx_menu_clear(&router)
-                            ui_st.use_active = 0
-                            ui_st.use_slot = 255
-                            ui_st.cast_spell_id = 0
-                            if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
+                        else
+                            local esc_rc: u32 = handle_esc_or_tab_key(ev.a, &router, &ui_st, hud_state, nc)
+                            if esc_rc == 2 then
                                 restore_confirmed_appearance(nc, vsc, &char_app)
-                            elseif ui_st.modal_kind == uiviews.MODAL_SHOP and nc ~= (0 as *netc.NetClient) then
-                                netc.net_client_send_shop_op(nc, proto.SHOP_OP_CLOSE, nc.shop_id, 0, 0, 0)
+                            elseif esc_rc == 0 then
+                                arrow_mask = update_arrow_mask(arrow_mask, ev.a, true)
                             end
-                            ui_st.modal_kind = uiviews.MODAL_NONE
-                            ui_st.dialogue_step = 0
-                        elseif ev.a == EVDEV_KEY_ESC and hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
-                            hud_state.world_map.open = 0
-                            ui_st.cast_spell_id = 0
-                        elseif inp.input_handle_hotkey(&router, ev.a as u32) then
-                            // Handled F1-F5 stone tabs or Esc (cancels use/menu/drag)
-                            ui_st.use_active = 0
-                            ui_st.use_slot = 255
-                            if ev.a == EVDEV_KEY_ESC or (router.active_tab ~= (hud_mod.TAB_INVENTORY as u8) and ui_st.cast_spell_id ~= 31 and ui_st.cast_spell_id ~= 32) then
-                                ui_st.cast_spell_id = 0
-                            end
-                            if hud_state ~= (0 as *hud_mod.HudState) then
-                                hud_mod.hud_set_tab(hud_state, router.active_tab as u32)
-                            end
-                        elseif ev.a == EVDEV_KEY_LEFT then
-                            key_left = true
-                        elseif ev.a == EVDEV_KEY_RIGHT then
-                            key_right = true
-                        elseif ev.a == EVDEV_KEY_UP then
-                            key_up = true
-                        elseif ev.a == EVDEV_KEY_DOWN then
-                            key_down = true
                         end
                     elseif released then
-                        if ev.a == EVDEV_KEY_LEFT then
-                            key_left = false
-                        elseif ev.a == EVDEV_KEY_RIGHT then
-                            key_right = false
-                        elseif ev.a == EVDEV_KEY_UP then
-                            key_up = false
-                        elseif ev.a == EVDEV_KEY_DOWN then
-                            key_down = false
-                        end
+                        arrow_mask = update_arrow_mask(arrow_mask, ev.a, false)
                     end
                     end
                 elseif ev.kind == wabi.EV_POINTER_MOTION then
@@ -7889,36 +8261,31 @@ region text
                                     click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                     local talk_id: u32 = router.menu[ridx].target_id
                                     local talk_sub: u8 = router.menu[ridx].target_sub
+                                    local talk_opt: u32 = router.menu[ridx].label_id & 3
                                     if router.menu[ridx].target_kind == inp.TARGET_LOC then
                                         if vsc ~= (0 as *vpak_scene.VpakScene) and vsc.has_region ~= 0 and vsc.loc_count > 0 then
                                             local li_act: usize = 0xFFFFFFFF
                                             local oid_act: u32 = resolve_loc_target(vsc as *const vpak_scene.VpakScene, talk_id, talk_sub, &li_act)
-                                            local in_loc_rng: bool = true
-                                            if li_act ~= 0xFFFFFFFF and nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 then
-                                                local lp_r: *const vpak.VpakLocPlacement = &vsc.locs[li_act]
-                                                local dxl: i32 = (nc.local_player.curr_x as i32) - (lp_r.x as i32)
-                                                local dyl: i32 = (nc.local_player.curr_y as i32) - (lp_r.y as i32)
-                                                if dxl < -3 or dxl > 3 or dyl < -3 or dyl > 3 then
-                                                    in_loc_rng = false
-                                                end
-                                            end
-                                            if in_loc_rng then
-                                                if oid_act == 1276 or oid_act == 1278 or oid_act == 1281 or oid_act == 1309 or oid_act == 5552 then
-                                                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
-                                                elseif oid_act == 114 or oid_act == 2728 or oid_act == 36973 then
-                                                    trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 2440, now_ns)
-                                                end
-                                            end
+                                            trigger_menu_loc_oneshot(nc as *const netc.NetClient, vsc as *const vpak_scene.VpakScene, &anim_ctrl, oid_act, li_act, now_ns)
                                             if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 and oid_act > 0 then
                                                 if li_act ~= 0xFFFFFFFF then
-                                                    local lpk: u64 = (li_act as u64) | ((anim_ctrl.run_mode as u64) << 34)
+                                                    local lpk: u64 = (li_act as u64) | ((talk_opt as u64) << 32) | ((anim_ctrl.run_mode as u64) << 34)
                                                     begin_online_interact_loc(nc, vsc as *const vpak_scene.VpakScene, &walk_pred, &pm, lpk, now_ns)
                                                     player_target_yaw = pm.target_yaw
                                                 else
-                                                    netc.net_client_send_interact_loc(nc, oid_act, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
+                                                    netc.net_client_send_interact_loc(nc, oid_act, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, ((nc.local_player.plane & 3) as u16) | (((talk_opt & 3) as u16) << 8))
                                                 end
-                                            elseif oid_act == 36786 or oid_act == 36788 then
-                                                ui_st.modal_kind = uiviews.MODAL_BANK
+                                            else
+                                                local pk_o: u64 = ((li_act as u64) & 0xFFFFFF) | (((talk_opt as u64) & 3) << 24) | ((oid_act as u64) << 32)
+                                                local res_o: u64 = apply_offline_loc_click(vsc, bank as *const assets.Rs578AssetBank, chunk, &ui_st, pk_o)
+                                                if res_o ~= 0 then
+                                                    player_x = ((res_o & 0xFFFF) as f32) + 0.5
+                                                    player_z = (((res_o >> 16) & 0xFFFF) as f32) + 0.5
+                                                    target_x = player_x; target_z = player_z
+                                                    player_plane = ((res_o >> 32) & 3) as u8
+                                                    local rs_o: u8 = ((res_o >> 40) & 0xFF) as u8
+                                                    if rs_o ~= 0xFF then chunk_is_rs578 = rs_o end
+                                                end
                                             end
                                         end
                                     else
@@ -7992,43 +8359,14 @@ region text
                                     perform_logout_reset(login_st, nc, &net_drain, &ui_st, &chat_in, chat_log)
                                     wpred.walk_pred_init(&walk_pred, bfs_ptr)
                                     last_hit_count = 0; last_local_atk_seq = 0; last_level_up_seq = 0; last_ping_ns = 0
-                                    key_left = false; key_right = false; key_up = false; key_down = false; mmb_drag = false
+                                    arrow_mask = 0; mmb_drag = false
                                 else
                                     running = false
                                 end
                             elseif mm_act == 1 then
                                 // Help (?) handled
-                            elseif mm_act == 3 then
-                                // Sync live Run Orb toggle into UI, client prediction, and server run_enabled immediately
-                                ui_st.run_mode = anim_ctrl.run_mode
-                                if walk_pred.is_interact == 0 then
-                                    walk_pred.run_mode = anim_ctrl.run_mode
-                                    if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                        if walk_pred.active ~= 0 then
-                                            local _rs: bool = netc.net_client_send_walk(nc, walk_pred.dest_x, walk_pred.dest_y, anim_ctrl.run_mode)
-                                            walk_pred.target_gen = netc.net_client_target_walk_gen(nc as *const netc.NetClient)
-                                            walk_pred.seq_acked = 0
-                                        else
-                                            local _rs: bool = netc.net_client_send_walk(nc, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, anim_ctrl.run_mode)
-                                        end
-                                    end
-                                end
-                            elseif mm_act == 4 then
-                                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                    local _qp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_QUICK_PRAYER, 0, 0)
-                                end
-                            elseif mm_act == 5 then
-                                if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                    ui_st.spec_armed = ui_st.spec_armed ^ 1
-                                    nc.spec_armed = ui_st.spec_armed
-                                    local _sp: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_SPEC_TOGGLE, ui_st.spec_armed, 0)
-                                end
-                            elseif mm_act == 6 then
-                                if chat_log ~= (0 as *examine_mod.ChatLog) then
-                                    examine_mod.chat_log_push(chat_log, "Hitpoints orb: Eat food to restore Hitpoints.", 0xFF3A2814)
-                                end
-                            elseif mm_act == 7 then
-                                ui_st.ui_flags = ui_st.ui_flags ^ 1
+                            elseif mm_act >= 3 and mm_act <= 7 then
+                                apply_minimap_orb_action(mm_act, nc, &ui_st, &walk_pred, chat_log, anim_ctrl.run_mode)
                             elseif handle_chat_tab_click(ev.a, ev.b, &hud, &chat_in, chat_log) then
                                 // Chatbox filter tab / Report Abuse handled
                             elseif point_in_compass(ev.a, ev.b, &hud) then
@@ -8073,88 +8411,41 @@ region text
                                     target_z = (mtz as f32) + 0.5
                                 end
                             elseif ev.a >= (hud.panel_x as i32) and ev.a < ((hud.panel_x + hud.panel_w) as i32) and ev.b >= (hud.panel_y as i32) and ev.b < ((hud.panel_y + hud.panel_h) as i32) then
-                                local ppx: i32 = hud.panel_x as i32
-                                local ppy: i32 = hud.panel_y as i32
-                                local ppw: i32 = hud.panel_w as i32
-                                local pph: i32 = hud.panel_h as i32
-                                local tab_h: i32 = pph / 10
-                                if tab_h < 14 then
-                                    tab_h = 14
-                                end
-                                if tab_h * 2 + 10 > pph then
-                                    tab_h = (pph - 10) / 2
-                                end
-                                local tab_w: i32 = (ppw - 8) / 7
-                                if tab_w > 4 and ev.a >= ppx + 4 and ev.b >= ppy + 4 and ev.b < ppy + 4 + tab_h then
-                                    local tcol: i32 = (ev.a - (ppx + 4)) / tab_w
-                                    if tcol >= 0 and tcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
-                                        hud_mod.hud_set_tab(hud_state, tcol as u32)
-                                        router.active_tab = tcol as u8
-                                        ui_st.use_active = 0
-                                        ui_st.use_slot = 255
+                                local ui_act: u32 = handle_panel_click_ui_act(fb.pack_cursor(ev.a, ev.b), &hud as *const fb.HudLayout, hud_state, &router, nc, &ui_st)
+                                if ui_act == 0xFFFFFFFE then
+                                    if chat_log ~= (0 as *examine_mod.ChatLog) then
+                                        examine_mod.chat_log_push(chat_log, "You do not have enough runes to cast this spell.", 0xFF801010)
                                     end
-                                elseif tab_w > 4 and ev.a >= ppx + 4 and ev.b >= ppy + pph - tab_h - 4 and ev.b < ppy + pph - 4 then
-                                    local bcol: i32 = (ev.a - (ppx + 4)) / tab_w
-                                    if bcol >= 0 and bcol < 7 and hud_state ~= (0 as *hud_mod.HudState) then
-                                        hud_mod.hud_set_tab(hud_state, (7 + bcol) as u32)
-                                        router.active_tab = (7 + bcol) as u8
-                                        ui_st.use_active = 0
-                                        ui_st.use_slot = 255
+                                elseif ui_act == uiviews.UI_ACT_LOGOUT then
+                                    if login_st.has_connect_cfg ~= 0 then
+                                        perform_logout_reset(login_st, nc, &net_drain, &ui_st, &chat_in, chat_log)
+                                        wpred.walk_pred_init(&walk_pred, bfs_ptr)
+                                        last_hit_count = 0; last_local_atk_seq = 0; last_level_up_seq = 0; last_ping_ns = 0
+                                        arrow_mask = 0; mmb_drag = false
+                                    else
+                                        running = false
                                     end
-                                else
-                                    local active_tab: u32 = hud_mod.TAB_INVENTORY
+                                elseif ui_act == uiviews.UI_ACT_OPEN_CHAR_CREATE then
+                                    ui_st.cast_spell_id = 0
+                                    ui_st.use_active = 0
+                                    ui_st.use_slot = 0xFF
+                                    ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
                                     if hud_state ~= (0 as *hud_mod.HudState) then
-                                        active_tab = hud_state.active_tab as u32
+                                        hud_state.world_map.open = 0
                                     end
-                                    local handled_alch: bool = false
-                                    if active_tab == hud_mod.TAB_INVENTORY and (ui_st.cast_spell_id == 31 or ui_st.cast_spell_id == 32) then
-                                        local alch_slot: u8 = 0xFF
-                                        if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
-                                            local alch_iid: u32 = uiviews.ui_inv_item_at(&hud, fb.pack_cursor(ev.a, ev.b), nc as *const netc.NetClient, &alch_slot)
-                                            if alch_iid ~= 0 and alch_iid ~= 995 and alch_slot < 28 and uiviews.ui_has_spell_runes(nc as *const netc.NetClient, ui_st.cast_spell_id) then
-                                                local _as: bool = netc.net_client_send_combat_cmd(nc, proto.COMBAT_CMD_HIGH_ALCH, alch_slot, ui_st.cast_spell_id)
-                                            elseif chat_log ~= (0 as *examine_mod.ChatLog) and alch_iid ~= 0 then
-                                                examine_mod.chat_log_push(chat_log, "You do not have enough runes to cast this spell.", 0xFF801010)
-                                            end
-                                        end
-                                        ui_st.cast_spell_id = 0
-                                        handled_alch = true
-                                    end
-                                    local ui_act: u32 = uiviews.UI_ACT_NONE
-                                    if not handled_alch then
-                                        ui_act = uiviews.ui_click_stone_tab(&hud, active_tab, fb.pack_cursor(ev.a, ev.b), nc, &ui_st)
-                                    end
-                                    if ui_act == uiviews.UI_ACT_LOGOUT then
-                                        if login_st.has_connect_cfg ~= 0 then
-                                            perform_logout_reset(login_st, nc, &net_drain, &ui_st, &chat_in, chat_log)
-                                            wpred.walk_pred_init(&walk_pred, bfs_ptr)
-                                            last_hit_count = 0; last_local_atk_seq = 0; last_level_up_seq = 0; last_ping_ns = 0
-                                            key_left = false; key_right = false; key_up = false; key_down = false; mmb_drag = false
-                                        else
-                                            running = false
-                                        end
-                                    elseif ui_act == uiviews.UI_ACT_OPEN_CHAR_CREATE then
-                                        ui_st.cast_spell_id = 0
-                                        ui_st.use_active = 0
-                                        ui_st.use_slot = 0xFF
-                                        ui_st.modal_kind = uiviews.MODAL_CHAR_CREATE
-                                        if hud_state ~= (0 as *hud_mod.HudState) then
-                                            hud_state.world_map.open = 0
-                                        end
-                                    elseif ui_act == uiviews.UI_ACT_EMOTE then
-                                        trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
-                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
-                                        handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
-                                    elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
-                                        handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
-                                        apply_social_ui_prompt(ui_act, &chat_in, nc as *const netc.NetClient)
-                                    elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
-                                        local spell_id: u16 = (ui_act >> 8) as u16
-                                        local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64
-                                        local pz_q8: u64 = (((player_z * 256.0) as u32) & 0xFFFF) as u64
-                                        local meta_pk: u64 = px_q8 | (pz_q8 << 16) | ((spell_id as u64) << 32) | ((ui_st.music_muted as u64) << 48)
-                                        handle_spell_vfx_cast(nc as *const netc.NetClient, vfx_st, audio_host, sfx_tone as *const i16, meta_pk, now_ns)
-                                    end
+                                elseif ui_act == uiviews.UI_ACT_EMOTE then
+                                    trigger_player_emote(&anim_ctrl, ui_st.last_emote_id, now_ns, chat_log)
+                                elseif (ui_act & 0xFF) == uiviews.UI_ACT_ITEM_FEEDBACK then
+                                    handle_item_feedback_act(ui_act, &anim_ctrl, now_ns, chat_log)
+                                elseif (ui_act & 0xFF) >= uiviews.UI_ACT_TOGGLE_RUN then
+                                    handle_ui_extra_act(ui_act, &ui_st, &anim_ctrl, &walk_pred, nc, chat_log)
+                                    apply_social_ui_prompt(ui_act, &chat_in, nc as *const netc.NetClient)
+                                elseif (ui_act & 0xFF) == uiviews.UI_ACT_CAST_SPELL_VFX then
+                                    local spell_id: u16 = (ui_act >> 8) as u16
+                                    local px_q8: u64 = (((player_x * 256.0) as u32) & 0xFFFF) as u64
+                                    local pz_q8: u64 = (((player_z * 256.0) as u32) & 0xFFFF) as u64
+                                    local meta_pk: u64 = px_q8 | (pz_q8 << 16) | ((spell_id as u64) << 32) | ((ui_st.music_muted as u64) << 48)
+                                    handle_spell_vfx_cast(nc as *const netc.NetClient, vfx_st, audio_host, sfx_tone as *const i16, meta_pk, now_ns)
                                 end
                             elseif has_pick and not point_in_hud(ev.a, ev.b, &hud) then
                                 if ev.a >= 0 and ev.b >= 0 and (ev.a as u32) < rt.width and (ev.b as u32) < rt.height then
@@ -8181,39 +8472,11 @@ region text
                                                 ui_st.use_slot = 0xFF
                                                 click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
                                                 trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
-                                            elseif loc_has_primary_action(vsc as *const vpak_scene.VpakScene, oid_l) then
+                                            elseif loc_can_left_click(vsc as *const vpak_scene.VpakScene, oid_l, li_l) then
                                                 ui_st.use_active = 0
                                                 ui_st.use_slot = 0xFF
                                                 click_cross.x = ev.a; click_cross.y = ev.b; click_cross.kind = 1; click_cross.start_ns = now_ns
-                                                local sk_fx: u8 = loc_skilling_fx_kind(oid_l)
-                                                if sk_fx ~= 0 then
-                                                    local bpos_l: vfx.VfxPos3
-                                                    local bx_l: f32 = player_x
-                                                    local bz_l: f32 = player_z
-                                                    if li_l ~= 0xFFFFFFFF and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
-                                                        bx_l = (vsc.locs[li_l].x as f32) + 0.5
-                                                        bz_l = (vsc.locs[li_l].y as f32) + 0.5
-                                                    end
-                                                    bpos_l.x = bx_l
-                                                    bpos_l.y = rast.terrain_surface_height(chunk, bx_l, bz_l) + 0.9
-                                                    bpos_l.z = bz_l
-                                                    if sk_fx == 1 then
-                                                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
-                                                        if vfx_st ~= nil then
-                                                            vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_WOOD, &bpos_l, now_ns)
-                                                        end
-                                                    elseif sk_fx == 2 then
-                                                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_WOODCUT, 1240, now_ns)
-                                                        if vfx_st ~= nil then
-                                                            vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_ORE, &bpos_l, now_ns)
-                                                        end
-                                                    elseif sk_fx == 3 then
-                                                        trigger_player_oneshot(&anim_ctrl, vpak_scene.VPAK_ANIM_PLAYER_COOK, 1400, now_ns)
-                                                        if vfx_st ~= nil then
-                                                            vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_FIRE, &bpos_l, now_ns)
-                                                        end
-                                                    end
-                                                end
+                                                trigger_left_loc_fx(vsc as *const vpak_scene.VpakScene, chunk as *const terr_mod.TerrainChunk, &anim_ctrl, vfx_st, (oid_l as u64) | ((li_l as u64) << 32), now_ns)
                                                 if is_online_ready and oid_l > 0 then
                                                     if li_l ~= 0xFFFFFFFF then
                                                         local lpk: u64 = (li_l as u64) | ((anim_ctrl.run_mode as u64) << 34)
@@ -8222,8 +8485,17 @@ region text
                                                     else
                                                         netc.net_client_send_interact_loc(nc, oid_l, nc.local_player.curr_x & 63, nc.local_player.curr_y & 63, (nc.local_player.plane & 3) as u16)
                                                     end
-                                                elseif oid_l == 36786 or oid_l == 36788 then
-                                                    ui_st.modal_kind = uiviews.MODAL_BANK
+                                                else
+                                                    local pk_l: u64 = ((li_l as u64) & 0xFFFFFF) | ((oid_l as u64) << 32)
+                                                    local res_l: u64 = apply_offline_loc_click(vsc, bank as *const assets.Rs578AssetBank, chunk, &ui_st, pk_l)
+                                                    if res_l ~= 0 then
+                                                        player_x = ((res_l & 0xFFFF) as f32) + 0.5
+                                                        player_z = (((res_l >> 16) & 0xFFFF) as f32) + 0.5
+                                                        target_x = player_x; target_z = player_z
+                                                        player_plane = ((res_l >> 32) & 3) as u8
+                                                        local rs_l: u8 = ((res_l >> 40) & 0xFF) as u8
+                                                        if rs_l ~= 0xFF then chunk_is_rs578 = rs_l end
+                                                    end
                                                 end
                                             elseif li_l ~= 0xFFFFFFFF and vsc.locs ~= (0 as *vpak.VpakLocPlacement) then
                                                 // Non-interactive scenery (bridge planks, grass tufts, pebbles, carpets) -> walk to its tile!
@@ -8242,30 +8514,6 @@ region text
                                                     target_z = (ltz as f32) + 0.5
                                                 end
                                             end
-                                        elseif peid >= 200 and peid <= 203 then
-                                            if is_online_ready then
-                                                netc.net_client_send_skill_action(nc, 1, 0, 0)
-                                            end
-                                            local bpos: vfx.VfxPos3
-                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
-                                            if vfx_st ~= nil then
-                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_WOOD, &bpos, now_ns)
-                                            end
-                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
-                                            end
-                                        elseif peid >= 220 and peid <= 222 then
-                                            if is_online_ready then
-                                                netc.net_client_send_skill_action(nc, 2, 0, 0)
-                                            end
-                                            local bpos: vfx.VfxPos3
-                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
-                                            if vfx_st ~= nil then
-                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_ORE, &bpos, now_ns)
-                                            end
-                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
-                                            end
                                         elseif peid == 240 then
                                             inp.ctx_menu_clear(&router)
                                             inp.drag_abort(&router)
@@ -8276,18 +8524,13 @@ region text
                                             if hud_state ~= (0 as *hud_mod.HudState) then
                                                 hud_state.world_map.open = 0
                                             end
-                                        elseif peid == 241 then
-                                            if is_online_ready then
-                                                netc.net_client_send_skill_action(nc, 4, 0, 0)
-                                            end
-                                            local bpos: vfx.VfxPos3
-                                            resolve_loc_pos(chunk, peid, chunk_is_rs578, &bpos)
-                                            if vfx_st ~= nil then
-                                                vfx.vfx_spawn_burst(vfx_st, vfx.VFX_BURST_FIRE, &bpos, now_ns)
-                                            end
-                                            if audio_host ~= (0 as *audio_mod.AudioHost) and ui_st.music_muted == 0 then
-                                                mixer_mod.mixer_play_sfx(&audio_host.mixer, sfx_tone, 256, bpos.x as i32, bpos.z as i32)
-                                            end
+                                        else
+                                            local leg_sfx: *const i16 = sfx_tone as *const i16
+                                            if ui_st.music_muted ~= 0 then leg_sfx = 0 as *const i16 end
+                                            local leg_on: u64 = 0
+                                            if is_online_ready then leg_on = 1 end
+                                            local leg_pk: u64 = (peid as u64) | ((chunk_is_rs578 as u64) << 32) | (leg_on << 40)
+                                            handle_legacy_skill_loc_click(nc, chunk as *const terr_mod.TerrainChunk, vfx_st, audio_host, leg_sfx, leg_pk)
                                         end
                                     elseif pkind == terr_mod.PICK_NPC and is_online_ready then
                                         local ntype_l: u16 = find_online_npc_type(nc as *const netc.NetClient, peid)
@@ -8354,40 +8597,15 @@ region text
                     end
                     end
                 elseif ev.kind == wabi.EV_POINTER_AXIS then
-                    if login_st.active ~= 0 then
-                        // Ignore scroll wheel on Login Screen
-                    elseif hud_state ~= (0 as *hud_mod.HudState) and hud_state.world_map.open ~= 0 then
-                        if ev.a > 0 then
-                            hud_mod.world_map_set_zoom(&hud_state.world_map, hud_state.world_map.zoom_q8 + 32)
-                        elseif ev.a < 0 then
-                            local nz: u32 = hud_mod.WORLD_MAP_ZOOM_MIN_Q8
-                            if hud_state.world_map.zoom_q8 > 32 then
-                                nz = hud_state.world_map.zoom_q8 - 32
-                            end
-                            hud_mod.world_map_set_zoom(&hud_state.world_map, nz)
-                        end
-                    elseif ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE then
-                        char_mod.char_preview_zoom(&char_preview, ev.a)
-                    elseif ui_st.modal_kind == uiviews.MODAL_SKILL_GUIDE then
-                        if ev.a < 0 then
-                            uiviews.ui_skill_guide_scroll_by(&ui_st, -1)
-                        elseif ev.a > 0 then
-                            uiviews.ui_skill_guide_scroll_by(&ui_st, 1)
-                        end
-                    elseif ui_st.modal_kind == uiviews.MODAL_BANK or ui_st.modal_kind == uiviews.MODAL_GE or ui_st.modal_kind == uiviews.MODAL_MAKE_X or ui_st.modal_kind == uiviews.MODAL_DISPLAY or ui_st.modal_kind == uiviews.MODAL_SHOP then
-                        // Lock 3D camera zoom while Bank, Grand Exchange, or Make-X modal is open
-                    else
-                        cam_mod.camera_zoom(&cam, (ev.a as f32) * 0.8)
+                    if login_st.active == 0 then
+                        handle_pointer_axis(ev.a, hud_state, &ui_st, &char_preview, &cam)
                     end
                 elseif ev.kind == wabi.EV_FOCUS then
                     if ev.flags == 0 then
                         inp.drag_abort(&router)
                         inp.ctx_menu_clear(&router)
                         mmb_drag = false
-                        key_left = false
-                        key_right = false
-                        key_up = false
-                        key_down = false
+                        arrow_mask = 0
                     end
                 elseif ev.kind == wabi.EV_RESIZE then
                     inp.drag_abort(&router)
@@ -8420,18 +8638,7 @@ region text
             end
 
             // Smooth arrow-key camera orbit (inverted horizontal convention: Left turns CCW / right-drag pulls world right)
-            if key_left then
-                cam_mod.camera_orbit(&cam, -0.045, 0.0)
-            end
-            if key_right then
-                cam_mod.camera_orbit(&cam, 0.045, 0.0)
-            end
-            if key_up then
-                cam_mod.camera_orbit(&cam, 0.0, 0.03)
-            end
-            if key_down then
-                cam_mod.camera_orbit(&cam, 0.0, -0.03)
-            end
+            apply_arrow_orbit(&cam, arrow_mask)
 
             // Fresh timestamp before motion interpolation so newly arrived GPI steps begin moving immediately
             now_ns = ostime.clock_monotonic_ns()
@@ -8451,6 +8658,9 @@ region text
             player_x = pm.x; player_z = pm.z; player_yaw = pm.yaw; player_target_yaw = pm.target_yaw
             local player_moving: u32 = pm.moving
             local player_anim_slot: u8 = pm.anim_slot
+            if (nc == (0 as *netc.NetClient) or nc.connected == 0) and check_offline_border_stream(vsc, bank as *const assets.Rs578AssetBank, chunk, &player_x, &player_z, &chunk_is_rs578) then
+                target_x = player_x; target_z = player_z
+            end
 
             sync_net_appearance(nc, vsc, &char_app)
             if ui_st.modal_kind == uiviews.MODAL_CHAR_CREATE and vsc ~= (0 as *vpak_scene.VpakScene) and vsc.loaded ~= 0 then
@@ -8520,7 +8730,7 @@ region text
                 ws.login_st          = login_st as *const login_mod.LoginState
                 ws.bf_r              = bf_ctx.r
                 ws.bf_rc             = bf_ctx.rc
-                local p_plane_cur: u8 = 0
+                local p_plane_cur: u8 = player_plane
                 if nc ~= (0 as *netc.NetClient) and nc.connected ~= 0 and nc.logged_in ~= 0 then
                     p_plane_cur = nc.local_player.plane
                     if p_plane_cur >= 4 then
@@ -8691,6 +8901,14 @@ region text
                 return 1
             end
         end
+        local start_region: u32 = 12850
+        local region_arg: *const u8 = cli.find_flag(argc, argv, "--region")
+        if region_arg ~= (0 as *const u8) and region_arg[0] ~= 0 then
+            local parsed_rid: u64 = 0
+            if parse_u64_dec(region_arg, &parsed_rid) and parsed_rid > 0 and parsed_rid < 65536 then
+                start_region = parsed_rid as u32
+            end
+        end
         local lcfg: ClientLaunchCfg
         lcfg.connect_arg   = connect_arg
         lcfg.account_id    = account_id
@@ -8699,7 +8917,7 @@ region text
         lcfg.xteas_path    = xteas_arg
         lcfg.assets_path   = assets_arg
         lcfg.renderer_mode = renderer_mode
-        lcfg._pad          = 0
+        lcfg.start_region  = start_region
         return run_interactive(platform_ctx, &lcfg)
     end
 

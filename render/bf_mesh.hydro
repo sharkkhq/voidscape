@@ -246,7 +246,10 @@ region text
 			end
 			dz += 1
 		end
-		if cnt == 0 then return 0xFF3E6A30 end
+		if cnt == 0 then
+			if chunk.region_y >= 65 then return 0xFF282622 end
+			return 0xFF3E6A30
+		end
 		return 0xFF000000 | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt)
 	end
 
@@ -899,7 +902,11 @@ region text
 		local ubo_slot: u32 = 0
 		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
 		if (u as u64) == 0 then return end
-		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, bfr.BF_UBO_FLAG_FOG)
+		local uflags_base: u32 = bfr.BF_UBO_FLAG_FOG
+		if chunk.region_y >= 65 then
+			uflags_base = uflags_base | bfr.BF_UBO_FLAG_CAVERN
+		end
+		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, uflags_base)
 
 		local first_v: u32 = 0
 		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, max_tiles * 6, &first_v)
@@ -1075,10 +1082,15 @@ region text
 					local nz: f32 = ((h_zm - h_zp) as f32) * 0.00390625
 
 					local tile_idx: usize = z_row | ix0
+					local ul_id: u8 = chunk.tiles[tile_idx].underlay_id
 					local ov: u8 = chunk.tiles[tile_idx].overlay_id
 					local shape: u8 = chunk.tiles[tile_idx].shape
 					local rot: u8 = chunk.tiles[tile_idx].rot & 3
 					local has_ov: bool = ov > 0 and (pal.overlay_rgb[ov as usize] >> 24) ~= 0
+					if chunk.region_y >= 65 and ul_id == 0 and ov == 0 then
+						tx += 1
+						continue
+					end
 					local poff: u32 = ((tx << 6) | tz) << 12
 
 					local h00: f32 = (chunk.tiles[tile_idx].height_q8 as f32) * 0.00390625
@@ -1105,6 +1117,8 @@ region text
 						local base_col: u32 = 0
 						if has_ov then
 							base_col = pal.overlay_rgb[ov as usize]
+						elseif chunk.region_y >= 65 and ul_id == 0 then
+							base_col = 0xFF282622
 						else
 							if has_bl then base_col = blended[tile_idx] end
 							if base_col == 0 then base_col = sample_underlay_3x3(chunk, pal, tx, tz) end
@@ -1789,7 +1803,11 @@ region text
 		local ubo_slot: u32 = 0
 		local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
 		if (u as u64) == 0 then return end
-		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, bfr.BF_UBO_FLAG_FOG)
+		local uflags_base: u32 = bfr.BF_UBO_FLAG_FOG
+		if chunk.region_y >= 65 then
+			uflags_base = uflags_base | bfr.BF_UBO_FLAG_CAVERN
+		end
+		bfr.bf_ubo_setup_world(u, cam, terr_mod.PICK_TILE << 29, uflags_base)
 
 		local first_v: u32 = 0
 		local vb: *bfr.BfVertex = bfr.bf_dyn_alloc_verts(r, rc.water_count * 6, &first_v)
@@ -1933,6 +1951,9 @@ region text
 						local u: *bfr.BfGameUniforms = bfr.bf_alloc_ubo(r, &ubo_slot)
 						if (u as u64) ~= 0 then
 							local uflags: u32 = bfr.BF_UBO_FLAG_FOG
+							if chunk.region_y >= 65 then
+								uflags = uflags | bfr.BF_UBO_FLAG_CAVERN
+							end
 							if b.prelit ~= 0 then uflags = uflags | bfr.BF_UBO_FLAG_PRELIT end
 							bfr.bf_ubo_setup_world(u, cam, pbase, uflags)
 							if b.is_wind ~= 0 then
